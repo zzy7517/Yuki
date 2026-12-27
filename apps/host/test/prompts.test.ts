@@ -1,43 +1,26 @@
 /*
  * Host Prompt Shortcuts: migration 0071, validation, CRUD, persistence, and live wire push.
  */
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { hostDatabase } from "./host-database";
 import {
   PROMPT_SHORTCUT_LIMITS,
   type PromptShortcutCreateInput,
   type PromptShortcutResults,
   type PromptShortcutView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { afterEach, describe, expect, it } from "vitest";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { PromptShortcuts } from "../src/prompts";
-import { Store } from "../src/store";
-import { Refusal } from "../src/wire";
-import { section, until } from "./client";
-import { CLAUDE, registryOf, World } from "./world";
+import { Refusal } from "@yuki/host-core/wire";
+import { CLAUDE, registryOf, World, section, until } from "./world";
 
-const dirs: string[] = [];
-
+const databases: ReturnType<typeof hostDatabase>[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
-    rmSync(dir, { recursive: true, force: true });
+  for (const database of databases.splice(0)) {
+    database.cleanup();
+  }
 });
-
-function openMigratedDb(dir: string) {
-  const db = openDatabase(join(dir, "yuki.sqlite"));
-  applyMigrations(
-    db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    ),
-  );
-  return db;
-}
 
 function refusalCode(fn: () => unknown): string | undefined {
   try {
@@ -50,15 +33,15 @@ function refusalCode(fn: () => unknown): string | undefined {
 
 describe("PromptShortcuts store and validation", () => {
   it("persists across database reopen, validates all bounds, and handles partial updates & delete", () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-prompts-"));
-    dirs.push(dir);
+    const database = hostDatabase("yuki-prompts-");
+    databases.push(database);
     let now = 1_700_000_000_000;
 
-    const db1 = openMigratedDb(dir);
+    const { db: db1, store: store1 } = database.open("yuki.sqlite");
     let firstId = "";
     try {
       const prompts = new PromptShortcuts({
-        store: new Store(db1),
+        store: store1,
         wire: createWire({ warn: () => undefined }),
         now: () => (now += 10),
       });
@@ -184,10 +167,10 @@ describe("PromptShortcuts store and validation", () => {
     }
 
     // Reopen database from disk to verify persistence.
-    const db2 = openMigratedDb(dir);
+    const { db: db2, store: store2 } = database.open("yuki.sqlite");
     try {
       const prompts2 = new PromptShortcuts({
-        store: new Store(db2),
+        store: store2,
         wire: createWire({ warn: () => undefined }),
       });
       expect(prompts2.list().map((p) => p.id)).toEqual([firstId]);

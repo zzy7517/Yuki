@@ -17,14 +17,14 @@ export const RELAY_LIMITS = {
   pingIntervalMs: 15_000,
   silentTimeoutMs: 75_000,
   /** Initial auth/hello and challenge/proof deadlines. */
-  firstFrameMs: 5_000,
+  firstFrameMs: 5000,
   challengeTimeoutMs: 10_000,
   /** Deadline for the host to open its outbound data leg after conn-open. */
   attachDeadlineMs: 10_000,
   /** One-time pairing invite lifetime and retry cap. */
   inviteTtlMs: 10 * 60_000,
   inviteMaxUses: 5,
-  inviteCooldownMs: 2_000,
+  inviteCooldownMs: 2000,
   /** Long-lived resume credential lifetime and rotation grace overlap. */
   resumeTtlMs: 30 * 24 * 60 * 60_000,
   graceTtlMs: 24 * 60 * 60_000,
@@ -303,7 +303,7 @@ export interface PairingOfferV2 {
   readonly mode?: RelayRouteMode;
 }
 
-const PAIR_PREFIX = /^yuki:\/\/pair\?/i;
+const PAIR_PREFIX = /^yuki:\/\/pair\?/iu;
 
 function utf8ToBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text);
@@ -312,13 +312,13 @@ function utf8ToBase64Url(text: string): string {
     binary += String.fromCharCode(bytes[i] ?? 0);
   }
   return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll(/=+$/gu, "");
 }
 
 function base64UrlToUtf8(encoded: string): string {
-  const normalized = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const normalized = encoded.replaceAll("-", "+").replaceAll("_", "/");
   const pad = (4 - (normalized.length % 4)) % 4;
   const binary = atob(normalized + "=".repeat(pad));
   const bytes = new Uint8Array(binary.length);
@@ -337,17 +337,23 @@ export function encodePairingOffer(offer: PairingOfferV2): string {
 /** Parse a `yuki://pair?v=2&code=...` URI into a validated PairingOfferV2, or undefined if invalid. */
 export function parsePairingOffer(text: string): PairingOfferV2 | undefined {
   const trimmed = text.trim();
-  if (!PAIR_PREFIX.test(trimmed)) return undefined;
+  if (!PAIR_PREFIX.test(trimmed)) {
+    return undefined;
+  }
   const query = new URLSearchParams(trimmed.slice(trimmed.indexOf("?") + 1));
   const code = query.get("code");
-  if (code === null || code === "") return undefined;
+  if (code === null || code === "") {
+    return undefined;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(base64UrlToUtf8(code));
   } catch {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
   const o = parsed as Record<string, unknown>;
   if (
     o.v !== 2 ||

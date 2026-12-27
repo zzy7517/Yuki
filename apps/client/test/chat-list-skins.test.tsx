@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { testThemes, themeStorage } from "./theme-storage";
 
@@ -86,7 +87,7 @@ for (const [layout, width] of [
       app.dispose();
     }
 
-    const baseline = orders[testThemes[0]]!;
+    const baseline = expectPresent(orders[testThemes[0]]);
     for (const skin of testThemes) {
       expect(orders[skin]).toEqual(baseline);
     }

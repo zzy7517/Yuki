@@ -1,5 +1,3 @@
-import type { AgentRuntimeInfo } from "@yuki/client-contracts";
-import { View } from "nsh";
 import {
   Button,
   Fonts,
@@ -7,14 +5,18 @@ import {
   monoFontFamily,
   row,
   Selectable,
-} from "../../../components";
-import { control, space } from "../../../components/tokens";
+  control,
+  space,
+} from "../../../ui";
+import type { AgentRuntimeInfo } from "@yuki/client-contracts";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { WarningLine } from "../section";
 import { LOGIN_COMMANDS } from "./status";
 
 /** A runtime's own words, as it said them: monospace, wrapped. */
-export function RuntimeWords(props: { children: string }) {
+export function RuntimeWords(props: { children: string }): JSX.Element {
   const fonts = Fonts();
   return (
     <Selectable>
@@ -48,35 +50,41 @@ export function RuntimeHints(props: {
   onMachine?: string;
   onRetry: () => void;
   onRuntimes?: (() => void) | undefined;
-}) {
-  const signIn = () =>
+}): JSX.Element {
+  const signIn = (): string | undefined =>
     props.chosen?.status === "unauthenticated"
       ? LOGIN_COMMANDS[props.chosen.id]
       : undefined;
-  const reason = () => {
-    if (props.runtimes === null) return uiText("runtimeUnreachable");
+  const reason = (): string | undefined => {
+    if (props.runtimes === null) {
+      return uiText("runtimeUnreachable");
+    }
     const chosen = props.chosen;
-    if (chosen === undefined) return undefined;
-    if (chosen.status === "missing")
-      return props.onMachine
+    if (chosen === undefined) {
+      return undefined;
+    }
+    if (chosen.status === "missing") {
+      return props.onMachine !== undefined && props.onMachine !== ""
         ? uiText("runtimeMissingHintThere", {
             runtime: chosen.label,
             machine: props.onMachine,
           })
         : uiText("runtimeMissingHint", { runtime: chosen.label });
-    if (chosen.status === "error")
+    }
+    if (chosen.status === "error") {
       return uiText("runtimeErrorHint", { runtime: chosen.label });
+    }
     return undefined;
   };
   /** The runtime's own words for a failure: the real reason, kept in its monospace words. */
-  const words = () =>
+  const words = (): string | undefined =>
     props.chosen?.status === "error" ? props.chosen.detail : undefined;
-  const shown = () =>
+  const shown = (): boolean =>
     props.runtimes === null ||
     !!props.noneToRun ||
-    !!signIn() ||
-    !!reason() ||
-    !!props.error;
+    (signIn() ?? "") !== "" ||
+    (reason() ?? "") !== "" ||
+    (props.error !== undefined && props.error !== "");
   return (
     <If when={shown()}>
       <View style={{ alignSelf: "stretch", gap: space[4] }}>
@@ -126,7 +134,7 @@ export function RuntimeHints(props: {
               </Label>
             )}
           </If>
-          <If when={!reason()}>
+          <If when={(reason() ?? "") === ""}>
             <View style={{ flex: 1 }} />
           </If>
           <Button

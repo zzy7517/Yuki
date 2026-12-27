@@ -13,10 +13,11 @@ export const STARTING_STATUSES = [
 
 export function checkedTaskStatus(value: string): BoardTaskStatus {
   const status = TASK_STATUSES.find((one) => one === value);
-  if (status === undefined)
+  if (status === undefined) {
     throw new Error(
       `status must be one of ${TASK_STATUSES.join(", ")}, not ${value}`,
     );
+  }
   return status;
 }
 
@@ -26,9 +27,13 @@ export function startingStatus(
   value: string | undefined,
   source: "board" | "tool",
 ): TaskDraftStatus {
-  if (value == null) return DEFAULT_TASK_STATUS;
+  if (value === undefined) {
+    return DEFAULT_TASK_STATUS;
+  }
   const status = STARTING_STATUSES.find((one) => one === value);
-  if (status !== undefined) return status;
+  if (status !== undefined) {
+    return status;
+  }
   if (source === "board") {
     checkedTaskStatus(value);
     throw new Error(`a new task starts in todo or backlog, not ${value}`);

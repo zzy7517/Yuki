@@ -1,8 +1,8 @@
+import { Button, row, control, space } from "../../ui";
 import { type WorkspaceMatch, workspaceNameAt } from "@yuki/client-contracts";
 import { computed, effect, type JSX, signal, View } from "nsh";
 import type { EditorPosition } from "nsh/base";
-import { Button, row } from "../../components";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   createDismissable,

@@ -1,9 +1,3 @@
-import type {
-  ChatAnswer,
-  ChatAsk,
-  ChatAskQuestion,
-} from "@yuki/client-contracts";
-import { effect, type JSX, signal, View } from "nsh";
 import {
   Field,
   Label,
@@ -11,8 +5,16 @@ import {
   Selectable,
   textFaces,
   textStyle,
-} from "../../components";
-import { control, space } from "../../components/tokens";
+  control,
+  space,
+} from "../../ui";
+import type {
+  ChatAnswer,
+  ChatAsk,
+  ChatAskQuestion,
+} from "@yuki/client-contracts";
+import { effect, type JSX, signal, View } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import {
@@ -75,7 +77,7 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     (props.keys ?? useCardKeys()({ kind: "question", id: cardId() }));
   const { busy: submitting, submit } = questionSubmission(cardId);
   const busy = (): boolean => submitting() || host.state().status !== "open";
-  const instant = () => {
+  const instant = (): boolean => {
     const question = props.ask.questions[0];
     return (
       props.ask.questions.length === 1 &&
@@ -85,7 +87,7 @@ function AnswerCard(props: AskCardProps): JSX.Element {
       !question.allowOther
     );
   };
-  const ready = () =>
+  const ready = (): boolean =>
     props.ask.questions.every((question) => answered(question));
   function selected(id: string): string[] {
     return picked().get(id) ?? [];
@@ -97,8 +99,12 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     const choice = selected(question.id);
     const text = written(question.id).trim();
     const options = question.options?.length ?? 0;
-    if (options > 0 && !question.allowOther) return choice.length > 0;
-    if (options > 0) return choice.length > 0 || text !== "";
+    if (options > 0 && !question.allowOther) {
+      return choice.length > 0;
+    }
+    if (options > 0) {
+      return choice.length > 0 || text !== "";
+    }
     return text !== "";
   }
   function answer(): ChatAnswer {
@@ -117,8 +123,10 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     );
     return { kind: "answered", answers };
   }
-  async function send(given: ChatAnswer) {
-    if (busy()) return;
+  async function send(given: ChatAnswer): Promise<void> {
+    if (busy()) {
+      return;
+    }
     const ok = await submit(given.kind, async () => {
       const result = await host.call("conversations", "answerAsk", {
         conversationId: props.conversationId,
@@ -131,10 +139,14 @@ function AnswerCard(props: AskCardProps): JSX.Element {
       }
       return true;
     });
-    if (ok) props.onDone?.();
+    if (ok === true) {
+      props.onDone?.();
+    }
   }
-  function choose(question: ChatAskQuestion, label: string) {
-    if (busy()) return;
+  function choose(question: ChatAskQuestion, label: string): void {
+    if (busy()) {
+      return;
+    }
     if (!question.multiSelect && instant()) {
       void send({
         kind: "answered",
@@ -153,19 +165,24 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     });
   }
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => !busy(),
       enter: () => {
-        if (ready()) void send(answer());
+        if (ready()) {
+          void send(answer());
+        }
       },
       escape: () => void send({ kind: "declined" }),
       digit: (digit) => {
         const question =
           props.ask.questions.length === 1 ? props.ask.questions[0] : undefined;
         const option = question?.options?.[digit - 1];
-        if (question !== undefined && option !== undefined)
+        if (question !== undefined && option !== undefined) {
           choose(question, option.label);
+        }
       },
     });
   });

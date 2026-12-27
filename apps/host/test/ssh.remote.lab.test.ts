@@ -20,6 +20,8 @@
  * Run it with no agent of the user's in reach:
  *   env -u SSH_AUTH_SOCK YUKI_REMOTE_LAB=<dir> pnpm exec vitest run apps/host/test/ssh.remote.lab.test.ts
  */
+import { sqlText, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { spawnSync } from "node:child_process";
 import {
   createReadStream,
@@ -56,7 +58,7 @@ const LAB = process.env.YUKI_REMOTE_LAB;
 
 /** How long the connections wait: the real ladder is minutes, and this needs to see the first rungs. */
 const TIMINGS = {
-  ladder: [500, 1_000, 2_000, 2_000, 3_000, 3_000, 3_000, 5_000, 5_000],
+  ladder: [500, 1000, 2000, 2000, 3000, 3000, 3000, 5000, 5000],
   stableMs: 60_000,
   askMs: 60_000,
   pollMs: 100,
@@ -81,11 +83,19 @@ async function servedHere(
     answer.setHeader("content-type", "application/gzip");
     createReadStream(file).pipe(answer);
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
   const { port } = server.address() as { port: number };
   return {
     dist: `http://127.0.0.1:${port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
   };
 }
 
@@ -142,7 +152,9 @@ async function anotherBuild() {
     another,
     /** What a connection is given to put there: the first build once, the other ever after. */
     bundle: async (): Promise<RemoteBundle> => (sent++ === 0 ? first : another),
-    close: () => rmSync(dir, { recursive: true, force: true }),
+    close: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
 
@@ -163,10 +175,11 @@ async function station(
   const dir = mkdtempSync(join(tmpdir(), "yuki-remote-lab-"));
   const theirs = join(dir, "known_hosts-of-the-user");
   const config = join(dir, "config");
+  const labConfig = join(expectPresent(LAB), "ssh", "remote-lab");
   writeFileSync(
     config,
-    readFileSync(join(LAB!, "ssh", "remote-lab"), "utf8").replace(
-      /^(\s*UserKnownHostsFile\s).*/m,
+    readFileSync(labConfig, "utf8").replace(
+      /^(\s*UserKnownHostsFile\s).*/mu,
       `$1${theirs}`,
     ),
     { mode: 0o600 },
@@ -180,8 +193,9 @@ async function station(
   // `node/` itself and fetches the archive into it, as on a first connection anywhere.
   const archive = NODE_BUILDS["linux-x64"]["tar.gz"].file;
   const release =
-    options.node !== false && existsSync(join(LAB!, "node", archive))
-      ? await servedHere(join(LAB!, "node", archive), archive)
+    options.node !== false &&
+    existsSync(join(expectPresent(LAB), "node", archive))
+      ? await servedHere(join(expectPresent(LAB), "node", archive), archive)
       : null;
   const starting = {
     dataDir,
@@ -208,7 +222,7 @@ async function station(
         remote: {
           sentinelMs: 30_000,
           requestMs: 60_000,
-          keepaliveMs: 2_000,
+          keepaliveMs: 2000,
           timeoutMs: 20_000,
         },
         ...(options.bundle === undefined ? {} : { bundle: options.bundle }),
@@ -232,7 +246,7 @@ async function station(
       `the connection to be ${status} (it reads ${connection(hostId)?.status}: ${await details(hostId)})`,
       UP_MS,
     );
-    return connection(hostId)!;
+    return expectPresent(connection(hostId));
   };
   /** The pid of the master the host keeps, as ssh itself says of it (`-O check`). */
   const masterPid = (host: SshHostView): number => {
@@ -248,16 +262,21 @@ async function station(
       join(dataDir, "ssh"),
       "m-",
     );
-    if (socket === null) throw new Error("no socket for the master");
+    if (socket === null) {
+      throw new Error("no socket for the master");
+    }
     // ssh says it of the master on its stderr.
     const asked = spawnSync(
       "ssh",
       ["-F", config, "-S", socket, "-O", "check", "--", host.host],
       { encoding: "utf8" },
     );
-    const pid = Number(/pid=(\d+)/.exec(`${asked.stdout}${asked.stderr}`)?.[1]);
-    if (!Number.isInteger(pid))
+    const pid = Number(
+      /pid=(\d+)/u.exec(`${asked.stdout}${asked.stderr}`)?.[1],
+    );
+    if (!Number.isInteger(pid)) {
       throw new Error(`no master on ${socket}: ${asked.stderr}`);
+    }
     return pid;
   };
   /** Something run on the machine directly, in a connection of the test's own, outside the host. */
@@ -279,10 +298,11 @@ async function station(
         maxBuffer: 16 * 1024 * 1024,
       },
     );
-    if (run.status !== 0)
+    if (run.status !== 0) {
       throw new Error(
         `ssh ${alias}: ${script.slice(0, 80)} answered ${run.status}: ${run.stderr}`,
       );
+    }
     return run.stdout.toString();
   };
   /** The daemon's pid file on the machine: there while the daemon runs. */
@@ -334,8 +354,9 @@ function prepare(direct: (script: string, input?: Buffer) => string): void {
   direct(
     "git config --global user.name Lab; git config --global user.email lab@example.invalid; git config --global init.defaultBranch main; mkdir -p ~/.yuki-remote/test",
   );
-  for (const file of ["scripted-runtime.cjs", "scripted-cli.mjs"])
+  for (const file of ["scripted-runtime.cjs", "scripted-cli.mjs"]) {
     direct(`cat > ${FIXTURES}/${file}`, readFileSync(join(here, file)));
+  }
 }
 
 /**
@@ -396,11 +417,12 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["lab"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         const records: Seen[] = [];
         s.world.host.ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         // Connect: the program is put on the machine and joined, and the machine said of on the connection.
         await s.call("connect", { hostId: host.id });
@@ -426,21 +448,22 @@ describe.skipIf(LAB === undefined)(
         );
         // A command run on the machine through the daemon.
         const ssh = s.world.host.ssh;
-        expect(
-          await ssh.git(host.machineId, ["--version"], "/home/lab"),
-        ).toMatchObject({
-          code: 0,
-          stdout: expect.stringMatching(/^git version /),
-        });
+        const gitVersion = await ssh.git(
+          host.machineId,
+          ["--version"],
+          "/home/lab",
+        );
+        expect(gitVersion.code).toBe(0);
+        expect(gitVersion.stdout).toMatch(/^git version /u);
         const hello = await ssh
           .requireProgram(host.machineId)
           .request("hello", {});
         expect(hello).toMatchObject({
           sha256,
-          // (The system's node is a link: the daemon names it by where the link points.)
-          execPath: expect.stringMatching(/^[^\s]*\/bin\/node$/),
           home: "/home/lab",
         });
+        // The daemon reports the target of the system node symlink.
+        expect(hello.execPath).toMatch(/^[^\s]*\/bin\/node$/u);
         expect(hello.runtimes).toContain("scripted");
         // Its places and repositories, asked there; a new project made there.
         const listed = await s.world.call<PlaceListing>("places", "list", {
@@ -504,7 +527,7 @@ describe.skipIf(LAB === undefined)(
           30_000,
         );
         // The SSH connection is killed, as a lost one is: nothing is said to the machine.
-        const missed = records.at(-1)!.seq;
+        const missed = expectPresent(records.at(-1)).seq;
         process.kill(s.masterPid(host), "SIGKILL");
         await s.standing(host.id, "reconnecting");
         await s.standing(host.id, "connected");
@@ -564,7 +587,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["labnvm"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         const up = await s.standing(host.id, "connected");
         const { sha256 } = built();
@@ -575,7 +598,7 @@ describe.skipIf(LAB === undefined)(
         // Debian's bash reads the user's rc for a command over ssh too, so the command's PATH has
         // it already; where it would not, the login shell's PATH is asked next.
         expect(await s.details(host.id)).toMatch(
-          /Node v24\.22\.3 at \/home\/labnvm\/\.nvm\/versions\/node\/v24\.22\.3\/bin\/node|is on the login shell's PATH/,
+          /Node v24\.22\.3 at \/home\/labnvm\/\.nvm\/versions\/node\/v24\.22\.3\/bin\/node|is on the login shell's PATH/u,
         );
         const hello = await s.world.host.ssh
           .requireProgram(host.machineId)
@@ -604,7 +627,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["labnonode"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         const up = await s.standing(host.id, "connected");
         const { sha256 } = built();
@@ -632,19 +655,16 @@ describe.skipIf(LAB === undefined)(
           .requireProgram(host.machineId)
           .request("hello", {});
         expect(hello.execPath).toMatch(
-          /^\/home\/lab\/\.yuki-remote\/runtimes\/node-[0-9a-f]{64}\/bin\/node$/,
+          /^\/home\/lab\/\.yuki-remote\/runtimes\/node-[0-9a-f]{64}\/bin\/node$/u,
         );
         expect(hello.node).toBe(`v${NODE_VERSION}`);
-        expect(
-          await s.world.host.ssh.git(
-            host.machineId,
-            ["--version"],
-            "/home/lab",
-          ),
-        ).toMatchObject({
-          code: 0,
-          stdout: expect.stringMatching(/^git version /),
-        });
+        const gitVersion = await s.world.host.ssh.git(
+          host.machineId,
+          ["--version"],
+          "/home/lab",
+        );
+        expect(gitVersion.code).toBe(0);
+        expect(gitVersion.stdout).toMatch(/^git version /u);
         // The archive and what it unpacked to, and nothing else.
         expect(
           s.direct("ls ~/.yuki-remote/runtimes").trim().split("\n"),
@@ -698,7 +718,7 @@ describe.skipIf(LAB === undefined)(
       };
       /** The pieces the scripted CLI said so far, in the order they were read. */
       const pieces = (sessionId: string): number[] =>
-        [...textOf(sessionId).matchAll(/piece (\d+)\/\d+/g)].map((one) =>
+        [...textOf(sessionId).matchAll(/piece (\d+)\/\d+/gu)].map((one) =>
           Number(one[1]),
         );
       const sessionsOf = () =>
@@ -723,7 +743,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["lab"] },
         );
-        host = hosts[0]!;
+        host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
         // What the machine has, asked there: each CLI's own `--version` runs on that computer,
@@ -771,11 +791,15 @@ describe.skipIf(LAB === undefined)(
         });
         // Over the real connection a session takes its time to open there: the reply has minutes.
         await until(
-          () => s.world.row(conversation.id, replies[0]!.id)?.status === "done",
-          `the reply to be done (it reads ${s.world.row(conversation.id, replies[0]!.id)?.status})`,
+          () =>
+            s.world.row(conversation.id, expectPresent(replies[0]).id)
+              ?.status === "done",
+          `the reply to be done (it reads ${s.world.row(conversation.id, expectPresent(replies[0]).id)?.status})`,
           120_000,
         );
-        const row = s.world.row(conversation.id, replies[0]!.id)!;
+        const row = expectPresent(
+          s.world.row(conversation.id, expectPresent(replies[0]).id),
+        );
         expect(row.text).toContain("piece 100/100");
         const chat = await s.world.session(conversation.id, far.id);
         // A task there: a worktree is made there, and the run's turn goes on while nobody reads it.
@@ -793,13 +817,15 @@ describe.skipIf(LAB === undefined)(
             ],
           },
         );
-        const task = made.tasks[0]!;
+        const task = expectPresent(made.tasks[0]);
         await until(
           () => runOf(task.id)?.session_id != null,
           "the run's session",
           60_000,
         );
-        const sessionId = runOf(task.id)!.session_id!;
+        const sessionId = expectPresent(
+          expectPresent(runOf(task.id)).session_id,
+        );
         await s.world.follow(`sessions.${sessionId}`);
         await until(
           () => pieces(sessionId).length >= 3,
@@ -857,7 +883,8 @@ describe.skipIf(LAB === undefined)(
         expect(read.slice(0, before.length)).toEqual(before);
         await until(
           () =>
-            s.world.host.store.value<string>(
+            s.world.host.store.readValue(
+              sqlText,
               "SELECT status FROM task WHERE id = ?",
               task.id,
             ) === "in_review",
@@ -871,11 +898,12 @@ describe.skipIf(LAB === undefined)(
           [chat, sessionId].sort(),
         );
         expect(sessions.every((one) => one.live)).toBe(true);
-        for (const one of sessions)
+        for (const one of sessions) {
           await s.world.call("sshHosts", "stopSession", {
             hostId: host.id,
             sessionId: one.sessionId,
           });
+        }
         expect((await sessionsOf()).every((one) => !one.live)).toBe(true);
         await s.call("disconnect", { hostId: host.id });
         await until(
@@ -932,7 +960,7 @@ describe.skipIf(LAB === undefined)(
       };
       /** The pieces the scripted CLI said so far, in the order they were read. */
       const pieces = (sessionId: string): number[] =>
-        [...textOf(sessionId).matchAll(/piece (\d+)\/\d+/g)].map((one) =>
+        [...textOf(sessionId).matchAll(/piece (\d+)\/\d+/gu)].map((one) =>
           Number(one[1]),
         );
       const sessionsOf = (hostId: string) =>
@@ -954,7 +982,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["labnvm"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
         const far = (
@@ -976,8 +1004,10 @@ describe.skipIf(LAB === undefined)(
           text: "Say something from over there.",
         });
         await until(
-          () => s.world.row(conversation.id, replies[0]!.id)?.status === "done",
-          `the reply to be done (it reads ${s.world.row(conversation.id, replies[0]!.id)?.status})`,
+          () =>
+            s.world.row(conversation.id, expectPresent(replies[0]).id)
+              ?.status === "done",
+          `the reply to be done (it reads ${s.world.row(conversation.id, expectPresent(replies[0]).id)?.status})`,
           120_000,
         );
         const chat = await s.world.session(conversation.id, far.id);
@@ -996,13 +1026,15 @@ describe.skipIf(LAB === undefined)(
             ],
           },
         );
-        const task = made.tasks[0]!;
+        const task = expectPresent(made.tasks[0]);
         await until(
           () => runOf(task.id)?.session_id != null,
           "the run's session",
           60_000,
         );
-        const sessionId = runOf(task.id)!.session_id!;
+        const sessionId = expectPresent(
+          expectPresent(runOf(task.id)).session_id,
+        );
         await s.world.follow(`sessions.${sessionId}`);
         await until(
           () => pieces(sessionId).length >= 3,
@@ -1023,12 +1055,17 @@ describe.skipIf(LAB === undefined)(
           const one = (await sessionsOf(host.id)).find(
             (it) => it.sessionId === chatNative,
           );
-          if (one === undefined || !one.live) break;
-          if (Date.now() > end)
+          if (one === undefined || !one.live) {
+            break;
+          }
+          if (Date.now() > end) {
             throw new Error(
               `the conversation's session is live on the machine still`,
             );
-          await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+          await new Promise((resolve) => {
+            setTimeout(resolve, 500);
+          });
         }
         const before = pieces(sessionId).length;
         await until(
@@ -1056,7 +1093,7 @@ describe.skipIf(LAB === undefined)(
           Array.from({ length: 100 }, (_value, at) => at + 1),
         );
         expect(textOf(sessionId)).not.toMatch(
-          /stopped before this reply finished|ended on the machine/,
+          /stopped before this reply finished|ended on the machine/u,
         );
         // The run's session ended too, the program has nothing alive in it, and goes as the
         // connection is taken down.
@@ -1101,7 +1138,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["labnvm"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
         const far = (
@@ -1132,7 +1169,7 @@ describe.skipIf(LAB === undefined)(
             ],
           },
         );
-        return { host, project, task: made.tasks[0]! };
+        return { host, project, task: expectPresent(made.tasks[0]) };
       };
       // Both hosts request the same name.
       const first = await station("labnvm", options);
@@ -1148,7 +1185,8 @@ describe.skipIf(LAB === undefined)(
         const { task } = await runTask(first);
         await until(
           () =>
-            first.world.host.store.value<string>(
+            first.world.host.store.readValue(
+              sqlText,
               "SELECT status FROM task_run WHERE task_id = ?",
               task.id,
             ) === "completed",
@@ -1158,7 +1196,7 @@ describe.skipIf(LAB === undefined)(
         expect(madeOf(first, task.id)).toMatchObject({
           worktree_branch: "yuki/long-task",
         });
-        firstWorktree = madeOf(first, task.id)!.worktree_path;
+        firstWorktree = expectPresent(madeOf(first, task.id)).worktree_path;
       } finally {
         // The host goes with its directory, as one does that a user starts elsewhere with another
         // directory: the worktree and the branch stay on the machine.
@@ -1171,7 +1209,8 @@ describe.skipIf(LAB === undefined)(
         const { host, project, task } = await runTask(second);
         await until(
           () =>
-            second.world.host.store.value<string>(
+            second.world.host.store.readValue(
+              sqlText,
               "SELECT status FROM task_run WHERE task_id = ?",
               task.id,
             ) === "completed",
@@ -1194,7 +1233,8 @@ describe.skipIf(LAB === undefined)(
         const refused = await runTask(second, "no-such-branch", "Farther");
         await until(
           () =>
-            second.world.host.store.value<string>(
+            second.world.host.store.readValue(
+              sqlText,
               "SELECT status FROM task_run WHERE task_id = ?",
               refused.task.id,
             ) === "failed",
@@ -1202,7 +1242,8 @@ describe.skipIf(LAB === undefined)(
           60_000,
         );
         expect(
-          second.world.host.store.value<string>(
+          second.world.host.store.readValue(
+            sqlNullableText,
             "SELECT error FROM task_run WHERE task_id = ?",
             refused.task.id,
           ),
@@ -1255,11 +1296,12 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["lab"] },
         );
-        host = hosts[0]!;
+        host = expectPresent(hosts[0]);
         const records: Seen[] = [];
         s.world.host.ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
@@ -1326,11 +1368,15 @@ describe.skipIf(LAB === undefined)(
           text: "Say something from over there.",
         });
         await until(
-          () => s.world.row(conversation.id, replies[0]!.id)?.status === "done",
-          `the reply to be done (it reads ${s.world.row(conversation.id, replies[0]!.id)?.status})`,
+          () =>
+            s.world.row(conversation.id, expectPresent(replies[0]).id)
+              ?.status === "done",
+          `the reply to be done (it reads ${s.world.row(conversation.id, expectPresent(replies[0]).id)?.status})`,
           120_000,
         );
-        const said = s.world.row(conversation.id, replies[0]!.id)!;
+        const said = expectPresent(
+          s.world.row(conversation.id, expectPresent(replies[0]).id),
+        );
         expect(said.text).toContain("Say something from piece 4/4");
         // A task: its brief tells of finish_task, and the fake calls that tool by name over the
         // bridge to the host's: the run is completed, and the task is in review.
@@ -1348,20 +1394,25 @@ describe.skipIf(LAB === undefined)(
             ],
           },
         );
-        const task = made.tasks[0]!;
+        const task = expectPresent(made.tasks[0]);
         await until(
           () => runOf(task.id)?.status === "completed",
           `the run to be completed (it reads ${runOf(task.id)?.status}: ${runOf(task.id)?.error ?? ""})`,
           120_000,
         );
         expect(runOf(task.id)).toMatchObject({ error: null, reported: 1 });
-        const sessionId = runOf(task.id)!.session_id!;
+        const sessionId = expectPresent(
+          expectPresent(runOf(task.id)).session_id,
+        );
         await s.world.follow(`sessions.${sessionId}`);
         // The call as the machine told of it: by the id it knows the session by.
-        const nativeId = s.world.host.store.value<string>(
-          "SELECT native_id FROM session WHERE id = ?",
-          sessionId,
-        )!;
+        const nativeId = expectPresent(
+          s.world.host.store.readValue(
+            sqlNullableText,
+            "SELECT native_id FROM session WHERE id = ?",
+            sessionId,
+          ),
+        );
         await until(
           () =>
             eventsOf(records, nativeId).some(
@@ -1395,7 +1446,8 @@ describe.skipIf(LAB === undefined)(
         ]);
         await until(
           () =>
-            s.world.host.store.value<string>(
+            s.world.host.store.readValue(
+              sqlText,
               "SELECT status FROM task WHERE id = ?",
               task.id,
             ) === "in_review",
@@ -1410,11 +1462,12 @@ describe.skipIf(LAB === undefined)(
         );
         expect(sessions).toHaveLength(2);
         expect(sessions.every((one) => one.live)).toBe(true);
-        for (const one of sessions)
+        for (const one of sessions) {
           await s.world.call("sshHosts", "stopSession", {
             hostId: host.id,
             sessionId: one.sessionId,
           });
+        }
         await s.call("disconnect", { hostId: host.id });
         await until(
           () => !s.daemonThere(),
@@ -1447,7 +1500,7 @@ describe.skipIf(LAB === undefined)(
           "importConfig",
           { aliases: ["lab"] },
         );
-        const host = hosts[0]!;
+        const host = expectPresent(hosts[0]);
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
         expect(s.connection(host.id)).toMatchObject({
@@ -1460,8 +1513,9 @@ describe.skipIf(LAB === undefined)(
         const hello = await program.request("hello", {});
         const records: Seen[] = [];
         ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         const { sessionId } = await program.startSession(
           {

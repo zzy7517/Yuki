@@ -19,7 +19,13 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { SkillNativePlace } from "@yuki/client-contracts";
 import type { ResolvedSkillRoot } from "@yuki/runtimes";
-import { messageOf, type Row, type Store } from "@yuki/host-core/store";
+import {
+  messageOf,
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 import { skillFile } from "./files";
 import { identityOf } from "./frontmatter";
 import {
@@ -53,14 +59,14 @@ export interface AppliedSkillRecord {
   updatedAt: number;
 }
 
-interface SqlSkillAppliedRow extends Row {
-  source_path: string;
-  skill_name: string;
-  runtime: string;
-  target_path: string;
-  mode: string;
-  updated_at: number;
-}
+const readSqlSkillAppliedRow = rowOf({
+  source_path: sqlText,
+  skill_name: sqlText,
+  runtime: sqlText,
+  target_path: sqlText,
+  mode: sqlText,
+  updated_at: sqlNumber,
+});
 
 /** Persistent ownership table for Yuki-synced links/copies of native skills. */
 export class SkillAppliedStore {
@@ -71,7 +77,8 @@ export class SkillAppliedStore {
 
   list(): AppliedSkillRecord[] {
     return this.store
-      .all<SqlSkillAppliedRow>(
+      .readAll(
+        readSqlSkillAppliedRow,
         "SELECT source_path, skill_name, runtime, target_path, mode, updated_at FROM skill_applied ORDER BY runtime, target_path",
       )
       .map((row) => ({
@@ -86,7 +93,8 @@ export class SkillAppliedStore {
 
   forSource(sourcePath: string): AppliedSkillRecord[] {
     return this.store
-      .all<SqlSkillAppliedRow>(
+      .readAll(
+        readSqlSkillAppliedRow,
         "SELECT source_path, skill_name, runtime, target_path, mode, updated_at FROM skill_applied WHERE source_path = ? ORDER BY runtime, target_path",
         sourcePath,
       )
@@ -149,12 +157,13 @@ export interface NativeSkill {
   sharedRuntimes: string[];
 }
 
+const norm = (value: string): string => {
+  const resolved = resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+
 /** Whether `path` sits directly inside or under `root`. */
 function isWithin(path: string, root: string): boolean {
-  const norm = (value: string) => {
-    const resolved = resolve(value);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
   const a = norm(path);
   const b = norm(root);
   return a === b || a.startsWith(`${b}${sep}`);
@@ -217,7 +226,9 @@ export function discoverNativeSkills(options: {
           appliedRec.sourcePath,
           targetPath,
         );
-        if (isOurs(standing)) continue;
+        if (isOurs(standing)) {
+          continue;
+        }
       }
       if (catalogTaken(entry.name) || skillFile(targetPath) === undefined) {
         continue;
@@ -229,7 +240,9 @@ export function discoverNativeSkills(options: {
         continue;
       }
       // Skip links into Yuki's own catalog directory.
-      if (isWithin(real, libraryDir)) continue;
+      if (isWithin(real, libraryDir)) {
+        continue;
+      }
       // Skip marked copies that belong to a catalog skill.
       try {
         if (statSync(join(real, MARKER)).isFile()) {
@@ -343,7 +356,9 @@ export async function syncNativeSkill(options: {
   for (const rec of applied.forSource(skill.realPath)) {
     const stillNeeded =
       wantedRuntimes.has(rec.runtime) && !covered.has(rec.runtime);
-    if (stillNeeded) continue;
+    if (stillNeeded) {
+      continue;
+    }
     try {
       await takeAway(
         skill.id,
@@ -363,9 +378,13 @@ export async function syncNativeSkill(options: {
 
   // 2. Place symlinks/copies for wanted runtimes that do not already own/share the skill.
   for (const runtime of wantedRuntimes) {
-    if (covered.has(runtime)) continue;
+    if (covered.has(runtime)) {
+      continue;
+    }
     const root = rootByRuntime.get(runtime);
-    if (root === undefined) continue;
+    if (root === undefined) {
+      continue;
+    }
     const targetPath = join(root.directory, skill.name);
     const standing = await ensurePlaced({
       id: skill.id,

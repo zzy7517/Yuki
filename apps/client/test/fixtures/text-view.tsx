@@ -1,6 +1,6 @@
-import type { TextPlugin } from "../../src/components/editor";
+import { type TextPlugin, createTextSystem } from "../../src/components/editor";
 import { mount, signal, Text, View } from "nsh";
-import { createTextSystem } from "../../src/components/editor";
+
 import { richText } from "../../src/components/editor/plugins/rich-text";
 
 // A plugin with both halves: in the editor it counts the editors made with it and its style passes,
@@ -11,16 +11,23 @@ const editorLooks = signal(0);
 const viewLooks = signal<readonly string[]>([]);
 const ticket: TextPlugin = {
   name: "ticket",
-  editor: { setup: () => editors.set(editors() + 1) },
+  editor: {
+    setup: () => {
+      editors.set(editors() + 1);
+    },
+  },
   styles: {
     editor: () => {
-      queueMicrotask(() => editorLooks.set(editorLooks() + 1));
+      queueMicrotask(() => {
+        editorLooks.set(editorLooks() + 1);
+      });
       return {};
     },
     view: () => {
       queueMicrotask(() => {
-        if (!viewLooks().includes("first"))
+        if (!viewLooks().includes("first")) {
           viewLooks.set([...viewLooks(), "first"]);
+        }
       });
       return {};
     },
@@ -41,8 +48,9 @@ const anotherTicket: TextPlugin = {
   styles: {
     view: () => {
       queueMicrotask(() => {
-        if (!viewLooks().includes("second"))
+        if (!viewLooks().includes("second")) {
           viewLooks.set([...viewLooks(), "second"]);
+        }
       });
       return {};
     },

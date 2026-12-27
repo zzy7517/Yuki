@@ -56,8 +56,9 @@ export function leftOut(record: RawEvent, bytes: number): RawEvent {
     bytes,
     kind: record.kind,
   };
-  if (record.kind === "frame") native.type = record.body.type;
-  else if (record.kind === "response") {
+  if (record.kind === "frame") {
+    native.type = record.body.type;
+  } else if (record.kind === "response") {
     native.requestId = record.requestId;
     native.body = record.body.kind;
   } else {
@@ -85,7 +86,9 @@ export function sweepJournals(
   journalRoot: string,
   keepDirs: ReadonlySet<string> = new Set(),
 ): void {
-  if (!existsSync(journalRoot)) return;
+  if (!existsSync(journalRoot)) {
+    return;
+  }
   let entries: string[];
   try {
     entries = readdirSync(journalRoot);
@@ -93,7 +96,9 @@ export function sweepJournals(
     return;
   }
   for (const name of entries) {
-    if (keepDirs.has(name)) continue;
+    if (keepDirs.has(name)) {
+      continue;
+    }
     try {
       rmSync(join(journalRoot, name), { recursive: true, force: true });
     } catch {
@@ -182,11 +187,15 @@ export class Ring {
     while (this.#bytes > this.maxBytes && this.#records.length > 1) {
       const gone = this.#records.shift();
       this.#bytes -= this.#sizes.shift() ?? 0;
-      if (gone !== undefined) this.#memoryFirstSeq = gone.seq + 1;
+      if (gone !== undefined) {
+        this.#memoryFirstSeq = gone.seq + 1;
+      }
       droppedFromMemory = true;
     }
     if (this.#journal === null) {
-      if (droppedFromMemory) this.firstSeq = this.#memoryFirstSeq;
+      if (droppedFromMemory) {
+        this.firstSeq = this.#memoryFirstSeq;
+      }
       return droppedFromMemory;
     }
     const droppedFromDisk = this.#appendDisk(record, `${json}\n`);
@@ -201,12 +210,16 @@ export class Ring {
 
   /** The record after `seq`, when the one that follows it is kept; undefined when there is none. */
   next(seq: number): RawEvent | undefined {
-    if (this.lastSeq < 0 || seq >= this.lastSeq) return undefined;
+    if (this.lastSeq < 0 || seq >= this.lastSeq) {
+      return undefined;
+    }
     if (this.#records.length > 0 && seq + 1 >= this.#memoryFirstSeq) {
       const at = this.#indexOf(this.#records, seq);
       return at === -1 ? undefined : this.#records[at];
     }
-    if (this.#journal === null || seq + 1 < this.firstSeq) return undefined;
+    if (this.#journal === null || seq + 1 < this.firstSeq) {
+      return undefined;
+    }
     const segment = this.#segments.find(
       (one) => one.lastSeq > seq && one.firstSeq <= this.lastSeq,
     );
@@ -216,7 +229,9 @@ export class Ring {
     }
     const records = this.#loadSegment(segment.file);
     const at = this.#indexOf(records, seq);
-    if (at !== -1) return records[at];
+    if (at !== -1) {
+      return records[at];
+    }
     // Fall back to memory if the record lives in the hot ring.
     const memAt = this.#indexOf(this.#records, seq);
     return memAt === -1 ? undefined : this.#records[memAt];
@@ -224,12 +239,18 @@ export class Ring {
 
   /** Every record kept, in order (disk segments preceding the hot ring, then hot ring). */
   all(): RawEvent[] {
-    if (this.#segments.length === 0) return [...this.#records];
+    if (this.#segments.length === 0) {
+      return [...this.#records];
+    }
     const out: RawEvent[] = [];
     for (const segment of this.#segments) {
-      if (segment.firstSeq >= this.#memoryFirstSeq) break;
+      if (segment.firstSeq >= this.#memoryFirstSeq) {
+        break;
+      }
       for (const record of this.#loadSegment(segment.file)) {
-        if (record.seq < this.#memoryFirstSeq) out.push(record);
+        if (record.seq < this.#memoryFirstSeq) {
+          out.push(record);
+        }
       }
     }
     out.push(...this.#records);
@@ -243,15 +264,20 @@ export class Ring {
     let high = records.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if ((records[mid]?.seq ?? 0) <= seq) low = mid + 1;
-      else high = mid;
+      if ((records[mid]?.seq ?? 0) <= seq) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
     }
     return low < records.length ? low : -1;
   }
 
   #appendDisk(record: RawEvent, line: string): boolean {
     const journal = this.#journal;
-    if (journal === null) return false;
+    if (journal === null) {
+      return false;
+    }
     const lineBytes = Buffer.byteLength(line, "utf8");
     try {
       if (!this.#journalReady) {
@@ -290,9 +316,13 @@ export class Ring {
     let dropped = false;
     while (this.#diskBytes > journal.maxBytes && this.#segments.length > 1) {
       const oldest = this.#segments.shift();
-      if (oldest === undefined) break;
+      if (oldest === undefined) {
+        break;
+      }
       this.#diskBytes -= oldest.bytes;
-      if (this.#cachedSegment?.file === oldest.file) this.#cachedSegment = null;
+      if (this.#cachedSegment?.file === oldest.file) {
+        this.#cachedSegment = null;
+      }
       try {
         unlinkSync(oldest.file);
       } catch {
@@ -313,12 +343,16 @@ export class Ring {
   }
 
   #loadSegment(file: string): RawEvent[] {
-    if (this.#cachedSegment?.file === file) return this.#cachedSegment.records;
+    if (this.#cachedSegment?.file === file) {
+      return this.#cachedSegment.records;
+    }
     const records: RawEvent[] = [];
     try {
       const text = readFileSync(file, "utf8");
       for (const line of text.split("\n")) {
-        if (line === "") continue;
+        if (line === "") {
+          continue;
+        }
         records.push(JSON.parse(line) as RawEvent);
       }
     } catch {

@@ -1,6 +1,13 @@
-import type { JSX } from "nsh";
-import { signal, View, windowSize } from "nsh";
+import { type JSX, signal, View, windowSize } from "nsh";
+
+import { canHover, touchScreen } from "../../../ui/pointer";
+
 import {
+  CopyButton,
+  CheckControl,
+  Selectable,
+  SettingCell,
+  ToggleSwitch,
   colors,
   fill,
   focusRing,
@@ -11,9 +18,6 @@ import {
   type Layout,
   row,
   SmoothScroll,
-} from "../../../components";
-import { canHover, touchScreen } from "../../../ui/pointer";
-import {
   avatar,
   border,
   control,
@@ -22,13 +26,6 @@ import {
   radius,
   space,
   weight,
-} from "../../../components/tokens";
-import {
-  CopyButton,
-  CheckControl,
-  Selectable,
-  SettingCell,
-  ToggleSwitch,
 } from "../../../ui";
 import {
   createDismissable,
@@ -62,10 +59,15 @@ export interface StatusTag {
 }
 
 /** Whether the library page renders side-by-side columns instead of list -> detail push. */
-export function useSplitMode(layout: () => Layout) {
+export function useSplitMode(layout: () => Layout): {
+  split: () => boolean;
+  onLayout: (width: number) => void;
+} {
   const measured = signal(0);
-  const split = () => {
-    if (layout() === "phone") return false;
+  const split = (): boolean => {
+    if (layout() === "phone") {
+      return false;
+    }
     const width = measured();
     return width > 0
       ? width >= splitPaneMin
@@ -73,7 +75,9 @@ export function useSplitMode(layout: () => Layout) {
   };
   return {
     split,
-    onLayout: (width: number) => measured.set(width),
+    onLayout: (width: number) => {
+      measured.set(width);
+    },
   };
 }
 
@@ -113,16 +117,18 @@ export function LibraryMasterDetail(props: {
   onCloseDetail: () => void;
 }): JSX.Element {
   const c = colors();
-  const narrowDetail = () => !props.split && props.detailOpen;
+  const narrowDetail = (): boolean => !props.split && props.detailOpen;
   createDismissable({
     enabled: narrowDetail,
     onDismiss: props.onCloseDetail,
   });
 
-  const wideTabs = () => props.layout !== "phone" && props.picker;
-  const panes = () => (
+  const wideTabs = (): JSX.Element => props.layout !== "phone" && props.picker;
+  const panes = (): JSX.Element => (
     <View
-      onLayout={(event) => props.onContainerWidth(event.bounds.size.width)}
+      onLayout={(event) => {
+        props.onContainerWidth(event.bounds.size.width);
+      }}
       style={{
         ...grow,
         ...row,
@@ -319,8 +325,8 @@ export function ProblemPill(props: { label: string }): JSX.Element {
 /** Subtle status tag pill used beside runtime/agent names (`未安装`, `未登录`, etc.). */
 export function StatusTagPill(props: StatusTag): JSX.Element {
   const c = colors();
-  const isWarn = () => props.tone === "warning";
-  const isRed = () => props.tone === "red";
+  const isWarn = (): boolean => props.tone === "warning";
+  const isRed = (): boolean => props.tone === "red";
   return (
     <View
       style={{
@@ -437,7 +443,7 @@ export function LibraryFoldFooter(props: {
         {props.label}
       </Label>
       <Icon
-        name={props.expanded ? "arrowUp" : "down"}
+        name={props.expanded === true ? "arrowUp" : "down"}
         size={icon.sm}
         tone="muted"
       />
@@ -502,7 +508,7 @@ export function LibraryListRow(props: {
         ...row,
         alignItems: "center",
         minHeight: touchScreen ? control.touch : space[48],
-        borderBottomWidth: props.last ? 0 : border.hair,
+        borderBottomWidth: props.last === true ? 0 : border.hair,
         borderColor: c().border,
         backgroundColor: props.selected ? c().selected : undefined,
       }}
@@ -545,7 +551,9 @@ export function LibraryListRow(props: {
               label={props.title}
               checked={picking().checked}
               size={touchScreen ? control.md : space[24]}
-              onChange={() => picking().onToggle()}
+              onChange={() => {
+                picking().onToggle();
+              }}
             />
           )}
         </If>
@@ -712,7 +720,7 @@ export function DefinitionRow(props: {
   return (
     <SettingCell
       style={{
-        ...(props.stack
+        ...(props.stack === true
           ? { flexDirection: "column", alignItems: "stretch", gap: space[8] }
           : { ...row, alignItems: "flex-start", gap: space[16] }),
         paddingHorizontal: space[16],
@@ -721,7 +729,7 @@ export function DefinitionRow(props: {
     >
       <View
         style={
-          props.stack
+          props.stack === true
             ? undefined
             : {
                 width: definitionLabelWidth,
@@ -811,7 +819,8 @@ export function LibraryAgentRow(props: {
           flexShrink: 0,
           alignItems: "center",
           justifyContent: "center",
-          opacity: props.disabled && !props.checked ? opacity.disabled : 1,
+          opacity:
+            props.disabled === true && !props.checked ? opacity.disabled : 1,
         }}
       >
         <TargetFace id={props.faceId} size={avatar.md} />
@@ -820,7 +829,7 @@ export function LibraryAgentRow(props: {
         <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
           <Label
             weight={weight.medium}
-            tone={props.disabled && !props.checked ? "muted" : "ink"}
+            tone={props.disabled === true && !props.checked ? "muted" : "ink"}
             lines={1}
           >
             {props.name}

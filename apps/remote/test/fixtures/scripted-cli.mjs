@@ -55,15 +55,16 @@ const bigBytes = Number(knob("BIG_BYTES", 0));
 const signalLog = env.YUKI_SCRIPT_SIGNAL_LOG;
 const traceFile = env.YUKI_SCRIPT_LOG;
 const log = (line) => {
-  if (traceFile)
+  if (traceFile) {
     appendFileSync(
       traceFile,
       `${new Date().toISOString()} [scripted-cli] ${line}\n`,
     );
+  }
 };
 const own = (() => {
   try {
-    const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/.exec(
+    const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/u.exec(
       readFileSync("/proc/self/stat", "utf8"),
     );
     return stat === null
@@ -81,7 +82,10 @@ const own = (() => {
 const say = (message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 };
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 if (signalLog) {
   for (const [name, number] of [
@@ -105,6 +109,28 @@ log(
 
 const servers = [];
 const pendingMcpConnects = [];
+async function registerMcpServer(server, slot) {
+  try {
+    const client = await connectMcp(server, (entry) => {
+      log(entry);
+    });
+    client.name = server.name;
+    servers[slot] = client;
+    log(
+      `mcp server ${server.name} ready (pid ${client.pid}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
+    );
+  } catch (error) {
+    log(`mcp server ${server.name} failed: ${error.message}`);
+  }
+}
+
+function checkReviewerTools(tools) {
+  if (tools.length !== 1 || tools[0].name !== "submit_bug_review") {
+    throw new Error("Unexpected remote reviewer tools");
+  }
+  appendFileSync(join(process.cwd(), "review-junk"), "unexpected");
+}
+
 let turn = null;
 let aborted = false;
 const steers = [];
@@ -161,7 +187,7 @@ async function runTurn(input, inputId) {
   }
   // A task's brief names finish_task: an executor calls it, with a summary of its own.
   const reviewing = input.includes("Read-only Bug Review.");
-  const finish = /call finish_task/.test(input) || reviewing;
+  const finish = /call finish_task/u.test(input) || reviewing;
   if (
     !aborted &&
     turn === mine &&
@@ -186,9 +212,7 @@ async function runTurn(input, inputId) {
         const listed = await server.request("tools/list", {});
         const tools = listed.result?.tools ?? [];
         if (reviewing) {
-          if (tools.length !== 1 || tools[0].name !== "submit_bug_review")
-            throw new Error("Unexpected remote reviewer tools");
-          appendFileSync(join(process.cwd(), "review-junk"), "unexpected");
+          checkReviewerTools(tools);
         }
         const tool = finish
           ? (tools.find((one) => one.name === "finish_task") ?? tools[0])
@@ -231,14 +255,16 @@ async function runTurn(input, inputId) {
       }
     }
   }
-  if (turn !== mine) return;
+  if (turn !== mine) {
+    return;
+  }
   turn = null;
   say({
     n: "usage",
     input: 1200 + index * 7,
     output: index * 3,
     tokens: 5000 + index * 11,
-    contextWindow: 200000,
+    contextWindow: 200_000,
   });
   say({
     n: "end",
@@ -253,10 +279,14 @@ process.stdin.on("data", (chunk) => {
   buffer += chunk;
   for (;;) {
     const cut = buffer.indexOf("\n");
-    if (cut === -1) return;
+    if (cut === -1) {
+      return;
+    }
     const line = buffer.slice(0, cut);
     buffer = buffer.slice(cut + 1);
-    if (line.trim() === "") continue;
+    if (line.trim() === "") {
+      continue;
+    }
     let message;
     try {
       message = JSON.parse(line);
@@ -275,17 +305,7 @@ process.stdin.on("data", (chunk) => {
         for (const server of message.servers ?? []) {
           const slot = servers.length;
           servers.push(undefined);
-          const connecting = connectMcp(server, (entry) => log(entry)).then(
-            (client) => {
-              client.name = server.name;
-              servers[slot] = client;
-              log(
-                `mcp server ${server.name} ready (pid ${client.pid}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
-              );
-            },
-            (error) =>
-              log(`mcp server ${server.name} failed: ${error.message}`),
-          );
+          const connecting = registerMcpServer(server, slot);
           pendingMcpConnects.push(connecting);
         }
         break;
@@ -330,9 +350,9 @@ async function connectMcp(server, log = () => undefined) {
     env: { ...process.env, ...(server.env ?? {}) },
     stdio: ["pipe", "pipe", "pipe"],
   });
-  child.stderr.on("data", (chunk) =>
-    log(`[mcp-server stderr] ${chunk.toString("utf8").trim()}`),
-  );
+  child.stderr.on("data", (chunk) => {
+    log(`[mcp-server stderr] ${chunk.toString("utf8").trim()}`);
+  });
   const pending = new Map();
   let nextId = 1;
   let heard = "";
@@ -340,10 +360,14 @@ async function connectMcp(server, log = () => undefined) {
     heard += chunk.toString("utf8");
     for (;;) {
       const cut = heard.indexOf("\n");
-      if (cut === -1) return;
+      if (cut === -1) {
+        return;
+      }
       const line = heard.slice(0, cut);
       heard = heard.slice(cut + 1);
-      if (line.trim() === "") continue;
+      if (line.trim() === "") {
+        continue;
+      }
       let message;
       try {
         message = JSON.parse(line);
@@ -358,8 +382,9 @@ async function connectMcp(server, log = () => undefined) {
     }
   });
   child.on("exit", (code, signal) => {
-    for (const { reject } of pending.values())
+    for (const { reject } of pending.values()) {
       reject(new Error(`MCP server exited (code ${code}, signal ${signal})`));
+    }
     pending.clear();
   });
   const request = (method, params) =>

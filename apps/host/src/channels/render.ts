@@ -31,7 +31,9 @@ export function telegramHtml(markdown: string): string {
         open = undefined;
         lang = "";
         code = [];
-      } else code.push(line);
+      } else {
+        code.push(line);
+      }
       continue;
     }
     const fence = openingFence(line);
@@ -42,19 +44,25 @@ export function telegramHtml(markdown: string): string {
     }
     out.push(formatLine(line));
   }
-  if (open !== undefined) out.push(codeBlock(lang, code));
+  if (open !== undefined) {
+    out.push(codeBlock(lang, code));
+  }
   return out.join("\n").replace(/\n+$/u, "");
 }
 
 function codeBlock(lang: string, lines: readonly string[]): string {
   const body = escapeHtml(lines.join("\n"));
-  if (lang === "") return `<pre>${body}</pre>`;
+  if (lang === "") {
+    return `<pre>${body}</pre>`;
+  }
   return `<pre><code class="language-${lang}">${body}</code></pre>`;
 }
 
 function formatLine(line: string): string {
   const heading = /^(#{1,6})\s+(.*)$/u.exec(line);
-  if (heading !== null) return `<b>${inline(heading[2] ?? "")}</b>`;
+  if (heading !== null) {
+    return `<b>${inline(heading[2] ?? "")}</b>`;
+  }
   return inline(line);
 }
 
@@ -123,7 +131,7 @@ export function dingtalkTitle(markdown: string): string {
   const line = markdown.split("\n").find((row) => row.trim() !== "") ?? "";
   const plain = line
     .replace(/^#{1,6}\s+/u, "")
-    .replace(/[*_`]/gu, "")
+    .replaceAll(/[*_`]/gu, "")
     .trim();
   const title = plain === "" ? "回复" : plain;
   return title.length <= 40 ? title : `${title.slice(0, 40)}…`;
@@ -138,9 +146,9 @@ export function slackMrkdwn(markdown: string): string {
     return token;
   };
   let text = markdown.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  text = text.replace(/```[^\n]*\n[\s\S]*?```/gu, (block) => stash(block));
-  text = text.replace(/`[^`\n]+`/gu, (code) => stash(code));
-  text = text.replace(
+  text = text.replaceAll(/```[^\n]*\n[\s\S]*?```/gu, (block) => stash(block));
+  text = text.replaceAll(/`[^`\n]+`/gu, (code) => stash(code));
+  text = text.replaceAll(
     /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gu,
     (_match, label: string, url: string) => stash(`<${url}|${label}>`),
   );
@@ -148,19 +156,20 @@ export function slackMrkdwn(markdown: string): string {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
-  text = text.replace(/^#{1,6}\s+(.+)$/gmu, (_match, title: string) =>
+  text = text.replaceAll(/^#{1,6}\s+(.+)$/gmu, (_match, title: string) =>
     stash(`*${title.replaceAll("**", "").trim()}*`),
   );
-  text = text.replace(/\*\*([^*\n]+)\*\*/gu, (_match, inner: string) =>
+  text = text.replaceAll(/\*\*([^*\n]+)\*\*/gu, (_match, inner: string) =>
     stash(`*${inner}*`),
   );
-  text = text.replace(/\*([^*\n]+)\*/gu, (_match, inner: string) =>
+  text = text.replaceAll(/\*([^*\n]+)\*/gu, (_match, inner: string) =>
     stash(`_${inner}_`),
   );
-  text = text.replace(/~~([^~\n]+)~~/gu, (_match, inner: string) =>
+  text = text.replaceAll(/~~([^~\n]+)~~/gu, (_match, inner: string) =>
     stash(`~${inner}~`),
   );
-  for (let index = saved.length - 1; index >= 0; index -= 1)
+  for (let index = saved.length - 1; index >= 0; index -= 1) {
     text = text.replaceAll(`\u0000${index}\u0000`, saved[index] ?? "");
+  }
   return text;
 }

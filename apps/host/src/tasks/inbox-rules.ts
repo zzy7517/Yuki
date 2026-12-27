@@ -102,11 +102,23 @@ function executorRunActiveAt(activities: readonly InboxActivity[]): boolean[] {
   for (let index = 0; index < activities.length; index++) {
     const entry = activities[index]!;
     if (isExecutorRunStart(entry)) {
-      if (entry.runId) openRuns.add(entry.runId);
-      else anonOpen = true;
+      if (
+        entry.runId !== undefined &&
+        entry.runId !== null &&
+        entry.runId !== ""
+      ) {
+        openRuns.add(entry.runId);
+      } else {
+        anonOpen = true;
+      }
     } else if (isExecutorRunEnd(entry)) {
-      if (entry.runId) openRuns.delete(entry.runId);
-      else {
+      if (
+        entry.runId !== undefined &&
+        entry.runId !== null &&
+        entry.runId !== ""
+      ) {
+        openRuns.delete(entry.runId);
+      } else {
         anonOpen = false;
         openRuns.clear();
       }
@@ -125,9 +137,15 @@ function clearsEarlierEvents(
   activity: InboxActivity,
   activeRun: boolean,
 ): boolean {
-  if (task.question !== null) return false;
-  if (isExecutorRunStart(activity)) return true;
-  if (isQuestionComment(activity)) return true;
+  if (task.question !== null) {
+    return false;
+  }
+  if (isExecutorRunStart(activity)) {
+    return true;
+  }
+  if (isQuestionComment(activity)) {
+    return true;
+  }
   if (
     activity.kind === "comment" &&
     activity.actor === "user" &&
@@ -137,8 +155,9 @@ function clearsEarlierEvents(
       commentEntry(activity.data),
       task.executorAgentId ?? null,
     )
-  )
+  ) {
     return true;
+  }
   if (activity.kind === "status") {
     const move = statusEntry(activity.data);
     if (
@@ -146,8 +165,9 @@ function clearsEarlierEvents(
         (move.to === "in_progress" || move.to === "todo")) ||
       move?.from === "later" ||
       move?.to === "later"
-    )
+    ) {
       return true;
+    }
   }
   return false;
 }
@@ -159,17 +179,24 @@ function clearsEarlierEvents(
  * work) with no question still waiting, earlier handled items are archived instead of staying open.
  */
 export function eventFromTask(task: InboxTaskFacts): InboxDecision {
-  if (task.archived || finished(task.status) || task.status === "later")
+  if (task.archived || finished(task.status) || task.status === "later") {
     return { type: "archive" };
+  }
   const activeRun = executorRunActiveAt(task.activities);
   for (let index = task.activities.length - 1; index >= 0; index--) {
-    const activity = task.activities[index]!;
+    const activity = task.activities[index];
+    if (!activity) {
+      continue;
+    }
     if (activity.actor !== "user") {
       const note = noteOf(task, activity);
-      if (note) return { type: "note", note };
+      if (note) {
+        return { type: "note", note };
+      }
     }
-    if (clearsEarlierEvents(task, activity, activeRun[index]!))
+    if (clearsEarlierEvents(task, activity, activeRun[index] ?? false)) {
       return { type: "archive" };
+    }
   }
   return { type: "none" };
 }
@@ -195,7 +222,7 @@ function noteOf(
       ...base,
       kind: "failed",
       sourceId: activity.id,
-      detail: activity.body?.trim() || "A run failed",
+      detail: (activity.body?.trim() ?? "") || "A run failed",
     };
   }
   if (
@@ -208,7 +235,7 @@ function noteOf(
       ...base,
       kind: "comment",
       sourceId: activity.id,
-      detail: activity.body?.trim() || "A new comment",
+      detail: (activity.body?.trim() ?? "") || "A new comment",
     };
   }
   if (isQuestionComment(activity) && task.question) {
@@ -254,7 +281,9 @@ function noteOf(
       typeof activity.data.status === "string"
         ? activity.data.status
         : task.status;
-    if (createdStatus !== "backlog") return null;
+    if (createdStatus !== "backlog") {
+      return null;
+    }
     return {
       ...base,
       kind: "created",
@@ -268,26 +297,36 @@ function noteOf(
 /** A submission and the status change that made it reviewable are both part of its identity.
  * Re-entering review or submitting again invalidates buttons on older devices. */
 export function reviewFromTask(task: InboxTaskFacts): InboxReview | undefined {
-  if (task.archived || task.plan || task.status !== "in_review") return;
+  if (task.archived || task.plan === true || task.status !== "in_review") {
+    return;
+  }
   const moveIndex = task.activities.findLastIndex(
     (a) => a.kind === "status" || a.kind === "created",
   );
   const move = task.activities[moveIndex];
-  if (!move) return;
+  if (!move) {
+    return;
+  }
   let report: InboxActivity | undefined;
   for (let i = task.activities.length - 1; i >= 0; i--) {
     const entry = task.activities[i];
-    if (!entry) continue;
+    if (!entry) {
+      continue;
+    }
     if (entry.commentKind === "report") {
       report = entry;
       break;
     }
     if (isExecutorRunStart(entry)) {
       // A reply has queued more work but the run has yet to move the task to in_progress.
-      if (i > moveIndex) return;
+      if (i > moveIndex) {
+        return;
+      }
       break;
     }
-    if (entry.kind === "status" && entry !== move) break;
+    if (entry.kind === "status" && entry !== move) {
+      break;
+    }
   }
   const summary = (report?.body ?? move.body ?? "").trim();
   return {
@@ -313,8 +352,9 @@ export function reminderFor(
   now: number,
 ): InboxReminder {
   if (current && current.snoozeUntil !== null && current.snoozeUntil > now) {
-    if (note.kind !== "failed" && note.kind !== "question")
+    if (note.kind !== "failed" && note.kind !== "question") {
       return { ...current, held: current.held + 1 };
+    }
     return {
       unread: true,
       snoozeUntil: null,

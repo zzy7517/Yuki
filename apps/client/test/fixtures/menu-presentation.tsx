@@ -1,7 +1,13 @@
-import type { Layout } from "../../src/components";
+import {
+  type Layout,
+  ActionItem,
+  ActionMenu,
+  Screen,
+  LayoutSelect,
+} from "../../src/ui";
+
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { ActionItem, ActionMenu, Screen } from "../../src/components";
-import { LayoutSelect } from "../../src/ui/select";
+
 import { TaskMenu, TaskMenuItem } from "../../src/pages/tasks/menu";
 
 // The shared action menu (the task panel's "⋯") and the Tasks page's menu (the task page's "⋯"),
@@ -21,10 +27,17 @@ function Fixture() {
         <Text>{`Chose ${chosen()}`}</Text>
         <View style={{ flexDirection: "row", gap: 16 }}>
           <ActionMenu label="Task actions">
-            <ActionItem label="Edit" onSelect={() => chosen.set("Edit")} />
+            <ActionItem
+              label="Edit"
+              onSelect={() => {
+                chosen.set("Edit");
+              }}
+            />
             <ActionItem
               label="Archive"
-              onSelect={() => chosen.set("Archive")}
+              onSelect={() => {
+                chosen.set("Archive");
+              }}
             />
           </ActionMenu>
           <TaskMenu
@@ -38,7 +51,9 @@ function Fixture() {
           >
             <TaskMenuItem
               label="Copy link"
-              onSelect={() => chosen.set("Copy link")}
+              onSelect={() => {
+                chosen.set("Copy link");
+              }}
             />
           </TaskMenu>
           <LayoutSelect
@@ -53,7 +68,11 @@ function Fixture() {
                 <Text>{`Channel: ${channel()}`}</Text>
               </View>
             }
-            onChange={({ value }) => value && channel.set(value)}
+            onChange={({ value }) => {
+              if (typeof value === "string" && value !== "") {
+                channel.set(value);
+              }
+            }}
           />
         </View>
       </View>

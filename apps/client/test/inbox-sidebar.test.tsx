@@ -1,5 +1,7 @@
+import { light } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import type { PaletteId } from "../src/components/palettes";
-import { light } from "../src/components/theme";
+
 import { type App, expect, open } from "nsh/test";
 import { test } from "./async-test";
 import { testThemes, themeStorage } from "./theme-storage";
@@ -35,7 +37,9 @@ const x = (app: App, selector: string) => app.layout(selector)?.x;
 /** Where a thing is drawn: the sidebar's column, the page's, or nowhere. */
 const where = (app: App, selector: string) => {
   const at = x(app, selector);
-  if (at === undefined) return "gone";
+  if (at === undefined) {
+    return "gone";
+  }
   return at < sidebarWidth ? "sidebar" : "page";
 };
 
@@ -71,10 +75,10 @@ test("opening a task from the inbox reveals its chat under a collapsed project",
 
 test("opening an inbox notification scrolls the linked conversation into view", async () => {
   const app = await window(760, true);
-  const sidebar = app.layout("id:desktop-sidebar")!;
+  const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
   const bottom = sidebar.y + sidebar.height;
   expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
-  const linked = () => app.layout("label:Core team")!;
+  const linked = () => expectPresent(app.layout("label:Core team"));
   expect(linked().y).toBeGreaterThan(bottom);
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
@@ -85,9 +89,9 @@ test("opening an inbox notification scrolls the linked conversation into view", 
 /** What the title row is in a skin, read off the window: the title, its fold, and where the row
  * ends. With a "…" at the right of the row (#63's own shape) the row ended 36 further in. */
 function titleRow(app: App) {
-  const sidebar = app.layout("id:desktop-sidebar")!;
-  const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
-  const fold = app.layout("label:Collapse")!;
+  const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
+  const title = expectPresent(app.layout("id:desktop-sidebar >> label:Inbox"));
+  const fold = expectPresent(app.layout("label:Collapse"));
   // The title and its fold are the row's two buttons, next to each other.
   const row = buttons(app).filter(
     (one) => one.x < sidebarWidth && onLine(one, title),
@@ -102,7 +106,7 @@ function titleRow(app: App) {
 }
 /** The buttons drawn after the page header's count, on its line: where the header's "…" was. */
 const afterCount = (app: App) => {
-  const count = app.layout("label:1 waiting for you")!;
+  const count = expectPresent(app.layout("label:1 waiting for you"));
   return buttons(app).filter(
     (one) => one.x >= count.x + count.width && onLine(one, count),
   );
@@ -241,8 +245,8 @@ test("Captain's proposals and the routines' reports stay on the page while the r
 
 /** What the chat list has, and where the sidebar ends: the inbox section gives way before the chat list does. */
 function room(app: App, _height: number) {
-  const chats = app.layout("id:chat-list-head")!;
-  const sidebar = app.layout("id:desktop-sidebar")!;
+  const chats = expectPresent(app.layout("id:chat-list-head"));
+  const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
   const bottom = sidebar.y + sidebar.height;
   return {
     chatList: bottom - chats.y,
@@ -257,8 +261,9 @@ test("show more keeps the chat list its room and keeps Show less visible inside 
     await app.press("label:Show 28 more");
     await app.waitFor("text:Show less");
     expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
-    for (const kept of ["text:Show less", "text:Design review"])
+    for (const kept of ["text:Show less", "text:Design review"]) {
       expect(app.shows(kept)).toBe(true);
+    }
     expect(room(app, height).chatList).toBeGreaterThanOrEqual(150);
     expect(room(app, height).bottom).toBeLessThanOrEqual(height);
     // Every row is there to be scrolled to, inside the room the section has.

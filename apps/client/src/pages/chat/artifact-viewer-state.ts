@@ -2,16 +2,17 @@
  * Reactive state, live subscriptions, keyed content loading, diff adapter, mutations, and
  * auto-upgrade draft protection for `ArtifactViewer`.
  */
-import type {
-  ArtifactAnchor,
-  ArtifactDetail,
-  ArtifactReadTextResult,
-  ArtifactVersionView,
-  WorkspaceDiffView,
-  WorkspaceTarget,
+import {
+  type ArtifactAnchor,
+  type ArtifactDetail,
+  type ArtifactReadTextResult,
+  type ArtifactVersionView,
+  type WorkspaceDiffView,
+  type WorkspaceTarget,
+  stateTargets,
 } from "@yuki/client-contracts";
-import { stateTargets } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+
+import { WireError } from "@yuki/client-transport";
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { showToast, undoMs } from "../../components/toast";
 import { uiText } from "../../i18n";
@@ -76,24 +77,27 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
 
   follow(() => stateTargets.artifact(props.artifactId));
 
-  const targetName = () => stateTargets.artifact(props.artifactId);
-  const targetLive = () => hasLiveTarget(host, targetName());
-  const liveMeta = () =>
+  const targetName = (): `artifacts.${string}` =>
+    stateTargets.artifact(props.artifactId);
+  const targetLive = (): boolean => hasLiveTarget(host, targetName());
+  const liveMeta = (): ArtifactDetail | null | undefined =>
     targetLive()
       ? host.section<ArtifactDetail | null>(targetName(), "meta")
       : undefined;
-  const liveVersions = () =>
+  const liveVersions = (): ArtifactVersionView[] =>
     targetLive()
       ? (host.section<ArtifactVersionView[]>(targetName(), "versions") ?? [])
       : [];
 
-  const fetchedDetail = signal<ArtifactDetail | undefined>(undefined);
+  const fetchedDetail = signal<ArtifactDetail | undefined>();
   const loadError = signal<string>("");
   const loadingDetail = signal(false);
 
   const detail = computed((): ArtifactDetail | undefined => {
     const meta = liveMeta();
-    if (meta === null) return undefined;
+    if (meta === null) {
+      return undefined;
+    }
     if (meta !== undefined) {
       const versions = liveVersions();
       return {
@@ -110,7 +114,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
 
   const versions = computed((): ArtifactVersionView[] => {
     const d = detail();
-    if (!d) return [];
+    if (!d) {
+      return [];
+    }
     return [...d.versions].sort((a, b) => b.version - a.version);
   });
 
@@ -119,26 +125,26 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   const diffFrom = signal<number | undefined>(props.initialDiffFrom);
   const svgBg = signal<SvgBackgroundMode>("light");
   const imageActual = signal(false);
-  const lightboxIndex = signal<number | undefined>(undefined);
+  const lightboxIndex = signal<number | undefined>();
   const webReload = signal(0);
 
   // Text content state
-  const textData = signal<ArtifactReadTextResult | undefined>(undefined);
+  const textData = signal<ArtifactReadTextResult | undefined>();
   const textLoading = signal(false);
   const textError = signal("");
 
   // Diff state
-  const diffData = signal<WorkspaceDiffView | undefined>(undefined);
+  const diffData = signal<WorkspaceDiffView | undefined>();
   const diffLoading = signal(false);
   const diffError = signal("");
   const diffSplit = signal(true);
   const diffWrap = signal(false);
   const diffChange = signal(0);
   const diffPlaces = new Map<WorkspacePlaceKind, number>();
-  const diffAnchor = signal<DiffLinePointer | undefined>(undefined);
+  const diffAnchor = signal<DiffLinePointer | undefined>();
 
   // Annotation state
-  const annotation = signal<ArtifactAnnotationDraft | undefined>(undefined);
+  const annotation = signal<ArtifactAnnotationDraft | undefined>();
   const annotating = signal(false);
   const delivery = signal<"steer" | "queue">("steer");
   const sending = signal(false);
@@ -149,7 +155,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   const exportPath = signal("");
   const exporting = signal(false);
   const exportError = signal("");
-  const exportOverwritePath = signal<string | undefined>(undefined);
+  const exportOverwritePath = signal<string | undefined>();
 
   // Keep activeVersion controlled solely by pinnedVersion / latest so an open
   // annotation draft never blocks explicit version switches, View latest, or Compare.
@@ -169,9 +175,11 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   );
   const hasNewerVersion = computed(() => latestVersion() > activeVersion());
 
-  const title = () => detail()?.title ?? props.initialTitle ?? props.artifactId;
-  const kind = () => detail()?.kind ?? "file";
-  const filename = () =>
+  const title = (): string =>
+    detail()?.title ?? props.initialTitle ?? props.artifactId;
+  const kind = (): "file" | "image" | "markdown" | "html" | "mermaid" | "svg" =>
+    detail()?.kind ?? "file";
+  const filename = (): string =>
     activeVersionEntry()?.filename ??
     detail()?.filename ??
     `${props.artifactId}.txt`;
@@ -180,17 +188,22 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   let lastJump = untracked(() => props.jumpSeq?.() ?? 0);
   effect(() => {
     const seq = props.jumpSeq?.() ?? 0;
-    if (seq === lastJump) return;
+    if (seq === lastJump) {
+      return;
+    }
     lastJump = seq;
     pinnedVersion.set(props.initialVersion);
-    if (props.initialMode !== undefined) mode.set(props.initialMode);
+    if (props.initialMode !== undefined) {
+      mode.set(props.initialMode);
+    }
     if (props.initialDiffFrom !== undefined) {
       diffFrom.set(props.initialDiffFrom);
     }
   });
 
   // Register unsent annotation draft with auto-upgrade protection & parent tab hooks.
-  const hasUnsentDraft = () => (annotation()?.feedback.trim() ?? "") !== "";
+  const hasUnsentDraft = (): boolean =>
+    (annotation()?.feedback.trim() ?? "") !== "";
   const draftKey = `artifact-tab:${props.artifactId}:${crypto.randomUUID()}`;
   const unregisterDraft = registerArtifactDraft(host, draftKey, hasUnsentDraft);
   cleanup(unregisterDraft);
@@ -210,9 +223,13 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   });
 
   let detailRequestSeq = 0;
-  async function fetchDetail(force = false) {
-    if (!host.can("artifacts.get")) return;
-    if (!force && untracked(() => liveMeta() !== undefined)) return;
+  async function fetchDetail(force = false): Promise<void> {
+    if (!host.can("artifacts.get")) {
+      return;
+    }
+    if (!force && untracked(() => liveMeta() !== undefined)) {
+      return;
+    }
     const req = ++detailRequestSeq;
     loadingDetail.set(true);
     loadError.set("");
@@ -236,7 +253,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
 
   effect(() => {
     props.artifactId;
-    if (untracked(() => liveMeta() !== undefined)) return;
+    if (untracked(() => liveMeta() !== undefined)) {
+      return;
+    }
     void fetchDetail();
   });
 
@@ -250,8 +269,10 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   });
 
   let textRequestSeq = 0;
-  async function loadText(version: number, force = false) {
-    if (!host.can("artifacts.readText")) return;
+  async function loadText(version: number, force = false): Promise<void> {
+    if (!host.can("artifacts.readText")) {
+      return;
+    }
     const current = untracked(() => textData());
     if (
       !force &&
@@ -284,7 +305,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   }
 
   effect(() => {
-    if (!textLoadKey()) return;
+    if (!textLoadKey()) {
+      return;
+    }
     const version = untracked(() => activeVersion());
     void loadText(version);
   });
@@ -310,15 +333,21 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   });
 
   effect(() => {
-    if (!imageLoadKey()) return;
-    untracked(() => picture().load());
+    if (!imageLoadKey()) {
+      return;
+    }
+    untracked(() => {
+      picture().load();
+    });
   });
 
   // Diff version resolution and keyed fetch
   const effectiveDiffFrom = computed(() => {
     const toV = activeVersion();
     const chosen = diffFrom();
-    if (chosen !== undefined && chosen !== toV) return chosen;
+    if (chosen !== undefined && chosen !== toV) {
+      return chosen;
+    }
     return Math.max(1, toV - 1);
   });
 
@@ -329,8 +358,10 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   );
 
   let diffRequestSeq = 0;
-  async function loadDiff(fromV: number, toV: number) {
-    if (!host.can("artifacts.diff")) return;
+  async function loadDiff(fromV: number, toV: number): Promise<void> {
+    if (!host.can("artifacts.diff")) {
+      return;
+    }
     if (fromV === toV) {
       diffData.set(undefined);
       diffError.set("");
@@ -360,7 +391,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   }
 
   effect(() => {
-    if (!diffLoadKey()) return;
+    if (!diffLoadKey()) {
+      return;
+    }
     const fromV = untracked(() => effectiveDiffFrom());
     const toV = untracked(() => activeVersion());
     void loadDiff(fromV, toV);
@@ -381,8 +414,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     return opts;
   });
 
-  const annotationTaskId = () => props.taskId ?? detail()?.taskId;
-  const supportsAnchors = () =>
+  const annotationTaskId = (): string | null | undefined =>
+    props.taskId ?? detail()?.taskId;
+  const supportsAnchors = (): boolean =>
     kind() === "html" &&
     host.can("artifacts.comments") &&
     host.can("conversations.send");
@@ -391,19 +425,30 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   // Keep its delivery status current while picking or editing a visual annotation.
   const taskTarget = computed(() => {
     const id = annotationTaskId();
-    if (!id || isDeleted() || !supportsAnchors()) return undefined;
+    if (
+      id === undefined ||
+      id === null ||
+      id === "" ||
+      isDeleted() ||
+      !supportsAnchors()
+    ) {
+      return;
+    }
     if (
       !annotation()?.anchor &&
       (mode() !== "preview" || props.active?.() === false)
-    )
+    ) {
       return undefined;
+    }
     return stateTargets.task(id);
   });
   follow(taskTarget);
   follow(() => {
     const target = taskTarget();
     const id = target && host.section(target, "task")?.executionConversationId;
-    return id ? stateTargets.conversation(id) : undefined;
+    return id !== undefined && id !== ""
+      ? stateTargets.conversation(id)
+      : undefined;
   });
 
   const annotationAccess = computed(() =>
@@ -413,24 +458,27 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }),
   );
 
-  const canPickAnchor = () =>
+  const canPickAnchor = (): boolean =>
     supportsAnchors() &&
     mode() === "preview" &&
     annotationAccess().writable &&
     !sending();
 
   effect(() => {
-    if (!canPickAnchor() || textData()?.version !== activeVersion())
+    if (!canPickAnchor() || textData()?.version !== activeVersion()) {
       annotating.set(false);
+    }
   });
 
-  function pickAnchor(anchor: ArtifactAnchor | null) {
+  function pickAnchor(anchor: ArtifactAnchor | null): void {
     const allowed =
       annotating() &&
       canPickAnchor() &&
       textData()?.version === activeVersion();
     annotating.set(false);
-    if (!allowed || !anchor) return;
+    if (!allowed || !anchor) {
+      return;
+    }
     const version = activeVersion();
     pinnedVersion.set(version);
     annotation.set({
@@ -449,7 +497,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     endLine: number,
     snippet: string,
     diffSelection?: DiffSelection,
-  ) {
+  ): void {
     const version = activeVersion();
     // Pin to the annotated version so incoming live updates do not jump underneath the draft,
     // while still allowing explicit version switching, View latest, and Compare.
@@ -466,7 +514,10 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     sendError.set("");
   }
 
-  function pickSourceLine(lineNumber: number, allLines: readonly string[]) {
+  function pickSourceLine(
+    lineNumber: number,
+    allLines: readonly string[],
+  ): void {
     const current = annotation();
     if (
       current &&
@@ -486,13 +537,17 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     openRangeAnnotation(lineNumber, lineNumber, snippet);
   }
 
-  function pickDiffLine(pointer: DiffLinePointer) {
+  function pickDiffLine(pointer: DiffLinePointer): void {
     const view = diffData();
-    if (!view || view.binary) return;
+    if (!view || view.binary) {
+      return;
+    }
     const anchor = diffAnchor();
     const start = anchor && anchor.hunk === pointer.hunk ? anchor : pointer;
     const selection = resolveDiffSelection(view, start, pointer, undefined);
-    if (!selection) return;
+    if (!selection) {
+      return;
+    }
     diffAnchor.set(start);
     const first = selection.selectedRows[0];
     const last = selection.selectedRows[selection.selectedRows.length - 1];
@@ -513,7 +568,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     canAnnotateDiff: () => annotationAccess().writable,
     annotateCurrent: (stopIndex, isSplit) => {
       const view = diffData();
-      if (!view) return;
+      if (!view) {
+        return;
+      }
       const pointer = defaultAnchorInDiff(view, stopIndex, isSplit);
       if (pointer) {
         diffAnchor.set(undefined);
@@ -532,7 +589,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     },
   };
 
-  async function sendAnnotation() {
+  async function sendAnnotation(): Promise<void> {
     const draft = annotation();
     const access = annotationAccess();
     if (!draft || !draft.feedback.trim() || !access.writable || sending()) {
@@ -589,21 +646,25 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }
   }
 
-  function cancelAnnotation() {
+  function cancelAnnotation(): void {
     annotation.set(undefined);
     diffAnchor.set(undefined);
     sendError.set("");
   }
 
-  async function togglePin() {
+  async function togglePin(): Promise<void> {
     const d = detail();
-    if (!d || !host.can("artifacts.updateMeta")) return;
+    if (!d || !host.can("artifacts.updateMeta")) {
+      return;
+    }
     try {
       const res = await host.call("artifacts", "updateMeta", {
         artifactId: d.id,
         pinned: !d.pinned,
       });
-      if (liveMeta() === undefined) fetchedDetail.set(res.artifact);
+      if (liveMeta() === undefined) {
+        fetchedDetail.set(res.artifact);
+      }
     } catch (error) {
       showToast({
         title: uiText("saveFailed"),
@@ -613,15 +674,19 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }
   }
 
-  async function restoreCurrentVersion() {
+  async function restoreCurrentVersion(): Promise<void> {
     const d = detail();
-    if (!d || !host.can("artifacts.restoreVersion")) return;
+    if (!d || !host.can("artifacts.restoreVersion")) {
+      return;
+    }
     try {
       const res = await host.call("artifacts", "restoreVersion", {
         artifactId: d.id,
         version: activeVersion(),
       });
-      if (liveMeta() === undefined) fetchedDetail.set(res.artifact);
+      if (liveMeta() === undefined) {
+        fetchedDetail.set(res.artifact);
+      }
       pinnedVersion.set(undefined);
       showToast({
         title: uiText("artifactRestoredVersion", {
@@ -637,10 +702,13 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }
   }
 
-  const canResetKv = () => kind() === "html" && canClearArtifactKv(host);
+  const canResetKv = (): boolean =>
+    kind() === "html" && canClearArtifactKv(host);
 
-  async function resetKvState() {
-    if (!canClearArtifactKv(host)) return;
+  async function resetKvState(): Promise<void> {
+    if (!canClearArtifactKv(host)) {
+      return;
+    }
     try {
       await clearArtifactKv(host, props.artifactId);
       webReload.update((n) => n + 1);
@@ -654,9 +722,11 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }
   }
 
-  async function deleteArtifact() {
+  async function deleteArtifact(): Promise<void> {
     const d = detail();
-    if (!d || !host.can("artifacts.delete")) return;
+    if (!d || !host.can("artifacts.delete")) {
+      return;
+    }
     const savedTitle = d.title;
     try {
       await host.call("artifacts", "delete", { artifactId: d.id });
@@ -684,11 +754,13 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }
   }
 
-  async function submitExportToWorkspace(overwrite = false) {
+  async function submitExportToWorkspace(overwrite = false): Promise<void> {
     const targetPath = (
       overwrite ? (exportOverwritePath() ?? exportPath()) : exportPath()
     ).trim();
-    if (!props.workspaceTarget || !targetPath || exporting()) return;
+    if (!props.workspaceTarget || !targetPath || exporting()) {
+      return;
+    }
     exporting.set(true);
     exportError.set("");
     try {
@@ -731,7 +803,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
 
   const sourceLines = computed(() => {
     const text = textData()?.text ?? "";
-    return text.replace(/\r\n/g, "\n").split("\n");
+    return text.replaceAll("\r\n", "\n").split("\n");
   });
 
   const markdownBlocks = computed(() =>

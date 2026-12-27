@@ -1,9 +1,11 @@
+import { dotSize } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
   type LinearStatusKind,
   linearStatusSvg,
 } from "../src/components/status-dot";
-import { dotFace, dotSize } from "../src/ui/status-dot";
+import { dotFace } from "../src/ui/status-dot";
 
 const fixture = "./fixtures/status-dot.tsx";
 
@@ -53,7 +55,7 @@ for (const reducedMotion of [false, true]) {
     const mark = "id:running";
     const before = app.layout(mark);
     expect(app.viewStyle(mark)?.backgroundColor).toBeUndefined();
-    await app.clock!.runFor(800);
+    await expectPresent(app.clock).runFor(800);
     expect(app.viewStyle(mark)?.opacity ?? 1).toBe(1);
     await app.press("label:Be still");
     expect(app.viewStyle(mark)?.backgroundColor).toBeUndefined();

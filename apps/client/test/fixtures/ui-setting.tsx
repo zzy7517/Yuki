@@ -1,14 +1,17 @@
 import { mount, signal, Storage, Text, View } from "nsh";
-import { ActionItem, ActionMenu, Field } from "../../src/components";
-import { ToggleSwitch } from "../../src/ui/selection-controls";
-import { Screen } from "../../src/components/theme";
-import { space } from "../../src/components/tokens";
+
 import {
   settingFieldStyle,
   SettingCell,
   SettingGroup,
   SettingRow,
   settingTriggerStyle,
+  ActionItem,
+  ActionMenu,
+  Field,
+  ToggleSwitch,
+  Screen,
+  space,
 } from "../../src/ui";
 
 // A settings group and a setting of each kind, as Settings draws them: a group titled outside
@@ -41,12 +44,16 @@ function Fixture(props: { phone: boolean }) {
               <ActionItem
                 label="Compact"
                 checked={images() === "Compact"}
-                onSelect={() => images.set("Compact")}
+                onSelect={() => {
+                  images.set("Compact");
+                }}
               />
               <ActionItem
                 label="Expanded"
                 checked={images() === "Expanded"}
-                onSelect={() => images.set("Expanded")}
+                onSelect={() => {
+                  images.set("Expanded");
+                }}
               />
             </ActionMenu>
           </SettingRow>

@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 
 test("migrating store paths preserves literal text in old messages", (t) => {
   const home = mkdtempSync(join(tmpdir(), "review-migrate-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   assert.equal(
     execFileSync(process.execPath, ["-p", "require('node:os').homedir()"], {

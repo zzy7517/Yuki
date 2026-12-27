@@ -1,33 +1,49 @@
-import type { WorkspaceSections } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
-import { Button, Label, Modal, row, SmoothScroll } from "../../components";
-import { control, space } from "../../components/tokens";
+import type {
+  WorkspaceSections,
+  WorkspaceCleanupRun,
+} from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
+
 import { keptText } from "../../components/workspace-text";
 import { formatLocale, uiText } from "../../i18n";
-import { MasterDetailNav, Selectable, TimelineItem } from "../../ui";
+import {
+  MasterDetailNav,
+  Selectable,
+  TimelineItem,
+  Button,
+  Label,
+  Modal,
+  row,
+  SmoothScroll,
+  control,
+  space,
+} from "../../ui";
 import { formatDuration } from "../../usage/format";
 
 type Runs = WorkspaceSections["report"]["runs"];
+
+const summary = (run: Runs[number]): string =>
+  uiText("cleanupCounts", {
+    removed: run.counts.removed,
+    kept: run.counts.kept,
+    failed: run.counts.failed,
+  });
+
+const time = (run: Runs[number]): string =>
+  new Intl.DateTimeFormat(formatLocale(), {
+    dateStyle: "short",
+    timeStyle: "medium",
+  }).format(new Date(run.startedAt));
 
 /** A read-only view of completed cleanups, newest first. A new report can evict the oldest id. */
 export function WorkspaceHistory(props: {
   runs: Runs;
   phone?: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const selected = signal("");
-  const current = () => props.runs.find((run) => run.id === selected());
-  const summary = (run: Runs[number]) =>
-    uiText("cleanupCounts", {
-      removed: run.counts.removed,
-      kept: run.counts.kept,
-      failed: run.counts.failed,
-    });
-  const time = (run: Runs[number]) =>
-    new Intl.DateTimeFormat(formatLocale(), {
-      dateStyle: "short",
-      timeStyle: "medium",
-    }).format(new Date(run.startedAt));
+  const current = (): WorkspaceCleanupRun | undefined =>
+    props.runs.find((run) => run.id === selected());
   return (
     <Modal
       title={uiText("workspacesReport")}
@@ -54,7 +70,9 @@ export function WorkspaceHistory(props: {
                         : undefined
                     }
                     last={run().id === props.runs.at(-1)?.id}
-                    onOpen={() => selected.set(run().id)}
+                    onOpen={() => {
+                      selected.set(run().id);
+                    }}
                   />
                 )}
               </Each>
@@ -68,7 +86,9 @@ export function WorkspaceHistory(props: {
                   tone="ghost"
                   size={control.md}
                   label={uiText("back")}
-                  onPress={() => selected.set("")}
+                  onPress={() => {
+                    selected.set("");
+                  }}
                 />
                 <MasterDetailNav
                   ids={props.runs.map((item) => item.id)}
@@ -94,7 +114,7 @@ export function WorkspaceHistory(props: {
                         tone={entry().outcome === "failed" ? "red" : "muted"}
                       >
                         {entry().outcome === "failed"
-                          ? entry().error || uiText("failed")
+                          ? (entry().error ?? "") || uiText("failed")
                           : entry().outcome === "removed"
                             ? uiText("cleanupRemoved")
                             : keptText(entry())}

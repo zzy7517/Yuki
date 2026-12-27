@@ -1,6 +1,8 @@
+import { CodeBlock } from "../../../ui";
+import type { JSX } from "nsh";
 import type { SshHostView } from "@yuki/client-contracts";
 import { DEFAULT_PORT } from "../../../services/ssh-hosts";
-import { CodeBlock } from "../../../ui/code-block";
+
 import { uiText } from "../../../i18n";
 
 /**
@@ -16,14 +18,14 @@ export function forgetKeyCommand(
     host.port && host.port !== DEFAULT_PORT
       ? `[${host.host}]:${host.port}`
       : host.host;
-  const word = /[\s'[\]]/.test(target)
+  const word = /[\s'[\]]/u.test(target)
     ? `'${target.replaceAll("'", `'\\''`)}'`
     : target;
   return `ssh-keygen -R ${word}`;
 }
 
 /** Under a changed key's sentence: the command for the user's own file, to copy and run (after orca, which puts it in the sentence). */
-export function ForgetKeyLine(props: { host: SshHostView }) {
+export function ForgetKeyLine(props: { host: SshHostView }): JSX.Element {
   return (
     <CodeBlock
       title={uiText("sshForgetKeyCommand")}

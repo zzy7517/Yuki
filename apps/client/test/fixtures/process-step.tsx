@@ -1,6 +1,7 @@
+import { Palette } from "../../src/ui";
 import type { RunBlock } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
-import { palette, Palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { ProcessStep } from "../../src/pages/chat/process-step";
 
 const steps: RunBlock[] = [

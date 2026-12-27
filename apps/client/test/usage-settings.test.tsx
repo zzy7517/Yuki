@@ -17,7 +17,9 @@ function openUsage(options: {
     height: options.height,
     locale: options.locale ?? "en-US",
     ...(options.platform ? { platform: options.platform } : {}),
-    ...(options.urlScheme ? { urlScheme: options.urlScheme } : {}),
+    ...(options.urlScheme !== undefined && options.urlScheme !== ""
+      ? { urlScheme: options.urlScheme }
+      : {}),
     clock: { time: options.time ?? FIXED_USAGE_NOW },
   });
 }
@@ -65,7 +67,7 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   expect(app.texts()).not.toContain("220.0k");
 
   // Clicking today's active 24h bar opens the inline Day breakdown drawer, and switching to 7d closes it.
-  await app.press("label:/2026-11-27 19:00.*110\\.0k/");
+  await app.press(String.raw`label:/2026-11-27 19:00.*110\.0k/`);
   await app.waitFor("label:Day breakdown");
 
   // Toggling Include cache reads off updates headline from 110.0k -> 35.0k (excluding 75k cacheRead).
@@ -80,7 +82,7 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   expect(app.shows("label:Day breakdown")).toBe(false);
   expect(app.texts()).toContain("7×24 hourly rhythm in local time");
   // Clicking an active dot in 7x24 matrix opens the inline Day breakdown drawer for that day.
-  await app.press("label:/2026-11-25.*100\\.0k/");
+  await app.press(String.raw`label:/2026-11-25.*100\.0k/`);
   await app.waitFor("label:Day breakdown");
   // Switching to Cost while the drawer is open keeps unpriced models as "—" (never "$0.00+").
   await app.press("label:Cost");
@@ -104,7 +106,7 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
     "65-day calendar heatmap · highlighted within range",
   );
   // Clicking today's calendar cell opens the inline Day breakdown drawer with RankedBars.
-  await app.press("label:/2026-11-27.*110\\.0k/");
+  await app.press(String.raw`label:/2026-11-27.*110\.0k/`);
   await app.waitFor("label:Day breakdown");
   expect(app.texts()).toContain("110.0k");
   // Switching 14d -> 30d shares the calendar grid and preserves the open day breakdown drawer.
@@ -159,14 +161,18 @@ for (const width of [1440, 834, 390]) {
     expect(app.texts()).not.toContain("Ada");
     expect(app.texts()).toContain("Bo");
     expect(app.texts()).toContain("local-ft-model");
-    if (width === 390) await app.press("label:Back");
+    if (width === 390) {
+      await app.press("label:Back");
+    }
     await app.press("label:Agents");
     await app.waitFor("label:Bo");
     expect(app.shows("label:Ada")).toBe(false);
     await app.press("role:tab[studio]");
     await app.waitFor("label:Ada");
     expect(app.shows("label:Bo")).toBe(false);
-    if (width === 390) await app.press("label:Back");
+    if (width === 390) {
+      await app.press("label:Back");
+    }
     await app.press("label:Usage");
     await app.waitFor("text:$0.3500");
     expect(app.texts()).not.toContain("local-ft-model");
@@ -214,7 +220,7 @@ const request = (app: Awaited<ReturnType<typeof open>>, method: string) => {
   const line = app
     .texts()
     .flatMap((item) => item.split("\n"))
-    .find((item) => item.startsWith(method + " "));
+    .find((item) => item.startsWith(`${method} `));
   return JSON.parse(line?.slice(method.length + 1) ?? "null");
 };
 

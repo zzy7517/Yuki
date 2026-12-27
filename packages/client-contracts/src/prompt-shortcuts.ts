@@ -11,7 +11,7 @@ export const PROMPT_SHORTCUT_LIMITS = {
   scopeId: 200,
 } as const;
 
-export const PROMPT_SHORTCUT_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const PROMPT_SHORTCUT_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/u;
 
 export interface PromptShortcutScope {
   projectId: string | null;
@@ -89,8 +89,8 @@ export const promptShortcutByteLength = (value: string): number =>
 export const slugifyPromptName = (name: string): string =>
   name
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
+    .replaceAll(/[^a-z0-9]+/gu, "-")
+    .replaceAll(/^-+|-+$/gu, "")
     .slice(0, PROMPT_SHORTCUT_LIMITS.slug);
 
 export const isValidPromptSlug = (slug: string): boolean =>
@@ -99,11 +99,13 @@ export const isValidPromptSlug = (slug: string): boolean =>
 /** True when `name` conveys meaning beyond `/slug` (e.g. CJK titles or distinct aliases). */
 export function hasDistinctPromptName(name: string, slug: string): boolean {
   const trimmed = name.trim();
-  if (trimmed === "") return false;
+  if (trimmed === "") {
+    return false;
+  }
   const normalized = trimmed
     .toLowerCase()
-    .replace(/[\s_-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replaceAll(/[\s_-]+/gu, "-")
+    .replaceAll(/^-+|-+$/gu, "");
   return normalized !== slug.toLowerCase();
 }
 
@@ -138,17 +140,33 @@ export function rankPromptShortcutMatch(
   query: string,
 ): number | null {
   const needle = query.trim().toLowerCase();
-  if (needle === "") return 0;
+  if (needle === "") {
+    return 0;
+  }
   const slug = shortcut.slug.toLowerCase();
   const name = shortcut.name.trim().toLowerCase();
   const desc = (shortcut.description ?? "").trim().toLowerCase();
-  if (slug === needle) return 0;
-  if (slug.startsWith(needle)) return 1;
-  if (name === needle) return 2;
-  if (name.startsWith(needle)) return 3;
-  if (slug.includes(needle)) return 4;
-  if (name.includes(needle)) return 5;
-  if (desc !== "" && desc.includes(needle)) return 6;
+  if (slug === needle) {
+    return 0;
+  }
+  if (slug.startsWith(needle)) {
+    return 1;
+  }
+  if (name === needle) {
+    return 2;
+  }
+  if (name.startsWith(needle)) {
+    return 3;
+  }
+  if (slug.includes(needle)) {
+    return 4;
+  }
+  if (name.includes(needle)) {
+    return 5;
+  }
+  if (desc !== "" && desc.includes(needle)) {
+    return 6;
+  }
   return null;
 }
 
@@ -163,18 +181,26 @@ export function selectPromptShortcutCandidates(
   const candidates: PromptShortcutCandidate[] = [];
   for (const shortcut of shortcuts) {
     const rank = rankPromptShortcutMatch(shortcut, needle);
-    if (rank === null) continue;
+    if (rank === null) {
+      continue;
+    }
     const exactSlug = needle !== "" && shortcut.slug.toLowerCase() === needle;
     const availability = resolvePromptShortcutAvailability(shortcut, context);
-    if (availability.kind !== "available" && !exactSlug) continue;
+    if (availability.kind !== "available" && !exactSlug) {
+      continue;
+    }
     candidates.push({ shortcut, availability, rank, exactSlug });
   }
   candidates.sort((a, b) => {
     const disabledDiff =
       Number(a.availability.kind !== "available") -
       Number(b.availability.kind !== "available");
-    if (disabledDiff !== 0) return disabledDiff;
-    if (needle !== "" && a.rank !== b.rank) return a.rank - b.rank;
+    if (disabledDiff !== 0) {
+      return disabledDiff;
+    }
+    if (needle !== "" && a.rank !== b.rank) {
+      return a.rank - b.rank;
+    }
     return a.shortcut.slug.localeCompare(b.shortcut.slug);
   });
   return candidates.slice(0, limit);
@@ -184,12 +210,16 @@ export function selectPromptShortcutCandidates(
 export function parseLeadingSlashTrigger(
   text: string,
 ): LeadingSlashTrigger | null {
-  if (text.includes("\n")) return null;
+  if (text.includes("\n")) {
+    return null;
+  }
   const trimmed = text.trimStart();
   const first = trimmed[0];
-  if (first !== "/" && first !== "、") return null;
+  if (first !== "/" && first !== "、") {
+    return null;
+  }
   const rest = trimmed.slice(1);
-  const spaceIndex = rest.search(/\s/);
+  const spaceIndex = rest.search(/\s/u);
   const hasArgs = spaceIndex >= 0;
   const rawQuery = hasArgs ? rest.slice(0, spaceIndex) : rest;
   return { trigger: first, rawQuery, query: rawQuery.toLowerCase(), hasArgs };

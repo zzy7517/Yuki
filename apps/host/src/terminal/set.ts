@@ -134,10 +134,13 @@ export function terminalSize(
 
 /** The last `room` characters of `text`, never starting inside a surrogate pair. */
 function lastChars(text: string, room: number): string {
-  if (text.length <= room) return text;
+  if (text.length <= room) {
+    return text;
+  }
   let start = text.length - room;
-  const first = text.charCodeAt(start);
-  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  if (/[\uDC00-\uDFFF]/u.test(text.charAt(start))) {
+    start += 1;
+  }
   return text.slice(start);
 }
 
@@ -160,7 +163,9 @@ export class TerminalSet {
     cols?: number | undefined;
     rows?: number | undefined;
   }): TerminalInfo {
-    if (this.#disposed) throw new Error("terminals are closed");
+    if (this.#disposed) {
+      throw new Error("terminals are closed");
+    }
     const running = [...this.#terminals.values()].filter((t) => t.info.open);
     if (running.length >= TERMINAL_LIMITS.maxOpen) {
       throw new Error(
@@ -199,8 +204,12 @@ export class TerminalSet {
         env: input.spawn.env,
         cols: size.cols,
         rows: size.rows,
-        onData: (text) => this.#append(live, text),
-        onExit: (code) => this.#exited(live, code),
+        onData: (text) => {
+          this.#append(live, text);
+        },
+        onExit: (code) => {
+          this.#exited(live, code);
+        },
       });
     } catch (error) {
       this.#terminals.delete(terminalId);
@@ -221,7 +230,9 @@ export class TerminalSet {
   /** The kept output of one terminal; undefined when the set has no such terminal. */
   attach(terminalId: string): TerminalReplay | undefined {
     const live = this.#terminals.get(terminalId);
-    if (live === undefined) return undefined;
+    if (live === undefined) {
+      return undefined;
+    }
     this.#send(live);
     return {
       text: lastChars(
@@ -243,14 +254,20 @@ export class TerminalSet {
       ok:false when the terminal is not running. */
   input(terminalId: string, data: string): { ok: boolean } {
     const live = this.#running(terminalId);
-    if (live === undefined) return { ok: false };
+    if (live === undefined) {
+      return { ok: false };
+    }
     if (Buffer.byteLength(data) > TERMINAL_LIMITS.maxInputBytes) {
       throw new Error("terminal input is too large");
     }
-    if (data === "") return { ok: true };
+    if (data === "") {
+      return { ok: true };
+    }
     live.held += data;
     if (live.heldTimer === undefined) {
-      live.heldTimer = setImmediate(() => this.#writeHeld(live));
+      live.heldTimer = setImmediate(() => {
+        this.#writeHeld(live);
+      });
     }
     return { ok: true };
   }
@@ -258,11 +275,15 @@ export class TerminalSet {
   /** A new window size for the program. Returns ok:false when not running. */
   resize(terminalId: string, cols: number, rows: number): { ok: boolean } {
     const live = this.#running(terminalId);
-    if (live === undefined) return { ok: false };
+    if (live === undefined) {
+      return { ok: false };
+    }
     const size = terminalSize(cols, rows);
     // A size the program already has is not sent again: a drag reports the same cells many
     // times, and every PTY resize can make a full-screen program redraw.
-    if (size.cols === live.cols && size.rows === live.rows) return { ok: true };
+    if (size.cols === live.cols && size.rows === live.rows) {
+      return { ok: true };
+    }
     // Held keys go to the program before its window changes, so a resize never overtakes
     // typed bytes.
     this.#writeHeld(live);
@@ -275,12 +296,18 @@ export class TerminalSet {
   /** End the program and forget the terminal. False when there was none. */
   close(terminalId: string): { closed: boolean } {
     const live = this.#terminals.get(terminalId);
-    if (live === undefined) return { closed: false };
+    if (live === undefined) {
+      return { closed: false };
+    }
     // Keys that have not reached the program are dropped, not delivered: a close ends the
     // program, and keys are not run by a program being ended.
     this.#dropHeld(live);
-    if (live.info.open) live.pty?.kill();
-    if (live.timer !== undefined) clearTimeout(live.timer);
+    if (live.info.open) {
+      live.pty?.kill();
+    }
+    if (live.timer !== undefined) {
+      clearTimeout(live.timer);
+    }
     this.#terminals.delete(terminalId);
     return { closed: true };
   }
@@ -288,7 +315,9 @@ export class TerminalSet {
   /** End every terminal: the host is going away. */
   dispose(): void {
     this.#disposed = true;
-    for (const id of [...this.#terminals.keys()]) this.close(id);
+    for (const id of this.#terminals.keys()) {
+      this.close(id);
+    }
   }
 
   #running(terminalId: string): Live | undefined {
@@ -308,7 +337,9 @@ export class TerminalSet {
       live.heldTimer = undefined;
     }
     const data = live.held;
-    if (data === "") return;
+    if (data === "") {
+      return;
+    }
     live.held = "";
     if (!live.info.open || this.#terminals.get(live.info.terminalId) !== live) {
       return;
@@ -337,13 +368,17 @@ export class TerminalSet {
       (the leading edge, so an isolated echo is not held back by the flush timer), or when the
       flush timer fires. */
   #append(live: Live, text: string): void {
-    if (this.#disposed || text === "") return;
+    if (this.#disposed || text === "") {
+      return;
+    }
     live.pending += text;
     if (live.pending.length >= TERMINAL_LIMITS.flushChars) {
       this.#send(live);
       return;
     }
-    if (live.timer !== undefined) return;
+    if (live.timer !== undefined) {
+      return;
+    }
     const quiet =
       live.lastFlushAt === undefined ||
       this.#now() - live.lastFlushAt >= TERMINAL_LIMITS.flushMs;
@@ -351,7 +386,9 @@ export class TerminalSet {
       this.#send(live);
       return;
     }
-    const timer = setTimeout(() => this.#send(live), TERMINAL_LIMITS.flushMs);
+    const timer = setTimeout(() => {
+      this.#send(live);
+    }, TERMINAL_LIMITS.flushMs);
     timer.unref();
     live.timer = timer;
   }
@@ -363,7 +400,9 @@ export class TerminalSet {
       live.timer = undefined;
     }
     live.lastFlushAt = this.#now();
-    if (live.pending === "") return;
+    if (live.pending === "") {
+      return;
+    }
     const text = live.pending;
     live.pending = "";
     live.end += text.length;
@@ -374,8 +413,12 @@ export class TerminalSet {
     live.keptLength += text.length;
     while (live.keptChunks.length - live.keptHead > 1) {
       const first = live.keptChunks[live.keptHead];
-      if (first === undefined) break;
-      if (live.keptLength - first.length < TERMINAL_LIMITS.keepChars) break;
+      if (first === undefined) {
+        break;
+      }
+      if (live.keptLength - first.length < TERMINAL_LIMITS.keepChars) {
+        break;
+      }
       live.keptLength -= first.length;
       live.keptHead += 1;
     }
@@ -385,16 +428,22 @@ export class TerminalSet {
       live.keptHead = 0;
     }
     // A terminal closed while its output was buffered is not heard from again.
-    if (this.#terminals.get(live.info.terminalId) !== live) return;
+    if (this.#terminals.get(live.info.terminalId) !== live) {
+      return;
+    }
     this.#options.onData(live.info.terminalId, text, live.end);
   }
 
   #exited(live: Live, code: number | null): void {
-    if (!live.info.open || this.#disposed) return;
+    if (!live.info.open || this.#disposed) {
+      return;
+    }
     this.#send(live);
     live.info.open = false;
     live.info.code = code;
-    if (this.#terminals.get(live.info.terminalId) !== live) return;
+    if (this.#terminals.get(live.info.terminalId) !== live) {
+      return;
+    }
     this.#options.onExit(live.info.terminalId, code);
     this.#forgetOldEnded(live.info.tag);
   }

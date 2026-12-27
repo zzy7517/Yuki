@@ -9,7 +9,7 @@ import type {
 } from "@yuki/client-contracts";
 import { isValidBranchRef } from "./remote-git";
 import { validWorkspacePath } from "./workspace-file";
-import type { WorkspaceOpsDeps } from "./workspace-ops";
+import type { WorkspaceOpsDeps } from "./workspace-types";
 
 type Row = Record<string, unknown>;
 type Exec = NonNullable<WorkspaceOpsDeps["exec"]>;

@@ -1,3 +1,4 @@
+import { Button, Label } from "../../src/ui";
 import type {
   ConversationInfo,
   ConversationArgs,
@@ -5,7 +6,7 @@ import type {
   MemorySettings,
 } from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
-import { Button, Label } from "../../src/components";
+
 import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
 import {
   ConversationPanel,
@@ -125,7 +126,7 @@ function Fixture(props: { mode: string }) {
     id: id(),
     kind: "group",
     type: id() === "home" ? "free" : "project",
-    projectId: id() + "-project",
+    projectId: `${id()}-project`,
     name: id(),
     goal: "",
     decided: "",
@@ -146,7 +147,9 @@ function Fixture(props: { mode: string }) {
       action: string,
       args: Record<string, unknown>,
     ): Promise<unknown> {
-      if (target !== "conversations") throw new Error("Unexpected target");
+      if (target !== "conversations") {
+        throw new Error("Unexpected target");
+      }
       if (action === "readMemoryEvents") {
         evidenceCallCount += 1;
         const ids = Array.isArray(args.eventIds)
@@ -286,7 +289,9 @@ function Fixture(props: { mode: string }) {
             : [],
         } satisfies ConversationResults["searchMemory"];
       }
-      if (action !== "readMemory") throw new Error("Unexpected action");
+      if (action !== "readMemory") {
+        throw new Error("Unexpected action");
+      }
       const readArgs = args as unknown as ConversationArgs["readMemory"];
       const read = reads() + 1;
       reads.set(read);
@@ -299,8 +304,9 @@ function Fixture(props: { mode: string }) {
       if (
         (mode === "error" && read === 1) ||
         (mode === "refreshError" && read === 2)
-      )
+      ) {
         throw new Error("secret diagnostic");
+      }
       const page = readArgs.page ?? 1;
       const readingLogIndex =
         readArgs.source === "log_index" ||
@@ -333,7 +339,7 @@ function Fixture(props: { mode: string }) {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <Label>{done() ? "Released" : "Reads " + reads()}</Label>
+        <Label>{done() ? "Released" : `Reads ${reads()}`}</Label>
         <Button
           label="Toggle memory"
           onPress={() => {
@@ -341,7 +347,12 @@ function Fixture(props: { mode: string }) {
             publish();
           }}
         />
-        <Button label="Switch project" onPress={() => id.set("beta")} />
+        <Button
+          label="Switch project"
+          onPress={() => {
+            id.set("beta");
+          }}
+        />
         <Button
           label="Switch service"
           onPress={() => {

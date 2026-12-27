@@ -185,32 +185,32 @@ describe("LeaderReportBatcher", () => {
         DOOR_A,
         makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(deliveredAt).toHaveLength(1);
-      expect(deliveredAt[0]?.at).toBe(t0 + 2_000);
+      expect(deliveredAt[0]?.at).toBe(t0 + 2000);
 
       // Delivery #2 at t0 + 5s
-      vi.advanceTimersByTime(1_000);
+      vi.advanceTimersByTime(1000);
       batcher.enqueue(
         DOOR_A,
         makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(deliveredAt).toHaveLength(2);
-      expect(deliveredAt[1]?.at).toBe(t0 + 5_000);
+      expect(deliveredAt[1]?.at).toBe(t0 + 5000);
 
       // Delivery #3 at t0 + 8s
-      vi.advanceTimersByTime(1_000);
+      vi.advanceTimersByTime(1000);
       batcher.enqueue(
         DOOR_A,
         makeReport({ taskId: "t3", taskNumber: 3, runId: "r3" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(deliveredAt).toHaveLength(3);
-      expect(deliveredAt[2]?.at).toBe(t0 + 8_000);
+      expect(deliveredAt[2]?.at).toBe(t0 + 8000);
 
       // Delivery #4 enqueued at t0 + 10s must wait until delivery #1 (t0 + 2s) ages out at t0 + 62s.
-      vi.advanceTimersByTime(2_000); // now = t0 + 10s
+      vi.advanceTimersByTime(2000); // now = t0 + 10s
       batcher.enqueue(
         DOOR_A,
         makeReport({ taskId: "t4", taskNumber: 4, runId: "r4" }),
@@ -221,7 +221,7 @@ describe("LeaderReportBatcher", () => {
         makeReport({ taskId: "tb1", taskNumber: 99, runId: "rb1" }),
       );
 
-      vi.advanceTimersByTime(2_000); // now = t0 + 12s
+      vi.advanceTimersByTime(2000); // now = t0 + 12s
       expect(
         deliveredAt.filter((d) => d.conversationId === DOOR_B.conversationId),
       ).toHaveLength(1);
@@ -257,7 +257,7 @@ describe("LeaderReportBatcher", () => {
         DOOR_A,
         makeReport({ taskId: "t6", taskNumber: 6, runId: "r6" }),
       );
-      vi.advanceTimersByTime(2_999); // now = t0 + 64_999
+      vi.advanceTimersByTime(2999); // now = t0 + 64_999
       expect(
         deliveredAt.filter((d) => d.conversationId === DOOR_A.conversationId),
       ).toHaveLength(4);
@@ -292,19 +292,19 @@ describe("LeaderReportBatcher", () => {
       );
 
       // If Leader settles BEFORE the 2s coalescing window ends, wait out the window.
-      vi.advanceTimersByTime(1_000);
+      vi.advanceTimersByTime(1000);
       busy = false;
       batcher.notifySettled(DOOR_A.conversationId);
       expect(delivered).toHaveLength(0);
 
       // Leader becomes busy again before 2s elapses -> held at 2s.
       busy = true;
-      vi.advanceTimersByTime(1_000);
+      vi.advanceTimersByTime(1000);
       expect(delivered).toHaveLength(0);
       expect(batcher.pendingCount(DOOR_A.conversationId)).toBe(1);
 
       // A second Worker reports while Leader is busy -> coalesced into the held batch.
-      vi.advanceTimersByTime(3_000);
+      vi.advanceTimersByTime(3000);
       batcher.enqueue(
         DOOR_A,
         makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
@@ -331,7 +331,7 @@ describe("LeaderReportBatcher", () => {
     let busy = false;
     const delivered: number[] = [];
     const batcher = new LeaderReportBatcher({
-      batchWindowMs: 2_000,
+      batchWindowMs: 2000,
       rateLimitWindowMs: 60_000,
       rateLimitMax: 2,
       isBusy: () => busy,
@@ -349,13 +349,13 @@ describe("LeaderReportBatcher", () => {
         DOOR_A,
         makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       batcher.enqueue(
         DOOR_A,
         makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
       );
-      vi.advanceTimersByTime(2_000);
-      expect(delivered).toEqual([t0 + 2_000, t0 + 4_000]);
+      vi.advanceTimersByTime(2000);
+      expect(delivered).toEqual([t0 + 2000, t0 + 4000]);
 
       // Busy at t0 + 62s when rate-limited timer fires -> held for busy, then rate limit already clear.
       busy = true;
@@ -364,14 +364,14 @@ describe("LeaderReportBatcher", () => {
         makeReport({ taskId: "t3", taskNumber: 3, runId: "r3" }),
       );
       // Settling early at t0 + 10s must NOT flush because timer is still waiting for t0 + 62s.
-      vi.advanceTimersByTime(6_000);
+      vi.advanceTimersByTime(6000);
       busy = false;
       batcher.notifySettled(DOOR_A.conversationId);
       expect(delivered).toHaveLength(2);
 
       // At t0 + 62s (52s later), delivery #3 fires cleanly.
       vi.advanceTimersByTime(52_000);
-      expect(delivered).toEqual([t0 + 2_000, t0 + 4_000, t0 + 62_000]);
+      expect(delivered).toEqual([t0 + 2000, t0 + 4000, t0 + 62_000]);
     } finally {
       batcher.close();
     }
@@ -400,7 +400,7 @@ describe("LeaderReportBatcher", () => {
         makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
       );
       staleRuns.add("t1:r1");
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toHaveLength(0);
       expect(batcher.pendingCount(DOOR_A.conversationId)).toBe(0);
 
@@ -419,7 +419,7 @@ describe("LeaderReportBatcher", () => {
       batcher.enqueue(DOOR_A, freshItem);
       staleRuns.add("t2:r2-old");
 
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toHaveLength(1);
       expect(delivered[0]?.items.map((item) => item.taskId)).toEqual(["t3"]);
       expect(delivered[0]?.payload).toEqual({
@@ -494,7 +494,7 @@ describe("LeaderReportBatcher", () => {
         }),
       );
 
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toHaveLength(1);
       expect(
         delivered[0]?.map(
@@ -533,10 +533,10 @@ describe("LeaderReportBatcher", () => {
         makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
       );
       activeTarget = DOOR_B;
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       // Migrated to DOOR_B and scheduled for DOOR_B's coalescing window.
       expect(delivered).toHaveLength(0);
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toEqual([{ target: DOOR_B, taskIds: ["t1"] }]);
 
       // If global Leader is removed before flush, pending batch is dropped cleanly.
@@ -545,7 +545,7 @@ describe("LeaderReportBatcher", () => {
         makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
       );
       activeTarget = null;
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toHaveLength(1);
       expect(batcher.pendingCount()).toBe(0);
     } finally {
@@ -570,7 +570,7 @@ describe("LeaderReportBatcher", () => {
         DOOR_A,
         makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toHaveLength(0);
 
       // Leader becomes idle without notifySettled having fired yet; next enqueue recovers cleanly.
@@ -579,7 +579,7 @@ describe("LeaderReportBatcher", () => {
         DOOR_A,
         makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
       );
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(2000);
       expect(delivered).toEqual([["t1", "t2"]]);
     } finally {
       batcher.close();
@@ -679,7 +679,7 @@ describe("LeaderReportBatcher", () => {
 
       busy = false;
       batcher.notifySettled(DOOR_A.conversationId);
-      vi.advanceTimersByTime(5_000);
+      vi.advanceTimersByTime(5000);
       expect(delivered).toHaveLength(0);
 
       // Mixed batch while busy: t1 report + t1 question + t2 report.

@@ -1,11 +1,21 @@
-import type { BoardTaskStatus } from "@yuki/client-contracts";
-import type { JSX, ViewStyle } from "nsh";
-import { TASK_STATUSES } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { Caption, colors, Icon, Label, row } from "../../components";
+import {
+  Caption,
+  colors,
+  Icon,
+  Label,
+  row,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import { type BoardTaskStatus, TASK_STATUSES } from "@yuki/client-contracts";
+import { type JSX, type ViewStyle, View } from "nsh";
+
 import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
 import { canHover, touchRow, touchSlop, touchScreen } from "../../ui/pointer";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+
 import { statusHint, statusName, TaskGlyph } from "./status";
 
 /**
@@ -28,8 +38,14 @@ export function TaskMenu(props: {
   /** What it says while it has no options: pass it only then. */
   empty?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
+  const captionPadding = (): number => {
+    if (inSheet()) {
+      return space[16];
+    }
+    return props.dense === true ? space[8] : space[12];
+  };
   return (
     <MenuFrame
       align={props.align ?? "start"}
@@ -47,13 +63,9 @@ export function TaskMenu(props: {
         {(caption) => (
           <View
             style={{
-              paddingTop: props.dense ? space[4] : space[8],
+              paddingTop: props.dense === true ? space[4] : space[8],
               paddingBottom: space[4],
-              paddingHorizontal: inSheet()
-                ? space[16]
-                : props.dense
-                  ? space[8]
-                  : space[12],
+              paddingHorizontal: captionPadding(),
             }}
           >
             <Caption text={caption()} />
@@ -66,7 +78,7 @@ export function TaskMenu(props: {
 }
 
 /** A 1px border-coloured rule between a menu's groups. */
-export function TaskMenuRule(props: { space?: number }) {
+export function TaskMenuRule(props: { space?: number }): JSX.Element {
   const c = colors();
   return (
     <MenuRule
@@ -99,8 +111,31 @@ export function TaskMenuItem(props: {
   dense?: boolean;
   style?: ViewStyle;
   onSelect: () => void;
-}) {
-  const radio = () => props.checked !== undefined;
+}): JSX.Element {
+  const radio = (): boolean => props.checked !== undefined;
+  const resolveMinHeight = (): number | undefined => {
+    if (inSheet()) {
+      return sheetRowHeight;
+    }
+    if (touchScreen) {
+      return touchRow;
+    }
+    return props.hint !== undefined && props.hint !== ""
+      ? undefined
+      : (props.height ?? control.md);
+  };
+  const resolvePaddingVertical = (): number => {
+    if (props.hint !== undefined && props.hint !== "") {
+      return props.dense === true ? space[4] : space[8];
+    }
+    return 0;
+  };
+  const resolvePaddingHorizontal = (): number => {
+    if (inSheet()) {
+      return space[16];
+    }
+    return props.dense === true ? space[8] : space[12];
+  };
   return (
     <MenuRow
       role={radio() ? "menuitemradio" : "menuitem"}
@@ -109,21 +144,14 @@ export function TaskMenuItem(props: {
       description={props.hint}
       style={{
         ...row,
-        alignItems: props.hint ? "flex-start" : "center",
-        minHeight: inSheet()
-          ? sheetRowHeight
-          : touchScreen
-            ? touchRow
-            : props.hint
-              ? undefined
-              : (props.height ?? control.md),
-        paddingVertical: props.hint ? (props.dense ? space[4] : space[8]) : 0,
-        paddingHorizontal: inSheet()
-          ? space[16]
-          : props.dense
-            ? space[8]
-            : space[12],
-        gap: props.dense ? space[4] : space[8],
+        alignItems:
+          props.hint !== undefined && props.hint !== ""
+            ? "flex-start"
+            : "center",
+        minHeight: resolveMinHeight(),
+        paddingVertical: resolvePaddingVertical(),
+        paddingHorizontal: resolvePaddingHorizontal(),
+        gap: props.dense === true ? space[4] : space[8],
         ...props.style,
       }}
       onSelect={props.onSelect}
@@ -132,7 +160,10 @@ export function TaskMenuItem(props: {
         <View
           style={{
             ...row,
-            height: props.hint ? space[16] : undefined,
+            height:
+              props.hint !== undefined && props.hint !== ""
+                ? space[16]
+                : undefined,
             flexShrink: 0,
           }}
         >
@@ -140,7 +171,10 @@ export function TaskMenuItem(props: {
         </View>
       </If>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Label variant="small" lines={props.hint ? undefined : 1}>
+        <Label
+          variant="small"
+          lines={props.hint !== undefined && props.hint !== "" ? undefined : 1}
+        >
           {props.label}
           <If when={props.suffix}>
             {(suffix) => (
@@ -163,7 +197,10 @@ export function TaskMenuItem(props: {
           style={{
             ...row,
             width: space[12],
-            height: props.hint ? space[16] : space[12],
+            height:
+              props.hint !== undefined && props.hint !== ""
+                ? space[16]
+                : space[12],
             flexShrink: 0,
           }}
         >
@@ -184,7 +221,7 @@ export function FilterTrigger(props: {
   label: string;
   tablet: boolean;
   active?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -201,17 +238,21 @@ export function FilterTrigger(props: {
         cursor: "pointer",
         // Its fill is a control's box, as a ghost button's is (DESIGN §7).
         borderRadius: radius.md,
-        backgroundColor: props.active ? c().selected : undefined,
+        backgroundColor: props.active === true ? c().selected : undefined,
       }}
     >
       <Label
         variant="small"
         weight={weight.regular}
-        tone={props.active ? "ink" : "muted"}
+        tone={props.active === true ? "ink" : "muted"}
       >
         {props.label}
       </Label>
-      <Icon name="down" size={icon.sm} tone={props.active ? "ink" : "muted"} />
+      <Icon
+        name="down"
+        size={icon.sm}
+        tone={props.active === true ? "ink" : "muted"}
+      />
     </View>
   );
 }
@@ -226,7 +267,7 @@ export function StatusOptions(props: {
   waiting: number;
   dense?: boolean;
   onChange: (status: BoardTaskStatus) => void;
-}) {
+}): JSX.Element {
   return (
     <Each of={TASK_STATUSES}>
       {(entry) => (
@@ -240,7 +281,9 @@ export function StatusOptions(props: {
             leading={<TaskGlyph status={entry()} size={icon.sm} />}
             checked={props.current === entry()}
             dense={props.dense}
-            onSelect={() => props.onChange(entry())}
+            onSelect={() => {
+              props.onChange(entry());
+            }}
           />
         </>
       )}

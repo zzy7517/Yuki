@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import { dependentsOf, stepOf, taskHint } from "../src/pages/tasks/facts";
@@ -15,15 +16,22 @@ test("the tasks that wait for one are those not over, each once", () => {
     task("d", { dependsOn: [{ taskId: "a" }], status: "cancelled" } as never),
     task("e", { dependsOn: [{ taskId: "b" }] } as never),
   ];
-  expect(dependentsOf(tasks[0]!, tasks).map((t) => t.id)).toEqual(["b"]);
-  expect(dependentsOf(tasks[1]!, tasks).map((t) => t.id)).toEqual(["e"]);
-  expect(dependentsOf(tasks[4]!, tasks)).toEqual([]);
+  expect(dependentsOf(expectPresent(tasks[0]), tasks).map((t) => t.id)).toEqual(
+    ["b"],
+  );
+  expect(dependentsOf(expectPresent(tasks[1]), tasks).map((t) => t.id)).toEqual(
+    ["e"],
+  );
+  expect(dependentsOf(expectPresent(tasks[4]), tasks)).toEqual([]);
   // A new list rebuilds the cached index.
   const next = [
     ...tasks.slice(0, 2),
     task("f", { dependsOn: [{ taskId: "a" }] } as never),
   ];
-  expect(dependentsOf(tasks[0]!, next).map((t) => t.id)).toEqual(["b", "f"]);
+  expect(dependentsOf(expectPresent(tasks[0]), next).map((t) => t.id)).toEqual([
+    "b",
+    "f",
+  ]);
 });
 
 test("a review only counts dependencies the host has released", () => {

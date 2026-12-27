@@ -16,15 +16,13 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ConversationTimeline } from "../chat/conversation-timeline";

@@ -2,6 +2,7 @@
  * Session context sources, capability awareness (`liveFacts.contextBreakdown`), runtime breakdown
  * caching, and SSH remote `session.contextBreakdown` RPC + legacy fallback & error unwrapping.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ContextBreakdown, Runtime } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import type {
@@ -11,7 +12,8 @@ import type {
 } from "@yuki/client-contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteProgram } from "../src/ssh/remote";
-import { RemoteRuntimes, type ThinRuntime } from "../src/ssh/runtimes";
+import type { ThinRuntime } from "../src/ssh/thin-runtime";
+import { RemoteRuntimes } from "../src/ssh/runtimes";
 import { registryOf, runtimeOf, section, until, World } from "./world";
 
 const SAMPLE_BREAKDOWN: ContextBreakdown = {
@@ -25,7 +27,7 @@ const SAMPLE_BREAKDOWN: ContextBreakdown = {
       tokens: 12_000,
       items: [{ name: "AGENTS.md", tokens: 12_000 }],
     },
-    { name: "MCP tools", kind: "deferred", tokens: 4_000 },
+    { name: "MCP tools", kind: "deferred", tokens: 4000 },
   ],
 };
 
@@ -56,7 +58,9 @@ describe("SSH RemoteRuntimes contextBreakdown isolation, fallback and error unwr
       Set<(params: Record<string, unknown>) => void>
     >();
     const emit = (method: string, params: Record<string, unknown>) => {
-      for (const listener of handlers.get(method) ?? []) listener(params);
+      for (const listener of handlers.get(method) ?? []) {
+        listener(params);
+      }
     };
     const program = {
       hello: {
@@ -201,7 +205,9 @@ describe("SSH RemoteRuntimes contextBreakdown isolation, fallback and error unwr
       // Legacy daemon: does NOT advertise `session.contextBreakdown`.
       capabilities: ["session.members"],
       onRequest: (method) => {
-        if (method === "session.members") return membersPayload;
+        if (method === "session.members") {
+          return membersPayload;
+        }
         throw new Error(`unexpected RPC ${method}`);
       },
     });
@@ -236,20 +242,26 @@ describe("SSH RemoteRuntimes contextBreakdown isolation, fallback and error unwr
 describe("Host context sources, liveFacts.contextBreakdown and breakdown snapshot caching", () => {
   const worlds: World[] = [];
   afterEach(async () => {
-    while (worlds.length > 0) await worlds.pop()!.stop();
+    while (worlds.length > 0) {
+      await expectPresent(worlds.pop()).stop();
+    }
   });
 
   async function startTestWorld(options: {
     claudeBreakdown: () => Promise<ContextBreakdown | null>;
   }) {
     const claude = withBreakdown(
-      runtimeOf("claude", (one) => one.say("Claude reply")),
+      runtimeOf("claude", (one) => {
+        one.say("Claude reply");
+      }),
       options.claudeBreakdown,
     );
     const codex = scriptedRuntime({
       id: "codex",
       brand: { name: "Codex", icon: null },
-      turn: (one) => one.say("Codex reply"),
+      turn: (one) => {
+        one.say("Codex reply");
+      },
     });
     const world = await World.start({
       runtimes: registryOf(claude, codex),
@@ -291,12 +303,12 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       .members(chat.id)
       .find((m) => m.agentId === agent.id)?.sessionId;
     expect(sessionId).toBeTruthy();
-    await world.follow(`sessions.${sessionId!}`);
+    await world.follow(`sessions.${expectPresent(sessionId)}`);
 
     // Live facts explicitly advertise contextBreakdown: false.
     const liveFacts = section<SessionLiveFactsView | null>(
       world.client,
-      `sessions.${sessionId!}`,
+      `sessions.${expectPresent(sessionId)}`,
       "liveFacts",
     );
     expect(liveFacts?.contextBreakdown).toBe(false);
@@ -305,7 +317,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const liveReport = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId! },
+      { session: expectPresent(sessionId) },
     );
     expect(liveReport.breakdown).toBeNull();
     expect(liveReport.runtimeBreakdown).toMatchObject({
@@ -324,12 +336,12 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     // Changing the preference must not rewrite an observed launch snapshot.
     await world.call("conversations", "setSettings", { adhdMode: false });
     // After idle release (dormant), liveFacts becomes null but hostSources remain available.
-    await world.host.product.sessions.letGo(sessionId!);
+    await world.host.product.sessions.letGo(expectPresent(sessionId));
     await until(
       () =>
         section<SessionLiveFactsView | null>(
           world.client,
-          `sessions.${sessionId!}`,
+          `sessions.${expectPresent(sessionId)}`,
           "liveFacts",
         ) === null,
       "dormant liveFacts",
@@ -338,7 +350,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const dormantReport = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId! },
+      { session: expectPresent(sessionId) },
     );
     expect(dormantReport.breakdown).toBeNull();
     expect(dormantReport.runtimeBreakdown).toMatchObject({
@@ -360,7 +372,9 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const world = await startTestWorld({
       claudeBreakdown: async () => {
         calls += 1;
-        if (shouldFail) throw new Error("provider rate limited");
+        if (shouldFail) {
+          throw new Error("provider rate limited");
+        }
         return SAMPLE_BREAKDOWN;
       },
     });
@@ -392,12 +406,12 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       .members(chat.id)
       .find((m) => m.agentId === agent.id)?.sessionId;
     expect(sessionId).toBeTruthy();
-    await world.follow(`sessions.${sessionId!}`);
+    await world.follow(`sessions.${expectPresent(sessionId)}`);
 
     // Live facts explicitly advertise contextBreakdown: true.
     const liveFacts = section<SessionLiveFactsView | null>(
       world.client,
-      `sessions.${sessionId!}`,
+      `sessions.${expectPresent(sessionId)}`,
       "liveFacts",
     );
     expect(liveFacts?.contextBreakdown).toBe(true);
@@ -406,7 +420,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const hostOnly = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId!, includeRuntime: false },
+      { session: expectPresent(sessionId), includeRuntime: false },
     );
     expect(calls).toBe(0);
     expect(hostOnly.breakdown).toBeNull();
@@ -424,7 +438,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const liveRead = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId! },
+      { session: expectPresent(sessionId) },
     );
     expect(calls).toBe(1);
     expect(liveRead.breakdown).toEqual(SAMPLE_BREAKDOWN);
@@ -441,7 +455,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const failedRefresh = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId! },
+      { session: expectPresent(sessionId) },
     );
     expect(calls).toBe(2);
     expect(failedRefresh.breakdown).toEqual(SAMPLE_BREAKDOWN);
@@ -455,12 +469,12 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     expect(failedRefresh.hostSources?.sources.length).toBeGreaterThan(0);
 
     // 4. After idle release (dormant), returns cached snapshot without invoking runtime.
-    await world.host.product.sessions.letGo(sessionId!);
+    await world.host.product.sessions.letGo(expectPresent(sessionId));
     await until(
       () =>
         section<SessionLiveFactsView | null>(
           world.client,
-          `sessions.${sessionId!}`,
+          `sessions.${expectPresent(sessionId)}`,
           "liveFacts",
         ) === null,
       "dormant claude liveFacts",
@@ -468,7 +482,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     const dormant = await world.call<SessionBreakdownResult>(
       "sessions",
       "breakdown",
-      { session: sessionId! },
+      { session: expectPresent(sessionId) },
     );
     expect(calls).toBe(2);
     expect(dormant.breakdown).toEqual(SAMPLE_BREAKDOWN);

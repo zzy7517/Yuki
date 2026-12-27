@@ -1,7 +1,8 @@
+import { Button } from "../../src/ui";
 import type { DeletedProjectView, ProjectView } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Projects } from "../../src/pages/projects/projects";
 import { createHost, Host } from "../../src/services/host";
@@ -65,7 +66,7 @@ function Fixture() {
   const canDelete = !variant.includes("no-delete");
   const deleteFails = variant.includes("delete-fails");
   let deleted: DeletedProjectView[] = [];
-  const list = (entries: ProjectView[]) =>
+  const list = (entries: ProjectView[]) => {
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -77,6 +78,7 @@ function Fixture() {
         },
       },
     }));
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -111,10 +113,11 @@ function Fixture() {
     const input = (args ?? {}) as Record<string, unknown>;
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;
-      if (typeof input.archived === "boolean")
+      if (typeof input.archived === "boolean") {
         current = current.map((one) =>
           one.id === id ? { ...one, archived: input.archived as boolean } : one,
         );
+      }
       list(current);
     }
     if (target === "projects" && action === "delete") {
@@ -154,8 +157,18 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flexDirection: "row" }}>
-        <Button label="List none" onPress={() => list([])} />
-        <Button label="List all" onPress={() => list(projects)} />
+        <Button
+          label="List none"
+          onPress={() => {
+            list([]);
+          }}
+        />
+        <Button
+          label="List all"
+          onPress={() => {
+            list(projects);
+          }}
+        />
       </View>
       <Text>{`Create task in: ${created()}`}</Text>
       <Text>{`Calls: ${calls().join("\n")}`}</Text>

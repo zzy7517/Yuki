@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test, type WorkCounts } from "nsh/test";
 
 // What opening, scrolling and switching a big file costs the workspace panel
@@ -59,7 +60,7 @@ async function click(app: App, selector: string, readable: string) {
   const before = app.workCounts();
   const at = Date.now();
   const pressed = app.press(selector);
-  await app.waitUntil(() => app.layout(readable) !== null, { timeout: 10000 });
+  await app.waitUntil(() => app.layout(readable) !== null, { timeout: 10_000 });
   const first = Date.now() - at;
   await pressed;
   return { first, ...measure(before, at, app) };
@@ -81,23 +82,33 @@ function viewport(app: App) {
 function lineInView(app: App, text: string) {
   const row = app.layout(`text:${text}`);
   const box = viewport(app);
-  if (!row || !box) return false;
+  if (!row || !box) {
+    return false;
+  }
   return row.y >= box.top && row.y + row.height <= box.bottom;
 }
 
 /** The first and the last of a file's `count` lines that are in the editor's viewport. */
 function linesInView(app: App, count: number) {
   const box = viewport(app);
-  if (!box) return undefined;
+  if (!box) {
+    return undefined;
+  }
   let first = -1;
   let last = -1;
   // Only mounted lines have bounds. Avoid thousands of layout queries for virtual rows.
   const drawn = new Set(app.texts());
   for (let at = 0; at < count; at++) {
-    if (!drawn.has(line(at))) continue;
+    if (!drawn.has(line(at))) {
+      continue;
+    }
     const row = app.layout(`text:${line(at)}`);
-    if (!row || row.y < box.top || row.y + row.height > box.bottom) continue;
-    if (first === -1) first = at;
+    if (!row || row.y < box.top || row.y + row.height > box.bottom) {
+      continue;
+    }
+    if (first === -1) {
+      first = at;
+    }
     last = at;
   }
   return first === -1 ? undefined : { first, last };
@@ -119,12 +130,14 @@ test("a diff of 180 rows: what the panel and the steps cost whatever the file is
     await click(app, "label:src/login.ts", "id:workspace-line-0"),
   );
   report("floor: one row", {
-    height: app.layout("id:workspace-line-0")!.height,
+    height: expectPresent(app.layout("id:workspace-line-0")).height,
   });
   // 20 steps of 120 points: two thirds of the way down it, so no step runs past its end.
   const before = app.workCounts();
   const at = Date.now();
-  for (let i = 0; i < 20; i++) await app.scroll("id:workspace-diff", 120);
+  for (let i = 0; i < 20; i++) {
+    await app.scroll("id:workspace-diff", 120);
+  }
   report("floor: scroll a 180-row diff x20", measure(before, at, app));
   // A step of the scroller reuses the cells it has: a row is drawn once, as it comes into
   // view, not again on every step.
@@ -178,14 +191,16 @@ test("8000 lines of a read-only file open at once, and scroll", async () => {
   await focusEditor(app);
   const before = app.workCounts();
   const at = Date.now();
-  for (let i = 0; i < 20; i++) await app.keyboard.press("pagedown");
+  for (let i = 0; i < 20; i++) {
+    await app.keyboard.press("pagedown");
+  }
   report("scroll 8000 read-only lines: 20 pages", measure(before, at, app));
   // The lines moved with the reader: the top of the file is gone, and lines from further down
   // are drawn with their real text. (A page of 20 steps before took the reader 600 lines down;
   // 20 pages take them further.)
   await app.waitUntil(() => lineInView(app, line(100)) === false);
   await app.wait(200);
-  const reached = linesInView(app, 8000)!;
+  const reached = expectPresent(linesInView(app, 8000));
   report("lines in view after 20 pages", reached);
   expect(reached.first).toBeGreaterThan(100);
   expect(lineInView(app, firstLine)).toBe(false);
@@ -209,7 +224,9 @@ test("a diff as long as the host sends opens at once, and scrolls", async () => 
 
   const before = app.workCounts();
   const at = Date.now();
-  for (let i = 0; i < 20; i++) await app.scroll("id:workspace-diff", 600);
+  for (let i = 0; i < 20; i++) {
+    await app.scroll("id:workspace-diff", 600);
+  }
   report("scroll 2500-row diff x20", measure(before, at, app));
   // Recycled diff rows show the real scrolled hunk 1 lines (around list row 600 -> row1100), not frozen hunk 0 rows.
   expect(app.shows("id:workspace-line-0")).toBe(false);
@@ -238,20 +255,23 @@ test("a line far wider than the panel stays on one line, and the panel keeps its
   await app.waitFor("label:src/plain.ts");
   await app.press("label:src/plain.ts");
   await app.waitFor("id:workspace-file");
-  const width = app.layout("id:workspace-file")!.width;
-  expect(width).toBeLessThanOrEqual(app.layout("id:workspace-panel")!.width);
+  const width = expectPresent(app.layout("id:workspace-file")).width;
+  expect(width).toBeLessThanOrEqual(
+    expectPresent(app.layout("id:workspace-panel")).width,
+  );
   // The wide line is in the middle of the file. It is whole, and one row: no taller than a
   // short line beside it, so it did not fold.
   expect(app.value("id:workspace-file")?.split("\n")[4000]).toBe(wideLine);
   await focusEditor(app);
-  for (let page = 0; page < 400 && !lineInView(app, wideLine); page++)
+  for (let page = 0; page < 400 && !lineInView(app, wideLine); page++) {
     await app.keyboard.press("pagedown");
+  }
   await app.waitUntil(() => lineInView(app, wideLine));
-  const row = app.layout(`text:${wideLine}`)!;
+  const row = expectPresent(app.layout(`text:${wideLine}`));
   const beside = lineInView(app, line(3999)) ? line(3999) : line(4001);
-  expect(row.height).toBe(app.layout(`text:${beside}`)!.height);
+  expect(row.height).toBe(expectPresent(app.layout(`text:${beside}`)).height);
   // It scrolls sideways inside the editor: the editor is as wide as the panel as before.
-  expect(app.layout("id:workspace-file")!.width).toBe(width);
+  expect(expectPresent(app.layout("id:workspace-file")).width).toBe(width);
 });
 
 test("switching from one file to another and back", async () => {
@@ -305,10 +325,11 @@ test("a reader comes back to the line they left", async () => {
   await app.press("label:src/plain.ts");
   await app.waitFor("id:workspace-file");
   await focusEditor(app);
-  for (let page = 0; page < 100 && !lineInView(app, line(600)); page++)
+  for (let page = 0; page < 100 && !lineInView(app, line(600)); page++) {
     await app.keyboard.press("pagedown");
+  }
   // Some way down the file: line 600 is under their eyes, and the first line of the file is not.
-  const before = linesInView(app, 8000)!;
+  const before = expectPresent(linesInView(app, 8000));
   report("left at", before);
   expect(before.first).toBeGreaterThan(100);
   expect(before.first).toBeLessThanOrEqual(600);
@@ -321,7 +342,7 @@ test("a reader comes back to the line they left", async () => {
   // from where it was than half a row, the rounding of the line kept for their return.
   await app.waitUntil(() => lineInView(app, line(before.first + 2)));
   await app.wait(100);
-  const again = linesInView(app, 8000)!;
+  const again = expectPresent(linesInView(app, 8000));
   report("back at", again);
   expect(lineInView(app, firstLine)).toBe(false);
   expect(Math.abs(again.first - before.first)).toBeLessThanOrEqual(1);

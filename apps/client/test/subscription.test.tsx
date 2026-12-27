@@ -1,6 +1,7 @@
+import { control, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
-import { control, space } from "../src/components/tokens";
 
 const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 function workspace(width: number, offline = false) {
@@ -54,7 +55,7 @@ test("switching chats and tasks on one machine keeps the same subscription", asy
   await app.waitFor("text:42%");
   const sidebar = "id:desktop-sidebar >> label:";
   // The open main chat reveals its project's folder on its own; the rows are there to switch to.
-  await app.waitFor(sidebar + "#480 Ship the header");
+  await app.waitFor(`${sidebar}#480 Ship the header`);
   for (const target of [
     "Pricing page",
     "#480 Ship the header",
@@ -124,7 +125,7 @@ test("saved Magpie quotas that could not be read are said so under the switch, w
   const texts = app.texts();
   expect(
     texts.some((text) =>
-      /^Could not read the saved quotas on .+\. Try again later$/.test(text),
+      /^Could not read the saved quotas on .+\. Try again later$/u.test(text),
     ),
   ).toBe(true);
   expect(app.enabled("label:Use Magpie")).toBe(false);
@@ -268,7 +269,9 @@ test("multi-host carousel rotates every 30s and pauses on hover, open overview, 
     clock: {},
   });
   const clock = app.clock;
-  if (!clock) throw new Error("Expected a manual clock");
+  if (!clock) {
+    throw new Error("Expected a manual clock");
+  }
   await app.waitFor("id:subscription-bar");
   expect(app.shows("id:subscription-host-trigger")).toBe(false);
   expect(app.texts()).not.toContain("Quota");
@@ -283,7 +286,7 @@ test("multi-host carousel rotates every 30s and pauses on hover, open overview, 
   await clock.fastForward(19_000);
   expect(app.texts()).toContain("42%");
   expect(app.texts()).not.toContain("88%");
-  await clock.fastForward(1_500);
+  await clock.fastForward(1500);
   expect(app.texts()).toContain("88%");
 
   // Continues rotating through all eligible hosts every 30s and wraps around.
@@ -334,7 +337,9 @@ test("single eligible host stays stationary and never rotates", async () => {
     clock: {},
   });
   const clock = app.clock;
-  if (!clock) throw new Error("Expected a manual clock");
+  if (!clock) {
+    throw new Error("Expected a manual clock");
+  }
   await app.waitFor("id:subscription-bar");
   expect(app.shows("id:subscription-host-trigger")).toBe(false);
   expect(app.texts()).not.toContain("Quota");
@@ -360,8 +365,8 @@ test("hovering any CLI segment opens all-hosts overview without flickering acros
   expect(app.texts()).not.toContain("1/3");
 
   // HoverCard trigger wraps only the natural width of the CLI segments, leaving trailing empty space outside.
-  const bar = app.layout("id:subscription-bar")!;
-  const segments = app.layout("id:subscription-bar-segments")!;
+  const bar = expectPresent(app.layout("id:subscription-bar"));
+  const segments = expectPresent(app.layout("id:subscription-bar-segments"));
   expect(bar.x + bar.width - (segments.x + segments.width)).toBeGreaterThan(
     400,
   );
@@ -434,7 +439,9 @@ test("Chinese locale omits the Quota button and reducedMotion swaps immediately 
     clock: {},
   });
   const clock = app.clock;
-  if (!clock) throw new Error("Expected a manual clock");
+  if (!clock) {
+    throw new Error("Expected a manual clock");
+  }
   await app.waitFor("id:subscription-bar");
   expect(app.shows("id:subscription-host-trigger")).toBe(false);
   expect(app.texts()).not.toContain("额度");
@@ -481,10 +488,14 @@ test("desktop removes the sidebar Settings footer and places an icon-only Settin
   await app.waitFor("label:Collapse sidebar");
 
   // The bottom bar places a single icon-only Settings button on the far left, followed by CLI segments (and no Quota button).
-  const bar = app.layout("id:subscription-bar")!;
-  const settingsWrap = app.layout("id:subscription-bar-settings")!;
-  const settingsBtn = app.layout("id:subscription-bar >> label:Settings")!;
-  const segments = app.layout("id:subscription-bar-segments")!;
+  const bar = expectPresent(app.layout("id:subscription-bar"));
+  const settingsWrap = expectPresent(
+    app.layout("id:subscription-bar-settings"),
+  );
+  const settingsBtn = expectPresent(
+    app.layout("id:subscription-bar >> label:Settings"),
+  );
+  const segments = expectPresent(app.layout("id:subscription-bar-segments"));
   expect(app.shows("id:subscription-host-trigger")).toBe(false);
   expect(app.shows("id:subscription-bar-settings-icon")).toBe(true);
   expect(app.shows("id:subscription-bar >> text:Settings")).toBe(false);
@@ -511,7 +522,7 @@ test("desktop removes the sidebar Settings footer and places an icon-only Settin
   // Clicking opens Settings while keeping SubscriptionBar fixed in place and highlighting the button.
   await app.press("id:subscription-bar >> label:Settings");
   await app.waitFor("id:settings-page");
-  const barInSettings = app.layout("id:subscription-bar")!;
+  const barInSettings = expectPresent(app.layout("id:subscription-bar"));
   expect(barInSettings.y).toBe(bar.y);
   expect(barInSettings.height).toBe(bar.height);
   expect(barInSettings.clipped).toBe(false);
@@ -524,7 +535,7 @@ test("desktop removes the sidebar Settings footer and places an icon-only Settin
   // Closing Settings returns to the workspace and clears the selected highlight without shifting the bar.
   await app.press("id:settings-page >> label:Back");
   await app.waitUntil(() => !app.shows("id:settings-page"));
-  expect(app.layout("id:subscription-bar")!.y).toBe(bar.y);
+  expect(expectPresent(app.layout("id:subscription-bar")).y).toBe(bar.y);
   expect(
     app.accessibility("id:subscription-bar >> label:Settings")?.selected,
   ).toBe(false);
@@ -550,8 +561,10 @@ test("desktop and tablet keep the leading Settings icon button visible even when
     expect(app.shows("id:subscription-bar >> text:设置")).toBe(false);
     expect(app.shows("id:subscription-bar >> label:设置")).toBe(true);
     expect(app.count("label:设置")).toBe(1);
-    const bar = app.layout("id:subscription-bar")!;
-    const settingsBtn = app.layout("id:subscription-bar >> label:设置")!;
+    const bar = expectPresent(app.layout("id:subscription-bar"));
+    const settingsBtn = expectPresent(
+      app.layout("id:subscription-bar >> label:设置"),
+    );
     expect(settingsBtn.clipped).toBe(false);
     expect(Math.abs(settingsBtn.x - (bar.x + space[8]))).toBeLessThanOrEqual(1);
     await app.press("id:subscription-bar >> label:设置");

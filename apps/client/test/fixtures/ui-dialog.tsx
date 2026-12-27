@@ -8,7 +8,12 @@ function App() {
   const clicks = signal(0);
   return (
     <View>
-      <Button label="Open modal" onPress={() => open.set(true)} />
+      <Button
+        label="Open modal"
+        onPress={() => {
+          open.set(true);
+        }}
+      />
       <Button
         label="Open guarded modal"
         onPress={() => {
@@ -21,7 +26,9 @@ function App() {
         <Modal
           title="Settings dialog"
           width={dialogWidth.sm}
-          onClose={() => open.set(false)}
+          onClose={() => {
+            open.set(false);
+          }}
         >
           <Text>Dialog body</Text>
         </Modal>
@@ -41,7 +48,9 @@ function App() {
           <Text>{`Clicks: ${clicks()}`}</Text>
           <Button
             label="Count click"
-            onPress={() => clicks.set(clicks() + 1)}
+            onPress={() => {
+              clicks.set(clicks() + 1);
+            }}
           />
         </Modal>
       </If>

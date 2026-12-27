@@ -97,7 +97,7 @@ test("a native question never falls back to a flat answer on an older host", asy
   expect(app.shows("text:Send answer")).toBe(false);
 });
 
-for (const width of [1440, 1024, 390])
+for (const width of [1440, 1024, 390]) {
   test(`at ${width}px the question dialog has the question, its context, the options and the answer box`, async () => {
     const app = await open("./fixtures/global-question.tsx", {
       width,
@@ -113,3 +113,4 @@ for (const width of [1440, 1024, 390])
     expect(app.shows("SQLite")).toBe(true);
     await app.waitFor("label:Your answer");
   });
+}

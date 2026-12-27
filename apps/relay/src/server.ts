@@ -91,6 +91,14 @@ interface DetachedHost {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a, "utf8");
   const bb = Buffer.from(b, "utf8");
@@ -116,7 +124,9 @@ function parseJsonObject(
 }
 
 function isE2eeHello(value: unknown): value is E2eeHello {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
   const v = value as Record<string, unknown>;
   return (
     v.v === 1 &&
@@ -128,7 +138,9 @@ function isE2eeHello(value: unknown): value is E2eeHello {
 }
 
 function isE2eeReady(value: unknown): value is E2eeReady {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
   const v = value as Record<string, unknown>;
   return (
     v.v === 1 &&
@@ -256,11 +268,17 @@ export function startRelayServer(
     firstTimer.unref();
 
     let cleanedUp = false;
+    const controlIsOpen = (): boolean =>
+      !cleanedUp && socket.readyState === WebSocket.OPEN;
     const cleanup = (): void => {
-      if (cleanedUp) return;
+      if (cleanedUp) {
+        return;
+      }
       cleanedUp = true;
       clearTimeout(firstTimer);
-      if (pendingChallenge !== undefined) clearTimeout(pendingChallenge.timer);
+      if (pendingChallenge !== undefined) {
+        clearTimeout(pendingChallenge.timer);
+      }
       if (authedSession !== undefined) {
         const current = hosts.get(authedSession.relayHostId);
         if (current === authedSession) {
@@ -280,7 +298,9 @@ export function startRelayServer(
             const detachedSession = authedSession;
             const timer = setTimeout(() => {
               const entry = detachedHosts.get(detachedSession.relayHostId);
-              if (entry?.session !== detachedSession) return;
+              if (entry?.session !== detachedSession) {
+                return;
+              }
               detachedHosts.delete(detachedSession.relayHostId);
               for (const conn of detachedSession.activeConns.values()) {
                 conn.close(RelayCloseCode.HostOffline, "host_control_timeout");
@@ -309,7 +329,9 @@ export function startRelayServer(
     socket.on("message", (raw) => {
       recvChain = recvChain
         .then(async () => {
-          if (socket.readyState !== WebSocket.OPEN) return;
+          if (!controlIsOpen()) {
+            return;
+          }
           const obj = parseJsonObject(raw);
           if (obj === undefined || typeof obj.type !== "string") {
             closeWith(
@@ -344,7 +366,9 @@ export function startRelayServer(
               const derived = await deriveRelayHostId(
                 msg.hostX25519PubB64,
               ).catch(() => "");
-              if (cleanedUp || socket.readyState !== WebSocket.OPEN) return;
+              if (!controlIsOpen()) {
+                return;
+              }
               if (derived === "" || derived !== msg.relayHostId) {
                 closeWith(
                   socket,
@@ -457,7 +481,9 @@ export function startRelayServer(
               const controlResumeSecret = randomTokenB64Url(32);
               const controlResumeSecretHash =
                 await sha256B64Url(controlResumeSecret);
-              if (cleanedUp || socket.readyState !== WebSocket.OPEN) return;
+              if (!controlIsOpen()) {
+                return;
+              }
 
               const existing = hosts.get(ch.relayHostId);
               const detached = detachedHosts.get(ch.relayHostId);
@@ -668,7 +694,9 @@ export function startRelayServer(
       const connId = `${relayHostId}.${randomTokenB64Url(12)}`;
       const connTicket = randomTokenB64Url(32);
       const connTicketHash = await sha256B64Url(connTicket);
-      if (socket.readyState !== WebSocket.OPEN) return;
+      if (socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
       const latestHost = hosts.get(relayHostId);
       if (latestHost === undefined) {
         closeWith(socket, RelayCloseCode.HostOffline, "host_offline");
@@ -745,8 +773,12 @@ export function startRelayServer(
     }, firstFrameMs);
     firstTimer.unref();
 
-    socket.once("close", () => clearTimeout(firstTimer));
-    socket.once("error", () => clearTimeout(firstTimer));
+    socket.once("close", () => {
+      clearTimeout(firstTimer);
+    });
+    socket.once("error", () => {
+      clearTimeout(firstTimer);
+    });
     socket.once("message", (raw) => {
       clearTimeout(firstTimer);
       const obj = parseJsonObject(raw);
@@ -866,7 +898,7 @@ export function startRelayServer(
         closeWith(socket, RelayCloseCode.BadCredential, "bad_e2ee_ready");
         return;
       }
-      if (!isE2eeReady(parsedReady) || !/^\d+$/.test(genHeader)) {
+      if (!isE2eeReady(parsedReady) || !/^\d+$/u.test(genHeader)) {
         closeWith(
           socket,
           RelayCloseCode.BadCredential,
@@ -890,8 +922,12 @@ export function startRelayServer(
     }, firstFrameMs);
     firstTimer.unref();
 
-    socket.once("close", () => clearTimeout(firstTimer));
-    socket.once("error", () => clearTimeout(firstTimer));
+    socket.once("close", () => {
+      clearTimeout(firstTimer);
+    });
+    socket.once("error", () => {
+      clearTimeout(firstTimer);
+    });
     socket.once("message", (raw) => {
       clearTimeout(firstTimer);
       const obj = parseJsonObject(raw);
@@ -957,27 +993,29 @@ export function startRelayServer(
     };
 
     if (pathname === "/v1/host/control") {
-      controlWss.handleUpgrade(req, peer, head, (ws) => handleHostControl(ws));
+      controlWss.handleUpgrade(req, peer, head, (ws) => {
+        handleHostControl(ws);
+      });
       return;
     }
-    const connectMatch = /^\/v1\/connect\/([A-Za-z0-9_-]{8,64})$/.exec(
+    const connectMatch = /^\/v1\/connect\/([A-Za-z0-9_-]{8,64})$/u.exec(
       pathname,
     );
     if (connectMatch?.[1] !== undefined) {
       const relayHostId = connectMatch[1];
-      dataWss.handleUpgrade(req, peer, head, (ws) =>
-        handleClientConnect(ws, req, relayHostId),
-      );
+      dataWss.handleUpgrade(req, peer, head, (ws) => {
+        handleClientConnect(ws, req, relayHostId);
+      });
       return;
     }
-    const dataMatch = /^\/v1\/host\/data\/([A-Za-z0-9_.-]{8,128})$/.exec(
+    const dataMatch = /^\/v1\/host\/data\/([A-Za-z0-9_.-]{8,128})$/u.exec(
       pathname,
     );
     if (dataMatch?.[1] !== undefined) {
       const connId = dataMatch[1];
-      dataWss.handleUpgrade(req, peer, head, (ws) =>
-        handleHostData(ws, req, connId),
-      );
+      dataWss.handleUpgrade(req, peer, head, (ws) => {
+        handleHostData(ws, req, connId);
+      });
       return;
     }
     reject(404, "Not Found");
@@ -1005,13 +1043,15 @@ export function startRelayServer(
         hosts: () => hosts.size,
         activeSplices: () => {
           let total = 0;
-          for (const h of hosts.values()) total += h.activeConns.size;
+          for (const h of hosts.values()) {
+            total += h.activeConns.size;
+          }
           for (const d of detachedHosts.values()) {
             total += d.session.activeConns.size;
           }
           return total;
         },
-        drain(graceMs = 5_000, reason = "maintenance"): void {
+        drain(graceMs = 5000, reason = "maintenance"): void {
           draining = true;
           for (const session of hosts.values()) {
             sendJson(session.socket, {
@@ -1043,7 +1083,7 @@ export function startRelayServer(
           detachedHosts.clear();
           controlWss.close();
           dataWss.close();
-          await new Promise<void>((done) => server.close(() => done()));
+          await closeServer(server);
           store.close();
         },
       });

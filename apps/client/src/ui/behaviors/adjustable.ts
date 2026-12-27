@@ -22,7 +22,7 @@ export function createAdjustable(options: AdjustableOptions) {
   const decStroke = orientation === "horizontal" ? "left" : "down";
   const incStroke = orientation === "horizontal" ? "right" : "up";
 
-  function clamp(next: number) {
+  function clamp(next: number): number {
     return Math.max(options.min(), Math.min(options.max(), next));
   }
 

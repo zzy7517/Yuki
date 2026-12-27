@@ -4,13 +4,16 @@
  * (`conversations/engine.ts`), the effort asked for a thinking level (`runtimes.ts`), and what a
  * woken agent is told (`conversations/briefing.ts`).
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { Event } from "@botiverse/oar";
-import type {
-  AgentMessage,
-  AssistantMessage,
-  MessageView,
+import {
+  type AgentMessage,
+  type AssistantMessage,
+  type MessageView,
+  runBlocks,
+  splitReply,
 } from "@yuki/client-contracts";
-import { runBlocks, splitReply } from "@yuki/client-contracts";
+
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -34,7 +37,7 @@ import {
   type RunEnd,
   usageBetween,
 } from "../src/sessions/fold";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 /** One oar event, as a session's `events()` hands it over: a body and its envelope. */
 function events(): (
@@ -82,7 +85,7 @@ describe("what a runtime's events fold into", () => {
       see({ kind: "tool_call_input", callId: "c1", input: '{"command":"ls"}' }),
     );
     // While the call is being made the message is still open: it is what a page streams.
-    const streaming = fold.streaming()!;
+    const streaming = expectPresent(fold.streaming());
     expect(streaming.content).toEqual([
       { type: "thinking", thinking: "Let me look." },
       {
@@ -151,10 +154,17 @@ describe("what a runtime's events fold into", () => {
         input: '{"command":"ls"}',
       }),
     );
-    const open = fold.streaming()!;
+    const open = expectPresent(fold.streaming());
     // While it runs: a committed row (the briefing), then the message being written.
     const live = runBlocks(
-      [{ entryId: "e1", seq: 1, at: 1, message: fold.take()[0]! }],
+      [
+        {
+          entryId: "e1",
+          seq: 1,
+          at: 1,
+          message: expectPresent(fold.take()[0]),
+        },
+      ],
       open,
       0,
     );
@@ -300,7 +310,7 @@ describe("what a runtime's events fold into", () => {
       output: 70,
       totalTokens: 1070,
     });
-    expect(fold.reported(first!)).toBe(true);
+    expect(fold.reported(expectPresent(first))).toBe(true);
     // The total the next run of this session starts from.
     expect(fold.charged).toEqual({
       input: 2000,
@@ -312,10 +322,10 @@ describe("what a runtime's events fold into", () => {
     const silent = new Fold("claude", "opus", undefined);
     silent.see(see({ kind: "text_delta", text: "x" }));
     silent.end({ status: "completed" });
-    const row = assistant(silent.take())[0]!;
+    const entry = expectPresent(assistant(silent.take())[0]);
     // A runtime that reported no total said nothing: that is told apart from a zero.
-    expect(row.usage).toEqual(emptyUsage());
-    expect(silent.reported(row)).toBe(false);
+    expect(entry.usage).toEqual(emptyUsage());
+    expect(silent.reported(entry)).toBe(false);
     expect(usageBetween(undefined, undefined)).toBeUndefined();
     expect(usageBetween(undefined, { input: 0, output: 0 })).toMatchObject({
       input: 0,
@@ -541,7 +551,7 @@ describe("what a reply keeps", () => {
   it("cuts what is too long to keep, and says so", () => {
     const see = events();
     const fold = new Fold("claude", "opus", undefined);
-    const long = "x".repeat(5_000);
+    const long = "x".repeat(5000);
     fold.see(
       see({
         kind: "tool_call_started",
@@ -562,12 +572,12 @@ describe("what a reply keeps", () => {
       }),
     );
     fold.end({ status: "completed" });
-    const call = replyOf(fold.take()).activity[0]!;
+    const call = expectPresent(replyOf(fold.take()).activity[0]);
     const input = call.input as { content: string; items: unknown[] };
     expect(input.content).toBe(`${"x".repeat(600)}… (5000 characters)`);
     expect(input.items).toHaveLength(101);
     expect(input.items.at(-1)).toBe("… (50 more)");
-    expect(call.output).toHaveLength(4_000);
+    expect(call.output).toHaveLength(4000);
     // A set still too large is said by that alone.
     const huge = new Fold("claude", "opus", undefined);
     huge.see(
@@ -829,7 +839,7 @@ describe("what a woken agent is told", () => {
       seq: 2,
       author: "agent",
       agentId: "bob",
-      text: `#42 Big Report\n\n${"x".repeat(2_500)}`,
+      text: `#42 Big Report\n\n${"x".repeat(2500)}`,
       data: { event: "task_result", taskId: "t42" },
     });
     const trigger = row({ id: "u3", seq: 3, text: "forward the image" });
@@ -924,7 +934,7 @@ describe("what a woken agent is told", () => {
       "and now?",
     ]);
     // The trigger is not told twice, and the mark moves past everything shown.
-    expect(told.text.match(/and now\?/g)).toHaveLength(1);
+    expect(told.text.match(/and now\?/gu)).toHaveLength(1);
     expect(told.seen).toBe(3);
 
     // A session with nothing behind it is told nothing of a replay.
@@ -1066,7 +1076,9 @@ describe("the rules of making a conversation", () => {
       home,
       conversations: new Conversations(store),
       timeline: new Timeline(store),
-      clean: () => rmSync(home, { recursive: true, force: true }),
+      clean: () => {
+        rmSync(home, { recursive: true, force: true });
+      },
     };
   }
 
@@ -1089,7 +1101,7 @@ describe("the rules of making a conversation", () => {
       const ada = world.agents.create({ name: "Ada", runtime: "claude" });
       const bob = world.agents.create({ name: "Bob", runtime: "codex" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "the-project",
       });
@@ -1101,7 +1113,11 @@ describe("the rules of making a conversation", () => {
         codeOf(() =>
           world.conversations.create(
             { directoryIds: [free.id], agentIds: [] },
-            { ...deps, project: free, directories: [free.directories[0]!] },
+            {
+              ...deps,
+              project: free,
+              directories: [expectPresent(free.directories[0])],
+            },
           ),
         ),
       ).toBe("no_members");
@@ -1110,14 +1126,22 @@ describe("the rules of making a conversation", () => {
       expect(
         world.conversations.create(
           { directoryIds: [code.id], agentIds: [] },
-          { ...deps, project: code, directories: [code.directories[0]!] },
+          {
+            ...deps,
+            project: code,
+            directories: [expectPresent(code.directories[0])],
+          },
         ),
       ).toMatchObject({ stewardId: null, main: false });
       expect(
         codeOf(() =>
           world.conversations.create(
             { directoryIds: [code.id], agentIds: [ada.id, "nope"] },
-            { ...deps, project: code, directories: [code.directories[0]!] },
+            {
+              ...deps,
+              project: code,
+              directories: [expectPresent(code.directories[0])],
+            },
           ),
         ),
       ).toBe("unknown_agent");
@@ -1125,14 +1149,22 @@ describe("the rules of making a conversation", () => {
         codeOf(() =>
           world.conversations.create(
             { directoryIds: [code.id], agentIds: [ada.id], stewardId: bob.id },
-            { ...deps, project: code, directories: [code.directories[0]!] },
+            {
+              ...deps,
+              project: code,
+              directories: [expectPresent(code.directories[0])],
+            },
           ),
         ),
       ).toBe("steward_not_member");
       // A chat of several: every member in, and a steward of none of them unless one is named.
       const group = world.conversations.create(
         { directoryIds: [code.id], agentIds: [ada.id, bob.id, ada.id] },
-        { ...deps, project: code, directories: [code.directories[0]!] },
+        {
+          ...deps,
+          project: code,
+          directories: [expectPresent(code.directories[0])],
+        },
       );
       expect(group).toMatchObject({ kind: "group", stewardId: null });
       expect(
@@ -1148,13 +1180,21 @@ describe("the rules of making a conversation", () => {
             agentIds: [ada.id, bob.id],
             stewardId: bob.id,
           },
-          { ...deps, project: code, directories: [code.directories[0]!] },
+          {
+            ...deps,
+            project: code,
+            directories: [expectPresent(code.directories[0])],
+          },
         ).stewardId,
       ).toBe(bob.id);
       // Left out, the steward is that agent, and the name is the project's.
       const room = world.conversations.create(
         { directoryIds: [code.id], agentIds: [ada.id] },
-        { ...deps, project: code, directories: [code.directories[0]!] },
+        {
+          ...deps,
+          project: code,
+          directories: [expectPresent(code.directories[0])],
+        },
       );
       expect(room).toMatchObject({
         kind: "group",
@@ -1172,14 +1212,22 @@ describe("the rules of making a conversation", () => {
       expect(
         world.conversations.create(
           { directoryIds: [code.id], agentIds: [bob.id] },
-          { ...deps, project: code, directories: [code.directories[0]!] },
+          {
+            ...deps,
+            project: code,
+            directories: [expectPresent(code.directories[0])],
+          },
         ).name,
       ).toBe("the-project");
       // Naming nobody still leaves the one agent to answer.
       expect(
         world.conversations.create(
           { directoryIds: [code.id], agentIds: [bob.id], stewardId: null },
-          { ...deps, project: code, directories: [code.directories[0]!] },
+          {
+            ...deps,
+            project: code,
+            directories: [expectPresent(code.directories[0])],
+          },
         ).stewardId,
       ).toBe(bob.id);
     } finally {
@@ -1202,7 +1250,7 @@ describe("the rules of making a conversation", () => {
             {
               ...deps,
               project: home,
-              directories: [home.directories[0]!],
+              directories: [expectPresent(home.directories[0])],
             },
           ),
         ),
@@ -1214,7 +1262,7 @@ describe("the rules of making a conversation", () => {
             {
               ...deps,
               project: home,
-              directories: [home.directories[0]!],
+              directories: [expectPresent(home.directories[0])],
             },
           ),
         ),
@@ -1224,7 +1272,7 @@ describe("the rules of making a conversation", () => {
         {
           ...deps,
           project: home,
-          directories: [home.directories[0]!],
+          directories: [expectPresent(home.directories[0])],
         },
       );
       // It is named for the agent, as its home project is.
@@ -1258,14 +1306,18 @@ describe("the rules of making a conversation", () => {
       const bob = world.agents.create({ name: "Bob", runtime: "codex" });
       const cara = world.agents.create({ name: "Cara", runtime: "claude" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "code",
       });
       const deps = { agentOf: world.agentOf, project: code };
       const room = world.conversations.create(
         { directoryIds: [code.id], agentIds: [ada.id] },
-        { ...deps, project: code, directories: [code.directories[0]!] },
+        {
+          ...deps,
+          project: code,
+          directories: [expectPresent(code.directories[0])],
+        },
       );
       const members = () =>
         world.conversations
@@ -1322,14 +1374,18 @@ describe("the rules of making a conversation", () => {
       const ada = world.agents.create({ name: "Ada", runtime: "claude" });
       const bob = world.agents.create({ name: "Bob", runtime: "codex" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "code",
       });
       const deps = { agentOf: world.agentOf, project: code };
       const room = world.conversations.create(
         { directoryIds: [code.id], agentIds: [ada.id] },
-        { ...deps, project: code, directories: [code.directories[0]!] },
+        {
+          ...deps,
+          project: code,
+          directories: [expectPresent(code.directories[0])],
+        },
       );
       const members = () =>
         world.conversations
@@ -1486,7 +1542,7 @@ describe("the rules of making a conversation", () => {
       const ada = world.agents.create({ name: "Ada", runtime: "claude" });
       const bob = world.agents.create({ name: "Bob", runtime: "codex" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "code",
       });
@@ -1495,7 +1551,7 @@ describe("the rules of making a conversation", () => {
         {
           agentOf: world.agentOf,
           project: code,
-          directories: [code.directories[0]!],
+          directories: [expectPresent(code.directories[0])],
         },
       );
       const t = world.timeline;
@@ -1621,7 +1677,7 @@ describe("the rules of making a conversation", () => {
     try {
       const ada = world.agents.create({ name: "Ada", runtime: "claude" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "code",
       });
@@ -1630,7 +1686,7 @@ describe("the rules of making a conversation", () => {
         {
           agentOf: world.agentOf,
           project: code,
-          directories: [code.directories[0]!],
+          directories: [expectPresent(code.directories[0])],
         },
       );
       const t = world.timeline;
@@ -1687,7 +1743,7 @@ describe("the rules of making a conversation", () => {
     try {
       const ada = world.agents.create({ name: "Ada", runtime: "claude" });
       const { record: code } = world.projects.ensure({
-        machineId: ada.machineId!,
+        machineId: expectPresent(ada.machineId),
         path: join(world.home, "code"),
         name: "code",
       });
@@ -1696,7 +1752,7 @@ describe("the rules of making a conversation", () => {
         {
           agentOf: world.agentOf,
           project: code,
-          directories: [code.directories[0]!],
+          directories: [expectPresent(code.directories[0])],
         },
       );
       const t = world.timeline;
@@ -1727,7 +1783,9 @@ describe("the rules of making a conversation", () => {
       t.finish(a2.id, { status: "stopped" });
       expect(t.get(a2.id)).toMatchObject({ status: "stopped" });
       // A row that is not there ends nothing, and throws nothing.
-      expect(() => t.finish("nope", { status: "done" })).not.toThrow();
+      expect(() => {
+        t.finish("nope", { status: "done" });
+      }).not.toThrow();
     } finally {
       world.clean();
     }

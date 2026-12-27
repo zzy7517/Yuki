@@ -1,7 +1,6 @@
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { space } from "../../../components/tokens";
-import { Callout } from "../../../ui";
+import { type JSX, View } from "nsh";
+
+import { Callout, space } from "../../../ui";
 import { hostSentence, problemText } from "../../../services/problem-text";
 import {
   skillRefusal,
@@ -29,7 +28,9 @@ const reasonsOfHost = new Set(["gitAddress", "gitFailed"]);
  */
 export function skillFailure(problem: unknown): SkillFailure {
   const text = skillRefusalText(problem);
-  if (text === undefined) return { text: problemText(problem) };
+  if (text === undefined) {
+    return { text: problemText(problem) };
+  }
   const refusal = skillRefusal(problem);
   const detail =
     refusal !== undefined && reasonsOfHost.has(refusal.code)

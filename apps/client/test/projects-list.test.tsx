@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/projects-list.tsx";
@@ -12,8 +13,9 @@ test("the list shows each project's name, path, kind, tasks and last change, the
   const app = await desktop();
   await app.waitFor("text:Notes");
   const texts = app.texts();
-  for (const head of ["Name", "Path", "Type", "Tasks", "Last activity"])
+  for (const head of ["Name", "Path", "Type", "Tasks", "Last activity"]) {
     expect(texts).toContain(head);
+  }
   // Notes changed last, then Site, then the one put away; the agent's home is no project.
   expect(at(app, "Notes")).toBeGreaterThanOrEqual(0);
   expect(at(app, "Notes")).toBeLessThan(at(app, "Site"));
@@ -30,8 +32,9 @@ test("the list shows each project's name, path, kind, tasks and last change, the
     "2/2",
     "2h",
     "now",
-  ])
+  ]) {
     expect(texts).toContain(text);
+  }
   // A description is not the list's to show.
   expect(texts).not.toContain("Keep it short.");
 });
@@ -158,8 +161,9 @@ test("a phone lists the projects in rows, with the search behind its button", as
     "1/3",
     "~/site",
     "Plain folder · 1h",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
 
   await app.press("label:Search");
   await app.type("text:Name or path", "notes");
@@ -192,8 +196,9 @@ test("the page says it in Chinese with the device", async () => {
     "普通目录",
     "—",
     "已归档",
-  ])
+  ]) {
     expect(texts).toContain(text);
+  }
 });
 
 test("the board draws one column of what the projects share, a card to each", async () => {
@@ -281,12 +286,16 @@ test("the Sort menu sorts by the field in the order that goes with it, and says 
   const choose = async (field: "Name" | "Last activity") => {
     await app.press("label:Sort");
     await app.waitFor(`label:${field} >> nth=1`);
-    const column = ["Newest first", "Oldest first", "A to Z", "Z to A"]
-      .map((order) => app.layout(`label:${order}`)?.x)
-      .find((x) => x !== undefined)!;
-    const item = [0, 1].find(
-      (nth) => app.layout(`label:${field} >> nth=${nth}`)?.x === column,
-    )!;
+    const column = expectPresent(
+      ["Newest first", "Oldest first", "A to Z", "Z to A"]
+        .map((order) => app.layout(`label:${order}`)?.x)
+        .find((x) => x !== undefined),
+    );
+    const item = expectPresent(
+      [0, 1].find(
+        (nth) => app.layout(`label:${field} >> nth=${nth}`)?.x === column,
+      ),
+    );
     await app.press(`label:${field} >> nth=${item}`);
     await app.waitUntil(() => !app.shows(`label:${field} >> nth=${item}`));
     await app.wait(300);
@@ -323,11 +332,11 @@ test("a head stands over its own column, on a computer and on a tablet", async (
   ] as const) {
     const app = await open(fixture, { width, height, locale: "en-US" });
     await app.waitFor("text:Notes");
-    const head = app.layout("text:Type >> nth=0")!;
-    const cell = app.layout("text:Plain folder >> nth=0")!;
+    const head = expectPresent(app.layout("text:Type >> nth=0"));
+    const cell = expectPresent(app.layout("text:Plain folder >> nth=0"));
     expect(Math.abs(cell.x - head.x)).toBeLessThanOrEqual(1);
-    const last = app.layout("text:Last activity")!;
-    const when = app.layout("text:1h >> nth=0")!;
+    const last = expectPresent(app.layout("text:Last activity"));
+    const when = expectPresent(app.layout("text:1h >> nth=0"));
     expect(
       Math.abs(when.x + when.width - (last.x + last.width)),
     ).toBeLessThanOrEqual(2);

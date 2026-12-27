@@ -9,7 +9,7 @@ import type { Entry, Provider } from "./provider";
 
 export type Generate = (prompt: string, signal: AbortSignal) => Promise<string>;
 
-const LOCAL_INSPECT_PAGE_CHARS = 8_000;
+const LOCAL_INSPECT_PAGE_CHARS = 8000;
 
 /**
  * Split saved local observations into deterministic 1-indexed pages along line boundaries
@@ -27,14 +27,20 @@ export function paginateLocalObservations(
   let remaining = full;
   while (remaining.length > pageChars) {
     let cut = remaining.lastIndexOf("\n", pageChars);
-    if (cut <= 0) cut = pageChars;
+    if (cut <= 0) {
+      cut = pageChars;
+    }
     pages.push(remaining.slice(0, cut));
     remaining =
       remaining[cut] === "\n" ? remaining.slice(cut + 1) : remaining.slice(cut);
   }
-  if (remaining.length > 0) pages.push(remaining);
+  if (remaining.length > 0) {
+    pages.push(remaining);
+  }
   const index = page - 1;
-  if (index >= pages.length) return { text: "", hasMore: false };
+  if (index >= pages.length) {
+    return { text: "", hasMore: false };
+  }
   return {
     text: pages[index] ?? "",
     hasMore: index + 1 < pages.length,

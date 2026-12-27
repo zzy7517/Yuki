@@ -14,6 +14,7 @@
  * this machine's under the scratch home, started by the scripts as on any machine. `close` ends
  * it after the host is stopped, so that nothing of a test's is left running.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ProjectResults,
   SshConnection,
@@ -33,13 +34,73 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { type NodeOptions, sha256Of } from "../src/ssh/node-runtime";
 import type { Timings } from "../src/ssh/connection";
-import { section, until, type WorldOptions } from "./world";
-import { CLAUDE, registryOf, World } from "./world";
+import {
+  section,
+  until,
+  type WorldOptions,
+  CLAUDE,
+  registryOf,
+  World,
+} from "./world";
+
+export const checkoutBundle = bundleOf(
+  join(import.meta.dirname, "..", "..", ".."),
+);
+
+export function scratchDirectory(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+/**
+ * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
+ * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
+ * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
+ * (naming the files from the checkout's root).
+ */
+export function checkoutWhoseBuildFailsFirst() {
+  const root = scratchDirectory("yuki-build-root-");
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "no-room"), "");
+  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
+  writeFileSync(
+    join(root, "scripts", "remote.mjs"),
+    `import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+if (existsSync(join(root, "no-room"))) {
+  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
+  process.exit(1);
+}
+const from = ${JSON.stringify(built)};
+const dist = join(root, "apps", "remote", "dist");
+mkdirSync(dist, { recursive: true });
+const put = (name) => {
+  copyFileSync(join(from, name), join(dist, name));
+  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
+};
+const program = put("yuki-remote.cjs");
+const relay = put("yuki-remote-relay.cjs");
+writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ inputs: { "scripts/remote.mjs": createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex") }, file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
+console.log(program.file + ": sha256 " + program.sha256);
+`,
+  );
+  return {
+    bundle: bundleOf(root),
+    /** Room is made on this computer: the build goes from now on. */
+    roomMade: () => {
+      rmSync(join(root, "no-room"));
+    },
+    close: () => {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
 
 /**
  * Another build of the program, as a later one of the host's is sent: the build of this checkout
@@ -47,9 +108,8 @@ import { CLAUDE, registryOf, World } from "./world";
  * the one build to be met by a connection with the other.
  */
 export async function anotherBuild() {
-  // Three up from this file's directory: the checkout's root.
-  const first = await bundleOf(join(import.meta.dirname, "..", "..", ".."))();
-  const dir = mkdtempSync(join(tmpdir(), "yuki-build-"));
+  const first = await checkoutBundle();
+  const dir = scratchDirectory("yuki-build-");
   const program = join(dir, "yuki-remote.cjs");
   writeFileSync(
     program,
@@ -67,13 +127,15 @@ export async function anotherBuild() {
     another,
     /** What a connection is given to put there: the first build once, the other ever after. */
     bundle: async (): Promise<RemoteBundle> => (sent++ === 0 ? first : another),
-    close: () => rmSync(dir, { recursive: true, force: true }),
+    close: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
 
 /** A path as a regular expression matches it literally. */
 export const escapeRegExp = (text: string): string =>
-  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
 
 /** What an ssh was told of asking, through its environment. */
 export interface Told {
@@ -134,7 +196,7 @@ export const SHORT: Timings = {
   stableMs: 150,
   askMs: 400,
   pollMs: 10,
-  readyMs: 2_000,
+  readyMs: 2000,
 };
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
@@ -344,8 +406,12 @@ await main();
       let most = 0;
       try {
         for (const line of readFileSync(times, "utf8").split("\n")) {
-          if (line.startsWith("s ")) now += 1;
-          if (line.startsWith("e ")) now -= 1;
+          if (line.startsWith("s ")) {
+            now += 1;
+          }
+          if (line.startsWith("e ")) {
+            now -= 1;
+          }
           most = Math.max(most, now);
         }
       } catch {
@@ -375,8 +441,12 @@ await main();
       }
     },
     /** Have every master that is up end as a dropped connection does. */
-    drop: (stderr = "Connection to lab closed by remote host.\n", code = 255) =>
-      writeFileSync(dropFile, JSON.stringify({ stderr, code })),
+    drop: (
+      stderr = "Connection to lab closed by remote host.\n",
+      code = 255,
+    ) => {
+      writeFileSync(dropFile, JSON.stringify({ stderr, code }));
+    },
     /** What the fake does from now on. */
     plan(next: Plan): void {
       writeFileSync(plan, JSON.stringify(next));
@@ -448,7 +518,7 @@ export async function yard(
   } = {},
   make: (home: string) => void = () => undefined,
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-"));
+  const dir = scratchDirectory("yuki-ssh-");
   const home = join(dir, "the-host", "home");
   mkdirSync(home, { recursive: true });
   make(home);
@@ -468,7 +538,7 @@ export async function yard(
       // no `known_hosts` at all.
       args: ["-F", join(ssh.configDir, "config")],
       configDir: ssh.configDir,
-      runMs: options.runMs ?? 1_500,
+      runMs: options.runMs ?? 1500,
       ...(options.resolveMs === undefined
         ? {}
         : { resolveMs: options.resolveMs }),
@@ -479,7 +549,7 @@ export async function yard(
       remote: {
         daemonArgs: [
           "--no-login-shell",
-          ...(options.retainBytes
+          ...(options.retainBytes !== undefined && Boolean(options.retainBytes)
             ? ["--retain-bytes", String(options.retainBytes)]
             : []),
           "--idle-ms",
@@ -493,7 +563,7 @@ export async function yard(
           // A session of a test's runs the scripted CLI, never a real one.
           "--with-runtimes",
           join(
-            dirname(fileURLToPath(import.meta.url)),
+            import.meta.dirname,
             "..",
             "..",
             "remote",
@@ -505,9 +575,9 @@ export async function yard(
         pollMs: 20,
         startMs: 15_000,
         remote: {
-          sentinelMs: 5_000,
+          sentinelMs: 5000,
           keepaliveMs: 200,
-          timeoutMs: 3_000,
+          timeoutMs: 3000,
           requestMs: 10_000,
         },
         ...(options.node === undefined ? {} : { node: options.node }),
@@ -572,31 +642,51 @@ export async function yard(
     hostId: string,
     status: SshConnectionStatus,
   ): Promise<SshConnection> => {
-    await until(
-      () => connection(hostId)?.status === status,
-      `the connection to be ${status} (it reads ${connection(hostId)?.status})`,
-    );
-    return connection(hostId)!;
+    try {
+      await until(
+        () => connection(hostId)?.status === status,
+        `the connection to be ${status}`,
+      );
+    } catch (error) {
+      const report = await details(hostId);
+      // Startup failures can precede the socket and the daemon's own logging.
+      const output = join(home, ".yuki-remote", "logs", "daemon.out");
+      const diagnostic = existsSync(output)
+        ? readFileSync(output, "utf8").slice(-3000)
+        : "";
+      throw new Error(
+        `Expected SSH status ${status}, received ${connection(hostId)?.status}\n${report.log}\n${diagnostic}`,
+        { cause: error },
+      );
+    }
+    return expectPresent(connection(hostId));
   };
   /** The remote program put on the "host" by a connection, if a test left it running: ended, as a daemon ends. */
   const stopDaemon = async (): Promise<void> => {
     const pidFile = join(home, ".yuki-remote", "run", "agent-1.pid");
     // Nothing was ever put there: no daemon to stop. Something was, and no pid file is there
     // yet: a daemon the host was starting as the test ended writes one a moment after it is up.
-    if (!existsSync(join(home, ".yuki-remote"))) return;
+    if (!existsSync(join(home, ".yuki-remote"))) {
+      return;
+    }
     for (
-      const end = Date.now() + 3_000;
+      const end = Date.now() + 3000;
       !existsSync(pidFile) && Date.now() < end;
-    )
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    if (!existsSync(pidFile)) return;
+    ) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    }
+    if (!existsSync(pidFile)) {
+      return;
+    }
     const pid = Number(readFileSync(pidFile, "utf8").split(" ")[0]);
     try {
       process.kill(pid, "SIGTERM");
     } catch {
       return;
     }
-    const end = Date.now() + 5_000;
+    const end = Date.now() + 5000;
     while (Date.now() < end) {
       let living = true;
       try {
@@ -604,8 +694,12 @@ export async function yard(
       } catch {
         living = false;
       }
-      if (!living) return;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (!living) {
+        return;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
     }
     try {
       process.kill(pid, "SIGKILL");
@@ -616,7 +710,9 @@ export async function yard(
   const close = async () => {
     // Every host started here, the one a test moved to with `again` too: its connection to the
     // "host" would else outlive the test.
-    for (const one of worlds) await one.stop();
+    for (const one of worlds) {
+      await one.stop();
+    }
     await stopDaemon();
     rmSync(dir, { recursive: true, force: true });
   };

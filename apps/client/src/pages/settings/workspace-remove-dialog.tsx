@@ -14,14 +14,20 @@ import type {
   WorkspaceView,
   WorkspacesRemoveResult,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
-import { Label, row } from "../../components";
+import { signal, View, type JSX } from "nsh";
+
 import { atRiskOf, keptText } from "../../components/workspace-text";
-import { ToggleSwitch } from "../../ui/selection-controls";
-import { space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { ConfirmDialog, Selectable } from "../../ui";
+import {
+  ConfirmDialog,
+  Selectable,
+  Label,
+  row,
+  ToggleSwitch,
+  space,
+} from "../../ui";
 
 /** How many of the files a removal would lose are named. */
 const SAMPLES = 3;
@@ -32,7 +38,9 @@ const SAMPLES = 3;
  */
 const needsDiscard = (view: WorkspaceView): boolean => {
   const facts = view.facts;
-  if (facts === null || facts.state !== "present") return false;
+  if (facts === null || facts.state !== "present") {
+    return false;
+  }
   const changes = facts.changes;
   return (
     changes === null ||
@@ -51,10 +59,10 @@ export function WorkspaceRemoveDialog(props: {
   keys: readonly string[];
   phone?: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
-  const problem = signal<string | undefined>(undefined);
+  const problem = signal<string | undefined>();
   const discard = signal(false);
   const discardIgnored = signal(false);
   const deleteBranches = signal(false);
@@ -68,18 +76,21 @@ export function WorkspaceRemoveDialog(props: {
   const protectedIgnored = (): boolean =>
     host.section<WorkspaceCleanupSettings>("workspaces", "settings")
       ?.keepIgnoredFiles !== false;
-  const withWork = () => views().some(needsDiscard);
-  const dead = () => views().some(isDead);
-  const losing = () => views().filter(atRiskOf);
-  const files = () =>
+  const withWork = (): boolean => views().some((view) => needsDiscard(view));
+  const dead = (): boolean => views().some((view) => isDead(view));
+  const losing = (): WorkspaceView[] =>
+    views().filter((view) => atRiskOf(view));
+  const files = (): string[] =>
     [
       ...new Set(
         losing().flatMap((view) => view.facts?.atRisk?.samplePaths ?? []),
       ),
     ].slice(0, SAMPLES);
-  const branch = () => views().some((view) => view.kind === "task");
-  async function remove() {
-    if (busy()) return;
+  const branch = (): boolean => views().some((view) => view.kind === "task");
+  async function remove(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     problem.set(undefined);
     const result = await host.action(() =>
@@ -92,9 +103,11 @@ export function WorkspaceRemoveDialog(props: {
     );
     busy.set(false);
     // A call that failed says why in the banner; one that answered says of each what it did.
-    if (result === undefined) return;
-    const failed = result.rows.find((row) => row.outcome === "failed");
-    const kept = result.rows.find((row) => row.outcome === "kept");
+    if (result === undefined) {
+      return;
+    }
+    const failed = result.rows.find((entry) => entry.outcome === "failed");
+    const kept = result.rows.find((entry) => entry.outcome === "kept");
     if (failed !== undefined) {
       problem.set(failed.error ?? uiText("workspacesRemoveFailed"));
       return;
@@ -109,7 +122,7 @@ export function WorkspaceRemoveDialog(props: {
     text: string,
     checked: () => boolean,
     set: (value: boolean) => void,
-  ) => (
+  ): JSX.Element => (
     <View style={{ ...row, gap: space[12] }}>
       <Label variant="small" style={{ flex: 1 }}>
         {text}
@@ -155,7 +168,9 @@ export function WorkspaceRemoveDialog(props: {
               ? uiText("workspacesDiscardAll")
               : uiText("workspacesDiscardChanges"),
             discard,
-            (value) => discard.set(value),
+            (value) => {
+              discard.set(value);
+            },
           )}
           <If when={dead()}>
             <Label variant="small" tone="red">
@@ -173,14 +188,16 @@ export function WorkspaceRemoveDialog(props: {
             {toggle(
               uiText("workspacesDiscardIgnored"),
               discardIgnored,
-              (value) => discardIgnored.set(value),
+              (value) => {
+                discardIgnored.set(value);
+              },
             )}
           </If>
         </If>
         <If when={branch()}>
-          {toggle(uiText("workspacesDeleteBranch"), deleteBranches, (value) =>
-            deleteBranches.set(value),
-          )}
+          {toggle(uiText("workspacesDeleteBranch"), deleteBranches, (value) => {
+            deleteBranches.set(value);
+          })}
         </If>
       </View>
     </ConfirmDialog>

@@ -28,7 +28,7 @@ interface Snapshot {
 const maxCharacters = 1_000_000;
 const maxChats = 4;
 /** Idle window before persisting non-urgent updates; streaming resets this so hot loops never stringify. */
-const IDLE_FLUSH_MS = 2_000;
+const IDLE_FLUSH_MS = 2000;
 
 function isStreamingTimeline(timeline: TimelineSection): boolean {
   for (let i = timeline.messages.length - 1; i >= 0; i--) {
@@ -38,13 +38,14 @@ function isStreamingTimeline(timeline: TimelineSection): boolean {
       (row.status === "queued" ||
         row.status === "working" ||
         row.status === "stopping")
-    )
+    ) {
       return true;
+    }
   }
   return false;
 }
 
-function keyFor(address: HostAddress) {
+function keyFor(address: HostAddress): string | undefined {
   return hostStorageKey("yuki.chat-preview.v1", address);
 }
 
@@ -56,8 +57,9 @@ function parse(raw: string): Snapshot | undefined {
     !saved.machine ||
     !Array.isArray(saved.recent) ||
     saved.recent.length > maxChats
-  )
+  ) {
     return;
+  }
   if (
     saved.list &&
     (!Array.isArray(saved.list) ||
@@ -67,16 +69,20 @@ function parse(raw: string): Snapshot | undefined {
           typeof row.name === "string" &&
           Array.isArray(row.participants),
       ))
-  )
+  ) {
     return;
+  }
   for (const chat of saved.recent) {
-    if (typeof chat.id !== "string") return;
+    if (typeof chat.id !== "string") {
+      return;
+    }
     if (
       chat.position &&
       (typeof chat.position.id !== "string" ||
         !Number.isFinite(chat.position.offset))
-    )
+    ) {
       return;
+    }
     if (
       chat.timeline &&
       (!Array.isArray(chat.timeline.messages) ||
@@ -89,8 +95,9 @@ function parse(raw: string): Snapshot | undefined {
             Array.isArray(row.mentions) &&
             row.data,
         ))
-    )
+    ) {
       return;
+    }
   }
   return saved;
 }
@@ -100,6 +107,19 @@ interface SerializedChatEntry {
   json: string;
   strippedJson?: string;
   positionJson?: string;
+}
+
+async function persist(
+  previous: Promise<void>,
+  key: string,
+  value: string,
+): Promise<void> {
+  try {
+    await previous;
+    await Storage.setItem(key, value);
+  } catch {
+    // A preview can be rebuilt from the next host snapshot.
+  }
 }
 
 export function createChatCache(address: HostAddress) {
@@ -119,7 +139,9 @@ export function createChatCache(address: HostAddress) {
   function listJsonOf(
     list: ConversationSummary[] | undefined,
   ): string | undefined {
-    if (list === undefined) return undefined;
+    if (list === undefined) {
+      return undefined;
+    }
     if (cachedListRef !== list || cachedListJson === undefined) {
       cachedListRef = list;
       cachedListJson = JSON.stringify(list);
@@ -129,7 +151,9 @@ export function createChatCache(address: HostAddress) {
 
   function serializedChatOf(chat: RecentChat): SerializedChatEntry {
     const cached = serializedChats.get(chat.id);
-    if (cached && cached.chat === chat) return cached;
+    if (cached && cached.chat === chat) {
+      return cached;
+    }
     const entry: SerializedChatEntry = {
       chat,
       json: JSON.stringify(chat),
@@ -139,21 +163,25 @@ export function createChatCache(address: HostAddress) {
   }
 
   function strippedChatJsonOf(entry: SerializedChatEntry): string | undefined {
-    if (entry.strippedJson !== undefined) return entry.strippedJson;
+    if (entry.strippedJson !== undefined) {
+      return entry.strippedJson;
+    }
     const chat = entry.chat;
     if (
-      !chat.timeline?.messages.some(
+      chat.timeline?.messages.some(
         (row) => taskMessageMeta(row.data).taskRunId !== null,
-      )
-    )
+      ) !== true
+    ) {
       return undefined;
+    }
     const messages = chat.timeline.messages.map((row) => {
       const { activity } = row.data;
       if (
         taskMessageMeta(row.data).taskRunId === null ||
         !Array.isArray(activity)
-      )
+      ) {
         return row;
+      }
       return {
         ...row,
         data: {
@@ -173,7 +201,9 @@ export function createChatCache(address: HostAddress) {
   }
 
   function positionOnlyJsonOf(entry: SerializedChatEntry): string | undefined {
-    if (!entry.chat.position) return undefined;
+    if (!entry.chat.position) {
+      return undefined;
+    }
     if (entry.positionJson === undefined) {
       entry.positionJson = JSON.stringify({
         id: entry.chat.id,
@@ -183,25 +213,33 @@ export function createChatCache(address: HostAddress) {
     return entry.positionJson;
   }
 
-  async function load() {
-    if (!key) return;
+  async function load(): Promise<void> {
+    if (key === undefined || key === "") {
+      return;
+    }
     try {
       const raw = await Storage.getItem(key);
-      if (raw && !current) saved = parse(raw);
+      if (raw !== null && raw !== "" && !current) {
+        saved = parse(raw);
+      }
     } catch {
       // Storage is optional. A fresh subscription repairs a malformed preview.
     }
   }
 
-  function flush() {
+  async function flush(): Promise<void> {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
     switchFlushQueued = false;
-    if (!dirty) return writes;
+    if (!dirty) {
+      return writes;
+    }
     dirty = false;
-    if (!current || !key) return writes;
+    if (!current || key === undefined || key === "") {
+      return writes;
+    }
     const { machine, list, recent } = current;
     const machinePrefix = `{"machine":${JSON.stringify(machine)}`;
     const suffix = `,"recent":[]}`;
@@ -251,29 +289,39 @@ export function createChatCache(address: HostAddress) {
     }
     // Prune evicted chats from the per-chat serialization cache.
     for (const cachedId of serializedChats.keys()) {
-      if (!activeIds.has(cachedId)) serializedChats.delete(cachedId);
+      if (!activeIds.has(cachedId)) {
+        serializedChats.delete(cachedId);
+      }
     }
     const value = `${machinePrefix}${listPart},"recent":[${recentJsons.join(",")}]}`;
-    writes = writes.then(() => Storage.setItem(key, value)).catch(() => {});
-    return writes;
+    writes = persist(writes, key, value);
+    await writes;
   }
 
-  function scheduleIdle() {
+  function scheduleIdle(): void {
     dirty = true;
-    if (!key) return;
-    if (timer !== undefined) clearTimeout(timer);
+    if (key === undefined || key === "") {
+      return;
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
     timer = setTimeout(() => {
       timer = undefined;
       void flush();
     }, IDLE_FLUSH_MS);
   }
 
-  function scheduleSwitchFlush() {
+  function scheduleSwitchFlush(): void {
     dirty = true;
-    if (!key || switchFlushQueued) return;
+    if (key === undefined || key === "" || switchFlushQueued) {
+      return;
+    }
     switchFlushQueued = true;
     queueMicrotask(() => {
-      if (!switchFlushQueued) return;
+      if (!switchFlushQueued) {
+        return;
+      }
       switchFlushQueued = false;
       void flush();
     });
@@ -283,8 +331,10 @@ export function createChatCache(address: HostAddress) {
     id: string,
     fields: Partial<RecentChat>,
     mode: "idle" | "streaming" | "settled" = "idle",
-  ) {
-    if (!current) return;
+  ): void {
+    if (!current) {
+      return;
+    }
     const switched = activeChatId !== undefined && activeChatId !== id;
     activeChatId = id;
     const recent = current.recent;
@@ -309,13 +359,18 @@ export function createChatCache(address: HostAddress) {
     flush,
     hasList: () => Boolean(saved?.list || current?.list),
     // Only an authenticated hello identifies the data directory behind this address.
-    identify(machine: string | undefined) {
-      if (!machine || machine !== current?.machine) {
-        current = !machine
-          ? undefined
-          : saved?.machine === machine
-            ? saved
-            : { machine, recent: [] };
+    identify(machine: string | undefined): void {
+      if (
+        machine === undefined ||
+        machine === "" ||
+        machine !== current?.machine
+      ) {
+        if (machine === undefined || machine === "") {
+          current = undefined;
+        } else {
+          current =
+            saved?.machine === machine ? saved : { machine, recent: [] };
+        }
         saved = undefined;
         serializedChats.clear();
         cachedListRef = undefined;
@@ -325,17 +380,22 @@ export function createChatCache(address: HostAddress) {
       }
     },
     list: () => current?.list,
-    rememberList(list: ConversationSummary[]) {
-      if (!current || current.list === list) return;
+    rememberList(list: ConversationSummary[]): void {
+      if (!current || current.list === list) {
+        return;
+      }
       current.list = list;
       scheduleIdle();
     },
     read: (id: string) => current?.recent.find((chat) => chat.id === id),
-    rememberTimeline(id: string, timeline: TimelineSection) {
+    rememberTimeline(id: string, timeline: TimelineSection): void {
       const streaming = isStreamingTimeline(timeline);
       const wasStreaming = streamingChats.has(id);
-      if (streaming) streamingChats.add(id);
-      else streamingChats.delete(id);
+      if (streaming) {
+        streamingChats.add(id);
+      } else {
+        streamingChats.delete(id);
+      }
       // Held messages and the outbox belong to the live subscription and composer.
       update(
         id,
@@ -349,7 +409,7 @@ export function createChatCache(address: HostAddress) {
         streaming ? "streaming" : wasStreaming ? "settled" : "idle",
       );
     },
-    rememberPosition(id: string, position: ReadingPosition | undefined) {
+    rememberPosition(id: string, position?: ReadingPosition): void {
       update(id, { position }, "idle");
     },
   };

@@ -1,4 +1,8 @@
-import type { StateSnapshot } from "@yuki/client-wire-proto";
+import {
+  type StateSnapshot,
+  PROTOCOL_VERSION,
+  encodeFrame,
+} from "@yuki/client-wire-proto";
 import type {
   HelloFrame,
   OperationCall,
@@ -6,7 +10,7 @@ import type {
   SessionHistoryResult,
   SessionViewSections,
 } from "../src/index";
-import { encodeFrame } from "@yuki/client-wire-proto";
+
 import { describe, expect, it } from "vitest";
 
 const sections = {
@@ -94,6 +98,7 @@ describe("existing business JSON on the generic pipe", () => {
     };
     const hello: HelloFrame = {
       type: "hello",
+      protocolVersion: PROTOCOL_VERSION,
       ops: [],
       mounted: [
         {

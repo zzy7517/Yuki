@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * One request to a platform. The token never goes into the error: a URL that carries it
  * (Telegram's) would otherwise be the message a log keeps.
@@ -18,20 +19,26 @@ export async function platformFetch(
     response = await fetch(url, init);
   } catch {
     // Called off: said as that. The platform was not asked to the end.
-    if (init.signal?.aborted === true) throw called();
+    if (init.signal?.aborted === true) {
+      throw called();
+    }
     throw new ChannelError("the platform could not be reached");
   }
-  if (response.status === 401 || response.status === 403)
+  if (response.status === 401 || response.status === 403) {
     throw new ChannelAuthError();
+  }
   let body: unknown;
   try {
     body = await response.json();
   } catch {
     body = undefined;
   }
-  if (!response.ok)
+  if (!response.ok) {
     throw new ChannelError(`the platform answered ${response.status}`);
-  if (told(body, token)) throw new ChannelAuthError();
+  }
+  if (told(body, token)) {
+    throw new ChannelAuthError();
+  }
   return body;
 }
 
@@ -56,14 +63,18 @@ export async function platformBytes(
   } catch {
     return undefined;
   }
-  if (!response.ok || response.body === null) return undefined;
+  if (!response.ok || response.body === null) {
+    return undefined;
+  }
   const chunks: Buffer[] = [];
   let size = 0;
   const reader = response.body.getReader();
   try {
     for (;;) {
       const step = await reader.read();
-      if (step.done) break;
+      if (step.done) {
+        break;
+      }
       size += step.value.byteLength;
       if (size > max) {
         await reader.cancel();
@@ -78,12 +89,16 @@ export async function platformBytes(
 }
 
 function told(body: unknown, token: string): boolean {
-  const description = (
-    body as { description?: unknown; error?: unknown } | null
-  )?.description;
-  const error = (body as { ok?: unknown; error?: unknown } | null)?.error;
-  if (typeof description === "string" && /unauthorized/i.test(description))
+  const { description, error } = isRecord(body) ? body : {};
+  if (typeof description === "string" && /unauthorized/iu.test(description)) {
     return true;
-  if (body && token !== "" && JSON.stringify(body).includes(token)) return true;
+  }
+  if (
+    body !== undefined &&
+    token !== "" &&
+    JSON.stringify(body).includes(token)
+  ) {
+    return true;
+  }
   return error === "invalid_auth" || error === "not_authed";
 }

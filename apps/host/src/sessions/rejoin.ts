@@ -2,7 +2,7 @@ import type { McpServer, Session } from "@botiverse/oar";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import { promptEvents } from "./prompt-events";
 import type { RemoteRuntimes, Taken } from "../ssh/runtimes";
-import { messageOf } from "../store";
+import { messageOf } from "@yuki/host-core/store";
 import type { SessionStore, SessionRecord } from "./store";
 import type { SessionTools, LiveStart } from "./live";
 import { declaredImages, sessionImages } from "./launch";
@@ -22,8 +22,12 @@ function turnEndedIn(
     session,
     runtime,
     (event) => {
-      if (event.agentPath.length > 0 || event.sessionId !== session.id) return;
-      if (event.kind === "turn_ended") ended = true;
+      if (event.agentPath.length > 0 || event.sessionId !== session.id) {
+        return;
+      }
+      if (event.kind === "turn_ended") {
+        ended = true;
+      }
     },
     // What the machine keeps after that record: replayed at the subscribing, and synchronous.
     { sessionId: session.id, afterSeq: seq ?? -1 },
@@ -55,14 +59,16 @@ export async function resumeStream(
 ): Promise<
   { gone: true; why: string } | { closed: string | undefined; start: LiveStart }
 > {
-  if (record.nativeId === null)
+  if (record.nativeId === null) {
     return { gone: true, why: "the session is not on a daemon machine" };
+  }
   const runtime = remote.get(record.runtime);
-  if (runtime === undefined)
+  if (runtime === undefined) {
     return {
       gone: true,
       why: `${record.runtime} is not a runtime that machine has`,
     };
+  }
   let taken: Taken;
   const named = new Map<
     string,
@@ -71,18 +77,25 @@ export async function resumeStream(
   const primaryServer = tools?.server;
   const yukiServed =
     primaryServer === undefined ? undefined : remote.servedOf(primaryServer);
-  if (primaryServer !== undefined && yukiServed !== undefined)
+  if (primaryServer !== undefined && yukiServed !== undefined) {
     named.set(primaryServer.name, yukiServed);
+  }
   if (!policy.isLeader() && browserServer !== undefined) {
     const served = remote.servedOf(browserServer);
-    if (served !== undefined) named.set(browserServer.name, served);
+    if (served !== undefined) {
+      named.set(browserServer.name, served);
+    }
   }
   for (const server of policy.isLeader() || policy.bugReview()
     ? []
     : (policy.mcp?.serversFor(record.agentId, record.runtime) ?? [])) {
-    if (!("type" in server) || server.type !== "http") continue;
+    if (!("type" in server)) {
+      continue;
+    }
     const served = remote.servedOf(server);
-    if (served !== undefined) named.set(server.name, served);
+    if (served !== undefined) {
+      named.set(server.name, served);
+    }
   }
   try {
     taken = await remote.resume(
@@ -97,16 +110,19 @@ export async function resumeStream(
   if (
     policy.closing() ||
     policy.records.get(record.id)?.nativeId !== record.nativeId
-  )
+  ) {
     return { gone: true, why: "the owner of the session changed" };
+  }
   const ringLastSeq = taken.session.records().at(-1)?.seq ?? -1;
   policy.records.checkRemoteCursor(record, ringLastSeq);
   const ended =
     !observing && turnEndedIn(taken.session, record.remoteSeq, record.runtime);
-  if (!observing && !ended && !taken.underWay)
+  if (!observing && !ended && !taken.underWay) {
     await policy.reconcile(taken.session);
-  if (policy.closing())
+  }
+  if (policy.closing()) {
     return { gone: true, why: "the owner of the session changed" };
+  }
   if (taken.dead && !ended) {
     policy.stopped();
     return { gone: true, why: over };

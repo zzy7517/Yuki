@@ -341,22 +341,23 @@ describeWithChrome(
         expect(pngBytes.subarray(0, 4).toString("hex")).toBe("89504e47");
 
         // On-demand Screencast streams real JPEG frames with ack
-        let latestFrame: ScreencastFrame | undefined;
+        let latestFrame: ScreencastFrame | undefined = undefined;
         // A resize can flush one final frame at the previous viewport. Check
         // the actual JPEG SOF0 dimensions, not just the requested CDP limits.
-        const expectFrame = (dpr: number) =>
-          vi.waitFor(
+        const expectFrame = async (dpr: number) => {
+          await vi.waitFor(
             () => {
               expect(latestFrame).toMatchObject({ width: 800, height: 600 });
               const jpeg = Buffer.from(latestFrame?.dataBase64 ?? "", "base64");
               expect(jpeg.subarray(0, 2).toString("hex")).toBe("ffd8");
-              const sof = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+              const sof = jpeg.indexOf(Buffer.from("ffc0", "hex"));
               expect(sof).toBeGreaterThan(0);
               expect(jpeg.readUInt16BE(sof + 7)).toBe(800 * dpr);
               expect(jpeg.readUInt16BE(sof + 5)).toBe(600 * dpr);
             },
             { timeout: 3000 },
           );
+        };
         await tabHandle.attachScreencast("int-viewer", {
           viewport: { width: 800, height: 600, dpr: 2 },
           onFrame: (frame) => {

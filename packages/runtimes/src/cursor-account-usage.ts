@@ -60,7 +60,9 @@ function count(value: unknown): number | undefined {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : undefined;
   }
-  if (typeof value !== "string" || value.trim() === "") return undefined;
+  if (typeof value !== "string" || value.trim() === "") {
+    return undefined;
+  }
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
 }
@@ -75,8 +77,11 @@ export function cursorEnvironment(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...inherited };
   for (const [key, value] of Object.entries(overlay ?? {})) {
-    if (value === null) delete env[key];
-    else env[key] = value;
+    if (value === null) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
   }
   return env;
 }
@@ -108,7 +113,9 @@ export function readCursorSignIn(
     }
     const payload = fields(safeJson(stored));
     const token = text(payload?.accessToken) ?? text(payload?.access_token);
-    if (token === undefined) continue;
+    if (token === undefined) {
+      continue;
+    }
     return { token, expired: cursorTokenExpired(token, now) };
   }
   return null;
@@ -125,7 +132,9 @@ function safeJson(stored: string): unknown {
 /** A JWT's payload, decoded and not verified: the sign-in's identity, and when it lapses. */
 function jwtPayload(token: string): Fields | null {
   const parts = token.split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) {
+    return null;
+  }
   try {
     return fields(
       JSON.parse(Buffer.from(parts[1] ?? "", "base64url").toString("utf8")),
@@ -154,8 +163,9 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
   const root = fields(payload);
   const usage = fields(root?.individualUsage);
   const plan = enabledPool(usage?.plan) ?? enabledPool(usage?.overall);
-  if (plan === null)
+  if (plan === null) {
     return { kind: "unsupported", reason: "quota_unavailable" };
+  }
   const cycle = cycleOf(root);
   const windows: AccountUsageWindow[] = [];
   const pools = [
@@ -168,7 +178,9 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
   ] as const;
   for (const pool of pools) {
     const usedRatio = usedRatioFromPercent(count(plan[pool.field]));
-    if (usedRatio === undefined) continue;
+    if (usedRatio === undefined) {
+      continue;
+    }
     windows.push({
       label: pool.name,
       id: pool.id,
@@ -237,8 +249,12 @@ function cycleOf(root: Fields | null): {
 /** Cursor's dashboard mixes seconds and milliseconds; a figure past 1e12 is already milliseconds. */
 function instant(value: unknown): number | undefined {
   const figure = count(value);
-  if (figure !== undefined) return figure > 1e12 ? figure : figure * 1000;
-  if (typeof value !== "string") return undefined;
+  if (figure !== undefined) {
+    return figure > 1e12 ? figure : figure * 1000;
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : undefined;
 }
@@ -268,10 +284,16 @@ export const cursorAccountUsage: AccountUsageReader = async (
   if (reply.status === 401 || reply.status === 403) {
     return { kind: "reauth_required", reason: "credentials_rejected" };
   }
-  if (reply.status === 429) throw new AccountUsageError("rate_limited");
-  if (!reply.ok) throw new AccountUsageError("provider_error");
+  if (reply.status === 429) {
+    throw new AccountUsageError("rate_limited");
+  }
+  if (!reply.ok) {
+    throw new AccountUsageError("provider_error");
+  }
   const payload = await reply.json().catch(() => undefined);
-  if (payload === undefined) throw new AccountUsageError("unreadable");
+  if (payload === undefined) {
+    throw new AccountUsageError("unreadable");
+  }
   return projectCursorUsage(payload);
 };
 

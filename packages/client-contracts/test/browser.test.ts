@@ -11,7 +11,7 @@ import {
   BROWSER_HOST_COMMAND_EVENT_NAME,
   BROWSER_MAX_FRAME_BYTES,
   BROWSER_MAX_URL_LENGTH,
-  BROWSER_OPERATION_ACTIONS,
+  OPERATION_ACTIONS,
   BROWSER_STREAM_ACK_WINDOW,
   BROWSER_WORKSPACE_ACTIONS,
   browserEventTarget,
@@ -30,7 +30,7 @@ import {
   type BrowserHostCommandEvent,
   type BrowserNodeKind,
   type BrowserNodeView,
-  type BrowserOperationCall,
+  type OperationCall,
   type BrowserTabState,
   type OperationArgsOf,
   type OperationResultOf,
@@ -61,10 +61,12 @@ describe("embedded browser wire contracts", () => {
       "browserConsole",
     ]);
     expect(BROWSER_HOST_ACTIONS).toEqual(["register", "unregister", "reply"]);
-    expect(BROWSER_OPERATION_ACTIONS.taskWorkspace).toBe(
-      BROWSER_WORKSPACE_ACTIONS,
-    );
-    expect(BROWSER_OPERATION_ACTIONS.browserHost).toBe(BROWSER_HOST_ACTIONS);
+    expect(
+      OPERATION_ACTIONS.taskWorkspace.filter((action) =>
+        action.startsWith("browser"),
+      ),
+    ).toEqual(BROWSER_WORKSPACE_ACTIONS);
+    expect(OPERATION_ACTIONS.browserHost).toBe(BROWSER_HOST_ACTIONS);
     expect(WORKSPACE_BROWSER_EVENT_NAMES).toEqual([
       "frame",
       "state",
@@ -76,7 +78,7 @@ describe("embedded browser wire contracts", () => {
     expect(BROWSER_HOST_COMMAND_EVENT_NAME).toBe("command");
     expect(BROWSER_ERROR_CODES.length).toBeGreaterThanOrEqual(8);
 
-    const openCall: BrowserOperationCall<"taskWorkspace"> = {
+    const openCall = {
       op: "call",
       target: "taskWorkspace",
       action: "browserOpen",
@@ -91,7 +93,7 @@ describe("embedded browser wire contracts", () => {
         profile: { kind: "named", name: "default" },
         viewport: BROWSER_DEFAULT_VIEWPORT,
       },
-    };
+    } satisfies OperationCall<"taskWorkspace">;
     const openResult: OperationResultOf<"taskWorkspace", "browserOpen"> = {
       browser: {
         browserId: "br-1",
@@ -226,7 +228,7 @@ describe("embedded browser wire contracts", () => {
       secretTaint: false,
     };
 
-    // Every branch of BrowserHostArgs["reply"] preserves keys for `apps/host/src/wire.ts` `Args<A>`.
+    // Every branch of BrowserHostArgs["reply"] preserves keys for `packages/host-core/src/args.ts` `Args<A>`.
     type ReplyKey = keyof BrowserHostArgs["reply"];
     const replyKeys: Record<ReplyKey, true> = {
       kind: true,
@@ -259,7 +261,7 @@ describe("embedded browser wire contracts", () => {
   });
 
   it("covers browserHost Scenario B reverse registration, command events, and replies", () => {
-    const registerCall: BrowserOperationCall<"browserHost"> = {
+    const registerCall = {
       op: "call",
       target: "browserHost",
       action: "register",
@@ -280,7 +282,7 @@ describe("embedded browser wire contracts", () => {
           maxFrameBytes: BROWSER_MAX_FRAME_BYTES,
         },
       },
-    };
+    } satisfies OperationCall<"browserHost">;
     const registerResult: OperationResultOf<"browserHost", "register"> = {
       nodeId: "client-mac-1",
       commandTarget: browserHostCommandTarget("client-mac-1"),

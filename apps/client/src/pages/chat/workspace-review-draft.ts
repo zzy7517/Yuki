@@ -1,8 +1,9 @@
+import type { EditorHandle } from "../../components/editor/plugin";
 import type { WorkspaceTarget } from "@yuki/client-contracts";
 import { DOC_NODES, textToNodes } from "@yuki/client-contracts/composer-doc";
 import { cleanup, signal } from "nsh";
 import { chain, focus, insertContentAt, scrollIntoView } from "nsh/base";
-import type { EditorHandle } from "../../components/editor/editor";
+
 import { nodeSize } from "../../components/editor/positions";
 import { oneStep } from "../../components/editor/step";
 import type { useHost } from "../../services/host";

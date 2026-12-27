@@ -596,7 +596,9 @@ describe("dispatch tiers", () => {
         list: () => [...agentMap.values()] as never,
         require: (id: string) => {
           const found = agentMap.get(id);
-          if (!found) throw new Error(`missing agent ${id}`);
+          if (!found) {
+            throw new Error(`missing agent ${id}`);
+          }
           return found as never;
         },
       },
@@ -604,7 +606,9 @@ describe("dispatch tiers", () => {
       "local",
       {
         read: (machineId) =>
-          machineId ? (tiersByMachine[machineId] ?? {}) : {},
+          machineId !== undefined && machineId !== ""
+            ? (tiersByMachine[machineId] ?? {})
+            : {},
         random: () => 0,
         hostRuntimes: async (machine) =>
           machine === "local"
@@ -680,7 +684,9 @@ describe("dispatch tiers", () => {
       list: () => [...agentMap.values()],
       require: (id: string) => {
         const found = agentMap.get(id);
-        if (!found) throw new Error(`missing agent ${id}`);
+        if (!found) {
+          throw new Error(`missing agent ${id}`);
+        }
         return found;
       },
     } as unknown as Agents;
@@ -695,7 +701,9 @@ describe("dispatch tiers", () => {
       "local",
       {
         read: (machineId) =>
-          machineId ? (tiersByMachine[machineId] ?? {}) : {},
+          machineId !== undefined && machineId !== ""
+            ? (tiersByMachine[machineId] ?? {})
+            : {},
         random: () => 0,
         hostRuntimes: async (machine) =>
           machine === "local"
@@ -742,8 +750,9 @@ describe("dispatch tiers", () => {
       const remoteId = "m-remote-test";
       const ada = await world.agent("Ada");
       const localId = ada.machineId;
-      if (!localId)
+      if (localId === null || localId === "") {
         throw new Error("expected primary machineId on local agent");
+      }
       const bob = await world.agent("Bob", "codex");
       const temp = await world.agent("Temp");
 

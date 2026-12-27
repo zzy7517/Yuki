@@ -1,13 +1,10 @@
-import type {
-  AgentResults,
-  AgentUsage,
-  AgentView,
-} from "@yuki/client-contracts";
-import type { IconName } from "../../ui/icons";
-import type { RuntimeListing } from "./runtimes/listing";
-import { agentThinking, keptLevel } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { View, type JSX } from "nsh";
+import { AgentFace } from "../../components/agent-face";
+import { canHover } from "../../ui/pointer";
+import { uiText } from "../../i18n";
+import { useAgentRow, type AgentRowInput } from "./agents/row-model";
 import {
+  settingTriggerStyle,
   ActionItem,
   Button,
   colors,
@@ -15,29 +12,16 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { StatusDot } from "../../components/status-dot";
-import { showToast } from "../../components/toast";
-import { avatar, control, icon, space, weight } from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
-import { runtimeName } from "../../services/machine-refusal";
-import { ListRow, settingTriggerStyle } from "../../ui";
+  hoverFade,
+  StatusDot,
+  avatar,
+  control,
+  icon,
+  space,
+  weight,
+} from "../../ui";
 import { ModelSelect } from "../../components/host-model-picker";
 import { EntityRow, leadingBoxWidth, StatusLine } from "./section";
-
-/** 48,213 → "48k": a token count the way a row's meta line says it. */
-export function tokens(count: number) {
-  return new Intl.NumberFormat(formatLocale(), {
-    notation: "compact",
-    maximumFractionDigits: 1,
-  })
-    .format(count)
-    .toLowerCase();
-}
 
 /** The model menu's width on an agent's row: as wide as a model's name, and no wider. */
 const rowModelWidth = 160;
@@ -49,72 +33,19 @@ const rowModelWidth = 160;
  * as a pencil beside the menu and as the row itself. A runtime whose model is typed in the
  * editor keeps the row it had: its name, its state and a menu with the way in.
  */
-export function AgentSetting(props: {
-  agent: AgentView;
-  /** Whether this row sits inside a `SettingGroup` card (so its bottom rule is omitted). */
-  grouped?: boolean;
-  /** The avatar's side: the tablet draws it at 28, the dialog at 24. */
-  avatar?: number;
-  /** The phone stacks the status under the name and says what the agent wears. */
-  phone?: boolean;
-  /** What each machine has to run an agent on, as Settings has asked: a row whose runtime's
-   * models it knows offers them on the row. */
-  listing?: RuntimeListing;
-  onPress: () => void;
-}) {
-  const host = useHost();
+export function AgentSetting(
+  props: AgentRowInput & {
+    /** Whether this row sits inside a `SettingGroup` card (so its bottom rule is omitted). */
+    grouped?: boolean;
+    /** The avatar's side: the tablet draws it at 28, the dialog at 24. */
+    avatar?: number;
+    onPress: () => void;
+  },
+): JSX.Element {
   const c = colors();
-  follow(() => "usage");
-  const usage = () =>
-    host
-      .section<readonly AgentUsage[]>("usage", "agents")
-      ?.find((entry) => entry.agentId === props.agent.id)?.windows["7d"].total;
-  const brief = () =>
-    props.agent.instructions.split("\n")[0] || uiText("agentNoInstructions");
-  /** The agent's machine, and what it has to run the agent on. */
-  const machine = () => props.listing?.machineOf(props.agent.machineId);
-  const installed = () =>
-    machine() ? props.listing?.runtimes(machine()!) : undefined;
-  const runtime = () =>
-    installed()?.find((item) => item.id === props.agent.runtime);
-  const hasModels = () => Boolean(runtime()?.models.length);
-  /** The choice shown while the host keeps one: the row's own until the host's comes. */
-  const chosen = signal<string | undefined>(undefined);
-  const saving = signal(false);
-  async function choose(next: string) {
-    const agent = props.agent;
-    if (saving() || next === (agent.model ?? "")) return;
-    // The level stays where the new model takes it, and goes back to the model's default where
-    // not, as in the editor; said in a toast, the row having no place to warn.
-    const level = keptLevel(
-      agentThinking(agent.runtime, next, { runtimes: installed() }),
-      agent.thinkingLevel,
-    );
-    chosen.set(next);
-    saving.set(true);
-    const kept = await host.action(() =>
-      host.call<AgentResults["update"]>("agents", "update", {
-        agentId: agent.id,
-        model: next || null,
-        ...(level !== agent.thinkingLevel ? { thinkingLevel: level } : {}),
-      }),
-    );
-    saving.set(false);
-    chosen.set(undefined);
-    if (kept && agent.thinkingLevel && level !== agent.thinkingLevel)
-      showToast({
-        title: uiText("thinkingCleared", { level: agent.thinkingLevel }),
-      });
-  }
-  /** The menu's choices for a runtime that names its models: its default, then each of them. */
-  const items = () => [
-    { value: "", title: uiText("runtimeDefault") },
-    ...(runtime()?.models ?? []).map((entry) => ({
-      value: `${props.agent.runtime}:${entry.id}`,
-      title: entry.name,
-    })),
-  ];
-  const status = () => ({
+  const { chosen, saving, choose, items, hasModels, menuLabel, meta } =
+    useAgentRow(props);
+  const status = (): { label: string; color: string; running: boolean } => ({
     label:
       props.agent.status === "idle"
         ? uiText("idle")
@@ -124,55 +55,25 @@ export function AgentSetting(props: {
     color: props.agent.status === "working" ? c().blue : c().faint,
     running: props.agent.status === "working",
   });
-  /** Under the name: the runtime and the week's tokens off a phone; what the agent is told to
-   * be on a phone. A row without a menu says its model, as it has no menu to. */
-  const meta = () =>
-    host.can("agents.resolveRuntime")
-      ? [
-          runtimeName(props.agent.runtime),
-          hasModels() ? undefined : props.agent.model?.replace(/^[^:]+:/u, ""),
-          machine()?.name ??
-            host.names.machine?.(
-              props.agent.machineId ?? host.primaryId() ?? "",
-            ),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : [
-          hasModels()
-            ? (runtime()?.label ?? runtimeName(props.agent.runtime))
-            : (props.agent.model ?? runtimeName(props.agent.runtime)),
-          props.phone
-            ? brief()
-            : usage()
-              ? uiText("agentModelUsage", { usage: tokens(usage()!) })
-              : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-  const metaLine = () => (
+  const metaLine = (): JSX.Element => (
     <Label variant="small" tone="muted" lines={1}>
       {meta()}
     </Label>
   );
   /** The row as it was, for an agent whose model is chosen in the editor. */
-  const rowAsItWas = () => (
+  const rowAsItWas = (): JSX.Element => (
     <EntityRow
       grouped={props.grouped}
       title={props.agent.name}
       leading={
         <AgentFace id={props.agent.id} size={props.avatar ?? avatar.md} />
       }
-      leadingSize={props.phone ? leadingBoxWidth : props.avatar}
+      leadingSize={props.phone === true ? leadingBoxWidth : props.avatar}
       stacked={props.phone}
       caret={props.phone}
       meta={metaLine()}
       status={status()}
-      menuLabel={
-        host.can("agents.resolveRuntime")
-          ? uiText("agentEdit") + " · " + props.agent.name
-          : props.agent.name
-      }
+      menuLabel={menuLabel()}
       menu={
         <ActionItem label={uiText("settingsEdit")} onSelect={props.onPress} />
       }
@@ -181,11 +82,11 @@ export function AgentSetting(props: {
   );
   const side = props.avatar ?? avatar.md;
   /** The row with its model menu. */
-  const rowWithMenu = () => (
+  const rowWithMenu = (): JSX.Element => (
     <View
       style={{
         flexShrink: 0,
-        borderBottomWidth: props.grouped ? 0 : 1,
+        borderBottomWidth: props.grouped === true ? 0 : 1,
         borderColor: c().border,
       }}
     >
@@ -202,14 +103,16 @@ export function AgentSetting(props: {
         style={{
           ...row,
           alignItems: "flex-start",
-          minHeight: props.phone
-            ? control.touch
-            : space[8] + control.sm + space[8],
+          minHeight:
+            props.phone === true
+              ? control.touch
+              : space[8] + control.sm + space[8],
           gap: space[8],
           paddingLeft: space[16],
-          paddingRight: props.phone
-            ? space[16]
-            : space[16] + rowModelWidth + space[8] + control.sm + space[8],
+          paddingRight:
+            props.phone === true
+              ? space[16]
+              : space[16] + rowModelWidth + space[8] + control.sm + space[8],
           paddingVertical: space[8],
           cursor: "pointer",
           ...hoverFade(),
@@ -217,8 +120,8 @@ export function AgentSetting(props: {
       >
         <View
           style={{
-            width: props.phone ? leadingBoxWidth : side,
-            height: props.phone ? leadingBoxWidth : side,
+            width: props.phone === true ? leadingBoxWidth : side,
+            height: props.phone === true ? leadingBoxWidth : side,
             flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",

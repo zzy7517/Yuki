@@ -71,3 +71,40 @@ export interface Client {
   framesIn: number;
   bytesIn: number;
 }
+
+export type DaemonLog = (
+  scope: string,
+  message: string,
+  extra?: Record<string, unknown>,
+) => void;
+export type Shutdown = (why: string, force: boolean) => void;
+
+export const underWay = (entry: Entry): boolean =>
+  entry.work.busy(entry.session);
+export const unread = (entry: Entry): boolean =>
+  entry.readTo < entry.ring.lastSeq;
+
+/** All streams and connections for one process. Session and client identities survive across RPC handlers. */
+export class DaemonState {
+  readonly entries = new Map<string, Entry>();
+  readonly clients = new Set<Client>();
+  idleSince: number | null = null;
+  startingOrControlling = 0;
+  stopping = false;
+
+  readonly hostClients = (): Client[] =>
+    [...this.clients].filter(
+      (client) => client.kind === "host" && !client.closed,
+    );
+
+  readonly liveSessions = (): Entry[] =>
+    [...this.entries.values()].filter((entry) => !entry.dead);
+
+  /** A host joining or leaving resets both daemon and unattended-session timers. */
+  countAnew(): void {
+    this.idleSince = null;
+    for (const entry of this.entries.values()) {
+      entry.quietSince = null;
+    }
+  }
+}

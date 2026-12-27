@@ -1,5 +1,8 @@
+import type { AddressableAgent } from "../src/pages/chat/composer-recipients";
+import { Button } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import type { MemberView, MessageView } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import {
   computed,
   mount,
@@ -9,10 +12,10 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button } from "../src/components";
+
 import { NotificationHost } from "../src/components/notifications";
 import { setChatOpener } from "../src/services/chat-opener";
-import { Composer, type AddressableAgent } from "../src/pages/chat/composer";
+import { Composer } from "../src/pages/chat/composer";
 import {
   discardOutgoing,
   openComposerDraft,
@@ -34,7 +37,7 @@ function SteerTranscript(props: {
   members: MemberView[];
 }) {
   const host = useHost();
-  const origin = host.address()!.origin;
+  const origin = expectPresent(host.address()).origin;
   const store = openComposerDraft(origin, props.id);
   const rows = computed(() =>
     deliveries({
@@ -44,12 +47,18 @@ function SteerTranscript(props: {
     }).filter((entry) => !entry.waitsFor.length),
   );
   const actions = (id: string) => ({
-    onRetry: () => retryOutgoing(store, host, origin, props.id, id),
+    onRetry: () => {
+      retryOutgoing(store, host, origin, props.id, id);
+    },
     onEdit: () => {
       const message = store.outgoing().find((item) => item.id === id);
-      if (message) store.editing.set(message);
+      if (message) {
+        store.editing.set(message);
+      }
     },
-    onDiscard: () => discardOutgoing(store, host, props.id, id),
+    onDiscard: () => {
+      discardOutgoing(store, host, props.id, id);
+    },
   });
   return (
     <View testID="conversation-messages">
@@ -127,7 +136,9 @@ function Fixture() {
     );
   const leader = url.includes("leader");
   const opened = signal("");
-  setChatOpener((id) => opened.set(`opened ${id}`));
+  setChatOpener((id) => {
+    opened.set(`opened ${id}`);
+  });
   const removed = signal(false);
   const addressable: AddressableAgent[] = [
     {
@@ -187,16 +198,20 @@ function Fixture() {
       },
     ],
     async call(_target: string, action: string, args: Record<string, unknown>) {
-      if (action === "files") return { files: ["README.md"] };
-      if (action === "unattach")
+      if (action === "files") {
+        return { files: ["README.md"] };
+      }
+      if (action === "unattach") {
         result.set(
           `removed ${args.conversationId} ${uploadNames.get(String(args.attachmentId))}`,
         );
+      }
       if (action === "attach") {
-        if (args.name === "composer.test.tsx")
+        if (args.name === "composer.test.tsx") {
           await new Promise<void>((resolve) => {
             finishUpload = resolve;
           });
+        }
         if (
           args.name === "onboard.jpg" &&
           !uploadFailures.has(String(args.name))
@@ -230,7 +245,9 @@ function Fixture() {
             },
           });
         }
-        if (url.includes("refuse-plain")) throw new Error("the host went away");
+        if (url.includes("refuse-plain")) {
+          throw new Error("the host went away");
+        }
         resultBlocks.set(JSON.stringify(args.blocks));
         const sentFiles = (args.attachments as string[] | undefined) ?? [];
         resultFiles.set(
@@ -258,18 +275,20 @@ function Fixture() {
           },
         };
       }
-      if (action === "resetContext")
+      if (action === "resetContext") {
         result.set(`reset ${JSON.stringify(args)}`);
+      }
       if (action === "recall") {
         held.set([]);
         return { recalled: !handedOn };
       }
-      if (action === "stop")
+      if (action === "stop") {
         result.set(
           args.messageId
             ? `stopped ${args.conversationId}/${args.messageId}`
             : `stopped ${args.conversationId}`,
         );
+      }
       return {};
     },
   });
@@ -280,7 +299,7 @@ function Fixture() {
   // "?two-members": other agents in the chat, so the composer's recipient bar is drawn at any
   // width. At 640 a tablet's row is drawn with four.
   const twoMembers = UrlScheme.url()?.includes("two-members") === true;
-  if (windowSize().width === 640 || twoMembers)
+  if (windowSize().width === 640 || twoMembers) {
     for (const id of ["Bo", "Captain", "Cyrus", "Dana"])
       members.push({
         agentId: id,
@@ -288,21 +307,31 @@ function Fixture() {
         lastSeq: 0,
         status: "idle",
       });
+  }
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1, justifyContent: "center" }}>
         <Button
           label="Switch"
-          onPress={() => group.set(group() === "alpha" ? "beta" : "alpha")}
+          onPress={() => {
+            group.set(group() === "alpha" ? "beta" : "alpha");
+          }}
         />
         <If when={url.includes("remove-bo")}>
-          <Button label="Remove Bo" onPress={() => removed.set(true)} />
+          <Button
+            label="Remove Bo"
+            onPress={() => {
+              removed.set(true);
+            }}
+          />
         </If>
         <Button label="Finish upload" onPress={() => finishUpload?.()} />
         <If when={review && reviewDraft()}>
           <Button
             label="Fix checks"
-            onPress={() => reviewDraft()?.("Please fix #383\nCheck suite")}
+            onPress={() => {
+              reviewDraft()?.("Please fix #383\nCheck suite");
+            }}
           />
         </If>
         <Button label="Queue one" onPress={queueOne} />
@@ -314,12 +343,12 @@ function Fixture() {
         />
         <Button
           label="Quote"
-          onPress={() =>
+          onPress={() => {
             quote.set({
               conversationId: group(),
               text: " Line one\n\nLine two \n",
-            })
-          }
+            });
+          }}
         />
         <If when={url.includes("other-layout")}>
           <Composer

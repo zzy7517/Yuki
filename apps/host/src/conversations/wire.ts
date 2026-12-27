@@ -5,16 +5,18 @@ import {
   ATTACH_CHUNK_BYTES,
   parseChatAnswer,
   type DictationInput,
+  type ConversationSummary,
+  type SendResult,
 } from "@yuki/client-contracts";
 import { open as openFile } from "node:fs/promises";
 import { type Agents, scopedModel, type AgentSnapshot } from "../agents";
 import { type Artifacts } from "../artifacts";
 import { attachmentBytes, type Attachments } from "../attachments";
-import { type Args, op, Refusal } from "../wire";
+import { type Args, op, Refusal } from "@yuki/host-core/wire";
 import { type Engine } from "../conversations/engine";
 import { type ConversationRecord } from "../conversations/store";
 import { dictate, validRecording } from "@yuki/runtimes";
-import { ThinRuntime } from "../ssh/runtimes";
+import { ThinRuntime } from "../ssh/thin-runtime";
 import {
   observedCommandList,
   readList,
@@ -44,9 +46,9 @@ import {
 } from "../conversations/scope";
 import { type ConversationDrafts } from "../conversations/drafts";
 import { type Settings } from "../settings";
-import { type Store } from "../store";
+import { type Store } from "@yuki/host-core/store";
 import { type Tasks } from "../tasks";
-import { type Wire } from "../pipe/wire-service";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 import { type Runtime } from "@botiverse/oar";
 
 interface ConversationWireDeps {
@@ -126,31 +128,32 @@ export function registerConversationWire({
   draftSummary,
 }: ConversationWireDeps) {
   // Membership, title and history of an execution chat belong to its task.
-  const editableChat = (id: string) => {
+  const editableChat = (id: string): string => {
     const chat = drafts.get(id)?.chat ?? engine.conversations.get(id);
     if (
       chat !== undefined &&
       !describeConversation(chat, projects.get(chat.projectId)).canUpdateMeta
-    )
+    ) {
       throw new Refusal(
         "task_chat",
         "This conversation is managed by its task.",
       );
+    }
     return id;
   };
-  const conversationNow = (id: string) =>
+  const conversationNow = (id: string): ConversationSummary =>
     views.summary(engine.conversations.require(id));
 
   /** A free chat starts in its agent's own directory, including the global Leader's chat. */
-  const createFreeChat = (
+  const draftFreeChat = (
     agent: AgentSnapshot,
     name?: string,
     stewardId?: string | null,
-  ) => {
+  ): ConversationRecord => {
     const project = agents.ensureHome(agent.id);
     const directory = projects.requirePrimary(project);
     membersOn([project], [agent.id]);
-    return engine.conversations.create(
+    return engine.conversations.draft(
       {
         directoryIds: [directory.id],
         agentIds: [agent.id],
@@ -159,26 +162,29 @@ export function registerConversationWire({
       },
       { project, directories: [directory], agentOf },
     );
+  };
+  const createFreeChat = (
+    agent: AgentSnapshot,
+    name?: string,
+    stewardId?: string | null,
+  ): ConversationRecord => {
+    const chat = draftFreeChat(agent, name, stewardId);
+    engine.conversations.insertDraft(chat, [agent.id]);
+    return chat;
   };
   const createFreeChatDraft = (
     agent: AgentSnapshot,
     name?: string,
     stewardId?: string | null,
-  ) => {
-    const project = agents.ensureHome(agent.id);
-    const directory = projects.requirePrimary(project);
-    membersOn([project], [agent.id]);
-    const chat = engine.conversations.draft(
-      {
-        directoryIds: [directory.id],
-        agentIds: [agent.id],
-        name,
-        stewardId,
-      },
-      { project, directories: [directory], agentOf },
-    );
+  ): ConversationRecord => {
+    const chat = draftFreeChat(agent, name, stewardId);
     showConversation(chat.id);
-    drafts.register({ chat, close: () => hideConversation(chat.id) });
+    drafts.register({
+      chat,
+      close: () => {
+        hideConversation(chat.id);
+      },
+    });
     return chat;
   };
 
@@ -188,7 +194,9 @@ export function registerConversationWire({
   const initialGlobalLeader = (): AgentSnapshot | undefined => {
     // Anything kept under the key counts, a value that cannot be read included: it is not known
     // that nobody chose, so nobody is granted.
-    if (settings.has("leader.globalChat")) return undefined;
+    if (settings.has("leader.globalChat")) {
+      return undefined;
+    }
     const local = agents
       .list()
       .filter(
@@ -211,21 +219,25 @@ export function registerConversationWire({
     agentId: string | null,
     name?: string,
   ) => {
-    if (project.kind !== "project")
+    if (project.kind !== "project") {
       throw new Refusal("project_required", "Choose a project");
-    if (project.archived)
+    }
+    if (project.archived) {
       throw new Refusal("project_archived", "Restore the project first.", {
         projectId: project.id,
       });
-    if (!agentId)
+    }
+    if (agentId === null || agentId === "") {
       throw new Refusal("agent_required", "Choose an agent for this chat.", {
         projectId: project.id,
       });
+    }
     const agent = agents.require(agentId);
-    if (agent.systemRole)
+    if (agent.systemRole) {
       throw new Refusal("unknown_agent", "Choose a project agent.", {
         id: agentId,
       });
+    }
     if (project.mode === "local") {
       projects.requirePrimary(project);
     }
@@ -251,7 +263,7 @@ export function registerConversationWire({
     project: ProjectRecord,
     agentId: string | null,
     name?: string,
-  ) => {
+  ): ConversationRecord => {
     const spec = prepareProjectChat(project, agentId, name);
     return engine.conversations.create(spec.input, spec.deps);
   };
@@ -259,36 +271,47 @@ export function registerConversationWire({
     project: ProjectRecord,
     agentId: string | null,
     name?: string,
-  ) => {
+  ): ConversationRecord => {
     const spec = prepareProjectChat(project, agentId, name);
     const chat = engine.conversations.draft(spec.input, spec.deps);
     showConversation(chat.id);
-    drafts.register({ chat, close: () => hideConversation(chat.id) });
+    drafts.register({
+      chat,
+      close: () => {
+        hideConversation(chat.id);
+      },
+    });
     return chat;
   };
 
   // The project main chat is no longer an address: every message says its conversation.
-  const send = async (args: Args<ConversationArgs["send"]>) => {
+  const send = async (
+    args: Args<ConversationArgs["send"]>,
+  ): Promise<SendResult> => {
     const mode = args.optionalString("mode");
-    if (mode !== undefined && mode !== "queue" && mode !== "steer")
+    if (mode !== undefined && mode !== "queue" && mode !== "steer") {
       throw new Refusal("unknown_mode", `${mode} is not a way to send`, {
         mode,
       });
+    }
     const blocks = args.raw("blocks");
     const rawArtifactRefs = args.raw("artifactRefs");
     let artifactRefs: MessageArtifactCitation[] | undefined;
     if (rawArtifactRefs !== undefined) {
-      if (!Array.isArray(rawArtifactRefs))
+      if (!Array.isArray(rawArtifactRefs)) {
         throw new Refusal("bad_args", "artifactRefs must be a list");
+      }
       artifactRefs = [];
       for (const item of rawArtifactRefs) {
-        if (typeof item !== "object" || item === null)
+        if (typeof item !== "object" || item === null) {
           throw new Refusal("bad_args", "each artifactRef must be an object");
+        }
         const rec = item as Record<string, unknown>;
         const artifactId =
           typeof rec.artifactId === "string" ? rec.artifactId.trim() : "";
-        if (artifactId === "")
+        if (artifactId === "") {
           throw new Refusal("bad_args", "artifactRef needs artifactId");
+        }
         const found = artifacts.get(artifactId);
         const rawVer = rec.version;
         if (
@@ -296,11 +319,12 @@ export function registerConversationWire({
           (typeof rawVer !== "number" ||
             !Number.isInteger(rawVer) ||
             rawVer < 1)
-        )
+        ) {
           throw new Refusal(
             "bad_args",
             "artifactRef.version must be a positive integer",
           );
+        }
         const title =
           typeof rec.title === "string" && rec.title.trim() !== ""
             ? rec.title.trim()
@@ -322,9 +346,15 @@ export function registerConversationWire({
         ? undefined
         : describeConversation(conv, projects.get(conv.projectId));
     if (policy?.workspace.kind === "task_workspace") {
-      const steward = conv?.stewardId ? agents.get(conv.stewardId) : undefined;
-      if (!steward)
+      const steward =
+        conv?.stewardId !== undefined &&
+        conv.stewardId !== null &&
+        conv.stewardId !== ""
+          ? agents.get(conv.stewardId)
+          : undefined;
+      if (!steward) {
         throw new Refusal("no_agent", "No agent is assigned to this session.");
+      }
       await tasks.workspaceLocation(
         policy.workspace.taskId,
         policy.workspace.directoryId,
@@ -334,9 +364,10 @@ export function registerConversationWire({
     // A concurrent send may have saved the draft during the directory check.
     // Never use that check for a replacement draft with the same id.
     const pending = drafts.get(targetId);
-    if (pending && pending !== initial)
+    if (pending && pending !== initial) {
       throw new Refusal("no_workspace", "This workspace is unavailable");
-    return await engine.send(
+    }
+    return engine.send(
       {
         expectedAgentId: args.optionalString("expectedAgentId"),
         conversationId: args.string("conversationId"),
@@ -395,22 +426,28 @@ export function registerConversationWire({
           typeof rawWorkspaceTask !== "object" ||
           rawWorkspaceTask === null ||
           Array.isArray(rawWorkspaceTask)
-        )
+        ) {
           throw new Refusal("bad_args", "workspaceTask must be an object");
+        }
         const wt = rawWorkspaceTask as Record<string, unknown>;
-        if (typeof wt.taskId !== "string" || wt.taskId.trim() === "")
+        if (typeof wt.taskId !== "string" || wt.taskId.trim() === "") {
           throw new Refusal("bad_args", "workspaceTask.taskId is required");
-        if (wt.cwd !== undefined || wt.path !== undefined)
+        }
+        if (wt.cwd !== undefined || wt.path !== undefined) {
           throw new Refusal(
             "bad_args",
             "Task workspace chats never accept a client path",
           );
+        }
         const requested = new Set(agentIds);
-        if (named) requested.add(named);
-        if (requested.size > 1)
+        if (named !== undefined && named !== null && named !== "") {
+          requested.add(named);
+        }
+        if (requested.size > 1) {
           throw new Refusal("one_agent", "A free chat has one agent.", {
             count: requested.size,
           });
+        }
         const chosen = named ?? agentIds[0];
         const { chat, draft } = await tasks.createWorkspaceChatDraft({
           taskId: wt.taskId.trim(),
@@ -450,16 +487,22 @@ export function registerConversationWire({
       const resolveInputs = () => {
         let project: ProjectRecord;
         let directories: DirectoryRecord[];
-        const ownerId = givenProjectId || legacy[0];
-        if (ownerId) {
-          if (legacy[0] && legacy[0] !== ownerId)
+        const ownerId = (givenProjectId ?? "") || legacy[0];
+        if (ownerId !== undefined && ownerId !== "") {
+          if (
+            legacy[0] !== undefined &&
+            legacy[0] !== "" &&
+            legacy[0] !== ownerId
+          ) {
             throw new TypeError(
               "conversations.create: projectId is to be the first of projectIds",
             );
-          if (namedDirectories.length && legacy.length > 1)
+          }
+          if (namedDirectories.length > 0 && legacy.length > 1) {
             throw new TypeError(
               "Specify directoryIds or legacy projectIds, not both",
             );
+          }
           directories =
             legacy.length > 1
               ? projects.legacyDirectories(legacy, true)
@@ -467,24 +510,27 @@ export function registerConversationWire({
           project = projects.require(ownerId);
         } else if (namedDirectories.length) {
           const owners = projects.projectsOfDirectory(namedDirectories[0]!);
-          if (owners.length !== 1)
+          if (owners.length !== 1) {
             throw new Refusal(
               "project_required",
               "Specify the project for these directories",
             );
+          }
           project = owners[0]!;
           directories = projects.selection(project.id, namedDirectories);
         } else {
           // No project: a free chat with the one agent named, in that agent's own directory.
-          if (agentIds.length === 0)
+          if (agentIds.length === 0) {
             throw new Refusal(
               "no_members",
               "a conversation needs at least one member",
             );
-          if (agentIds.length !== 1)
+          }
+          if (agentIds.length !== 1) {
             throw new Refusal("one_agent", "a bot has one agent", {
               count: agentIds.length,
             });
+          }
           return {
             kind: "free" as const,
             agent: agents.require(agentIds[0]!),
@@ -495,11 +541,14 @@ export function registerConversationWire({
           return { kind: "agent_home" as const, project, directories };
         }
         const requested = new Set(agentIds);
-        if (named) requested.add(named);
-        if (requested.size > 1)
+        if (named !== undefined && named !== null && named !== "") {
+          requested.add(named);
+        }
+        if (requested.size > 1) {
           throw new Refusal("one_agent", "A project chat has one agent.", {
             count: requested.size,
           });
+        }
         const chosen = named ?? agentIds[0];
         return { kind: "project" as const, project, agentId: chosen ?? null };
       };
@@ -527,7 +576,12 @@ export function registerConversationWire({
             },
           );
           showConversation(chat.id);
-          drafts.register({ chat, close: () => hideConversation(chat.id) });
+          drafts.register({
+            chat,
+            close: () => {
+              hideConversation(chat.id);
+            },
+          });
         } else {
           chat = projectChatDraft(
             target.project,
@@ -609,9 +663,10 @@ export function registerConversationWire({
       async (args) => {
         const chosen =
           args.optionalString("agentId") ?? namingSettings(settings).agentId;
-        if (chosen === null)
+        if (chosen === null) {
           throw new Refusal("no_agent", "no agent was chosen to name a chat");
-        return await titles.tryWith(chosen, args.optionalString("text"));
+        }
+        return titles.tryWith(chosen, args.optionalString("text"));
       },
       { unordered: true },
     ),
@@ -620,38 +675,42 @@ export function registerConversationWire({
     op(wire, "conversations", "update", (args) => {
       const id = editableChat(args.string("conversationId"));
       const archived = args.optionalBoolean("archived");
-      if (archived && globalLeader()?.conversationId === id)
+      if (archived === true && globalLeader()?.conversationId === id) {
         throw new Refusal(
           "global_leader_chat",
           "Change or unset the global Leader before archiving this chat.",
           { conversationId: id },
         );
+      }
       // The directories a legacy multi-agent topic works in, in order (`ADR-0003`).
       if (args.raw("directoryIds") !== undefined) {
         const current = engine.conversations.require(id);
         const project = projects.get(current.projectId);
         const policy = describeConversation(current, project);
-        if (project === undefined || policy.scope !== "project")
+        if (project === undefined || policy.scope !== "project") {
           throw new Refusal(
             "directory_not_in_project",
             "This chat is not in a project, so it works in no directory of one.",
             { conversationId: id },
           );
+        }
         const named = [...new Set(args.strings("directoryIds"))].filter(
           (one) => one.trim() !== "",
         );
-        if (named.length === 0)
+        if (named.length === 0) {
           throw new Refusal(
             "directories_incomplete",
             "A chat works in at least one directory.",
             { conversationId: id },
           );
-        if (!policy.canEditDirectories)
+        }
+        if (!policy.canEditDirectories) {
           throw new Refusal(
             "project_directories",
             "Manage directories on the project.",
             { projectId: project.id },
           );
+        }
         const chosen = projects.selection(project.id, named);
         engine.conversations.setDirectories(
           id,
@@ -669,7 +728,9 @@ export function registerConversationWire({
       });
       moved([id]);
       wire.pushNow("channels");
-      if (archived !== undefined) wire.pushNow("inbox");
+      if (archived !== undefined) {
+        wire.pushNow("inbox");
+      }
       return { conversation: views.summary(record) };
     }),
   );
@@ -681,27 +742,33 @@ export function registerConversationWire({
       const policy = describeConversation(chat, project);
       const one = args.optionalString("agentId");
       const joining = one === undefined ? args.strings("agentIds") : [one];
-      if (chat.directAgentId || policy.workspace.kind === "task_workspace")
+      if (
+        (chat.directAgentId !== undefined && chat.directAgentId !== "") ||
+        policy.workspace.kind === "task_workspace"
+      ) {
         throw new Refusal(
           "one_agent",
           "Single-agent chats cannot add participants.",
         );
+      }
       if (policy.scope === "project") {
         store.transaction(() => {
           for (const agentId of [...new Set(joining)]) {
             const agent = agents.require(agentId);
             const machineId = agent.machineId ?? primary.id;
-            if (project.mode === "local" && machineId !== project.machineId)
+            if (project.mode === "local" && machineId !== project.machineId) {
               throw agentOtherMachine(agent, project.machineId);
+            }
             if (
               project.mode === "git" &&
               projects.checkoutsOnMachine(project.id, machineId).length === 0
-            )
+            ) {
               throw machineCheckoutMissing(
                 project,
                 machineId,
                 project.repos.map((one) => one.id),
               );
+            }
             engine.conversations.touch(id, agentId);
           }
         });
@@ -720,8 +787,9 @@ export function registerConversationWire({
       const chat = engine.conversations.require(id);
       const policy = describeConversation(chat, projects.get(chat.projectId));
       // Who took part in a project's chat is a record of the past, and is kept.
-      if (policy.scope !== "project")
+      if (policy.scope !== "project") {
         await engine.part(id, args.string("agentId"));
+      }
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
@@ -736,16 +804,17 @@ export function registerConversationWire({
         agent.systemRole ||
         chat.archived ||
         project.archived ||
-        (chat.directAgentId
+        (chat.directAgentId !== undefined && chat.directAgentId !== ""
           ? directRecipient(chat)
           : globalLeader()?.conversationId === id
             ? globalLeader()?.agentId
             : undefined) !== agent.id
-      )
+      ) {
         throw new Refusal(
           "leader_changed",
           "Select the current recipient again.",
         );
+      }
       checkIdle(chat);
       const model = scopedModel(agent, args.nullableString("model"));
       store.run(
@@ -768,35 +837,44 @@ export function registerConversationWire({
         const project = projects.require(asked.projectId);
         const policy = describeConversation(asked, project);
         if (
-          !asked.directAgentId ||
+          asked.directAgentId === undefined ||
+          asked.directAgentId === "" ||
           policy.scope !== "project" ||
           asked.archived ||
           project.archived
-        )
+        ) {
           throw new Refusal(
             "not_addressable_here",
             "Choose an active project chat.",
           );
-        if (directRecipient(asked) !== previous)
+        }
+        if (directRecipient(asked) !== previous) {
           throw new Refusal(
             "leader_changed",
             "The chat changed. Select the agent again.",
           );
+        }
         const next = agents.require(agentId);
-        if (next.systemRole !== null)
+        if (next.systemRole !== null) {
           throw new Refusal("unknown_agent", "Choose a project agent.", {
             id: next.id,
           });
-        if (previous === agentId) return { conversation: draftSummary(asked) };
-        if (draft.fork !== undefined)
+        }
+        if (previous === agentId) {
+          return { conversation: draftSummary(asked) };
+        }
+        if (draft.fork !== undefined) {
           throw new Refusal(
             "fork_agent_locked",
             "Send a message before switching agents on a forked chat.",
           );
+        }
         membersOn([project], [next.id]);
         asked.stewardId = next.id;
         asked.directAgentId = next.id;
-        if (asked.nameSource === "agent") asked.name = next.name;
+        if (asked.nameSource === "agent") {
+          asked.name = next.name;
+        }
         asked.updatedAt = deps.now?.() ?? Date.now();
         wire.pushNow(`conversations.${id}`);
         return { conversation: draftSummary(asked) };
@@ -814,26 +892,30 @@ export function registerConversationWire({
       const askedProject = projects.get(asked.projectId);
       const policy = describeConversation(asked, askedProject);
       // Legacy clients cannot supply the previous recipient required for a handoff.
-      if (policy.scope === "project")
+      if (policy.scope === "project") {
         throw new Refusal(
           "leader_is_project_wide",
           "A project’s chat is the agent it is with. Open that agent’s own chat instead.",
         );
-      if (asked.archived)
+      }
+      if (asked.archived) {
         throw new Refusal("archived", "This conversation is archived.");
+      }
       const agentId = args.nullableString("agentId") ?? null;
       let createdHome = false;
       if (policy.workspace.kind === "task_workspace") {
-        if (agentId === null)
+        if (agentId === null) {
           throw new Refusal(
             "bad_args",
             "A task-workspace chat requires an agent.",
           );
+        }
         const next = agents.require(agentId);
-        if (next.systemRole !== null)
+        if (next.systemRole !== null) {
           throw new Refusal("unknown_agent", "Choose a regular agent.", {
             id: next.id,
           });
+        }
         await tasks.workspaceLocation(
           policy.workspace.taskId,
           policy.workspace.directoryId,
@@ -841,46 +923,59 @@ export function registerConversationWire({
         );
         if (draft && drafts.get(id) === draft) {
           const project = projects.require(asked.projectId);
-          if (project.kind === "agent_home" && project.ownerAgentId !== agentId)
+          if (
+            project.kind === "agent_home" &&
+            project.ownerAgentId !== agentId
+          ) {
             throw new Refusal(
               "not_your_home",
               "Choose the owner of this directory.",
             );
-          if (draft.fork !== undefined && agentId !== asked.stewardId)
+          }
+          if (draft.fork !== undefined && agentId !== asked.stewardId) {
             throw new Refusal(
               "fork_agent_locked",
               "Send a message before switching agents on a forked chat.",
             );
+          }
           asked.stewardId = agentId;
-          if (asked.nameSource === "agent") asked.name = next.name;
+          if (asked.nameSource === "agent") {
+            asked.name = next.name;
+          }
           asked.updatedAt = deps.now?.() ?? Date.now();
           wire.pushNow(`conversations.${id}`);
           return { conversation: draftSummary(asked) };
         }
       } else if (agentId !== null) {
         const next = agents.require(agentId);
-        if (next.systemRole !== null)
+        if (next.systemRole !== null) {
           throw new Refusal("unknown_agent", "Choose a regular agent.", {
             id: next.id,
           });
+        }
         const bound = [projects.require(asked.projectId)];
         if (policy.migratesAgentHome) {
           createdHome = projects.homeOf(next.id) === undefined;
           const nextHome = agents.ensureHome(next.id);
           membersOn([nextHome], [agentId]);
           if (draft && drafts.get(id) === draft) {
-            if (draft.fork !== undefined && agentId !== asked.stewardId)
+            if (draft.fork !== undefined && agentId !== asked.stewardId) {
               throw new Refusal(
                 "fork_agent_locked",
                 "Send a message before switching agents on a forked chat.",
               );
+            }
             const nextDir = projects.requirePrimary(nextHome);
             asked.projectId = nextHome.id;
             asked.directoryIds = [nextDir.id];
             asked.stewardId = agentId;
-            if (asked.nameSource === "agent") asked.name = next.name;
+            if (asked.nameSource === "agent") {
+              asked.name = next.name;
+            }
             asked.updatedAt = deps.now?.() ?? Date.now();
-            if (createdHome) wire.pushNow("projects");
+            if (createdHome) {
+              wire.pushNow("projects");
+            }
             wire.pushNow(`conversations.${id}`);
             return { conversation: draftSummary(asked) };
           }
@@ -899,15 +994,18 @@ export function registerConversationWire({
         agentId !== null &&
         agentId !== engine.conversations.require(id).stewardId &&
         globalLeader()?.conversationId === id
-      )
+      ) {
         throw new Refusal(
           "global_leader_chat",
           "This chat is the global Leader's door. Choose another door, or end it, before changing who it is with.",
           { conversationId: id },
         );
+      }
       await engine.appoint(id, agentId);
       wire.pushNow("channels");
-      if (createdHome) wire.pushNow("projects");
+      if (createdHome) {
+        wire.pushNow("projects");
+      }
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
@@ -918,25 +1016,29 @@ export function registerConversationWire({
     op(wire, "conversations", "ensureGlobalLeader", (args) => {
       const result = store.transaction(() => {
         const existing = globalLeader();
-        if (existing) return { globalLeader: existing, created: false };
+        if (existing) {
+          return { globalLeader: existing, created: false };
+        }
         const requested = args.optionalString("agentId");
         const initial =
           requested === undefined ? initialGlobalLeader() : undefined;
         // First setup seats nobody on a runtime no Leader session can be confined on: the one
         // it would have picked is named for the page to say why, and the person chooses.
-        if (initial !== undefined && !agents.canLead(initial))
+        if (initial !== undefined && !agents.canLead(initial)) {
           throw new Refusal(
             "global_leader_required",
             `${initial.name} cannot be the global Leader. Choose an agent for the global Leader chat.`,
             { agentId: initial.id },
           );
+        }
         const agent =
           requested === undefined ? initial : agents.require(requested);
-        if (!agent || agent.systemRole !== null)
+        if (!agent || agent.systemRole !== null) {
           throw new Refusal(
             "global_leader_required",
             "Choose an agent for the global Leader chat.",
           );
+        }
         const chat = createFreeChat(agent);
         settings.set("leader.globalChat", chat.id);
         return {
@@ -957,22 +1059,28 @@ export function registerConversationWire({
       const previous = args.string("previousAgentId");
       const agentId = args.string("agentId");
       const current = globalLeader();
-      if (current?.conversationId !== id || current.agentId !== previous)
+      if (current?.conversationId !== id || current.agentId !== previous) {
         throw new Refusal(
           "leader_changed",
           "The Leader changed. Select the agent again.",
         );
-      if (previous === agentId) return { globalLeader: current };
+      }
+      if (previous === agentId) {
+        return { globalLeader: current };
+      }
       const next = agents.require(agentId);
-      if (next.systemRole !== null)
+      if (next.systemRole !== null) {
         throw new Refusal(
           "global_leader_required",
           "Choose an ordinary agent for the Leader chat.",
         );
+      }
       const createdHome = projects.homeOf(next.id) === undefined;
       membersOn([agents.ensureHome(next.id)], [next.id]);
       await engine.appoint(id, next.id, "idleOnly");
-      if (createdHome) wire.pushNow("projects");
+      if (createdHome) {
+        wire.pushNow("projects");
+      }
       wire.pushNow("channels");
       moved([id]);
       return { globalLeader: { conversationId: id, agentId: next.id } };
@@ -1070,23 +1178,25 @@ export function registerConversationWire({
         const conversation = draft?.chat ?? engine.conversations.require(id);
         const agentId = args.string("agentId");
         const project = projects.get(conversation.projectId);
+        const draftMember =
+          conversation.stewardId ?? conversation.directAgentId;
+        const members = draft
+          ? []
+          : engine.conversations.participants(conversation.id);
         const memberCount = draft
-          ? (conversation.stewardId ?? conversation.directAgentId)
-            ? 1
-            : 0
-          : engine.conversations.participants(conversation.id).length;
+          ? Number((draftMember ?? "") !== "")
+          : members.length;
         const isMember = draft
-          ? (conversation.stewardId ?? conversation.directAgentId) === agentId
-          : engine.conversations
-              .participants(conversation.id)
-              .some((one) => one.agentId === agentId);
+          ? draftMember === agentId
+          : members.some((one) => one.agentId === agentId);
         // A dictation is sent in a chat one agent answers.
         if (
           conversation.archived ||
           !isSoloChat(conversation, project, memberCount) ||
           (leaderOf(conversation, project) !== agentId && !isMember)
-        )
+        ) {
           throw new Refusal("wrong_agent", "Choose an agent of this chat");
+        }
         const { runtime, cwd } = await conversationRuntime(
           agentId,
           conversation,
@@ -1099,21 +1209,24 @@ export function registerConversationWire({
             location !== "cloud" &&
             location !== "host-local" &&
             location !== "unknown"
-          )
+          ) {
             throw new Refusal(
               "invalid_location",
               "Select the recognizer location",
             );
-          if (!validRecording(data))
+          }
+          if (!validRecording(data)) {
             return { kind: "unavailable" as const, code: "invalid_audio" };
+          }
           input = { kind: "transcribe", id: args.string("id"), location, data };
         }
-        if (runtime instanceof ThinRuntime)
+        if (runtime instanceof ThinRuntime) {
           return runtime.runtimes.rpc(
             "runtime.dictation",
             { runtimeId: runtime.id, cwd, input },
             90000,
           );
+        }
         return dictate(runtime, cwd, input);
       },
       { unordered: true },
@@ -1131,8 +1244,9 @@ export function registerConversationWire({
           kind !== "skills" &&
           kind !== "mcpServers" &&
           kind !== "tools"
-        )
+        ) {
           throw new Refusal("bad_inventory", "Unknown inventory");
+        }
         const { runtime, cwd, machineId } = workspaceRuntime(
           args.string("agentId"),
           args.string("projectId"),
@@ -1170,7 +1284,9 @@ export function registerConversationWire({
         const leader = leaderOf(conversation, project);
         // The commands of the agent a slash command would go to: who a message that names
         // nobody wakes. A chat whose agent is not there yet has none to list.
-        if (leader === null) return { commands: [] };
+        if (leader === null) {
+          return { commands: [] };
+        }
         const { runtime, cwd, machineId } = await conversationRuntime(
           leader,
           conversation,
@@ -1193,11 +1309,12 @@ export function registerConversationWire({
   offs.push(
     op(wire, "conversations", "resetContext", async (args) => {
       const scope = args.optionalString("scope");
-      if (scope !== undefined && scope !== "project")
+      if (scope !== undefined && scope !== "project") {
         throw new Refusal("bad_scope", "scope is project, or left out", {
           scope,
         });
-      return await engine.resetContext(
+      }
+      return engine.resetContext(
         editableChat(args.string("conversationId")),
         scope,
       );
@@ -1208,12 +1325,13 @@ export function registerConversationWire({
     // through `Session.answerQuestion`, and the turn goes on.
     op(wire, "conversations", "answerAsk", async (args) => {
       const answer = parseChatAnswer(args.raw("answer"));
-      if (answer === undefined)
+      if (answer === undefined) {
         throw new Refusal(
           "bad_answer",
           "an answer is a choice, some text, or a decline",
         );
-      return await engine.questions.answerReply({
+      }
+      return engine.questions.answerReply({
         conversationId: args.string("conversationId"),
         messageId: args.string("messageId"),
         requestId: args.string("requestId"),
@@ -1263,8 +1381,9 @@ export function registerConversationWire({
           [beforeSeq, afterSeq, aroundMessageId].filter(
             (value) => value !== undefined,
           ).length > 1
-        )
+        ) {
           throw new Refusal("bad_args", "Choose one history cursor");
+        }
         return views.history(id, {
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           ...(afterSeq !== undefined ? { afterSeq } : {}),
@@ -1328,8 +1447,9 @@ export function registerConversationWire({
       async (args) => {
         engine.conversations.require(args.string("conversationId"));
         const file = await attachments.read(args.string("attachmentId"));
-        if (file === undefined)
+        if (file === undefined) {
           throw new Refusal("not_found", "there is no such file");
+        }
         return {
           contentType: file.attachment.contentType,
           data: (await attachmentBytes(file.path)).toString("base64"),
@@ -1349,8 +1469,9 @@ export function registerConversationWire({
       "readChunk",
       async (args) => {
         const file = await attachments.read(args.string("attachmentId"));
-        if (file === undefined)
+        if (file === undefined) {
           throw new Refusal("not_found", "there is no such file");
+        }
         const offset = Math.max(0, args.optionalInteger("offset") ?? 0);
         const requested = args.optionalInteger("length") ?? ATTACH_CHUNK_BYTES;
         const length = Math.max(1, Math.min(requested, ATTACH_CHUNK_BYTES));
@@ -1388,5 +1509,5 @@ export function registerConversationWire({
       { unordered: true },
     ),
   );
-  return { createFreeChat };
+  return { draftFreeChat };
 }

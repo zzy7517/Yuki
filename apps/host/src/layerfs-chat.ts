@@ -9,7 +9,7 @@ import type { ConversationRecord } from "./conversations/store";
 import type { Engine } from "./conversations/engine";
 import type { Projects } from "./projects";
 import type { Settings } from "./settings";
-import { type Args, Refusal } from "./wire";
+import { type Args, Refusal } from "@yuki/host-core/wire";
 
 const INSTALL_CHATS_KEY = "layerfs.installChats";
 const UPSTREAM_GUIDE_URL = `https://github.com/Ephemeral-AI-Lab/layerfs/blob/${LAYERFS_VERSION}/docs/install/README.md`;
@@ -43,7 +43,7 @@ export interface LayerInstallChatDeps {
   defaultAgent: () => unknown;
   globalLeaderAgent: () => string | null;
   inspectTarget: (machineId: string) => Promise<LayerInstallChatTarget>;
-  createFreeChat: (
+  draftFreeChat: (
     agent: AgentSnapshot,
     name?: string,
     stewardId?: string | null,
@@ -53,11 +53,14 @@ export interface LayerInstallChatDeps {
 
 function readInstallChats(settings: Settings): Record<string, string> {
   const raw = settings.get(INSTALL_CHATS_KEY);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
   const result: Record<string, string> = {};
   for (const [machineId, conversationId] of Object.entries(raw)) {
-    if (typeof conversationId === "string" && conversationId !== "")
+    if (typeof conversationId === "string" && conversationId !== "") {
       result[machineId] = conversationId;
+    }
   }
   return result;
 }
@@ -72,9 +75,15 @@ export function saveInstallChat(
   settings.set(INSTALL_CHATS_KEY, map);
 }
 
-export function clearInstallChat(settings: Settings, machineId: string): void {
+function clearInstallChat(
+  settings: Settings,
+  machineId: string,
+  conversationId: string,
+): void {
   const map = readInstallChats(settings);
-  if (!(machineId in map)) return;
+  if (map[machineId] !== conversationId) {
+    return;
+  }
   delete map[machineId];
   settings.set(INSTALL_CHATS_KEY, map);
 }
@@ -84,7 +93,9 @@ export function machineForInstallChat(
   conversationId: string,
 ): string | undefined {
   for (const [machineId, saved] of Object.entries(readInstallChats(settings))) {
-    if (saved === conversationId) return machineId;
+    if (saved === conversationId) {
+      return machineId;
+    }
   }
   return undefined;
 }
@@ -93,7 +104,9 @@ function fuseSummary(
   checks: LayerGuide["checks"],
   locale: "en" | "zh",
 ): string[] {
-  if (!checks) return [];
+  if (!checks) {
+    return [];
+  }
   const lines: string[] = [];
   if (checks.helper === "missing") {
     const cmd =
@@ -255,7 +268,7 @@ export function createLayerInstallChat(
   deps: LayerInstallChatFullDeps,
 ): LayerInstallChatController {
   const pending = new Map<string, Promise<LayerChatResult>>();
-  const verifying = new Set<string>();
+  const verifying = new Map<string, Promise<void>>();
 
   const open = async (
     args: Args<OperationArgs["layerfs"]["installChat"]>,
@@ -275,16 +288,22 @@ export function createLayerInstallChat(
     const work = (async (): Promise<LayerChatResult> => {
       const target = await deps.inspectTarget(machineId);
       const { status } = target.guide;
-      if (status !== "noPackage" && status !== "needsFuse")
+      if (status !== "noPackage" && status !== "needsFuse") {
         return { kind: "changed" };
+      }
 
       const eligible = (
         agent: AgentSnapshot | undefined,
       ): AgentSnapshot | undefined => {
-        if (!agent || agent.systemRole) return undefined;
-        if ((agent.machineId ?? deps.primaryId) !== machineId) return undefined;
-        if (machineId !== deps.primaryId && !deps.projects.homeOf(agent.id))
+        if (!agent || agent.systemRole) {
           return undefined;
+        }
+        if ((agent.machineId ?? deps.primaryId) !== machineId) {
+          return undefined;
+        }
+        if (machineId !== deps.primaryId && !deps.projects.homeOf(agent.id)) {
+          return undefined;
+        }
         return agent;
       };
 
@@ -297,7 +316,7 @@ export function createLayerInstallChat(
       }
 
       const existingId = readInstallChats(deps.settings)[machineId];
-      if (existingId) {
+      if (existingId !== undefined && existingId !== "") {
         const existing = deps.engine.conversations.get(existingId);
         if (
           existing &&
@@ -307,7 +326,7 @@ export function createLayerInstallChat(
         ) {
           return { kind: "chat", conversationId: existing.id, created: false };
         }
-        clearInstallChat(deps.settings, machineId);
+        clearInstallChat(deps.settings, machineId, existingId);
       }
 
       let chosen: AgentSnapshot | undefined;
@@ -320,7 +339,9 @@ export function createLayerInstallChat(
           deps.globalLeaderAgent(),
         ];
         for (const id of candidates) {
-          if (!id) continue;
+          if (id === null || id === "") {
+            continue;
+          }
           const found = eligible(deps.agents.get(id));
           if (found) {
             chosen = found;
@@ -336,10 +357,12 @@ export function createLayerInstallChat(
         }
       }
 
-      if (!chosen) return { kind: "agent" };
+      if (!chosen) {
+        return { kind: "agent" };
+      }
 
       const title =
-        givenTitle ||
+        (givenTitle ?? "") ||
         (locale === "zh"
           ? `安装 LayerFS · ${target.machineName}`
           : `Install LayerFS · ${target.machineName}`);
@@ -353,14 +376,23 @@ export function createLayerInstallChat(
         checks: target.guide.checks,
       });
 
-      const record = deps.createFreeChat(chosen, title, chosen.id);
-      saveInstallChat(deps.settings, machineId, record.id);
-      deps.publishConversation(record.id);
-      await deps.engine.send({
-        conversationId: record.id,
-        text: prompt,
-        mentions: [],
-      });
+      // The chat is durable only when its first prompt and reply are accepted.
+      const record = deps.draftFreeChat(chosen, title, chosen.id);
+      await deps.engine.send(
+        {
+          conversationId: record.id,
+          text: prompt,
+          mentions: [],
+        },
+        {
+          chat: record,
+          uploads: new Map(),
+          accepted: () => {
+            saveInstallChat(deps.settings, machineId, record.id);
+            deps.publishConversation(record.id);
+          },
+        },
+      );
       return { kind: "chat", conversationId: record.id, created: true };
     })();
 
@@ -368,30 +400,49 @@ export function createLayerInstallChat(
     try {
       return await work;
     } finally {
-      if (pending.get(machineId) === work) pending.delete(machineId);
+      if (pending.get(machineId) === work) {
+        pending.delete(machineId);
+      }
     }
   };
 
-  const onReply = async (conversationId: string): Promise<void> => {
-    const machineId = machineForInstallChat(deps.settings, conversationId);
-    if (!machineId || verifying.has(machineId)) return;
-    const conv = deps.engine.conversations.get(conversationId);
-    if (!conv || conv.archived) {
-      clearInstallChat(deps.settings, machineId);
-      return;
-    }
-    verifying.add(machineId);
+  const verify = async (
+    machineId: string,
+    conversationId: string,
+  ): Promise<void> => {
+    const active = (): boolean => {
+      if (readInstallChats(deps.settings)[machineId] !== conversationId) {
+        return false;
+      }
+      const chat = deps.engine.conversations.get(conversationId);
+      if (chat && !chat.archived) {
+        return true;
+      }
+      clearInstallChat(deps.settings, machineId, conversationId);
+      return false;
+    };
     try {
-      const current = await deps.checkStatus(machineId);
-      if (current === "enabled") {
-        clearInstallChat(deps.settings, machineId);
+      if (!active()) {
         return;
       }
-      if (current !== "available" && current !== "automatic") return;
+      const current = await deps.checkStatus(machineId);
+      if (!active()) {
+        return;
+      }
+      if (current === "enabled") {
+        clearInstallChat(deps.settings, machineId, conversationId);
+        return;
+      }
+      if (current !== "available" && current !== "automatic") {
+        return;
+      }
       const outcome = await deps.verifyAndEnable(machineId);
+      if (!active()) {
+        return;
+      }
       const machine = deps.machineLabel(machineId);
       if (outcome.status === "enabled") {
-        clearInstallChat(deps.settings, machineId);
+        clearInstallChat(deps.settings, machineId, conversationId);
         deps.engine.timeline.system(
           conversationId,
           `LayerFS verified and enabled automatically on ${machine}.`,
@@ -404,13 +455,15 @@ export function createLayerInstallChat(
       ) {
         deps.engine.timeline.system(
           conversationId,
-          outcome.detail
+          outcome.detail !== undefined && outcome.detail !== ""
             ? `LayerFS mount verification failed on ${machine}: ${outcome.detail}`
             : `LayerFS mount verification failed on ${machine}.`,
           {
             event: "layerfs_verify_failed",
             machine,
-            ...(outcome.detail ? { detail: outcome.detail } : {}),
+            ...(outcome.detail !== undefined && outcome.detail !== ""
+              ? { detail: outcome.detail }
+              : {}),
           },
         );
         deps.notifyChanged(conversationId);
@@ -419,8 +472,31 @@ export function createLayerInstallChat(
       deps.warn(
         `[layerfs] auto-verify after install chat failed: ${String(error)}`,
       );
+    }
+  };
+
+  // A later reply may be from a replacement chat. Serialize checks on the
+  // machine while preserving each reply's own chat identity.
+  const onReply = async (conversationId: string): Promise<void> => {
+    const machineId = machineForInstallChat(deps.settings, conversationId);
+    if (machineId === undefined || machineId === "") {
+      return;
+    }
+    const previous = verifying.get(machineId);
+    const check = async (): Promise<void> => {
+      if (previous) {
+        await Promise.allSettled([previous]);
+      }
+      await verify(machineId, conversationId);
+    };
+    const work = check();
+    verifying.set(machineId, work);
+    try {
+      await work;
     } finally {
-      verifying.delete(machineId);
+      if (verifying.get(machineId) === work) {
+        verifying.delete(machineId);
+      }
     }
   };
 

@@ -44,11 +44,12 @@ export function inboxSecondLine(
           )
         : uiText(LINE[item.kind]);
   const who = actorName.trim();
-  if (who !== "")
+  if (who !== "") {
     return {
       text: uiText("inboxLineBy", { name: who, action }),
       woke: false,
     };
+  }
   const chat = WAITS.has(item.kind) ? conversationName.trim() : "";
   return {
     text: chat === "" ? action : uiText("inboxLineIn", { action, name: chat }),

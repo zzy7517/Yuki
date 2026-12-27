@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRuntimeInfo,
   AgentView,
@@ -23,7 +24,7 @@ import { createHost, Host } from "../../src/services/host";
 
 const page = () => (UrlScheme.url() ?? "").split("/").at(-1) ?? "";
 const all = () => page().endsWith("-all");
-const at = () => page().replace(/-all$/, "");
+const at = () => page().replace(/-all$/u, "");
 
 const agent = (
   id: string,
@@ -60,7 +61,7 @@ const pi = agent("pi", "Pi", "pi", false);
 
 const model = (id: string) => ({
   id,
-  name: id[0]!.toUpperCase() + id.slice(1),
+  name: expectPresent(id[0]).toUpperCase() + id.slice(1),
   default: true,
   efforts: [],
 });
@@ -138,7 +139,7 @@ function Fixture() {
     conversationId: "home",
     agentId: all() ? "pi" : "vibe",
   });
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -167,6 +168,7 @@ function Fixture() {
         },
       },
     }));
+  };
   sync();
   host.everConnected.set(true);
   host.call = (async (
@@ -177,8 +179,9 @@ function Fixture() {
     log.push(`call:${name}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
     if (name === "agents" && action === "runtimes") {
-      if (args.ids === true)
+      if (args.ids === true) {
         return { runtimes: [], ids: rows.map((one) => one.id) };
+      }
       return {
         runtimes:
           typeof args.runtime === "string"
@@ -187,7 +190,7 @@ function Fixture() {
       };
     }
     // A configuration made from the form: the agent of the runtime it was made on.
-    if (name === "agents" && action === "resolveRuntime")
+    if (name === "agents" && action === "resolveRuntime") {
       return {
         agent: {
           ...(rows.find((one) => one.id === args.runtime)?.canLead === false
@@ -198,6 +201,7 @@ function Fixture() {
           runtimeOnly: true,
         },
       };
+    }
     if (name === "conversations" && action === "switchGlobalLeader") {
       globalLeader.set({
         conversationId: "home",
@@ -223,9 +227,16 @@ function Fixture() {
           <RuntimeButton
             purpose="leader"
             current={globalLeader().agentId}
-            onSelect={(id) => picked.set(id)}
+            onSelect={(id) => {
+              picked.set(id);
+            }}
           />
-          <RuntimeButton purpose="worker" onSelect={(id) => picked.set(id)} />
+          <RuntimeButton
+            purpose="worker"
+            onSelect={(id) => {
+              picked.set(id);
+            }}
+          />
           <Text>{`picked:${picked()}`}</Text>
         </If>
         <If when={shown === "form"}>

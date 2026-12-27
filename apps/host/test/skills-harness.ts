@@ -1,3 +1,9 @@
+import { expectPresent } from "../../../test/expect-present";
+import {
+  clientHello,
+  type ServerFrame,
+  type StateSnapshot,
+} from "@yuki/client-wire-proto";
 /*
  * A library of skills on a host with no port, for its tests. Everything is the real thing on real
  * folders under a temporary directory: the library, the runtimes' skills folders in a home of
@@ -9,7 +15,7 @@
  * The calls go through a connection, as a client's do, and what a test reads is the frame the
  * client would read: a refusal is the `problem` on the reply, not the error thrown inside.
  */
-import type { ServerFrame, StateSnapshot } from "@yuki/client-wire-proto";
+
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -25,7 +31,10 @@ import { fileURLToPath } from "node:url";
 import type { AgentRecord } from "../src/agents";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { createConnection } from "../src/pipe/connection";
-import { createWire, type Wire } from "../src/pipe/wire-service";
+import {
+  createWire,
+  type WireTransport,
+} from "@yuki/host-core/pipe/wire-service";
 import type { ProjectRecord } from "../src/projects";
 import {
   type SkillsDeps,
@@ -33,7 +42,7 @@ import {
   startSkills,
 } from "@yuki/machine-library/skills";
 import type { Env, Symlink } from "@yuki/machine-library/skills/place";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrations = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -164,7 +173,7 @@ export interface World {
   readonly dir: string;
   readonly dataDir: string;
   readonly home: string;
-  readonly wire: Wire;
+  readonly wire: WireTransport;
   readonly skills: SkillsService;
   /** The agents there are; the test writes them. */
   readonly agents: AgentRecord[];
@@ -234,7 +243,7 @@ export interface WorldOptions {
 }
 
 /** A wire whose frames go out as soon as they are marked (a test has no time to wait out a floor). */
-const fastWire = (): Wire =>
+const fastWire = (): WireTransport =>
   createWire({
     backgroundIntervalMs: 0,
     targetBytesPerSecond: 1e12,
@@ -242,7 +251,9 @@ const fastWire = (): Wire =>
 
 /** Let the wire's timers, and what runs in the background, go on. */
 export const tick = (ms = 15): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 const ROOTS: Record<string, string[]> = {
   claude: [".claude", "skills"],
@@ -274,18 +285,21 @@ export async function world(options: WorldOptions = {}): Promise<World> {
   let db = openDatabase(join(dir, "yuki.sqlite"));
   let store = new Store(db);
   applyMigrations(db, loadMigrations(migrations));
-  let wire: Wire;
-  let skills: SkillsService;
   /** The frames of each client, by socket: where the wire's sink puts them. */
   let boxes = new Map<number, ServerFrame[]>();
   let sockets = 0;
 
-  const start = async (): Promise<void> => {
-    wire = fastWire();
+  const start = async (): Promise<{
+    wire: WireTransport;
+    skills: SkillsService;
+  }> => {
+    const wire = fastWire();
     boxes = new Map();
     wire.attachSink((addressed) => {
       if (addressed.socketId === undefined) {
-        for (const box of boxes.values()) box.push(addressed.frame);
+        for (const box of boxes.values()) {
+          box.push(addressed.frame);
+        }
         return;
       }
       boxes.get(addressed.socketId)?.push(addressed.frame);
@@ -294,7 +308,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
       store,
       wire,
       dataDir,
-      warn: (message) => warned.push(message),
+      warn: (message) => {
+        warned.push(message);
+      },
       agents: {
         list: () => agents,
         get: (id) => agents.find((one) => one.id === id),
@@ -317,21 +333,23 @@ export async function world(options: WorldOptions = {}): Promise<World> {
         ? {}
         : { marketBase: options.marketBase }),
     };
-    skills = await startSkills(deps);
+    const skills = await startSkills(deps);
+    return { wire, skills };
   };
-  await start();
+  let running = await start();
 
-  const state = (): StateSnapshot | undefined => wire.snapshot("skills");
+  const state = (): StateSnapshot | undefined =>
+    running.wire.snapshot("skills");
 
   return {
     dir,
     dataDir,
     home,
     get wire() {
-      return wire;
+      return running.wire;
     },
     get skills() {
-      return skills;
+      return running.skills;
     },
     agents,
     projects,
@@ -344,7 +362,7 @@ export async function world(options: WorldOptions = {}): Promise<World> {
         return [];
       }
     },
-    root: (runtime) => join(home, ...ROOTS[runtime]!),
+    root: (runtime) => join(home, ...expectPresent(ROOTS[runtime])),
     /** The originals: skills taken over from the agents' folders, by name, sorted. */
     origins: () => {
       try {
@@ -358,11 +376,19 @@ export async function world(options: WorldOptions = {}): Promise<World> {
       const box: ServerFrame[] = [];
       boxes.set(id, box);
       const connection = createConnection(
-        { id, send: (frame) => box.push(frame) },
-        { wire, mounted: () => [] },
+        {
+          id,
+          send: (frame) => {
+            box.push(frame);
+          },
+        },
+        { wire: running.wire, mounted: () => [] },
       );
-      const hello = box[0]!;
-      if (hello.type !== "hello") throw new Error("hello is not first");
+      void connection.handle(clientHello());
+      const hello = expectPresent(box[0]);
+      if (hello.type !== "hello") {
+        throw new Error("hello is not first");
+      }
       box.length = 0;
       let calls = 0;
       /** One call over the wire, and the reply frame it got. */
@@ -381,7 +407,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
           (frame): frame is Reply =>
             frame.type === "reply" && frame.requestId === requestId,
         );
-        if (reply === undefined) throw new Error(`no reply to ${action}`);
+        if (reply === undefined) {
+          throw new Error(`no reply to ${action}`);
+        }
         return reply;
       };
       return {
@@ -390,7 +418,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
           const reply = await send(action, args);
           if (!reply.ok) {
             // A failure with no code is not one a client translates: its words are shown as they are.
-            if (reply.problem === undefined) throw new Error(reply.error);
+            if (reply.problem === undefined) {
+              throw new Error(reply.error);
+            }
             const { code, params } = reply.problem;
             throw new Refused(
               params === undefined ? { code } : { code, params },
@@ -418,16 +448,16 @@ export async function world(options: WorldOptions = {}): Promise<World> {
       return (state()?.sections.list ?? []) as SkillOnWire[];
     },
     async restart(): Promise<void> {
-      skills.stop();
-      wire.dispose();
+      running.skills.stop();
+      running.wire.dispose();
       db.close();
       db = openDatabase(join(dir, "yuki.sqlite"));
       store = new Store(db);
-      await start();
+      running = await start();
     },
     async close(): Promise<void> {
-      skills.stop();
-      wire.dispose();
+      running.skills.stop();
+      running.wire.dispose();
       db.close();
       rmSync(dir, { recursive: true, force: true });
     },
@@ -504,7 +534,7 @@ export function git(cwd: string, args: string[]): string {
       GIT_TERMINAL_PROMPT: "0",
       LC_ALL: "C",
     },
-  }).replace(/\n$/, "");
+  }).replace(/\n$/u, "");
 }
 
 /** A repository with one skill in its top folder, committed on `main`. */

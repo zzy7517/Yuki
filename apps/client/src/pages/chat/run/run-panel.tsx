@@ -1,6 +1,5 @@
-import type { JSX } from "nsh";
-import { windowSize } from "nsh";
-import { Modal } from "../../../components";
+import { Modal } from "../../../ui";
+import { type JSX, windowSize } from "nsh";
 
 /**
  * The panel shows the latest run of a member or the steps of one reply. Its size
@@ -12,6 +11,8 @@ import { Modal } from "../../../components";
 /** A run's panel on a desktop-wide window; narrower windows leave a margin around it. */
 const runPanelWidth = 960;
 
+const desktop = (): boolean => windowSize().width >= 1200;
+
 export function RunPanel(props: {
   /** The dialog's name; shown only in a phone's page header. */
   title: string;
@@ -19,8 +20,7 @@ export function RunPanel(props: {
   hideHeader?: boolean;
   children: JSX.Element;
   onClose: () => void;
-}) {
-  const desktop = () => windowSize().width >= 1200;
+}): JSX.Element {
   return (
     <Modal
       title={props.title}

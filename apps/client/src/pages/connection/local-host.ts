@@ -1,15 +1,15 @@
-import type { DesktopHostCommand } from "@yuki/client-contracts/host-launcher";
-import type { ChildProcess } from "process";
-import type { HostAddress } from "../../services/host";
-import { spawn } from "process";
 import {
+  type DesktopHostCommand,
   bootstrapExitKind,
   desktopHostLauncherCommand,
 } from "@yuki/client-contracts/host-launcher";
+import { type ChildProcess, spawn } from "process";
+import { type HostAddress, addressFrom } from "../../services/host";
+
 import { appInfo, platform } from "nsh";
 import { packagedHostBootstrap } from "../../../packaged-host-bootstrap";
 import { isFlatpak } from "../../services/flatpak";
-import { addressFrom } from "../../services/host";
+
 import { problemDetail } from "../../services/problem-text";
 import { uiText } from "../../i18n";
 
@@ -31,8 +31,9 @@ export function localHostDetail(cause: unknown): string {
       "message" in cause && typeof cause.message === "string"
         ? cause.message.trim()
         : "";
-    if (code && !message.includes(code))
+    if (code && !message.includes(code)) {
       return message ? `${code}: ${message}` : code;
+    }
     return message || uiText("localHostCouldNotStart");
   }
   return problemDetail(cause) || uiText("localHostCouldNotStart");
@@ -44,7 +45,9 @@ const launchDeadlineMs = 40_000;
 const localOrigin = "http://127.0.0.1:8788";
 
 function launcherUnavailable(error: unknown): boolean {
-  if (error instanceof LocalHostError) return error.kind === "missing";
+  if (error instanceof LocalHostError) {
+    return error.kind === "missing";
+  }
   return Boolean(
     error &&
       typeof error === "object" &&
@@ -57,9 +60,11 @@ function launcherUnavailable(error: unknown): boolean {
 
 function bootstrap(): DesktopHostCommand | undefined {
   const app = appInfo();
-  if (app.development) return undefined;
+  if (app.development) {
+    return undefined;
+  }
   const launcher = packagedHostBootstrap();
-  return launcher
+  return launcher !== undefined && launcher !== ""
     ? desktopHostLauncherCommand(platform.os, launcher, app.version ?? "0.1.0")
     : undefined;
 }
@@ -68,11 +73,17 @@ async function runningLocalHost(): Promise<HostAddress | undefined> {
   try {
     const signal = AbortSignal.timeout(3500);
     const up = await fetch(`${localOrigin}/up`, { signal });
-    if (!up.ok) return undefined;
+    if (!up.ok) {
+      return undefined;
+    }
     const version = await fetch(`${localOrigin}/version`, { signal });
-    if (!version.ok) return undefined;
+    if (!version.ok) {
+      return undefined;
+    }
     const body = (await version.json()) as { name?: string };
-    if (body?.name !== "yuki") return undefined;
+    if (body.name !== "yuki") {
+      return undefined;
+    }
     return { origin: addressFrom(localOrigin) };
   } catch {
     return undefined;
@@ -89,12 +100,16 @@ async function prepare(): Promise<HostAddress> {
     try {
       return await spawnHost(launch);
     } catch (cause) {
-      if (!launcherUnavailable(cause)) throw cause;
+      if (!launcherUnavailable(cause)) {
+        throw cause;
+      }
       unavailable = cause;
     }
   }
   const running = await runningLocalHost();
-  if (running) return running;
+  if (running) {
+    return running;
+  }
   throw unavailable ?? new Error(uiText("localHostInstallFirst"));
 }
 
@@ -115,7 +130,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
     });
     let detail = "";
     let timer: number | undefined;
-    function setDeadline(ms: number) {
+    function setDeadline(ms: number): void {
       clearTimeout(timer);
       timer = setTimeout(() => {
         reject(
@@ -128,13 +143,15 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
         owned.kill();
       }, ms);
     }
-    function ready(address: HostAddress) {
+    function ready(address: HostAddress): void {
       clearTimeout(timer);
       resolve(address);
     }
     setDeadline(launchDeadlineMs);
     owned.on("stderr", (line) => {
-      if (line.trim()) detail = (detail + line.trimEnd() + "\n").slice(0, 4096);
+      if (line.trim()) {
+        detail = `${detail}${line.trimEnd()}\n`.slice(0, 4096);
+      }
     });
     owned.on("stdout", (line) => {
       let frame: HostLine;
@@ -147,7 +164,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
         setDeadline(100_000);
       } else if (frame?.phase === "start") {
         setDeadline(launchDeadlineMs);
-      } else if (frame?.failure) {
+      } else if (frame.failure !== undefined && frame.failure !== "") {
         clearTimeout(timer);
         reject(
           new LocalHostError(
@@ -157,7 +174,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
               uiText("localHostCouldNotStart"),
           ),
         );
-      } else if (frame?.address) {
+      } else if (frame.address !== undefined && frame.address !== "") {
         ready({ origin: addressFrom(frame.address), token: frame.token });
       } else if (
         frame?.host === "127.0.0.1" &&

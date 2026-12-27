@@ -2,17 +2,28 @@ import type {
   LayerGuide,
   LayerStatus,
   LayerStorage,
+  LayerChecks,
+  LayerMountSlots,
 } from "@yuki/client-contracts";
 import { fileSize } from "@yuki/client-contracts/composer-draft";
-import { openUrl, View } from "nsh";
-import { Button, Label, row } from "../../components";
+import { openUrl, View, type JSX } from "nsh";
+
 import {
   layerSlotPercent,
   layerSlotSeverity,
 } from "../../components/workspace-text";
-import { control, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
-import { CopyButton, Progress } from "../../ui";
+import {
+  CopyButton,
+  Progress,
+  Button,
+  Label,
+  row,
+  control,
+  space,
+  weight,
+} from "../../ui";
 
 /** Shared compact LayerFS mount-slot header and progress bar for Settings → Workspaces and Beta. */
 export function LayerSlotsMeter(props: {
@@ -22,8 +33,9 @@ export function LayerSlotsMeter(props: {
   max: number;
   progressLabel?: string;
   normalTone?: "ink" | "mutedInk";
-}) {
-  const severity = () => layerSlotSeverity(props.used, props.max);
+}): JSX.Element {
+  const severity = (): "full" | "normal" | "warning" =>
+    layerSlotSeverity(props.used, props.max);
   return (
     <>
       <View
@@ -71,9 +83,15 @@ type Checks = NonNullable<LayerGuide["checks"]>;
 
 // Only these literal commands may go to the clipboard, even for an SSH host.
 export function command(checks: Checks): string | undefined {
-  if (checks.helper !== "missing") return undefined;
-  if (checks.manager === "dnf") return "sudo dnf install fuse3";
-  if (checks.manager === "apt") return "sudo apt install fuse3";
+  if (checks.helper !== "missing") {
+    return undefined;
+  }
+  if (checks.manager === "dnf") {
+    return "sudo dnf install fuse3";
+  }
+  if (checks.manager === "apt") {
+    return "sudo apt install fuse3";
+  }
   return undefined;
 }
 
@@ -82,20 +100,37 @@ export function nextStep(
   checks?: Checks,
 ): string | undefined {
   if (status === "unsupported") {
-    if (checks?.block === "user") return uiText("layerUser");
-    if (checks?.block === "disk") return uiText("layerDisk");
-    if (checks?.block === "platform") return uiText("layerPlatform");
+    if (checks?.block === "user") {
+      return uiText("layerUser");
+    }
+    if (checks?.block === "disk") {
+      return uiText("layerDisk");
+    }
+    if (checks?.block === "platform") {
+      return uiText("layerPlatform");
+    }
   }
   if (status === "needsFuse" && checks) {
-    if (checks.helper === "missing")
-      return uiText(command(checks) ? "layerRunCommand" : "layerAdminFuse");
-    if (checks.helper === "permissions") return uiText("layerHelperAccess");
-    if (checks.device === false) return uiText("layerDeviceAccess");
+    if (checks.helper === "missing") {
+      return uiText(
+        (command(checks) ?? "") !== "" ? "layerRunCommand" : "layerAdminFuse",
+      );
+    }
+    if (checks.helper === "permissions") {
+      return uiText("layerHelperAccess");
+    }
+    if (checks.device === false) {
+      return uiText("layerDeviceAccess");
+    }
   }
   return undefined;
 }
 
-function Check(props: { name: string; value: string; issue?: boolean }) {
+function Check(props: {
+  name: string;
+  value: string;
+  issue?: boolean;
+}): JSX.Element {
   return (
     <View style={{ ...row, gap: space[8], alignItems: "center" }}>
       <Label variant="small" tone="mutedInk" style={{ flex: 1 }}>
@@ -103,7 +138,7 @@ function Check(props: { name: string; value: string; issue?: boolean }) {
       </Label>
       <Label
         variant="small"
-        tone={props.issue ? "warningInk" : "ink"}
+        tone={props.issue === true ? "warningInk" : "ink"}
         style={{ flexShrink: 1 }}
       >
         {props.value}
@@ -115,9 +150,13 @@ function Check(props: { name: string; value: string; issue?: boolean }) {
 const validSize = (bytes: number): boolean =>
   Number.isSafeInteger(bytes) && bytes >= 0;
 
-export function LayerChecklist(props: { checks: Checks }) {
-  const data = () => props.checks;
-  const slots = () => {
+export function LayerChecklist(props: { checks: Checks }): JSX.Element {
+  const data = (): LayerChecks & {
+    installed: boolean;
+    storage?: LayerStorage;
+    slots?: LayerMountSlots;
+  } => props.checks;
+  const slots = (): LayerMountSlots | undefined => {
     const value = data().slots;
     return value &&
       Number.isSafeInteger(value.mountedCount) &&
@@ -147,8 +186,10 @@ export function LayerChecklist(props: { checks: Checks }) {
       <If when={data().device !== undefined}>
         <Check
           name={uiText("layerDevice")}
-          value={uiText(data().device ? "layerReady" : "layerUnavailable")}
-          issue={!data().device}
+          value={uiText(
+            data().device === true ? "layerReady" : "layerUnavailable",
+          )}
+          issue={data().device !== true}
         />
       </If>
       <If when={data().helper !== undefined}>
@@ -219,12 +260,12 @@ export function LayerChecklist(props: { checks: Checks }) {
 export function LayerHelp(props: {
   checks: Checks | undefined;
   status: LayerStatus | undefined;
-}) {
-  const install = () =>
+}): JSX.Element {
+  const install = (): string | undefined =>
     props.status === "needsFuse" && props.checks
       ? command(props.checks)
       : undefined;
-  const docs = () =>
+  const docs = (): boolean =>
     [
       "noPackage",
       "verifyFailed",
@@ -234,7 +275,7 @@ export function LayerHelp(props: {
       "failed",
       "locked",
     ].includes(props.status ?? "") ||
-    (props.status === "needsFuse" && !install());
+    (props.status === "needsFuse" && (install() ?? "") === "");
   return (
     <>
       <If when={install()}>

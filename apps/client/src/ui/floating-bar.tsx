@@ -1,5 +1,5 @@
-import type { JSX, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type ViewStyle, View } from "nsh";
+
 import { touchScreen } from "./pointer";
 import { colors, row } from "./theme";
 import { border, control, icon, radius, shadow, space, weight } from "./tokens";
@@ -25,13 +25,14 @@ export function FloatingBar(props: {
   onClear?: () => void;
   children?: JSX.Element;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   createDismissable({
-    enabled: () => !props.inline && props.count > 0 && Boolean(props.onClear),
+    enabled: () =>
+      props.inline !== true && props.count > 0 && Boolean(props.onClear),
     onDismiss: () => props.onClear?.(),
   });
-  if (props.inline) {
+  if (props.inline === true) {
     return (
       <View
         role="region"

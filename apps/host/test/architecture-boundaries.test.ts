@@ -1,7 +1,7 @@
 /**
  * The client paints only what the host lists.
  *
- * `Wire` in `packages/client-contracts/src/wire.ts` only accepts the initial
+ * `Wire` in `packages/client-transport/src/index.ts` only accepts the initial
  * operation list and subsequent replacements from the host. Before hello,
  * `initialWireState` holds an empty list. A page asks `createHost`'s `can`,
  * which is `state().ops.includes`. An array literal assigned to `ops` under
@@ -18,8 +18,9 @@ import ts from "typescript";
 import { expect, test } from "vitest";
 
 function isOpsName(name: ts.PropertyName, file: ts.SourceFile): boolean {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name))
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
     return name.text === "ops";
+  }
   return name.getText(file) === "ops";
 }
 
@@ -103,7 +104,9 @@ function appImports(file: string, contents: string): string[] {
   const source = ts.createSourceFile(file, contents, ts.ScriptTarget.Latest);
   const app = /^apps\/([^/]+)\//u.exec(file)?.[1];
   const check = (spec: ts.Expression | undefined, types: boolean) => {
-    if (!spec || !ts.isStringLiteralLike(spec)) return;
+    if (!spec || !ts.isStringLiteralLike(spec)) {
+      return;
+    }
     const name = spec.text;
     const target = name.startsWith(".")
       ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name))
@@ -231,12 +234,16 @@ test("applications respect private sources and navigation stays independent of p
   for (const root of ["apps", "packages"]) {
     for (const one of readdirSync(root)) {
       const src = path.posix.join(root, one, "src");
-      if (!existsSync(src)) continue;
+      if (!existsSync(src)) {
+        continue;
+      }
       for (const name of readdirSync(src, {
         recursive: true,
         encoding: "utf8",
       })) {
-        if (!/\.[cm]?[jt]sx?$/u.test(name)) continue;
+        if (!/\.[cm]?[jt]sx?$/u.test(name)) {
+          continue;
+        }
         scanned += 1;
         const file = path.posix.join(src, name.replaceAll("\\", "/"));
         violations.push(...appImports(file, readFileSync(file, "utf8")));

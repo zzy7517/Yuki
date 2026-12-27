@@ -1,10 +1,23 @@
+import { isStringArray, parseJson } from "@yuki/json";
+import { Button, Palette, Screen } from "../../src/ui";
 import type { AgentView } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
-import { Button, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { AgentFace } from "../../src/components/agent-face";
 import { ToastStack } from "../../src/components/toast";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
+
+function readSeeds(text: string | null): string[] {
+  if (text === null || text === "") {
+    return [];
+  }
+  const seeds = parseJson(text);
+  if (!isStringArray(seeds)) {
+    throw new TypeError("Expected avatar seeds to be strings");
+  }
+  return seeds;
+}
 
 function Fixture(props: {
   seeds: string[];
@@ -44,11 +57,17 @@ function Fixture(props: {
   };
   put(agent());
   host.call = (async (target: string, action: string, args: unknown) => {
-    if (target !== "agents" || action !== "update") return undefined;
+    if (target !== "agents" || action !== "update") {
+      return undefined;
+    }
     const { avatarSeed, name } = args as { avatarSeed?: string; name?: string };
     sent.set([...sent(), avatarSeed ?? `name=${name}`]);
-    if (props.save === "fail") throw new Error("disk full");
-    if (props.save === "hold") return new Promise(() => {});
+    if (props.save === "fail") {
+      throw new Error("disk full");
+    }
+    if (props.save === "hold") {
+      return new Promise(() => {});
+    }
     const current = agent();
     put({
       ...current,
@@ -77,10 +96,17 @@ function Fixture(props: {
               else={
                 <View>
                   <AgentFace id="a1" testID="saved-face" />
-                  <Button label="Reopen" onPress={() => editing.set(true)} />
+                  <Button
+                    label="Reopen"
+                    onPress={() => {
+                      editing.set(true);
+                    }}
+                  />
                   <Button
                     label="Switch runtime"
-                    onPress={() => put({ ...agent(), runtime: "vibe" })}
+                    onPress={() => {
+                      put({ ...agent(), runtime: "vibe" });
+                    }}
                   />
                 </View>
               }
@@ -88,7 +114,9 @@ function Fixture(props: {
               <AgentEditor
                 id="a1"
                 phone={props.phone}
-                onClose={() => editing.set(false)}
+                onClose={() => {
+                  editing.set(false);
+                }}
               />
             </If>
           </View>
@@ -107,7 +135,7 @@ void Promise.all([
 ]).then(([seeds, save, phone, runtime]) =>
   mount(() => (
     <Fixture
-      seeds={seeds ? JSON.parse(seeds) : []}
+      seeds={readSeeds(seeds)}
       save={save ?? "ok"}
       phone={phone === "1"}
       runtime={runtime ?? "acp.custom"}

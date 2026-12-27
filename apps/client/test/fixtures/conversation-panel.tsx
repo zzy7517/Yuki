@@ -1,3 +1,4 @@
+import { Modal } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskDetail,
@@ -9,7 +10,7 @@ import type {
   TaskActivityView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Modal } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -274,7 +275,7 @@ function Fixture() {
       updatedAt: at,
     };
   });
-  const seed = (inbox: InteractionView[], ops = operations) =>
+  const seed = (inbox: InteractionView[], ops = operations) => {
     host.state.update((s) => ({
       ...s,
       status: "open",
@@ -409,6 +410,7 @@ function Fixture() {
             }),
       },
     }));
+  };
   const answered = signal("");
   const decided = signal("");
   const opened = signal("");
@@ -469,14 +471,18 @@ function Fixture() {
         <View
           role="button"
           accessibilityLabel="First button"
-          onPress={() => first.set("First pressed")}
+          onPress={() => {
+            first.set("First pressed");
+          }}
         >
           <Text>First button</Text>
         </View>
         <View
           role="button"
           accessibilityLabel="Open dialog"
-          onPress={() => dialog.set(true)}
+          onPress={() => {
+            dialog.set(true);
+          }}
         >
           <Text>Open dialog</Text>
         </View>
@@ -488,7 +494,13 @@ function Fixture() {
         <Text>{first() || "First idle"}</Text>
         <Chat />
         <If when={dialog()}>
-          <Modal title="A dialog" width={360} onClose={() => dialog.set(false)}>
+          <Modal
+            title="A dialog"
+            width={360}
+            onClose={() => {
+              dialog.set(false);
+            }}
+          >
             <Text>A dialog is open</Text>
           </Modal>
         </If>

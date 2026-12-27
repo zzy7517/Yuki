@@ -1,13 +1,22 @@
-import { Clipboard, openUrl, signal, View } from "nsh";
-import { Button, Label, row, Screen } from "../../components";
+import { Clipboard, openUrl, signal, View, type JSX } from "nsh";
+
 import { showToast } from "../../components/toast";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { ActionItem, Modal } from "../../ui";
+import {
+  ActionItem,
+  Modal,
+  Button,
+  Label,
+  row,
+  Screen,
+  control,
+  space,
+} from "../../ui";
 
-function failed(error: unknown) {
+function failed(error: unknown): void {
   showToast({
     title: uiText("artifactShareFailed"),
     body: problemText(error),
@@ -19,30 +28,33 @@ export function ArtifactSharingActions(props: {
   artifactId: string;
   version: number;
   onShare: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   // A shell link always points at the Host's loopback, never at a remote client's.
-  const canOpen = () => {
+  const canOpen = (): boolean => {
     const address = host.address();
     return (
       host.can("artifacts.openBrowser") &&
       !!address &&
       !address.relay &&
-      (address.local ||
-        /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/.test(
+      ((address.local ?? false) ||
+        /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/u.test(
           address.origin,
         ))
     );
   };
-  async function open() {
-    if (!canOpen()) return;
+  async function open(): Promise<void> {
+    if (!canOpen()) {
+      return;
+    }
     try {
       const { url } = await host.call("artifacts", "openBrowser", {
         artifactId: props.artifactId,
         version: props.version,
       });
-      if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(url))
+      if (!/^http:\/\/127\.0\.0\.1:\d+\//u.test(url)) {
         throw new Error(uiText("artifactInvalidLink"));
+      }
       await openUrl(url);
     } catch (error) {
       failed(error);
@@ -59,7 +71,9 @@ export function ArtifactSharingActions(props: {
       <If when={host.can("artifacts.lan")}>
         <ActionItem
           label={uiText("artifactLan")}
-          onSelect={() => props.onShare(props.artifactId)}
+          onSelect={() => {
+            props.onShare(props.artifactId);
+          }}
         />
       </If>
     </>
@@ -70,14 +84,29 @@ export function ArtifactSharingActions(props: {
 export function ArtifactShareDialog(props: {
   artifactId: string;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const url = signal<string | null | undefined>(undefined);
+  const url = signal<string | null | undefined>();
   const busy = signal(false);
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const layout = Screen();
-  async function change(action: "status" | "start" | "stop") {
-    if (busy() || !host.can("artifacts.lan")) return;
+  async function copyUrl(): Promise<void> {
+    const current = url();
+    if (current === undefined || current === null || current === "") {
+      return;
+    }
+    try {
+      await Clipboard.writeText(current);
+      showToast({ title: uiText("copied") });
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  async function change(action: "status" | "start" | "stop"): Promise<void> {
+    if (busy() || !host.can("artifacts.lan")) {
+      return;
+    }
     busy.set(true);
     try {
       const result = await host.call("artifacts", "lan", {
@@ -85,10 +114,14 @@ export function ArtifactShareDialog(props: {
         action,
       });
       url.set(result.url);
-      if (action === "stop") props.onClose();
+      if (action === "stop") {
+        props.onClose();
+      }
     } catch (error) {
       failed(error);
-      if (action === "status") props.onClose();
+      if (action === "status") {
+        props.onClose();
+      }
     } finally {
       busy.set(false);
     }
@@ -116,7 +149,7 @@ export function ArtifactShareDialog(props: {
             onPress={() => void change("start")}
           />
         </If>
-        <If when={!!url()}>
+        <If when={(url() ?? "") !== ""}>
           <Label mono variant="small">
             {url() ?? ""}
           </Label>
@@ -125,11 +158,7 @@ export function ArtifactShareDialog(props: {
               label={uiText("artifactLanCopy")}
               disabled={busy()}
               size={phone() ? control.touch : control.md}
-              onPress={() =>
-                void Clipboard.writeText(url() ?? "")
-                  .then(() => showToast({ title: uiText("copied") }))
-                  .catch(failed)
-              }
+              onPress={() => void copyUrl()}
             />
             <Button
               label={uiText("artifactLanStop")}

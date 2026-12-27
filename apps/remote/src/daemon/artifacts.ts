@@ -18,7 +18,9 @@ import {
 import { badRequest, Refused } from "./errors";
 
 function toRefused(error: unknown, path?: string): never {
-  if (error instanceof Refused) throw error;
+  if (error instanceof Refused) {
+    throw error;
+  }
   if (error instanceof WorkspaceArtifactError) {
     const rpcCode =
       error.code === "bad_path" || error.code === "too_large"

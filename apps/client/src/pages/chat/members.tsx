@@ -1,13 +1,5 @@
-import { RuntimeButton } from "../settings/agents/runtime";
-import type {
-  ConversationInfo,
-  MachineView,
-  MemberView,
-  ProjectView,
-} from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { signal, View } from "nsh";
 import {
+  type Layout,
   Button,
   colors,
   dialogWidth,
@@ -18,15 +10,8 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { CheckControl } from "../../ui/selection-controls";
-import { EmptyState } from "../../components/empty-state";
-import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
-import { canHover, touchRow, touchScreen, touchSlop } from "../../ui/pointer";
-import { CloseButton } from "../../ui/button";
-import { showToast } from "../../components/toast";
-import {
+  CheckControl,
+  CloseButton,
   avatar,
   control,
   icon,
@@ -34,7 +19,26 @@ import {
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import { RuntimeButton } from "../settings/agents/runtime";
+import type {
+  ConversationInfo,
+  MachineView,
+  MemberView,
+  ProjectView,
+  AgentView,
+} from "@yuki/client-contracts";
+
+import { signal, View, type JSX } from "nsh";
+
+import { AgentFace } from "../../components/agent-face";
+
+import { EmptyState } from "../../components/empty-state";
+import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover, touchRow, touchScreen, touchSlop } from "../../ui/pointer";
+
+import { showToast } from "../../components/toast";
+
 import { formatLocale, uiText } from "../../i18n";
 import {
   agentAllowedOnMachine,
@@ -64,7 +68,9 @@ export type AgentPicker =
   | { kind: "chat" }
   | { kind: "temp"; machineId: string | undefined; allowSwitch: boolean };
 
-function switchOperation(kind: AgentPicker["kind"]) {
+function switchOperation(
+  kind: AgentPicker["kind"],
+): "switchProjectAgent" | "switchTaskAgent" | "switchGlobalLeader" | undefined {
   switch (kind) {
     case "task":
       return "switchTaskAgent";
@@ -72,10 +78,8 @@ function switchOperation(kind: AgentPicker["kind"]) {
       return "switchProjectAgent";
     case "leader":
       return "switchGlobalLeader";
-    case "chat":
-    case "temp":
-      return undefined;
   }
+  return undefined;
 }
 
 export function StewardMenu(props: {
@@ -89,21 +93,23 @@ export function StewardMenu(props: {
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
   modelOverride?: string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const pending = signal<string | null | undefined>(undefined);
+  const pending = signal<string | null | undefined>();
   let turn = 0;
-  const activeSteward = () =>
+  const activeSteward = (): string | null | undefined =>
     pending() !== undefined ? pending() : (props.current ?? null);
-  const taskProject = () =>
+  const taskProject = (): ProjectView | undefined =>
     props.picker.kind === "task" ? props.picker.project : undefined;
-  const workspaceMachineId = () =>
+  const workspaceMachineId = (): string | undefined =>
     props.picker.kind === "temp" ? props.picker.machineId : undefined;
-  const projectChat = () => props.picker.kind === "project";
-  const choosesLeader = () => props.picker.kind === "leader";
-  const project = () => {
-    if (props.picker.kind === "task") return props.picker.project;
+  const projectChat = (): boolean => props.picker.kind === "project";
+  const choosesLeader = (): boolean => props.picker.kind === "leader";
+  const project = (): ProjectView | undefined => {
+    if (props.picker.kind === "task") {
+      return props.picker.project;
+    }
     const projectId =
       host.section<ConversationInfo>(
         `conversations.${props.conversationId}`,
@@ -111,17 +117,25 @@ export function StewardMenu(props: {
       )?.projectId ??
       host.conversations().find((chat) => chat.id === props.conversationId)
         ?.projectId;
-    return projectId
+    return projectId !== undefined && projectId !== ""
       ? host.projects().find((one) => one.id === projectId)
       : undefined;
   };
-  const runtime = () =>
+  const runtime = (): boolean =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
-  function choose(agentId: string | null) {
-    if (props.disabled || agentId === activeSteward()) return;
+  function choose(agentId: string | null): void {
+    if (props.disabled === true || agentId === activeSteward()) {
+      return;
+    }
     const previousAgentId = props.current;
     const switchOp = switchOperation(props.picker.kind);
-    if (switchOp && (previousAgentId == null || agentId == null)) return;
+    const canSwitch =
+      previousAgentId !== undefined &&
+      previousAgentId !== null &&
+      agentId !== null;
+    if (switchOp && !canSwitch) {
+      return;
+    }
     const current =
       host.section<ConversationInfo>(
         `conversations.${props.conversationId}`,
@@ -131,7 +145,7 @@ export function StewardMenu(props: {
     pending.set(agentId);
     props.onSwitching?.(true);
     const request =
-      switchOp && previousAgentId != null && agentId != null
+      switchOp && canSwitch
         ? host.call("conversations", switchOp, {
             conversationId: props.conversationId,
             previousAgentId,
@@ -150,12 +164,18 @@ export function StewardMenu(props: {
           );
     void request
       .then(() => {
-        if (turn !== currentTurn) return;
-        if (agentId) props.onChosen?.(agentId);
+        if (turn !== currentTurn) {
+          return;
+        }
+        if (agentId !== null && agentId !== "") {
+          props.onChosen?.(agentId);
+        }
         pending.set(undefined);
       })
       .catch((problem: unknown) => {
-        if (turn !== currentTurn) return;
+        if (turn !== currentTurn) {
+          return;
+        }
         pending.set(undefined);
         showToast({
           title: uiText("saveFailed"),
@@ -163,46 +183,57 @@ export function StewardMenu(props: {
           tone: "red",
           action: {
             label: uiText("retry"),
-            onPress: () => choose(agentId),
+            onPress: () => {
+              choose(agentId);
+            },
           },
         });
       })
       .finally(() => {
-        if (turn === currentTurn) props.onSwitching?.(false);
+        if (turn === currentTurn) {
+          props.onSwitching?.(false);
+        }
       });
   }
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
   // can be handed to any agent this chat's machine allows, not only whoever sits in it now;
   // current members stay first, so the person already here is the first choice.
-  const plural = () => !projectChat() && props.members.length > 1;
-  const choices = () => {
-    if (plural()) return props.members.map((member) => member.agentId);
+  const plural = (): boolean => !projectChat() && props.members.length > 1;
+  const choices = (): string[] => {
+    if (plural()) {
+      return props.members.map((member) => member.agentId);
+    }
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
-    const project =
+    const candidateProject =
       taskProject() ??
       (conversation
         ? host.projects().find((entry) => entry.id === conversation.projectId)
         : undefined);
     const machineId =
       workspaceMachineId() ??
-      (project && project.kind !== "agent_home"
-        ? (project.machineId ?? undefined)
+      (candidateProject && candidateProject.kind !== "agent_home"
+        ? (candidateProject.machineId ?? undefined)
         : undefined);
     const seen = new Set<string>();
     const ids: string[] = [];
-    const add = (id: string) => {
-      if (seen.has(id)) return;
+    const add = (id: string): void => {
+      if (seen.has(id)) {
+        return;
+      }
       seen.add(id);
       ids.push(id);
     };
-    for (const member of props.members)
+    for (const member of props.members) {
       if (host.deletedAgent(member.agentId) === undefined) add(member.agentId);
+    }
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the
       // incoming agent's own `agent_home`, so all available agents are eligible.
-      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) continue;
+      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) {
+        continue;
+      }
       add(agent.id);
     }
     return ids;
@@ -219,31 +250,37 @@ export function StewardMenu(props: {
   });
   const hovered = signal(false);
   const open = signal(false);
-  const tone = () => (hovered() || open() ? "ink" : "muted");
-  const inComposer = () => props.appearance === "composer";
-  const machines = () => host.list<MachineView>("machines");
-  const machine = (id: string) => {
+  const tone = (): "ink" | "muted" => (hovered() || open() ? "ink" : "muted");
+  const inComposer = (): boolean => props.appearance === "composer";
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
+  const machine = (id: string): MachineView | undefined => {
     const machineId = host.agent(id)?.machineId;
     return machines().find((one) =>
-      machineId ? one.id === machineId : one.kind === "primary",
+      machineId !== undefined && machineId !== null && machineId !== ""
+        ? one.id === machineId
+        : one.kind === "primary",
     );
   };
-  const offline = (id: string) => {
+  const offline = (id: string): boolean => {
     const target = machine(id);
     return inComposer() && target?.kind === "ssh" && target.status !== "online";
   };
-  const location = (id: string) => {
+  const location = (id: string): string => {
     const target = machine(id);
-    const runtime = host.agent(id)?.runtime;
-    if (taskProject() && runtime) return runtimeName(runtime);
-    if (!inComposer() || !target || machines().length < 2) return "";
+    const chosenRuntime = host.agent(id)?.runtime;
+    if (taskProject() && chosenRuntime !== undefined) {
+      return runtimeName(chosenRuntime);
+    }
+    if (!inComposer() || !target || machines().length < 2) {
+      return "";
+    }
     const name =
       target.kind === "primary" ? uiText("sshHostThisComputer") : target.name;
-    return offline(id) ? name + " · " + uiText("machineOffline") : name;
+    return offline(id) ? `${name} · ${uiText("machineOffline")}` : name;
   };
   /** Who answers a chat of one, even before a steward is named: its only member. */
-  const answering = () => activeSteward() ?? props.members[0]?.agentId;
-  const answeringName = () =>
+  const answering = (): string => activeSteward() ?? props.members[0]?.agentId;
+  const answeringName = (): string =>
     host.agentDisplay(answering())?.name ?? uiText("agent");
 
   return (
@@ -281,23 +318,23 @@ export function StewardMenu(props: {
                         choosesLeader() ? "switchLeaderAgent" : "switchAgent",
                       )
                 }
-                accessibilityState={{ disabled: !!props.disabled }}
+                accessibilityState={{ disabled: props.disabled === true }}
                 focusVisibleStyle={focusRing(c())}
                 hoverStyle={
                   canHover ? { backgroundColor: c().selected } : undefined
                 }
                 style={{
                   ...row,
-                  height: props.phone ? control.touch : control.md,
-                  minWidth: props.phone ? control.touch : 0,
+                  height: props.phone === true ? control.touch : control.md,
+                  minWidth: props.phone === true ? control.touch : 0,
                   maxWidth: menuWidth,
                   flexShrink: 1,
                   paddingHorizontal: space[8],
                   gap: space[4],
                   borderRadius: radius.md,
                   backgroundColor: open() ? c().selected : undefined,
-                  opacity: props.disabled ? opacity.disabled : 1,
-                  cursor: props.disabled ? "default" : "pointer",
+                  opacity: props.disabled === true ? opacity.disabled : 1,
+                  cursor: props.disabled === true ? "default" : "pointer",
                 }}
               >
                 <AgentFace id={answering()} size={avatar.sm} />
@@ -314,8 +351,12 @@ export function StewardMenu(props: {
               <View
                 accessibilityLabel={inSheet() ? undefined : uiText("steward2")}
                 hitSlop={touchSlop(control.sm)}
-                onMouseEnter={() => hovered.set(canHover)}
-                onMouseLeave={() => hovered.set(false)}
+                onMouseEnter={() => {
+                  hovered.set(canHover);
+                }}
+                onMouseLeave={() => {
+                  hovered.set(false);
+                }}
                 hoverStyle={canHover ? { borderColor: c().strong } : undefined}
                 expandedStyle={{ borderColor: c().strong }}
                 focusVisibleStyle={focusRing(c())}
@@ -358,7 +399,9 @@ export function StewardMenu(props: {
                 disabled={offline(id()) || props.disabled}
                 label={host.agent(id())?.name ?? uiText("agent")}
                 style={itemStyle()}
-                onSelect={() => choose(id())}
+                onSelect={() => {
+                  choose(id());
+                }}
               >
                 <AgentFace id={id()} size={avatar.sm} />
                 <Label
@@ -389,15 +432,17 @@ export function StewardMenu(props: {
             <MenuRule style={{ height: 1, backgroundColor: c().border }} />
             <MenuRow
               role="menuitemradio"
-              checked={!activeSteward()}
+              checked={(activeSteward() ?? "") === ""}
               label={uiText("noSteward")}
               style={itemStyle()}
-              onSelect={() => choose(null)}
+              onSelect={() => {
+                choose(null);
+              }}
             >
               <Label variant="caption" style={{ flex: 1 }}>
                 {uiText("noSteward")}
               </Label>
-              <If when={!activeSteward()}>
+              <If when={(activeSteward() ?? "") === ""}>
                 <Icon name="check" size={icon.sm} />
               </If>
             </MenuRow>
@@ -426,20 +471,21 @@ export function StewardMenu(props: {
 
 const inviteListMaxHeight = 224;
 
+const title = (): string => uiText("inviteAgents");
+
 export function InviteAgents(props: {
   conversationId: string;
   members: MemberView[];
   layout: Layout;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const title = () => uiText("inviteAgents");
+  const phone = (): boolean => props.layout === "phone";
   const selected = signal<string[]>([]);
   const saving = signal(false);
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
-  const projectMachineId = () => {
+  const projectMachineId = (): string | undefined => {
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
@@ -450,14 +496,14 @@ export function InviteAgents(props: {
       ? (project.machineId ?? undefined)
       : undefined;
   };
-  const machines = () => host.list<MachineView>("machines");
-  const candidates = () =>
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
+  const candidates = (): AgentView[] =>
     host
       .people()
       .filter(
         (agent) => !props.members.some((member) => member.agentId === agent.id),
       );
-  const inviteIds = () => {
+  const inviteIds = (): string[] => {
     const machineId = projectMachineId();
     return selected().filter((id) => {
       const found = candidates().find((agent) => agent.id === id);
@@ -467,9 +513,11 @@ export function InviteAgents(props: {
       );
     });
   };
-  async function invite() {
+  async function invite(): Promise<void> {
     const agentIds = inviteIds();
-    if (saving() || !agentIds.length) return;
+    if (saving() || agentIds.length === 0) {
+      return;
+    }
     saving.set(true);
     const result = await host.action(() =>
       host.call("conversations", "invite", {
@@ -478,9 +526,11 @@ export function InviteAgents(props: {
       }),
     );
     saving.set(false);
-    if (result) props.onClose();
+    if (result) {
+      props.onClose();
+    }
   }
-  const content = () => (
+  const content = (): JSX.Element => (
     <>
       <If when={!phone()}>
         <View
@@ -518,9 +568,9 @@ export function InviteAgents(props: {
         >
           <Each of={candidates()} key={(agent) => agent.id}>
             {(agent, index) => {
-              const note = () =>
+              const note = (): string | undefined =>
                 onlyOnMachineNote(agent(), projectMachineId(), machines());
-              const disabled = () => note() !== undefined;
+              const disabled = (): boolean => note() !== undefined;
               return (
                 <CheckControl
                   size={icon.md}
@@ -528,7 +578,9 @@ export function InviteAgents(props: {
                   disabled={disabled()}
                   label={agent().name}
                   onChange={(checked) => {
-                    if (disabled()) return;
+                    if (disabled()) {
+                      return;
+                    }
                     selected.update((ids) =>
                       checked
                         ? [...ids, agent().id]

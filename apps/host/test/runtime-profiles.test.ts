@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
@@ -118,20 +119,22 @@ describe("runtime account profiles", () => {
         kind: "logged_in",
         source: "cli",
         account: {
-          email: opts?.env?.CLAUDE_CONFIG_DIR
-            ? "work@example.invalid"
-            : "default@example.invalid",
-          plan: opts?.env?.CLAUDE_CONFIG_DIR ? "max" : "pro",
+          email:
+            (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== ""
+              ? "work@example.invalid"
+              : "default@example.invalid",
+          plan: (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? "max" : "pro",
         },
       }),
       accountUsage: async (_found, opts) => ({
         kind: "available",
         rateLimited: false,
-        plan: opts?.env?.CLAUDE_CONFIG_DIR ? "max" : "pro",
+        plan: (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? "max" : "pro",
         windows: [
           {
             label: "5h",
-            usedRatio: opts?.env?.CLAUDE_CONFIG_DIR ? 0.72 : 0.15,
+            usedRatio:
+              (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? 0.72 : 0.15,
             durationMs: 18_000_000,
           },
         ],
@@ -148,7 +151,7 @@ describe("runtime account profiles", () => {
           ...session,
           dispose: async () => {
             disposedSessions += 1;
-            return await origDispose();
+            await origDispose();
           },
         };
       },
@@ -171,7 +174,7 @@ describe("runtime account profiles", () => {
         windows: [
           {
             label: "5h",
-            usedRatio: opts?.env?.CODEX_HOME ? 0.44 : 0.08,
+            usedRatio: (opts?.env?.CODEX_HOME ?? "") !== "" ? 0.44 : 0.08,
             durationMs: 18_000_000,
           },
         ],
@@ -187,7 +190,7 @@ describe("runtime account profiles", () => {
           runtime: "antigravity",
           label: "Second",
         }),
-      ).rejects.toThrow(/Terms of Service/i);
+      ).rejects.toThrow(/Terms of Service/iu);
 
       // Create an isolated Claude profile.
       const created = (await world.call("runtimeProfiles", "create", {
@@ -205,7 +208,7 @@ describe("runtime account profiles", () => {
           runtime: "claude",
           label: "work",
         }),
-      ).rejects.toThrow(/already exists/i);
+      ).rejects.toThrow(/already exists/iu);
 
       // Published on `runtimeProfiles.list` without credentials or paths.
       await until(
@@ -219,11 +222,9 @@ describe("runtime account profiles", () => {
           ).some((p) => p.id === created.profile.id),
         "runtimeProfiles list to include created profile",
       );
-      const list = section<RuntimeProfileView[]>(
-        world.client,
-        "runtimeProfiles",
-        "list",
-      )!;
+      const list = expectPresent(
+        section<RuntimeProfileView[]>(world.client, "runtimeProfiles", "list"),
+      );
       expect(JSON.stringify(list)).not.toContain(world.dataDir);
 
       // Rename + toggle sharedHostAssets.
@@ -278,7 +279,7 @@ describe("runtime account profiles", () => {
           runtime: "codex",
           profileId: created.profile.id,
         }),
-      ).rejects.toThrow(/does not match/i);
+      ).rejects.toThrow(/does not match/iu);
 
       // Resolve a runtime configuration bound to the isolated profile and run a real turn.
       const resolved = (await world.call("agents", "resolveRuntime", {
@@ -304,7 +305,7 @@ describe("runtime account profiles", () => {
         conversationId: conv.id,
         text: "hello isolated",
       });
-      await world.settled(conv.id, sent.replies[0]!.id, "done");
+      await world.settled(conv.id, expectPresent(sent.replies[0]).id, "done");
       const expectedHome = join(
         world.dataDir,
         "agent-profiles",
@@ -325,7 +326,7 @@ describe("runtime account profiles", () => {
         world.call("runtimeProfiles", "delete", {
           profileId: created.profile.id,
         }),
-      ).rejects.toThrow(/Work Reviewer/);
+      ).rejects.toThrow(/Work Reviewer/u);
 
       // Switch named agent back to host default -> profile deletion releases the idle
       // live session first, logs out, wipes home, and preserves chat history!
@@ -362,10 +363,10 @@ describe("runtime account profiles", () => {
       });
       const failedReply = await world.settled(
         conv.id,
-        afterDeleteSend.replies[0]!.id,
+        expectPresent(afterDeleteSend.replies[0]).id,
         "failed",
       );
-      expect(JSON.stringify(failedReply)).toMatch(/removed/i);
+      expect(JSON.stringify(failedReply)).toMatch(/removed/iu);
       expect(openedEnvs.length).toBe(envCountBeforeRetry);
     } finally {
       await world.stop();
@@ -461,7 +462,7 @@ describe("runtime account profiles", () => {
       const rejected = [first, second].filter((r) => r.status === "rejected");
       expect(fulfilled).toHaveLength(1);
       expect(rejected).toHaveLength(1);
-      const profileId = fulfilled[0]!.value.profile.id;
+      const profileId = expectPresent(fulfilled[0]).value.profile.id;
 
       // 2. Concurrent rename + sharedHostAssets toggle preserves both changes.
       await Promise.all([
@@ -554,7 +555,7 @@ describe("runtime account profiles", () => {
           runtime: "claude",
           profileId,
         }),
-      ).rejects.toThrow(/unknown|removed|deleting|No account profile/i);
+      ).rejects.toThrow(/unknown|removed|deleting|No account profile/iu);
 
       releaseLogout();
       const failedDelete = await deletePromise;

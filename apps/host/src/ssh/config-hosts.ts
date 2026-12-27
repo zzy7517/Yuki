@@ -10,14 +10,15 @@ import type {
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Store } from "../store";
-import { Refusal } from "../wire";
+import { type Store, sqlText, rowOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   configWorld,
   loadSshConfig,
   normalizeSshConfigAlias,
   parseSshGOutput,
   type SshConfigHost,
+  type ConfigWorld,
 } from "./config";
 import { SshRefused } from "./failure";
 import type { SshHostRecord } from "./record";
@@ -58,9 +59,12 @@ export function proxyOf(
   proxyCommand: string,
   jumpHost: string,
 ): SshProxy | null | undefined {
-  if (proxyCommand !== "" && jumpHost !== "") return null;
-  if (proxyCommand !== "")
+  if (proxyCommand !== "" && jumpHost !== "") {
+    return null;
+  }
+  if (proxyCommand !== "") {
     return { kind: "proxy-command", command: proxyCommand };
+  }
   return jumpHost === "" ? undefined : { kind: "jump-host", jumpHost };
 }
 
@@ -73,7 +77,9 @@ export function proxyOf(
  */
 export function routeKey(route: SshWay): string {
   const host = route.host.trim().toLowerCase();
-  if (host === "") return "";
+  if (host === "") {
+    return "";
+  }
   let proxy = "";
   if (route.proxy !== undefined && route.proxy !== null) {
     const raw =
@@ -87,15 +93,18 @@ export function routeKey(route: SshWay): string {
       n: route.alias,
       "%": "%",
     };
-    let unknown = false;
-    // One pass, as OpenSSH expands: what a token became is not read again.
-    const expanded = raw.replace(/%(.)/g, (token: string) => {
-      const name = token.slice(1);
-      if (Object.hasOwn(tokens, name)) return tokens[name]!;
-      unknown = true;
-      return "";
-    });
-    if (unknown) return "";
+    // Expand exactly once, leaving percent signs introduced by a replacement untouched.
+    let expanded = "";
+    let cursor = 0;
+    for (const token of raw.matchAll(/%(.)/gu)) {
+      const value = tokens[token[0].slice(1)];
+      if (value === undefined) {
+        return "";
+      }
+      expanded += raw.slice(cursor, token.index) + value;
+      cursor = token.index + token[0].length;
+    }
+    expanded += raw.slice(cursor);
     proxy = `${route.proxy.kind}:${expanded.trim()}`;
   }
   return [host, route.port, route.username.trim(), proxy].join("\u0000");
@@ -105,7 +114,7 @@ export function sshConfigPathOf(configDir?: string): string {
   return join(configDir ?? join(homedir(), ".ssh"), "config");
 }
 
-export function sshConfigWorldOf(configDir?: string) {
+export function sshConfigWorldOf(configDir?: string): ConfigWorld {
   const dir = configDir ?? join(homedir(), ".ssh");
   return configWorld(join(dir, ".."));
 }
@@ -123,7 +132,8 @@ export function loadUserSshConfig(configDir?: string): SshConfigHost[] {
 export function forgottenConfigAliases(store: Store): Set<string> {
   return new Set(
     store
-      .all<{ config_host: string }>(
+      .readAll(
+        rowOf({ config_host: sqlText }),
         "SELECT config_host FROM ssh_host WHERE removed_at IS NOT NULL AND config_host IS NOT NULL",
       )
       .map((one) => normalizeSshConfigAlias(one.config_host)),
@@ -150,10 +160,11 @@ export function findSshConfigEntry(
   const entry = loadUserSshConfig(configDir).find(
     (one) => normalizeSshConfigAlias(one.host) === key,
   );
-  if (entry === undefined)
+  if (entry === undefined) {
     throw new Refusal("unknown_alias", `~/.ssh/config has no host ${alias}`, {
       alias,
     });
+  }
   return entry;
 }
 
@@ -173,9 +184,13 @@ async function resolvedRouteKey(
     configArgs(alias, env.options),
     CONFIG_MS,
   ).catch(() => undefined);
-  if (run === undefined || run.code !== 0) return "";
+  if (run === undefined || run.code !== 0) {
+    return "";
+  }
   const resolved = parseSshGOutput(run.stdout, sshConfigWorldOf(env.configDir));
-  if (resolved.hostname === "") return "";
+  if (resolved.hostname === "") {
+    return "";
+  }
   return routeKey({
     alias,
     host: resolved.hostname,
@@ -201,7 +216,9 @@ export async function resolveSshRouteKeys(
   const keys = {
     wanted: wanted.map(() => ""),
     existing: existing.map((one) => {
-      if (one.source === "ssh-config" && one.configHost !== null) return "";
+      if (one.source === "ssh-config" && one.configHost !== null) {
+        return "";
+      }
       return routeKey({
         alias: one.host,
         host: one.host,
@@ -223,7 +240,9 @@ export async function resolveSshRouteKeys(
         : [],
     ),
   ];
-  if (wanted.length === 0 || wanted.length + existing.length < 2) return keys;
+  if (wanted.length === 0 || wanted.length + existing.length < 2) {
+    return keys;
+  }
   const heard = new Map<string, Promise<string>>();
   const keyOf = (alias: string): Promise<string> => {
     const key = normalizeSshConfigAlias(alias);
@@ -243,7 +262,9 @@ export async function resolveSshRouteKeys(
       done(null);
     }, env.options.resolveMs ?? RESOLVE_MS);
     timer.unref?.();
-    stop = () => clearTimeout(timer);
+    stop = (): void => {
+      clearTimeout(timer);
+    };
   });
   const worker = async (): Promise<void> => {
     while (next < asks.length) {
@@ -279,7 +300,9 @@ export async function listSshConfigHosts(
   const entries: SshConfigHost[] = [];
   for (const entry of loadUserSshConfig(deps.configDir)) {
     const key = normalizeSshConfigAlias(entry.host);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) {
+      continue;
+    }
     seen.add(key);
     entries.push(entry);
   }
@@ -300,7 +323,7 @@ export async function listSshConfigHosts(
     const alreadyAdded = byAlias.has(key) || sameWay(at);
     return {
       alias: entry.host,
-      hostname: entry.hostname || entry.host,
+      hostname: (entry.hostname ?? "") || entry.host,
       port: entry.port ?? DEFAULT_PORT,
       username: entry.user ?? "",
       ...(entry.identityFile === undefined
@@ -338,11 +361,12 @@ export async function resolveSshConfigHost(
     run.code === 0
       ? parseSshGOutput(run.stdout, sshConfigWorldOf(env.configDir))
       : undefined;
-  if (resolved === undefined || resolved.hostname === "")
+  if (resolved === undefined || resolved.hostname === "") {
     throw new Refusal(
       "config_unresolved",
       "ssh could not read its configuration for that alias",
     );
+  }
   return {
     alias: entry.host,
     hostname: resolved.hostname,
@@ -385,14 +409,17 @@ export async function importSshConfigHosts(
   const known = new Map<string, SshConfigHost>();
   for (const entry of config) {
     const key = normalizeSshConfigAlias(entry.host);
-    if (!known.has(key)) known.set(key, entry);
+    if (!known.has(key)) {
+      known.set(key, entry);
+    }
   }
   const entries = aliases.map((alias) => {
     const entry = known.get(normalizeSshConfigAlias(alias));
-    if (entry === undefined)
+    if (entry === undefined) {
       throw new Refusal("unknown_alias", `~/.ssh/config has no host ${alias}`, {
         alias,
       });
+    }
     return entry;
   });
   const forgotten = forgottenConfigAliases(deps.store);
@@ -403,7 +430,9 @@ export async function importSshConfigHosts(
   const done = new Map<string, SshHostRecord>();
   for (const one of existing) {
     const key = normalizeSshConfigAlias(one.host);
-    if (!done.has(key)) done.set(key, one);
+    if (!done.has(key)) {
+      done.set(key, one);
+    }
   }
   const asked = kept.flatMap((entry, at) =>
     done.has(normalizeSshConfigAlias(entry.host)) ? [] : [at],
@@ -415,7 +444,10 @@ export async function importSshConfigHosts(
   );
   const byRoute = new Map<string, SshHostRecord>();
   routes.existing.forEach((key, at) => {
-    if (key !== "") byRoute.set(key, existing[at]!);
+    const record = existing[at];
+    if (key !== "" && record !== undefined) {
+      byRoute.set(key, record);
+    }
   });
   const keyOf = new Map(asked.map((at, i) => [at, routes.wanted[i] ?? ""]));
   const records: SshHostRecord[] = [];
@@ -442,10 +474,15 @@ export async function importSshConfigHosts(
           )
         : { record: same, existed: true };
     records.push(result.record);
-    if (result.existed) existed += 1;
-    else added += 1;
+    if (result.existed) {
+      existed += 1;
+    } else {
+      added += 1;
+    }
     done.set(normalizeSshConfigAlias(entry.host), result.record);
-    if (key !== "") byRoute.set(key, result.record);
+    if (key !== "") {
+      byRoute.set(key, result.record);
+    }
   }
   return { records, added, existed };
 }

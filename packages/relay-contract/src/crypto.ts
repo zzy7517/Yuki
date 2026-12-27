@@ -29,7 +29,9 @@ export function concatBytes(
   ...parts: readonly Uint8Array[]
 ): Uint8Array<ArrayBuffer> {
   let total = 0;
-  for (const part of parts) total += part.byteLength;
+  for (const part of parts) {
+    total += part.byteLength;
+  }
   const out = new Uint8Array(total);
   let offset = 0;
   for (const part of parts) {
@@ -45,13 +47,13 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
     binary += String.fromCharCode(bytes[i] ?? 0);
   }
   return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll(/=+$/gu, "");
 }
 
 export function base64UrlToBytes(encoded: string): Uint8Array<ArrayBuffer> {
-  const normalized = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const normalized = encoded.replaceAll("-", "+").replaceAll("_", "/");
   const pad = (4 - (normalized.length % 4)) % 4;
   const binary = atob(normalized + "=".repeat(pad));
   const out = new Uint8Array(binary.length);
@@ -143,7 +145,7 @@ export async function exportKeyPair(
 export async function importX25519PublicKey(
   publicKeyB64: string,
 ): Promise<SubtleCryptoKey> {
-  return await globalThis.crypto.subtle.importKey(
+  return globalThis.crypto.subtle.importKey(
     "raw",
     base64UrlToBytes(publicKeyB64),
     { name: "X25519" } as never,
@@ -155,7 +157,7 @@ export async function importX25519PublicKey(
 export async function importX25519PrivateKey(
   privateKeyPkcs8B64: string,
 ): Promise<SubtleCryptoKey> {
-  return await globalThis.crypto.subtle.importKey(
+  return globalThis.crypto.subtle.importKey(
     "pkcs8",
     base64UrlToBytes(privateKeyPkcs8B64),
     { name: "X25519" } as never,
@@ -167,7 +169,7 @@ export async function importX25519PrivateKey(
 export async function importEd25519PublicKey(
   publicKeyB64: string,
 ): Promise<SubtleCryptoKey> {
-  return await globalThis.crypto.subtle.importKey(
+  return globalThis.crypto.subtle.importKey(
     "raw",
     base64UrlToBytes(publicKeyB64),
     { name: "Ed25519" } as never,
@@ -179,7 +181,7 @@ export async function importEd25519PublicKey(
 export async function importEd25519PrivateKey(
   privateKeyPkcs8B64: string,
 ): Promise<SubtleCryptoKey> {
-  return await globalThis.crypto.subtle.importKey(
+  return globalThis.crypto.subtle.importKey(
     "pkcs8",
     base64UrlToBytes(privateKeyPkcs8B64),
     { name: "Ed25519" } as never,
@@ -291,7 +293,7 @@ export async function computeE2eeTranscriptHash(
     inputs.ready.hostEphemeralPubB64,
     inputs.ready.hostNonceB64,
   ].join("\n");
-  return await sha256Bytes(canonical);
+  return sha256Bytes(canonical);
 }
 
 async function deriveX25519Bits(

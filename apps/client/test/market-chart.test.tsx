@@ -30,9 +30,9 @@ test("a narrow market plot keeps recent candles and scales only the visible pric
   expect(narrow.bars[0].volume).toBeGreaterThan(wide.bars[1].volume);
   expect(narrow.indexAt(-1)).toBe(0);
   expect(narrow.indexAt(160)).toBe(19);
-  narrow.bars.forEach((bar, index) =>
-    expect(narrow.indexAt(bar.x)).toBe(index),
-  );
+  narrow.bars.forEach((bar, index) => {
+    expect(narrow.indexAt(bar.x)).toBe(index);
+  });
 });
 
 test("flat candles and zero volume have a centered price and finite graphic", () => {

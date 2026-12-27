@@ -1,8 +1,18 @@
-import type { Layout } from "../components";
+import {
+  type Layout,
+  colors,
+  grow,
+  Header,
+  Icon,
+  Label,
+  row,
+  icon,
+  space,
+} from "../ui";
+
 import type { IconName } from "../ui/icons";
-import { View } from "nsh";
-import { colors, grow, Header, Icon, Label, row } from "../components";
-import { icon, space } from "../components/tokens";
+import { View, type JSX } from "nsh";
+
 import { uiText, useText } from "../i18n";
 import { CornerMark } from "../components/corner-mark";
 import { useFeatures } from "../services/features";
@@ -15,13 +25,13 @@ export function More(props: {
   onSettings: () => void;
   onSchedules?: () => void;
   onArtifacts?: () => void;
-}) {
+}): JSX.Element {
   const text = useText();
   const c = colors();
   const host = useHost();
   const features = useFeatures();
   /** An update to bring, as the last check said: the mark on the way to Settings. */
-  const updateWaiting = () => host.upgradeCheck()?.available === true;
+  const updateWaiting = (): boolean => host.upgradeCheck()?.available === true;
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
@@ -54,13 +64,15 @@ function MoreRow(props: {
   /** Something waits behind this row (an update to bring): a mark on the icon, named for a reader. */
   dot?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
       role="button"
       accessibilityLabel={
-        props.dot ? `${props.title}, ${uiText("updateAvailable")}` : props.title
+        props.dot === true
+          ? `${props.title}, ${uiText("updateAvailable")}`
+          : props.title
       }
       onPress={props.onPress}
       hoverStyle={{ backgroundColor: c().selected }}

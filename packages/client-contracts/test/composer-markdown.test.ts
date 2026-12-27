@@ -1,11 +1,13 @@
-import type { DocNode } from "../src/composer-doc";
+import { expectPresent } from "../../../test/expect-present";
+import { type DocNode, draftToDoc, serializeDoc } from "../src/composer-doc";
 import { describe, expect, it } from "vitest";
-import { draftToDoc, serializeDoc } from "../src/composer-doc";
+
 import {
   docToMarkdown,
   markdownSource,
   restoreDoc,
   sameDoc,
+  TOKEN_BASE,
 } from "../src/composer-markdown";
 import { isEditorCode, looksLikeMarkdown } from "../src/composer-paste";
 import { samples } from "./fixtures/clipboard";
@@ -58,7 +60,9 @@ describe("docToMarkdown", () => {
     const out = docToMarkdown(value);
     expect(out).toEqual(serializeDoc(value));
     expect(out.text).toBe("hi @Ada see l1\nl2\nl3\nl4\nend @Ada");
-    expect(out.text.slice(...out.blocks[0]!)).toBe("l1\nl2\nl3\nl4");
+    expect(out.text.slice(...expectPresent(out.blocks[0]))).toBe(
+      "l1\nl2\nl3\nl4",
+    );
     expect(out.mentions).toEqual(["m1"]);
     expect(out.files).toEqual(["f1"]);
   });
@@ -156,7 +160,7 @@ describe("docToMarkdown", () => {
   it("escapes a block when asked", () => {
     const value = doc(p(text("- not a list *really*")));
     expect(docToMarkdown(value, () => "escaped").text).toBe(
-      "\\- not a list \\*really\\*",
+      String.raw`\- not a list \*really\*`,
     );
   });
 
@@ -298,12 +302,12 @@ describe("classifyClipboard in a rich editor", () => {
 
 describe("what the editor has no block for", () => {
   const literal = (source: string, stands: DocNode[]) =>
-    [...source]
-      .map((char) => {
-        const at = char.charCodeAt(0) - 0xe000;
-        return at >= 0 && at < stands.length ? `«${stands[at]!.text}»` : char;
-      })
-      .join("");
+    Array.from(source, (char) => {
+      const at = (char.codePointAt(0) ?? 0) - TOKEN_BASE;
+      return at >= 0 && at < stands.length
+        ? `«${expectPresent(stands[at]).text}»`
+        : char;
+    }).join("");
 
   it("keeps a table's rows and an image as their own text", () => {
     const { source, stands } = markdownSource({

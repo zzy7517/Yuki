@@ -1,5 +1,12 @@
-import type { JSX, ViewStyle } from "nsh";
-import { effect, reduceMotion, untracked, View } from "nsh";
+import {
+  type JSX,
+  type ViewStyle,
+  effect,
+  reduceMotion,
+  untracked,
+  View,
+} from "nsh";
+
 import { fadeIn, motion, passing } from "./motion";
 import { grow, Screen } from "./theme";
 import { space } from "./tokens";
@@ -27,21 +34,23 @@ export function Empty(props: {
   children?: JSX.Element;
   testID?: string;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const layout = Screen();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   // A list that emptied, or a search that found nothing, is said once: the words come in where
   // they land (`motion.pageSwap`) rather than appearing under the eye. With less motion asked
   // for they are simply there.
   const arriving = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void arriving.play(fadeIn("below", motion.pageSwap), true);
   });
   return (
     <View
       testID={props.testID}
-      accessibilityLiveRegion={props.announce ? "polite" : undefined}
+      accessibilityLiveRegion={props.announce === true ? "polite" : undefined}
       style={{
         ...grow,
         justifyContent: "center",
@@ -82,10 +91,10 @@ export function EmptyMenu(props: {
   title: string;
   announce?: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   return (
     <View
-      accessibilityLiveRegion={props.announce ? "polite" : undefined}
+      accessibilityLiveRegion={props.announce === true ? "polite" : undefined}
       style={{
         paddingHorizontal: space[8],
         paddingVertical: space[8],

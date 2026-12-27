@@ -13,7 +13,7 @@ export type TerminalEnded =
  */
 const EMULATOR_ANSWER =
   // eslint-disable-next-line no-control-regex -- escape sequences are what it matches
-  /^(?:\x1B\[[?>=]?[\d;]*\$?[cnRty]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1BP[^\x1B]*\x1B\\)+$/;
+  /^(?:\u001B\[[?>=]?[\d;]*\$?[cnRty]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001BP[^\u001B]*\u001B\\)+$/u;
 
 /** How long after drawing kept output an answer is taken for one to that output. */
 export const REPLAY_ANSWERS_MS = 500;
@@ -35,7 +35,9 @@ export function unseenSlice(
   data: WorkspaceTerminalData,
   shown: number,
 ): { text: string; nextShown: number } | undefined {
-  if (data.end <= shown) return undefined;
+  if (data.end <= shown) {
+    return undefined;
+  }
   const start = data.end - data.text.length;
   return {
     text: data.text.slice(Math.max(0, shown - start)),
@@ -53,7 +55,9 @@ export function sizeParams(
 
 /** Type guard for the `data` event payload of `taskWorkspace.terminals.<id>`. */
 export function isTerminalData(data: unknown): data is WorkspaceTerminalData {
-  if (typeof data !== "object" || data === null) return false;
+  if (typeof data !== "object" || data === null) {
+    return false;
+  }
   const candidate = data as Partial<WorkspaceTerminalData>;
   return (
     typeof candidate.text === "string" && typeof candidate.end === "number"

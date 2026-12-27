@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { WorkspaceBrowserInfo } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
@@ -38,7 +39,7 @@ test("upsertFileTab deduplicates identical (target, path) and allows distinct fi
     mode: "diff",
   });
   expect(second.tabs).toHaveLength(2);
-  expect(second.activeId).toBe(second.tabs[1]!.id);
+  expect(second.activeId).toBe(expectPresent(second.tabs[1]).id);
 
   // Reopening package.json focuses the existing tab instead of duplicating.
   const again = upsertFileTab(second.tabs, {
@@ -48,8 +49,9 @@ test("upsertFileTab deduplicates identical (target, path) and allows distinct fi
   });
   expect(again.tabs).toHaveLength(2);
   expect(again.existed).toBe(true);
-  expect(again.activeId).toBe(first.tabs[0]!.id);
-  expect(again.tabs[0]!.kind === "file" && again.tabs[0]!.line).toBe(12);
+  expect(again.activeId).toBe(expectPresent(first.tabs[0]).id);
+  const reopened = expectPresent(again.tabs[0]);
+  expect(reopened.kind === "file" && reopened.line).toBe(12);
 });
 
 test("upsertTerminalTab and upsertSessionTab deduplicate by id and permit multiples", () => {
@@ -203,10 +205,8 @@ test("upsertChangesTab deduplicates per (target, working/committed), disambiguat
   });
   expect(workingAgain.tabs).toHaveLength(1);
   expect(workingAgain.existed).toBe(true);
-  expect(
-    workingAgain.tabs[0]!.kind === "changes" &&
-      workingAgain.tabs[0]!.refreshSeq,
-  ).toBe(2);
+  const reopened = expectPresent(workingAgain.tabs[0]);
+  expect(reopened.kind === "changes" && reopened.refreshSeq).toBe(2);
 
   // Committed comparison for the same target opens a separate tab.
   const committed = upsertChangesTab(workingAgain.tabs, {
@@ -227,7 +227,7 @@ test("upsertChangesTab deduplicates per (target, working/committed), disambiguat
   });
   expect(committedUpdated.tabs).toHaveLength(2);
   expect(committedUpdated.existed).toBe(true);
-  const committedTab = committedUpdated.tabs[1]!;
+  const committedTab = expectPresent(committedUpdated.tabs[1]);
   expect(committedTab.kind === "changes" && committedTab.baseline).toBe(
     "origin/dev",
   );

@@ -1,5 +1,6 @@
-import { jsonObject } from "../json-columns";
-import type { TasksDeps } from "./index";
+import { sqlNumber, rowOf, sqlText } from "@yuki/host-core/store";
+import { jsonObject } from "@yuki/host-core/json-columns";
+import type { TasksDeps } from "./dependencies";
 import type { TaskBoard } from "./board";
 import type { TaskRunStore } from "./runs";
 import { TaskInbox } from "./inbox";
@@ -73,7 +74,8 @@ export class LeaderDelivery {
       },
       recent: (target): number[] =>
         deps.store
-          .all<{ at: number }>(
+          .readAll(
+            rowOf({ at: sqlNumber }),
             "SELECT at FROM leader_delivery WHERE conversation_id=? AND at>? ORDER BY at",
             target.conversationId,
             now() - windowMs,
@@ -134,7 +136,8 @@ export class LeaderDelivery {
         "The global Leader chat is unavailable; use ask_user or finish_task instead.",
       );
     }
-    const eventId = this.deps.store.value<number>(
+    const eventId = this.deps.store.readValue(
+      sqlNumber,
       "INSERT INTO leader_outbox(conversation_id,leader_id,task_id,payload) VALUES(?,?,?,?) RETURNING seq",
       door.conversationId,
       door.agentId,
@@ -148,13 +151,16 @@ export class LeaderDelivery {
   }
 
   #restore(): void {
-    const events = this.deps.store.all<{
-      seq: number;
-      conversation_id: string;
-      leader_id: string;
-      payload: string;
-      task_id: string;
-    }>("SELECT * FROM leader_outbox ORDER BY seq");
+    const events = this.deps.store.readAll(
+      rowOf({
+        seq: sqlNumber,
+        conversation_id: sqlText,
+        leader_id: sqlText,
+        payload: sqlText,
+        task_id: sqlText,
+      }),
+      "SELECT * FROM leader_outbox ORDER BY seq",
+    );
     for (const row of events) {
       let item: Record<string, unknown> | null = null;
       try {
@@ -189,7 +195,8 @@ export class LeaderDelivery {
   #isStale(item: LeaderReportInput): boolean {
     if (
       item.eventId === undefined ||
-      this.deps.store.value<number>(
+      this.deps.store.readValue(
+        sqlNumber,
         "SELECT 1 FROM leader_outbox WHERE seq=?",
         item.eventId,
       ) === undefined

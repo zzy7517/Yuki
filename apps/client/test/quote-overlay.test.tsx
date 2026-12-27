@@ -43,7 +43,9 @@ test("controller keeps Quote mounted when empty selection arrives during a >=100
   const quoted: Array<{ conversationId: string; text: string }> = [];
   const controller = createQuoteSelection({
     phone: () => false,
-    onQuote: (conversationId, text) => quoted.push({ conversationId, text }),
+    onQuote: (conversationId, text) => {
+      quoted.push({ conversationId, text });
+    },
   });
   const reply = message();
 
@@ -58,7 +60,9 @@ test("controller keeps Quote mounted when empty selection arrives during a >=100
   controller.pressStart();
   expect(controller.current()?.message.id).toBe("m1");
 
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 120);
+  });
   expect(controller.current()?.message.id).toBe("m1");
 
   controller.pressEnd();
@@ -71,19 +75,25 @@ test("controller dismisses orphaned Quote button after an aborted press when sel
   const quoted: string[] = [];
   const controller = createQuoteSelection({
     phone: () => false,
-    onQuote: (_conversationId, text) => quoted.push(text),
+    onQuote: (_conversationId, text) => {
+      quoted.push(text);
+    },
   });
   const reply = message();
 
   controller.select(reply, selectionEvent("Selected phrase"), dummyRef);
   controller.pressStart();
   controller.select(reply, selectionEvent(""), dummyRef);
-  await new Promise((resolve) => setTimeout(resolve, 110));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 110);
+  });
   expect(controller.current()).toBeDefined();
 
   // Released / dragged off / cancelled without quote() firing.
   controller.pressEnd();
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 10);
+  });
   expect(controller.current()).toBeUndefined();
   expect(quoted).toEqual([]);
 });

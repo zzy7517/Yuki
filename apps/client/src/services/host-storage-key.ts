@@ -9,7 +9,7 @@ export interface HostAddress {
 }
 
 const RELAY_PLACEHOLDER_ORIGIN =
-  /^https?:\/\/[^/]+\.relay\.yuki\.invalid(?::\d+)?(?:\/|$)/i;
+  /^https?:\/\/[^/]+\.relay\.yuki\.invalid(?::\d+)?(?:\/|$)/iu;
 
 export function isRelayPlaceholderOrigin(origin: string | undefined): boolean {
   return Boolean(origin && RELAY_PLACEHOLDER_ORIGIN.test(origin));
@@ -23,9 +23,13 @@ export function isRelayPlaceholderOrigin(origin: string | undefined): boolean {
 export function hostIdentity(
   address: HostAddress | null | undefined,
 ): string | undefined {
-  if (!address) return undefined;
+  if (!address) {
+    return undefined;
+  }
   const relayHostId = address.relay?.relayHostId?.trim();
-  if (relayHostId) return `relay:${relayHostId}`;
+  if (relayHostId !== undefined && relayHostId !== "") {
+    return `relay:${relayHostId}`;
+  }
   return address.origin;
 }
 
@@ -33,7 +37,9 @@ export function sameHostIdentity(
   a: HostAddress | null | undefined,
   b: HostAddress | null | undefined,
 ): boolean {
-  if (!a || !b) return false;
+  if (!a || !b) {
+    return false;
+  }
   return (
     hostIdentity(a) === hostIdentity(b) && (a.token ?? "") === (b.token ?? "")
   );
@@ -46,11 +52,17 @@ export function sameHostIdentity(
 export function hostDisplayOrigin(
   address: HostAddress | null | undefined,
 ): string {
-  if (!address) return "";
+  if (!address) {
+    return "";
+  }
   const relayName = address.relay?.hostName?.trim();
-  if (relayName) return relayName;
+  if (relayName !== undefined && relayName !== "") {
+    return relayName;
+  }
   if (isRelayPlaceholderOrigin(address.origin)) {
-    return address.relay?.url || address.relay?.relayHostId || "";
+    return (
+      (address.relay?.url ?? "") || (address.relay?.relayHostId ?? "") || ""
+    );
   }
   return address.origin;
 }
@@ -59,21 +71,27 @@ export function hostDisplayOrigin(
 export function hostDisplayHost(
   address: HostAddress | null | undefined,
 ): string {
-  if (!address) return "";
+  if (!address) {
+    return "";
+  }
   const relayName = address.relay?.hostName?.trim();
-  if (relayName) return relayName;
+  if (relayName !== undefined && relayName !== "") {
+    return relayName;
+  }
   if (isRelayPlaceholderOrigin(address.origin)) {
     const relayUrl = address.relay?.url;
-    if (relayUrl) {
+    if (relayUrl !== undefined && relayUrl !== "") {
       try {
-        return new URL(relayUrl.replace(/^ws/i, "http")).host;
+        return new URL(relayUrl.replace(/^ws/iu, "http")).host;
       } catch {
         return relayUrl;
       }
     }
     return address.relay?.relayHostId ?? "";
   }
-  if (!address.origin) return "";
+  if (!address.origin) {
+    return "";
+  }
   try {
     return new URL(address.origin).host;
   } catch {
@@ -84,12 +102,14 @@ export function hostDisplayHost(
 function isSecureWebUrl(pageUrl: string): boolean {
   try {
     const parsed = new URL(pageUrl);
-    if (parsed.protocol === "https:") return true;
-    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    const host = parsed.hostname.replaceAll(/^\[|\]$/gu, "").toLowerCase();
     return (
       host === "localhost" ||
       host === "::1" ||
-      /^127(?:\.\d{1,3}){3}$/.test(host)
+      /^127(?:\.\d{1,3}){3}$/u.test(host)
     );
   } catch {
     return false;
@@ -112,11 +132,22 @@ export function shouldPersistHostAddress(
     secureContext?: boolean | undefined;
   },
 ): boolean {
-  if (!address) return false;
+  if (!address) {
+    return false;
+  }
   if (address.relay) {
     if (options.os === "web") {
-      if (options.secureContext === false) return false;
-      if (options.pageUrl && !isSecureWebUrl(options.pageUrl)) return false;
+      if (options.secureContext === false) {
+        return false;
+      }
+      if (
+        options.pageUrl !== undefined &&
+        options.pageUrl !== null &&
+        options.pageUrl !== "" &&
+        !isSecureWebUrl(options.pageUrl)
+      ) {
+        return false;
+      }
     }
     return Boolean(
       options.hasConnected ||
@@ -139,7 +170,9 @@ export function hostStorageKey(
 ): string | undefined {
   const identity = hostIdentity(address) ?? address.origin;
   const base = `${prefix}:${identity}`;
-  if (!address.token) return base;
+  if (address.token === undefined || address.token === "") {
+    return base;
+  }
   try {
     const fingerprint = crypto
       .createHash("sha256")

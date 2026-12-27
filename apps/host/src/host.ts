@@ -28,7 +28,7 @@ import { createSite } from "./http";
 import { HostResources } from "./host-resources";
 import { LocalDaemon, type LocalDaemonOptions } from "./local-daemon";
 import { Machines } from "./machines";
-import { createWire } from "./pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
 import {
@@ -59,7 +59,12 @@ import { PriceCatalog } from "./usage/pricing";
 import type { Timings } from "./ssh/connection";
 import { remoteBundleRootOf } from "./ssh/deploy";
 import { SshHosts, type RemoteHostOptions } from "./ssh/hosts";
-import { messageOf, Store } from "./store";
+import {
+  messageOf,
+  Store,
+  sqlNullableText,
+  rowOf,
+} from "@yuki/host-core/store";
 
 export const VERSION = "0.1.0";
 
@@ -219,8 +224,9 @@ export const defaultDataDir = (): string => join(homedir(), ".yuki");
 export async function startHost(options: HostOptions): Promise<Host> {
   const warn =
     options.warn ??
-    ((message: string) =>
-      console.error(`${new Date().toISOString()} ${message}`));
+    ((message: string): void => {
+      console.error(`${new Date().toISOString()} ${message}`);
+    });
   const resources = new HostResources(warn);
   try {
     return await assembleHost(options, resources, warn);
@@ -239,13 +245,13 @@ async function assembleHost(
   resources: HostResources,
   warn: (message: string) => void,
 ): Promise<Host> {
-  const stop = () => resources.stop();
+  const stop = resources.stop.bind(resources);
   const hostname = options.hostname ?? "127.0.0.1";
   // Read once, and out of the environment: the agents this host starts would else carry them.
   const supervisor = supervisorFromEnv();
   // The supervisor is told at once which process this is: a stop asks the host itself, as a pnpm
   // that is a script (Corepack's `bin/pnpm.mjs`) ends at a signal without a word to the host.
-  if (supervisor !== undefined)
+  if (supervisor !== undefined) {
     void fetch(new URL("/hello", supervisor.url), {
       method: "POST",
       headers: {
@@ -253,8 +259,9 @@ async function assembleHost(
         "content-type": "application/json",
       },
       body: JSON.stringify({ pid: process.pid }),
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(5000),
     }).catch(() => undefined);
+  }
   // What it keeps. The directory is the user's alone: it holds the token too.
   const dataDir = resolve(options.dataDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -356,7 +363,9 @@ async function assembleHost(
             : undefined,
       })
     : undefined;
-  if (localDaemon) resources.localDaemon = localDaemon;
+  if (localDaemon) {
+    resources.localDaemon = localDaemon;
+  }
   const hadLocalBroker =
     localDaemon !== undefined ? await localDaemon.tryConnectExisting() : false;
   const runtimeProfiles = new RuntimeProfiles(store, {
@@ -413,20 +422,36 @@ async function assembleHost(
     conversationId: string | null;
     taskId: string | null;
   }): string | null => {
-    if (record.projectId !== null) return record.projectId;
+    if (record.projectId !== null) {
+      return record.projectId;
+    }
     if (record.conversationId !== null) {
-      const row = store.get<{ project_id: string | null }>(
+      const row = store.readOne(
+        rowOf({ project_id: sqlNullableText }),
         "SELECT project_id FROM conversation WHERE id = ?",
         record.conversationId,
       );
-      if (row?.project_id) return row.project_id;
+      if (
+        row?.project_id !== undefined &&
+        row.project_id !== null &&
+        row.project_id !== ""
+      ) {
+        return row.project_id;
+      }
     }
     if (record.taskId !== null) {
-      const row = store.get<{ project_id: string | null }>(
+      const row = store.readOne(
+        rowOf({ project_id: sqlNullableText }),
         "SELECT project_id FROM task WHERE id = ?",
         record.taskId,
       );
-      if (row?.project_id) return row.project_id;
+      if (
+        row?.project_id !== undefined &&
+        row.project_id !== null &&
+        row.project_id !== ""
+      ) {
+        return row.project_id;
+      }
     }
     return null;
   };
@@ -468,7 +493,9 @@ async function assembleHost(
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that
   // the session's going does not end it as failed (the board is told of the same for a run).
   resources.observers.push(
-    ssh.onStopSession((nativeId) => sessions.stopOnMachine(nativeId)),
+    ssh.onStopSession((nativeId) => {
+      sessions.stopOnMachine(nativeId);
+    }),
   );
   // The ssh a host that went without a stop left is taken away first (its masters are in sessions
   // of their own, and outlive it), before anything is connected over a socket of theirs.
@@ -482,13 +509,14 @@ async function assembleHost(
   resources.observers.push(
     ssh.onChange((machineId) => {
       const program = ssh.program(machineId);
-      if (!program || checked.has(program)) return;
+      if (!program || checked.has(program)) {
+        return;
+      }
       checked.add(program);
-      void sessions
-        .rejoinBackground(machineId)
-        .catch((error) =>
-          warn(`[sessions] checking background work: ${messageOf(error)}`),
-        );
+      void resources.monitor(
+        sessions.rejoinBackground(machineId),
+        "[sessions] checking background work:",
+      );
     }),
   );
   ssh.resume();
@@ -531,7 +559,7 @@ async function assembleHost(
     runtimeProfiles,
   };
   resources.productOwnsSsh = true;
-  const product = registerProduct(dependencies);
+  const product = await registerProduct(dependencies);
   resources.product = product;
   // Replies a process that went away left in flight are ended, as interrupted. (Runs of tasks
   // and daemon-hosted chats are spared so they can be rejoined once their daemon is linked.)
@@ -552,13 +580,10 @@ async function assembleHost(
     );
     product.engine.rejoinMachine(primary.id);
     if (hadLocalBroker) {
-      void sessions
-        .rejoinBackground(primary.id)
-        .catch((error) =>
-          warn(
-            `[sessions] checking local broker background work: ${messageOf(error)}`,
-          ),
-        );
+      void resources.monitor(
+        sessions.rejoinBackground(primary.id),
+        "[sessions] checking local broker background work:",
+      );
     }
   }
   // The update of the checkout (`upgrade/`), before the port: `/version` says what commit is
@@ -631,18 +656,14 @@ async function assembleHost(
   registerUpgrade(wire, upgrade, commit);
   // Uploads a draft never sent, and chunks a stop left behind: a look at startup, and the sweep's
   // own cut decides what is old enough (`DRAFT_ATTACHMENT_TTL`).
-  void product.attachments
-    .sweep()
-    .catch((error: unknown) =>
-      warn(`[attachments] could not sweep the drafts: ${messageOf(error)}`),
-    );
-  void product.artifacts
-    .sweep()
-    .catch((error: unknown) =>
-      warn(
-        `[artifacts] could not sweep expired artifacts: ${messageOf(error)}`,
-      ),
-    );
+  void resources.monitor(
+    product.attachments.sweep(),
+    "[attachments] could not sweep the drafts:",
+  );
+  void resources.monitor(
+    product.artifacts.sweep(),
+    "[artifacts] could not sweep expired artifacts:",
+  );
 
   // The library of skills, before the port. Nothing is placed here: that is one look at the
   // whole library once the port is up (`reconcileAll`), and what it finds it says on the view.
@@ -668,7 +689,9 @@ async function assembleHost(
       `[skills] the library of skills could not be started: ${messageOf(error)}`,
     );
   }
-  if (skills) resources.skills = skills;
+  if (skills) {
+    resources.skills = skills;
+  }
 
   // The port.
   const site = createSite({
@@ -677,6 +700,7 @@ async function assembleHost(
     ...(commit === null ? {} : { commit }),
     // Whether an update is under way, or how the last one ended (`upgrade/status.ts`).
     upgradeStatus: () => upgrade.status(),
+    verifyUpgrade: upgrade.verifyInstallation.bind(upgrade, commit),
     // The files messages carry are served by the module that keeps them (`attachments.ts`).
     attachments: { read: (id) => product.attachments.read(id) },
     artifacts: product.artifacts,
@@ -716,30 +740,32 @@ async function assembleHost(
     warn(`[relay] relay bridge could not start: ${messageOf(error)}`);
   }
 
-  if (relay) resources.relay = relay;
+  if (relay) {
+    resources.relay = relay;
+  }
 
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
-  if (supervisor !== undefined)
-    void fetch(new URL("/ready", supervisor.url), {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${supervisor.token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ commit, port: pipe.port }),
-      signal: AbortSignal.timeout(5_000),
-    }).catch((error: unknown) =>
-      warn(
-        `[upgrade] the supervisor could not be told the host is up: ${messageOf(error)}`,
-      ),
+  if (supervisor !== undefined) {
+    void resources.monitor(
+      fetch(new URL("/ready", supervisor.url), {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${supervisor.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ commit, port: pipe.port }),
+        signal: AbortSignal.timeout(5000),
+      }),
+      "[upgrade] the supervisor could not be told the host is up:",
     );
+  }
   // Now that the port is up, the disk is brought to agree with the library of skills: a link
   // the user took away is made again, a folder they put in its place is said. It is not waited
   // for, and it cannot fail the start: what could not be placed is on the view.
-  void skills
-    ?.reconcileAll()
-    .catch((error: unknown) => warn(`[skills] ${messageOf(error)}`));
+  if (skills) {
+    void resources.monitor(skills.reconcileAll(), "[skills]");
+  }
   // A browser on this machine reaches a wildcard bind through loopback.
   const shown =
     hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;

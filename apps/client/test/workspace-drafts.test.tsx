@@ -22,7 +22,7 @@ test("upgrade guard follows feedback, preview, reset and cancel", async () => {
     ["Preview", "blocked"],
     ["Cancel", "clear"],
   ] as const) {
-    await app.press("label:" + action);
+    await app.press(`label:${action}`);
     expect(app.texts()).toContain(expected);
   }
 });

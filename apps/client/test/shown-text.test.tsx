@@ -1,5 +1,4 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 // Shown text is the chat's text system's view (nsh TextView) with the view half of its plugins: a
 // message shows its blocks as they were written, they do what they do where it is read, and

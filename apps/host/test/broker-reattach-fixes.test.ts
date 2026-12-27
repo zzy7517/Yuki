@@ -18,6 +18,13 @@
  * 7. `LocalDaemon` passing `--login-shell` when `YUKI_PACKAGED=1` on POSIX, and daemon-owned
  *    bridging of credentialed stdio MCP servers surviving host disconnect/restart.
  */
+import {
+  sqlText,
+  sqlNullableNumber,
+  rowOf,
+  sqlNullableText,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   cpSync,
@@ -117,14 +124,12 @@ function makeGitRepo(rootDir: string): string {
 async function openClient(host: Host) {
   const client = connect(`ws://127.0.0.1:${host.port}/ws`);
   await client.greeted;
-  cleanups.push(() => client.close());
+  cleanups.push(() => {
+    client.close();
+  });
   return {
     client,
-    call: <T>(
-      target: string,
-      action: string,
-      args: Record<string, unknown> = {},
-    ) => client.wire.call<T>(target, action, args),
+    call: client.call,
     follow: async (target: string) => {
       client.wire.subscribe(target);
       await until(
@@ -151,7 +156,9 @@ async function startEchoHttpMcpServer(replyText: string): Promise<{
   let calls = 0;
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         id?: unknown;
@@ -184,12 +191,20 @@ async function startEchoHttpMcpServer(replyText: string): Promise<{
       res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? null, result }));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
   const port = (server.address() as AddressInfo).port;
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls: () => calls,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
   };
 }
 
@@ -221,7 +236,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -253,7 +268,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "turn one high seq" },
     );
-    const reply1Id = first.replies[0]!.id;
+    const reply1Id = expectPresent(first.replies[0]).id;
     await until(
       () =>
         c1
@@ -262,13 +277,17 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "turn 1 done",
       20_000,
     );
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      chat.id,
-      agent.id,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        chat.id,
+        agent.id,
+      ),
+    );
     const seqAfterTurn1 =
-      host1.store.value<number>(
+      host1.store.readValue(
+        sqlNullableNumber,
         "SELECT remote_seq FROM session WHERE id = ?",
         sessionId,
       ) ?? -1;
@@ -278,7 +297,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     // or idle reap between turns) so Turn 2 opens a brand-new daemon stream numbering from
     // seq 0 with fewer events than Turn 1's remote_seq.
     c1.client.close();
-    await host1.localDaemon!.stopBroker(true);
+    await expectPresent(host1.localDaemon).stopBroker(true);
     await host1.stop();
     writeScriptConfig(repoDir, { COUNT: 4, TICK_MS: 220 });
 
@@ -293,7 +312,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1b.localDaemon?.stopBroker(true).catch(() => undefined);
       await host1b.stop().catch(() => undefined);
     });
-    await host1b.localDaemon!.ensureConnected();
+    await expectPresent(host1b.localDaemon).ensureConnected();
     const c1b = await openClient(host1b);
     await c1b.follow(`conversations.${chat.id}`);
 
@@ -302,14 +321,15 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "turn two fresh stream" },
     );
-    const reply2Id = second.replies[0]!.id;
+    const reply2Id = expectPresent(second.replies[0]).id;
     await c1b.follow(`sessions.${sessionId}`);
     await until(
       () =>
         c1b
           .timeline(chat.id)
           .some((row) => row.id === reply2Id && row.status === "working") &&
-        (host1b.store.value<number>(
+        (host1b.store.readValue(
+          sqlNullableNumber,
           "SELECT remote_seq FROM session WHERE id = ?",
           sessionId,
         ) ?? 999) < seqAfterTurn1,
@@ -355,7 +375,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "turn three stale db" },
     );
-    const reply3Id = third.replies[0]!.id;
+    const reply3Id = expectPresent(third.replies[0]).id;
     await until(
       () =>
         c2
@@ -407,9 +427,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       applyMigrations,
       loadMigrations,
     } = await import("../src/db");
-    const { Store } = await import("../src/store");
+    const { Store } = await import("@yuki/host-core/store");
     const memDb = openMemDb(":memory:");
-    cleanups.push(() => memDb.close());
+    cleanups.push(() => {
+      memDb.close();
+    });
     applyMigrations(
       memDb,
       loadMigrations(join(here, "..", "src", "migrations")),
@@ -491,7 +513,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       healSessions.detachRemote();
     });
     const healed = await healSessions.resumeChat(
-      healSessions.get("sess-heal-empty")!,
+      expectPresent(healSessions.get("sess-heal-empty")),
       {
         id: "ag-heal",
         name: "Healer",
@@ -502,7 +524,8 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     );
     expect("gone" in healed).toBe(false);
     expect(
-      memStore.value<number | null>(
+      memStore.readValue(
+        sqlNullableNumber,
         "SELECT remote_seq FROM session WHERE id = ?",
         "sess-heal-empty",
       ),
@@ -520,8 +543,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const prevServer2 = process.env.YUKI_SCRIPT_SERVER;
     process.env.YUKI_SCRIPT_SERVER = "yuki-mcp";
     cleanups.push(() => {
-      if (prevServer2 === undefined) delete process.env.YUKI_SCRIPT_SERVER;
-      else process.env.YUKI_SCRIPT_SERVER = prevServer2;
+      if (prevServer2 === undefined) {
+        delete process.env.YUKI_SCRIPT_SERVER;
+      } else {
+        process.env.YUKI_SCRIPT_SERVER = prevServer2;
+      }
     });
     const mcpHttp = await startEchoHttpMcpServer("bug2-tool-ok");
     cleanups.push(() => mcpHttp.close());
@@ -545,7 +571,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -588,31 +614,41 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       () =>
         c1
           .timeline(chat.id)
-          .some((row) => row.id === t1.replies[0]!.id && row.status === "done"),
+          .some(
+            (row) =>
+              row.id === expectPresent(t1.replies[0]).id &&
+              row.status === "done",
+          ),
       "turn 1 done",
       20_000,
     );
     expect(mcpHttp.calls()).toBeGreaterThanOrEqual(1);
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      chat.id,
-      agent.id,
-    )!;
-    const nativeId = host1.store.value<string>(
-      "SELECT native_id FROM session WHERE id = ?",
-      sessionId,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        chat.id,
+        agent.id,
+      ),
+    );
+    const nativeId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT native_id FROM session WHERE id = ?",
+        sessionId,
+      ),
+    );
     // Immediately after Turn 1 completes (<60s), `attached.running` MUST be `false`
     // (`rootTurnRunning`, NOT `SessionWork.busy` with its 60s activity window), AND
     // `session.remote_seq` MUST already be flushed all the way to Turn 1's `turn_ended.seq`.
-    const attachedTurn1 = await host1.localDaemon!.program!.request(
-      "session.attach",
-      { sessionId: nativeId, afterSeq: -1 },
-    );
+    const attachedTurn1 = await expectPresent(
+      expectPresent(host1.localDaemon).program,
+    ).request("session.attach", { sessionId: nativeId, afterSeq: -1 });
     expect(attachedTurn1.running).toBe(false);
     const turn1EndedSeq = attachedTurn1.toSeq;
     expect(turn1EndedSeq).toBeGreaterThanOrEqual(5);
-    const persistedSeq = host1.store.value<number>(
+    const persistedSeq = host1.store.readValue(
+      sqlNullableNumber,
       "SELECT remote_seq FROM session WHERE id = ?",
       sessionId,
     );
@@ -624,7 +660,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "second turn mid restart" },
     );
-    const reply2Id = t2.replies[0]!.id;
+    const reply2Id = expectPresent(t2.replies[0]).id;
     await c1.follow(`sessions.${sessionId}`);
     await until(
       () =>
@@ -663,10 +699,13 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "turn 2 finishes with full text on host2",
       25_000,
     );
-    const settled2 = c2.timeline(chat.id).find((row) => row.id === reply2Id)!;
+    const settled2 = expectPresent(
+      c2.timeline(chat.id).find((row) => row.id === reply2Id),
+    );
     // Tool-ending replies keep pre-tool pieces in `data.process` and transcript `session_entry`.
     const turn2Transcript = host2.store
-      .all<{ message: string }>(
+      .readAll(
+        rowOf({ message: sqlText }),
         "SELECT message FROM session_entry WHERE session_id = ?",
         sessionId,
       )
@@ -704,7 +743,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -737,20 +776,24 @@ describe("SessionBroker and remote-daemon reattach fixes", {
         },
       ],
     });
-    const task = made.tasks[0]!;
+    const task = expectPresent(made.tasks[0]);
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT session_id FROM task_run WHERE task_id = ?",
           task.id,
         ) != null,
       "task session opened",
       20_000,
     );
-    const taskSessionId = host1.store.value<string>(
-      "SELECT session_id FROM task_run WHERE task_id = ?",
-      task.id,
-    )!;
+    const taskSessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM task_run WHERE task_id = ?",
+        task.id,
+      ),
+    );
     await c1.follow(`sessions.${taskSessionId}`);
     await until(
       () => pieces(c1 as never, taskSessionId).length >= 1,
@@ -769,13 +812,14 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "Finish chat while host is stopped" },
     );
-    const chatReplyId = sent.replies[0]!.id;
+    const chatReplyId = expectPresent(sent.replies[0]).id;
     await until(
       () =>
         c1
           .timeline(chat.id)
           .some((row) => row.id === chatReplyId && row.status === "working") &&
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           chatAgent.id,
@@ -788,7 +832,9 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     // AND the task worker to issue `finish_task` into the broker's mcpHoldMs hold window.
     c1.client.close();
     await host1.stop();
-    await new Promise((resolve) => setTimeout(resolve, 1_800));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1800);
+    });
 
     const host2 = await startHost({
       dataDir,
@@ -814,7 +860,8 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     });
     await until(
       () =>
-        host2.store.value<string>(
+        host2.store.readValue(
+          sqlText,
           "SELECT status FROM task WHERE id = ?",
           task.id,
         ) === "in_review",
@@ -866,7 +913,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -898,7 +945,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "first active turn" },
     );
-    const reply1Id = t1.replies[0]!.id;
+    const reply1Id = expectPresent(t1.replies[0]).id;
     await until(
       () =>
         c1
@@ -912,7 +959,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "queued second turn", mode: "queue" },
     );
-    const reply2Id = t2.replies[0]!.id;
+    const reply2Id = expectPresent(t2.replies[0]).id;
 
     // Wait until Turn 1 finishes and the queued Turn 2 becomes active (`working`) in `#scheduleHeld`.
     await until(
@@ -976,8 +1023,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const prevServer4 = process.env.YUKI_SCRIPT_SERVER;
     process.env.YUKI_SCRIPT_SERVER = "yuki-mcp";
     cleanups.push(() => {
-      if (prevServer4 === undefined) delete process.env.YUKI_SCRIPT_SERVER;
-      else process.env.YUKI_SCRIPT_SERVER = prevServer4;
+      if (prevServer4 === undefined) {
+        delete process.env.YUKI_SCRIPT_SERVER;
+      } else {
+        process.env.YUKI_SCRIPT_SERVER = prevServer4;
+      }
     });
 
     const mcpHttp = await startEchoHttpMcpServer("pong-after-restart");
@@ -1002,7 +1052,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -1047,13 +1097,14 @@ describe("SessionBroker and remote-daemon reattach fixes", {
         text: "run pieces then call catalog MCP",
       },
     );
-    const replyId = sent.replies[0]!.id;
+    const replyId = expectPresent(sent.replies[0]).id;
     await until(
       () =>
         c1
           .timeline(chat.id)
           .some((row) => row.id === replyId && row.status === "working") &&
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           agent.id,
@@ -1061,11 +1112,14 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "catalog chat turn started",
       20_000,
     );
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      chat.id,
-      agent.id,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        chat.id,
+        agent.id,
+      ),
+    );
     // Restart BEFORE the scripted CLI reaches piece 6 and calls `ping_tool`.
     expect(mcpHttp.calls()).toBe(0);
     c1.client.close();
@@ -1096,7 +1150,8 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     );
     // The HTTP MCP tool call MUST have reached the catalog server through the rejoined bridge!
     expect(mcpHttp.calls()).toBeGreaterThanOrEqual(1);
-    const rows4 = host2.store.all<{ message: string }>(
+    const rows4 = host2.store.readAll(
+      rowOf({ message: sqlText }),
       "SELECT message FROM session_entry WHERE session_id = ?",
       sessionId,
     );
@@ -1109,14 +1164,16 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const { openDatabase, applyMigrations, loadMigrations } = await import(
       "../src/db"
     );
-    const { Store } = await import("../src/store");
+    const { Store } = await import("@yuki/host-core/store");
     const { TaskRunner } = await import("../src/tasks/runner");
     const { TaskRunStore } = await import("../src/tasks/runs");
     const { BugReviews } = await import("../src/tasks/bug-review");
     const { ConversationQueue } = await import("../src/conversations/queue");
 
     const db = openDatabase(":memory:");
-    cleanups.push(() => db.close());
+    cleanups.push(() => {
+      db.close();
+    });
     applyMigrations(db, loadMigrations(join(here, "..", "src", "migrations")));
     const store = new Store(db);
     const now = Date.now();
@@ -1313,11 +1370,13 @@ describe("SessionBroker and remote-daemon reattach fixes", {
 
     // Once localDaemon transitions to "online" and emits onChange, TaskRunner immediately resumes!
     standing = "online";
-    for (const listener of listeners) listener();
+    for (const listener of listeners) {
+      listener();
+    }
     await until(
       () => resumedCalls.includes("sess-1"),
       "localDaemon.onChange triggers TaskRunner resume",
-      5_000,
+      5000,
     );
     expect(resumedCalls).toEqual(["sess-1"]);
   });
@@ -1347,7 +1406,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { project } = await c1.call<ProjectResults["add"]>(
@@ -1377,10 +1436,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "send",
       { conversationId: chat.id, text: "long turn past turn_started" },
     );
-    const replyId = sent.replies[0]!.id;
+    const replyId = expectPresent(sent.replies[0]).id;
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           agent.id,
@@ -1388,15 +1448,21 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "session opened",
       15_000,
     );
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      chat.id,
-      agent.id,
-    )!;
-    const nativeId = host1.store.value<string>(
-      "SELECT native_id FROM session WHERE id = ?",
-      sessionId,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        chat.id,
+        agent.id,
+      ),
+    );
+    const nativeId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT native_id FROM session WHERE id = ?",
+        sessionId,
+      ),
+    );
 
     // Wait until the turn is actively streaming past `turn_started` (e.g. piece 2/10 already
     // arrived on the daemon ring while the turn is STILL running — NOT finished!).
@@ -1413,19 +1479,17 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "turn actively streaming past turn_started",
       15_000,
     );
-    const midAttach = await host1.localDaemon!.program!.request(
-      "session.attach",
-      { sessionId: nativeId, afterSeq: -1 },
-    );
+    const midAttach = await expectPresent(
+      expectPresent(host1.localDaemon).program,
+    ).request("session.attach", { sessionId: nativeId, afterSeq: -1 });
     expect(midAttach.running).toBe(true);
     const skipSeq = Math.max(4, midAttach.toSeq);
 
     // Attaching with afterSeq = skipSeq replays strictly past `turn_started` (no `turn_started`
     // in tail), yet daemon MUST still report `running: true` while the root turn is running!
-    const skippedAttach = await host1.localDaemon!.program!.request(
-      "session.attach",
-      { sessionId: nativeId, afterSeq: skipSeq },
-    );
+    const skippedAttach = await expectPresent(
+      expectPresent(host1.localDaemon).program,
+    ).request("session.attach", { sessionId: nativeId, afterSeq: skipSeq });
     expect(skippedAttach.running).toBe(true);
     expect(skippedAttach.fromSeq).toBeGreaterThanOrEqual(skipSeq);
 
@@ -1490,9 +1554,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const { openDatabase, applyMigrations, loadMigrations } = await import(
       "../src/db"
     );
-    const { Store } = await import("../src/store");
+    const { Store } = await import("@yuki/host-core/store");
     const db = openDatabase(":memory:");
-    cleanups.push(() => db.close());
+    cleanups.push(() => {
+      db.close();
+    });
     applyMigrations(db, loadMigrations(join(here, "..", "src", "migrations")));
     const store = new Store(db);
     const now = Date.now();
@@ -1547,7 +1613,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       sessions.detachRemote();
     });
 
-    const record = sessions.get("sess-ask-1")!;
+    const record = expectPresent(sessions.get("sess-ask-1"));
     const taken = await sessions.resumeChat(record, {
       id: "ag-ask",
       name: "Asker",
@@ -1556,7 +1622,9 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       machineId: "ssh-ask",
     } as never);
     expect("gone" in taken).toBe(false);
-    if ("gone" in taken) throw new Error(taken.why);
+    if ("gone" in taken) {
+      throw new Error(taken.why);
+    }
     const seenAsks: unknown[] = [];
     taken.live.watchAsk((ask) => {
       seenAsks.push(ask);
@@ -1576,10 +1644,9 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "bug 5 chat completes",
       25_000,
     );
-    const doneAttach = await host1.localDaemon!.program!.request(
-      "session.attach",
-      { sessionId: nativeId, afterSeq: skipSeq },
-    );
+    const doneAttach = await expectPresent(
+      expectPresent(host1.localDaemon).program,
+    ).request("session.attach", { sessionId: nativeId, afterSeq: skipSeq });
     expect(doneAttach.running).toBe(false);
   });
 
@@ -1608,7 +1675,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const c1 = await openClient(host1);
     const { agent } = await c1.call<AgentResults["create"]>(
@@ -1638,15 +1705,22 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       () =>
         c1
           .timeline(freeChat.id)
-          .some((row) => row.id === t1.replies[0]!.id && row.status === "done"),
+          .some(
+            (row) =>
+              row.id === expectPresent(t1.replies[0]).id &&
+              row.status === "done",
+          ),
       "free chat turn 1 done",
       20_000,
     );
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      freeChat.id,
-      agent.id,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        freeChat.id,
+        agent.id,
+      ),
+    );
 
     // Simulate a crash right after creating Turn 2's working reply row BEFORE `onStart` wrote
     // `runFrom` (prompt never reached the broker; broker is still alive & idle with 0 new rows).
@@ -1715,12 +1789,14 @@ describe("SessionBroker and remote-daemon reattach fixes", {
       "ghost reply settled as failed",
       15_000,
     );
-    const settledGhost = c2
-      .timeline(freeChat.id)
-      .find((row) => row.id === ghostReplyId)!;
+    const settledGhost = expectPresent(
+      c2.timeline(freeChat.id).find((row) => row.id === ghostReplyId),
+    );
     expect(settledGhost.data.code).toBe("restart");
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
     expect(
       c2
         .timeline(freeChat.id)
@@ -1736,8 +1812,11 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const prevServer7 = process.env.YUKI_SCRIPT_SERVER;
     process.env.YUKI_SCRIPT_SERVER = "cred-stdio";
     cleanups.push(() => {
-      if (prevServer7 === undefined) delete process.env.YUKI_SCRIPT_SERVER;
-      else process.env.YUKI_SCRIPT_SERVER = prevServer7;
+      if (prevServer7 === undefined) {
+        delete process.env.YUKI_SCRIPT_SERVER;
+      } else {
+        process.env.YUKI_SCRIPT_SERVER = prevServer7;
+      }
     });
 
     // Create a tiny stdio MCP server that requires `SECRET_MCP_TOKEN` in its env.
@@ -1775,8 +1854,11 @@ rl.on("line", (line) => {
     const prevPackaged = process.env.YUKI_PACKAGED;
     process.env.YUKI_PACKAGED = "1";
     cleanups.push(() => {
-      if (prevPackaged === undefined) delete process.env.YUKI_PACKAGED;
-      else process.env.YUKI_PACKAGED = prevPackaged;
+      if (prevPackaged === undefined) {
+        delete process.env.YUKI_PACKAGED;
+      } else {
+        process.env.YUKI_PACKAGED = prevPackaged;
+      }
     });
 
     const localDaemonOpts = {
@@ -1799,7 +1881,9 @@ rl.on("line", (line) => {
       rmSync(dir, { recursive: true, force: true });
     });
 
-    const brokerProgram = await host1.localDaemon!.ensureConnected();
+    const brokerProgram = await expectPresent(
+      host1.localDaemon,
+    ).ensureConnected();
     if (process.platform === "linux") {
       const cmdline = readFileSync(
         `/proc/${brokerProgram.hello.pid}/cmdline`,
@@ -1854,13 +1938,14 @@ rl.on("line", (line) => {
         text: "use credentialed stdio mcp across restart",
       },
     );
-    const replyId = sent.replies[0]!.id;
+    const replyId = expectPresent(sent.replies[0]).id;
     await until(
       () =>
         c1
           .timeline(chat.id)
           .some((row) => row.id === replyId && row.status === "working") &&
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           agent.id,
@@ -1868,11 +1953,14 @@ rl.on("line", (line) => {
       "cred stdio turn started",
       20_000,
     );
-    const sessionId = host1.store.value<string>(
-      "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
-      chat.id,
-      agent.id,
-    )!;
+    const sessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+        chat.id,
+        agent.id,
+      ),
+    );
 
     // Stop host1 BEFORE the scripted CLI invokes the credentialed stdio MCP tool!
     // Because the bridge is owned by the daemon (not host1), it MUST survive host1.stop().
@@ -1902,7 +1990,8 @@ rl.on("line", (line) => {
       "cred stdio turn finishes after host restart",
       25_000,
     );
-    const rows7 = host2.store.all<{ message: string }>(
+    const rows7 = host2.store.readAll(
+      rowOf({ message: sqlText }),
       "SELECT message FROM session_entry WHERE session_id = ?",
       sessionId,
     );
@@ -1915,12 +2004,17 @@ rl.on("line", (line) => {
     const prevFp = process.env.YUKI_BROKER_FINGERPRINT;
     delete process.env.YUKI_BROKER_FINGERPRINT;
     cleanups.push(() => {
-      if (prevFp === undefined) delete process.env.YUKI_BROKER_FINGERPRINT;
-      else process.env.YUKI_BROKER_FINGERPRINT = prevFp;
+      if (prevFp === undefined) {
+        delete process.env.YUKI_BROKER_FINGERPRINT;
+      } else {
+        process.env.YUKI_BROKER_FINGERPRINT = prevFp;
+      }
     });
 
     const root = mkdtempSync(join(tmpdir(), "yuki-packaged-fp-"));
-    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(root, { recursive: true, force: true });
+    });
 
     // Build an isolated `pnpm deploy` style runtime tree with NO outer apps/ or packages/.
     const runtimeA = join(
@@ -1990,7 +2084,7 @@ rl.on("line", (line) => {
         defaultBrokerFingerprint(join(runtimeB, "src", "local-daemon")),
         name,
       ).not.toBe(fpA);
-      writeFileSync(path, files["node_modules/@yuki/" + name]!);
+      writeFileSync(path, expectPresent(files[`node_modules/@yuki/${name}`]));
     }
     // A patch can change the installed adapter without changing its published version.
     const adapter =
@@ -1999,7 +2093,7 @@ rl.on("line", (line) => {
     expect(
       defaultBrokerFingerprint(join(runtimeB, "src", "local-daemon")),
     ).not.toBe(fpA);
-    writeFileSync(join(runtimeB, adapter), files[adapter]!);
+    writeFileSync(join(runtimeB, adapter), expectPresent(files[adapter]));
     // Modifying deployed daemon.ts MUST change the fingerprint.
     writeFileSync(
       join(runtimeB, "node_modules/@yuki/remote/src/daemon/daemon.ts"),

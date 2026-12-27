@@ -15,12 +15,16 @@ export function createTaskProcess(item: () => MessageView) {
     loading: boolean;
     full?: MessageView;
   }>();
-  const current = () => (state()?.source === item() ? state() : undefined);
-  const reply = () => current()?.full ?? item();
-  const deferred = () => reply().data.processDeferred === true;
+  const current = ():
+    | { source: MessageView; loading: boolean; full?: MessageView }
+    | undefined => (state()?.source === item() ? state() : undefined);
+  const reply = (): MessageView => current()?.full ?? item();
+  const deferred = (): boolean => reply().data.processDeferred === true;
 
-  async function load() {
-    if (!deferred() || current()?.loading) return;
+  async function load(): Promise<void> {
+    if (!deferred() || current()?.loading === true) {
+      return;
+    }
     const source = item();
     state.set({ source, loading: true });
     try {
@@ -31,7 +35,9 @@ export function createTaskProcess(item: () => MessageView) {
         includeProcess: true,
       });
       const full = page.messages[0];
-      if (state()?.source !== source) return;
+      if (state()?.source !== source) {
+        return;
+      }
       if (
         full &&
         full.id === source.id &&
@@ -47,7 +53,9 @@ export function createTaskProcess(item: () => MessageView) {
     } catch {
       // A disconnected or stale page can be retried from the same fold.
     }
-    if (state()?.source === source) state.set({ source, loading: false });
+    if (state()?.source === source) {
+      state.set({ source, loading: false });
+    }
   }
 
   return { reply, deferred, load, loading: () => current()?.loading === true };

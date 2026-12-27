@@ -62,7 +62,9 @@ const socket = {
     pending.push(entry);
     // The connection arms the timer just before it writes, so the newest timer belongs to this command.
     const owner = armedFor.lastIndexOf("");
-    if (owner !== -1) armedFor[owner] = entry;
+    if (owner !== -1) {
+      armedFor[owner] = entry;
+    }
   },
   close: (): void => undefined,
   onMessage: (handler: (raw: string) => void): (() => void) => {
@@ -114,27 +116,33 @@ const record = (call: Promise<unknown>, lane: "q" | "c"): void => {
 
 /** A command through the session's queue. */
 export const queue = (method: "a" | "b") => {
-  if (answers.length >= 3) return;
+  if (answers.length >= 3) {
+    return;
+  }
   queued.push(method);
   record(session.send(method), "q");
 };
 
 /** A command that cuts past the queue, as the dialog handler and screencast acks do. */
 export const cutIn = () => {
-  if (answers.length >= 3) return;
+  if (answers.length >= 3) {
+    return;
+  }
   record(session.sendBypass("p"), "c");
 };
 
 /** The browser answers the oldest command still pending. */
 export const browserAnswers = (ok: boolean) => {
   const first = pending[0];
-  if (first === undefined || closed) return;
+  if (first === undefined || closed) {
+    return;
+  }
   pending.shift();
   const id = Number(first.slice(0, first.indexOf(":")));
   messagePeer?.(
     ok
       ? JSON.stringify({ id, result: { done: true } })
-      : JSON.stringify({ id, error: { message: "nope", code: -32000 } }),
+      : JSON.stringify({ id, error: { message: "nope", code: -32_000 } }),
   );
 };
 
@@ -144,7 +152,9 @@ const staleId = 100;
 export const browserSays = (
   frame: "stale" | "stale-error" | "not-json" | "array" | "empty" | "event",
 ) => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   const id = staleId;
   const text =
     frame === "stale"
@@ -167,7 +177,9 @@ export const browserSays = (
 
 /** The oldest armed timer runs: its command has timed out. */
 export const timeoutRuns = () => {
-  if (armed.length === 0) return;
+  if (armed.length === 0) {
+    return;
+  }
   const [head, ...rest] = armed;
   armed = rest;
   const [owner, ...owners] = armedFor;
@@ -178,7 +190,9 @@ export const timeoutRuns = () => {
 
 /** The tab's session is disposed: its queued and pending commands are rejected at once. */
 export const tabCloses = () => {
-  if (closed || disposed) return;
+  if (closed || disposed) {
+    return;
+  }
   disposed = true;
   session.dispose();
   // Every command of this connection belongs to the session, so all of them are rejected now.
@@ -190,7 +204,9 @@ export const socketDrops = () => {
   close();
 };
 const close = (): void => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   closed = true;
   writesWhenClosed = writes;
   pending = [];
@@ -199,7 +215,9 @@ const close = (): void => {
 
 /** The engine closes the connection. */
 export const engineCloses = () => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   connection.close();
   closed = true;
   writesWhenClosed = writes;

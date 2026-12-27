@@ -33,7 +33,9 @@ function validTime(value: unknown): value is number {
 }
 
 function quoteEvent(data: unknown): data is MarketQuoteEvent {
-  if (!record(data) || !record(data.quote)) return false;
+  if (!record(data) || !record(data.quote)) {
+    return false;
+  }
   const q = data.quote;
   return (
     validTime(data.updatedAt) &&
@@ -65,7 +67,7 @@ export function createMarketWatch(expanded: () => boolean) {
   // the newest exchange clock seen across both snapshots and streamed quotes.
   const now = signal(0);
   let offset = -Infinity;
-  const advance = (exchangeTime = 0) => {
+  const advance = (exchangeTime = 0): number => {
     const local = Date.now();
     offset = Math.max(offset, exchangeTime - local);
     const time = local + offset;
@@ -77,13 +79,17 @@ export function createMarketWatch(expanded: () => boolean) {
   );
   const stream = computed(() => host.can("marketWatch.watch"));
   const wanted = computed(() => {
-    if (!online() || !store().loaded()) return "";
-    if (expanded()) return prefs().symbols.join(",");
+    if (!online() || !store().loaded()) {
+      return "";
+    }
+    if (expanded()) {
+      return prefs().symbols.join(",");
+    }
     return prefs().sidebar ? prefs().selected : "";
   });
   let watching = false;
   let connection = host.subscriptionWire();
-  const stopWatching = () => {
+  const stopWatching = (): void => {
     if (
       watching &&
       connection === untracked(host.subscriptionWire) &&
@@ -100,7 +106,9 @@ export function createMarketWatch(expanded: () => boolean) {
     const key = wanted();
     const push = stream();
     const wire = host.subscriptionWire();
-    if (!key || connection !== wire) offset = -Infinity;
+    if (!key || connection !== wire) {
+      offset = -Infinity;
+    }
     if (!key) {
       stopWatching();
       readings.set(new Map());
@@ -121,13 +129,16 @@ export function createMarketWatch(expanded: () => boolean) {
       quotes: MarketSnapshotQuote[],
       exchangeTime: number,
       streamed: boolean,
-    ) => {
+    ): void => {
       const next = new Map(untracked(readings));
       for (const quote of quotes) {
-        if (!symbols.includes(quote.symbol)) continue;
+        if (!symbols.includes(quote.symbol)) {
+          continue;
+        }
         const prior = next.get(quote.symbol);
-        if (!prior || quote.asOf > prior.asOf)
+        if (!prior || quote.asOf > prior.asOf) {
           next.set(quote.symbol, { ...quote, streamed });
+        }
       }
       readings.set(next);
       // Even an unchanged snapshot can tell us that a quote has expired.
@@ -139,19 +150,23 @@ export function createMarketWatch(expanded: () => boolean) {
             name === "quote" &&
             quoteEvent(data) &&
             symbols.includes(data.quote.symbol)
-          )
+          ) {
             update(
               [{ ...data.quote, asOf: data.updatedAt }],
               data.sentAt ?? data.updatedAt,
               true,
             );
+          }
         })
       : undefined;
-    if (push)
+    if (push) {
       void host.call("marketWatch", "watch", { symbols }).catch(() => {});
+    }
     snapshot.start(
       () => host.call("marketWatch", "quotes", { symbols }),
-      ({ quotes, updatedAt }) => update(quotes, updatedAt, false),
+      ({ quotes, updatedAt }) => {
+        update(quotes, updatedAt, false);
+      },
     );
     // Quiet or disconnected sockets fall back to a fresh public snapshot.
     const poll = setInterval(() => {
@@ -159,10 +174,11 @@ export function createMarketWatch(expanded: () => boolean) {
       if (
         symbols.some((symbol) => {
           const item = readings().get(symbol);
-          return !item?.streamed || time - item.asOf >= snapshotMs;
+          return item?.streamed !== true || time - item.asOf >= snapshotMs;
         })
-      )
+      ) {
         snapshot.refresh();
+      }
     }, snapshotMs);
     cleanup(() => {
       clearInterval(poll);
@@ -178,13 +194,20 @@ export function createMarketWatch(expanded: () => boolean) {
         .map((item) => item.asOf + staleMs - time)
         .filter((delay) => delay > 0 && delay < snapshotMs),
     );
-    if (!Number.isFinite(next)) return;
-    const timer = setTimeout(() => advance(), next);
-    cleanup(() => clearTimeout(timer));
+    if (!Number.isFinite(next)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      advance();
+    }, next);
+    cleanup(() => {
+      clearTimeout(timer);
+    });
   });
 
-  const reading = (symbol: string) => readings().get(symbol);
-  const stale = (symbol: string) => {
+  const reading = (symbol: string): Reading | undefined =>
+    readings().get(symbol);
+  const stale = (symbol: string): boolean => {
     const item = reading(symbol);
     return (
       !online() || (item ? now() - item.asOf >= staleMs : snapshot.failed())
@@ -192,7 +215,9 @@ export function createMarketWatch(expanded: () => boolean) {
   };
   return {
     prefs,
-    save: (next: ReturnType<typeof prefs>) => store().set(next),
+    save: (next: ReturnType<typeof prefs>): void => {
+      store().set(next);
+    },
     ready: () => store().loaded(),
     reading,
     stale,
@@ -208,6 +233,8 @@ export const MarketContext = context<
 
 export function useMarketWatch() {
   const market = MarketContext();
-  if (!market) throw new Error("Missing market provider");
+  if (!market) {
+    throw new Error("Missing market provider");
+  }
   return market;
 }

@@ -1,5 +1,4 @@
-import type { JSX } from "nsh";
-import { context } from "nsh";
+import { type JSX, context } from "nsh";
 
 /**
  * Declares a headless UI primitive in the ui-sdk style: wires shared reactive state (typically
@@ -19,14 +18,15 @@ export function definePrimitive<
 
   function useState(): State {
     const state = Scope();
-    if (state === undefined)
+    if (state === undefined) {
       throw new Error(
         `${spec.name} part must be rendered inside ${spec.name}.Root`,
       );
+    }
     return state;
   }
 
-  function Root(props: Options & { children?: JSX.Element }) {
+  function Root(props: Options & { children?: JSX.Element }): JSX.Element {
     const state = spec.setup(props);
     return <Scope.Provider value={state}>{props.children}</Scope.Provider>;
   }

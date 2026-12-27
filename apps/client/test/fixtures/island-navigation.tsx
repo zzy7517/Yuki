@@ -1,3 +1,5 @@
+import { type Layout, Fonts, Palette, SafeArea } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   BoardTaskDetail,
   ConversationSummary,
@@ -5,10 +7,10 @@ import type {
   MessageView,
   ProjectView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { Fonts, Palette, SafeArea, palette } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Workspace } from "../../src/app/workspace";
 import { chatTabs, taskTabs } from "../../src/pages/chat/center-tabs-state";
@@ -314,7 +316,7 @@ void Promise.all([
                 messages: [
                   makeMessage(
                     `m-${task.id}`,
-                    task.executionConversationId!,
+                    expectPresent(task.executionConversationId),
                     `Main conversation of ${task.id}`,
                   ),
                 ],

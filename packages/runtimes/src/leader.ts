@@ -8,7 +8,9 @@ const KNOWN_RUNTIMES = new Set<string>(AGENT_RUNTIMES);
 
 /** Compile-time exhaustive narrowing for built-in runtimes that support Leader sessions. */
 function leaderRuntimeOf(runtime: string): LeaderRuntime | undefined {
-  if (!KNOWN_RUNTIMES.has(runtime)) return undefined;
+  if (!KNOWN_RUNTIMES.has(runtime)) {
+    return undefined;
+  }
   const id = runtime as BuiltinRuntime;
   switch (id) {
     case "claude":
@@ -96,8 +98,9 @@ export function leaderRefusal(
   const leader = leaderRuntimeOf(runtime);
   if (leader === "antigravity") {
     const reason = refused?.mcpServers ?? refused?.env;
-    if (reason !== undefined)
+    if (reason !== undefined) {
       return `Leader restrictions unavailable on ${runtime}: ${reason}`;
+    }
     return undefined;
   }
   const reason =
@@ -105,9 +108,12 @@ export function leaderRefusal(
     refused?.disallowedTools ??
     refused?.mcpServers ??
     (leader === "claude" ? refused?.userConfiguration : refused?.env);
-  if (reason !== undefined)
+  if (reason !== undefined) {
     return `Leader restrictions unavailable on ${runtime}: ${reason}`;
-  if (leader !== undefined) return undefined;
+  }
+  if (leader !== undefined) {
+    return undefined;
+  }
   return `Leader restrictions unavailable on ${runtime}. Choose Claude Code, Codex, or Antigravity.`;
 }
 
@@ -117,7 +123,9 @@ export function leaderOptions(
   asks: boolean,
 ): Partial<SessionOptions> {
   const refusal = leaderRefusal(runtime, refused);
-  if (refusal !== undefined) throw new Error(refusal);
+  if (refusal !== undefined) {
+    throw new Error(refusal);
+  }
   const leader = leaderRuntimeOf(runtime)!;
   switch (leader) {
     case "antigravity":

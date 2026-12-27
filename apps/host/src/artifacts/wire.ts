@@ -10,7 +10,6 @@ import {
   MAX_BINARY_ARTIFACT_BYTES,
   MAX_TEXT_ARTIFACT_BYTES,
   messageArtifactsOf,
-  type AgentMessage,
   type ArtifactActor,
   type ArtifactArgs,
   type ArtifactDbRequest,
@@ -20,7 +19,9 @@ import {
   type MessageArtifactRef,
   type TaskArtifactEntry,
   type WorkspaceTarget,
+  type MessageView,
 } from "@yuki/client-contracts";
+import { isList, isRecord, isOneOf, parseJson } from "@yuki/json";
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { fileSize } from "../attachments";
 import type {
@@ -29,11 +30,17 @@ import type {
   MessageRecord,
   Timeline,
 } from "../conversations/store";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Projects } from "../projects";
-import type { Store } from "../store";
+import {
+  type Store,
+  sqlText,
+  rowOf,
+  sqlNullableText,
+  sqlNumber,
+} from "@yuki/host-core/store";
 import type { BoundCheckout, Owner } from "../tasks/task-workspace";
-import { op, publish, Refusal } from "../wire";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import type { Artifacts } from "./index";
 import { artifactData } from "./db";
 import { artifactComments } from "./comments";
@@ -45,7 +52,7 @@ import { writeLocalArtifact } from "./workspace-io";
 
 const USER_ACTOR: ArtifactActor = { kind: "user", agentId: null };
 const KV_RATE_LIMIT_PER_SEC = 20;
-const KV_RATE_WINDOW_MS = 1_000;
+const KV_RATE_WINDOW_MS = 1000;
 
 export interface ArtifactWireDeps {
   wire: Wire;
@@ -77,7 +84,9 @@ export function attachMessageArtifactRef(
   ref: MessageArtifactRef,
 ): MessageRecord | undefined {
   const row = timeline.get(messageId);
-  if (row === undefined) return undefined;
+  if (row === undefined) {
+    return undefined;
+  }
   const existing = messageArtifactsOf(row.data);
   const index = existing.findIndex(
     (entry) =>
@@ -91,12 +100,8 @@ export function attachMessageArtifactRef(
   return timeline.get(messageId);
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function looksTruncated(value: string): boolean {
-  return /… \(\d+ characters\)$/.test(value);
+  return /… \(\d+ characters\)$/u.test(value);
 }
 
 function extractWidgetFromActivity(
@@ -104,12 +109,18 @@ function extractWidgetFromActivity(
   blockId: string,
 ): { code?: string; title?: string } {
   const activity = message.data.activity;
-  if (!Array.isArray(activity)) return {};
+  if (!Array.isArray(activity)) {
+    return {};
+  }
   for (const item of activity) {
-    if (!isObject(item)) continue;
-    if (item.id !== blockId) continue;
-    const details = isObject(item.details) ? item.details : undefined;
-    const input = isObject(item.input) ? item.input : undefined;
+    if (!isRecord(item)) {
+      continue;
+    }
+    if (item.id !== blockId) {
+      continue;
+    }
+    const details = isRecord(item.details) ? item.details : undefined;
+    const input = isRecord(item.input) ? item.input : undefined;
     const detailCode =
       typeof details?.widget_code === "string"
         ? details.widget_code
@@ -134,17 +145,58 @@ function extractWidgetFromActivity(
   return {};
 }
 
+/** A transcript can store widget fields on the result or the originating tool call. */
+function widgetPayloads(
+  text: string,
+  blockId: string,
+): Record<string, unknown>[] {
+  let message: unknown = undefined;
+  try {
+    message = parseJson(text);
+  } catch {
+    return [];
+  }
+  if (!isRecord(message)) {
+    return [];
+  }
+  if (
+    message.role === "toolResult" &&
+    message.toolCallId === blockId &&
+    isRecord(message.details)
+  ) {
+    return [message.details];
+  }
+  if (message.role !== "assistant" || !isList(message.content)) {
+    return [];
+  }
+  const fields: Record<string, unknown>[] = [];
+  for (const part of message.content) {
+    if (
+      isRecord(part) &&
+      part.type === "toolCall" &&
+      part.id === blockId &&
+      typeof part.name === "string" &&
+      isShowWidgetTool(part.name) &&
+      isRecord(part.arguments)
+    ) {
+      fields.push(part.arguments);
+    }
+  }
+  return fields;
+}
+
 function extractWidgetFromSessionTranscript(
   store: Store,
   conversationId: string,
   taskId: string | undefined,
   blockId: string,
 ): { code?: string; title?: string } {
-  const escapedBlockId = blockId.replace(/[\\%_]/g, "\\$&");
+  const escapedBlockId = blockId.replaceAll(/[\\%_]/gu, String.raw`\$&`);
   const pattern = `%${escapedBlockId}%`;
   const rows =
     taskId !== undefined
-      ? store.all<{ message: string }>(
+      ? store.readAll(
+          rowOf({ message: sqlText }),
           `SELECT e.message
              FROM session_entry e
              JOIN session s ON s.id = e.session_id
@@ -156,7 +208,8 @@ function extractWidgetFromSessionTranscript(
           taskId,
           pattern,
         )
-      : store.all<{ message: string }>(
+      : store.readAll(
+          rowOf({ message: sqlText }),
           `SELECT e.message
              FROM session_entry e
              JOIN session s ON s.id = e.session_id
@@ -168,66 +221,39 @@ function extractWidgetFromSessionTranscript(
           pattern,
         );
 
-  let foundCode: string | undefined;
-  let foundTitle: string | undefined;
-
+  let title: string | undefined = undefined;
   for (const row of rows) {
-    let parsed: AgentMessage;
-    try {
-      parsed = JSON.parse(row.message) as AgentMessage;
-    } catch {
-      continue;
-    }
-    if (parsed.role === "toolResult" && parsed.toolCallId === blockId) {
-      const details = isObject(parsed.details) ? parsed.details : undefined;
+    for (const fields of widgetPayloads(row.message, blockId)) {
+      if (typeof fields.title === "string" && fields.title.trim() !== "") {
+        title = fields.title.trim();
+      }
       if (
-        typeof details?.widget_code === "string" &&
-        details.widget_code.trim() !== ""
+        typeof fields.widget_code === "string" &&
+        fields.widget_code.trim() !== ""
       ) {
-        foundCode = details.widget_code;
+        return {
+          code: fields.widget_code,
+          ...(title === undefined ? {} : { title }),
+        };
       }
-      if (typeof details?.title === "string" && details.title.trim() !== "") {
-        foundTitle = details.title.trim();
-      }
-      if (foundCode !== undefined) break;
-    } else if (parsed.role === "assistant") {
-      for (const part of parsed.content) {
-        if (
-          part.type === "toolCall" &&
-          part.id === blockId &&
-          isShowWidgetTool(part.name)
-        ) {
-          const args = isObject(part.arguments) ? part.arguments : undefined;
-          if (
-            typeof args?.widget_code === "string" &&
-            args.widget_code.trim() !== ""
-          ) {
-            foundCode = args.widget_code;
-          }
-          if (typeof args?.title === "string" && args.title.trim() !== "") {
-            foundTitle = args.title.trim();
-          }
-          if (foundCode !== undefined) break;
-        }
-      }
-      if (foundCode !== undefined) break;
     }
   }
-  return {
-    ...(foundCode !== undefined ? { code: foundCode } : {}),
-    ...(foundTitle !== undefined ? { title: foundTitle } : {}),
-  };
+  return title === undefined ? {} : { title };
 }
 
 function deriveMessageTitle(
   text: string,
   kind: "markdown" | "mermaid",
 ): string {
-  for (const rawLine of text.split(/\r?\n/)) {
+  for (const rawLine of text.split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
-    if (trimmed === "") continue;
-    if (trimmed.startsWith("```")) continue;
-    const heading = trimmed.replace(/^#+\s*/, "").trim();
+    if (trimmed === "") {
+      continue;
+    }
+    if (trimmed.startsWith("```")) {
+      continue;
+    }
+    const heading = trimmed.replace(/^#+\s*/u, "").trim();
     if (heading !== "") {
       return heading.length > 60
         ? `${heading.slice(0, 60).trim()}...`
@@ -241,7 +267,7 @@ function parseWorkspaceTarget(raw: unknown): {
   owner: Owner;
   directoryId?: string;
 } {
-  if (!isObject(raw)) {
+  if (!isRecord(raw)) {
     throw new Refusal("bad_args", "target must be an object");
   }
   const taskId = typeof raw.taskId === "string" ? raw.taskId.trim() : "";
@@ -273,7 +299,7 @@ function requireSourceMessage(
   deps: ArtifactWireDeps,
   conversationId: string,
   messageId: string,
-) {
+): { conversation: ConversationRecord; message: MessageView } {
   const conversation = deps.conversations.get(conversationId);
   if (conversation === undefined) {
     throw new Refusal(
@@ -353,7 +379,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     const t = now();
     const cut = t - KV_RATE_WINDOW_MS;
     for (const [id, timestamps] of kvWrites) {
-      if (id === artifactId) continue;
+      if (id === artifactId) {
+        continue;
+      }
       if (
         timestamps.length === 0 ||
         timestamps[timestamps.length - 1]! <= cut
@@ -363,8 +391,11 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     }
     const recent = (kvWrites.get(artifactId) ?? []).filter((ts) => ts > cut);
     if (recent.length >= KV_RATE_LIMIT_PER_SEC) {
-      if (recent.length === 0) kvWrites.delete(artifactId);
-      else kvWrites.set(artifactId, recent);
+      if (recent.length === 0) {
+        kvWrites.delete(artifactId);
+      } else {
+        kvWrites.set(artifactId, recent);
+      }
       throw new Refusal(
         "rate_limited",
         "too many artifact state writes; try again shortly",
@@ -393,34 +424,42 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     version: number,
     call: ArtifactPageRequest,
   ): Promise<ArtifactResults["page"]> {
-    if (!isObject(call))
+    if (!isRecord(call)) {
       throw new Refusal("bad_args", "Expected a page request");
+    }
     const { capabilities: caps, currentVersion } = pageAccess(id, version);
     const cap = call.capability;
-    if (!caps.includes(cap) && !(cap === "artifact" && caps.includes("self")))
+    if (!caps.includes(cap) && !(cap === "artifact" && caps.includes("self"))) {
       throw new Refusal("not_granted", "Capability unavailable");
-    if (cap === "comments")
+    }
+    if (cap === "comments") {
       return { comments: artifactComments(store, id, version) };
-    if (currentVersion !== version)
+    }
+    if (currentVersion !== version) {
       throw new Refusal(
         "version_conflict",
         "version_conflict: reload the newest version",
       );
+    }
     if (cap === "db") {
       const action = call.request?.action;
-      if (["batch", "set", "delete", "update"].includes(action))
+      if (["batch", "set", "delete", "update"].includes(action)) {
         checkKvRate(id);
-      else if (!["get", "query", "watch", "stats"].includes(action))
+      } else if (!["get", "query", "watch", "stats"].includes(action)) {
         throw new Refusal("not_granted", "Database operation unavailable");
+      }
       return artifactData(artifacts, id, call.request);
     }
+    // A grant named "self" permits the artifact operation but is not itself a page method.
+    if (!isOneOf(cap, ["assets", "artifact"]) || !isRecord(call.request)) {
+      throw new Refusal("bad_args", "Invalid page request");
+    }
     if (cap === "assets") {
-      if (call.request?.action === "put" || call.request?.action === "delete")
+      if (call.request.action === "put" || call.request.action === "delete") {
         checkKvRate(id);
+      }
       return artifacts.asset(id, call.request, version);
     }
-    if (cap !== "artifact" || !isObject(call.request))
-      throw new Refusal("bad_args", "Invalid page request");
     checkKvRate(id);
     const { content, files, summary } = call.request;
     if (
@@ -460,7 +499,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
   /** Dynamic `artifacts.<id>` target registrations. */
   const shown = new Map<string, () => void>();
   const showArtifact = (id: string): void => {
-    if (shown.has(id)) return;
+    if (shown.has(id)) {
+      return;
+    }
     shown.set(
       id,
       publish(wire, `artifacts.${id}`, {
@@ -471,7 +512,8 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
   };
 
   // Publish every existing non-deleted artifact target on startup.
-  const existingRows = store.all<{ id: string }>(
+  const existingRows = store.readAll(
+    rowOf({ id: sqlText }),
     "SELECT id FROM artifact WHERE deleted_at IS NULL",
   );
   for (const row of existingRows) {
@@ -479,7 +521,8 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
   }
 
   const taskIdOfArtifact = (artifactId: string): string | null => {
-    const row = store.get<{ task_id: string | null }>(
+    const row = store.readOne(
+      rowOf({ task_id: sqlNullableText }),
       "SELECT task_id FROM artifact WHERE id = ?",
       artifactId,
     );
@@ -514,7 +557,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       }
     }),
     () => {
-      for (const off of shown.values()) off();
+      for (const off of shown.values()) {
+        off();
+      }
       shown.clear();
       kvWrites.clear();
       void sharing.close();
@@ -545,8 +590,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "data",
       async (args) => {
         const id = args.string("artifactId");
-        if (artifacts.get(id)?.kind !== "html")
+        if (artifacts.get(id)?.kind !== "html") {
           throw new Refusal("not_found", "Expected an HTML artifact");
+        }
         return artifactData(
           artifacts,
           id,
@@ -562,11 +608,13 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["storage"]> => {
         const id = args.string("artifactId");
         const detail = artifacts.get(id);
-        if (detail?.kind !== "html")
+        if (detail?.kind !== "html") {
           throw new Refusal("not_found", "Expected an HTML artifact");
+        }
         const stats = await artifactData(artifacts, id, { action: "stats" });
         const assetBytes =
-          store.value<number>(
+          store.readValue(
+            sqlNumber,
             "SELECT coalesce(sum(size),0) FROM artifact_asset WHERE artifact_id=?",
             id,
           ) ?? 0;
@@ -597,8 +645,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     ),
     op(wire, "artifacts", "lan", async (args) => {
       const action = args.string("action");
-      if (action !== "start" && action !== "stop" && action !== "status")
+      if (action !== "start" && action !== "stop" && action !== "status") {
         throw new Refusal("bad_args", "Unknown LAN action");
+      }
       return sharing.lan(args.string("artifactId"), action);
     }),
 
@@ -641,7 +690,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "artifacts",
       "readText",
       async (args): Promise<ArtifactResults["readText"]> =>
-        await artifacts.readText(
+        artifacts.readText(
           args.string("artifactId"),
           args.optionalInteger("version"),
         ),
@@ -653,7 +702,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "artifacts",
       "readChunk",
       async (args): Promise<ArtifactResults["readChunk"]> =>
-        await artifacts.readChunk(
+        artifacts.readChunk(
           args.string("artifactId"),
           args.optionalInteger("version"),
           args.optionalInteger("offset") ?? 0,
@@ -669,7 +718,9 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         const type = ARTIFACT_TEMPLATES.find(
           (item) => item === args.string("type"),
         );
-        if (!type) throw new Refusal("bad_args", "Unknown artifact template");
+        if (!type) {
+          throw new Refusal("bad_args", "Unknown artifact template");
+        }
         const starter = await artifactTemplate(
           type,
           args.optionalString("title"),
@@ -994,12 +1045,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         const { bytes } = await artifacts.readBytes(artifactId, version);
         const checkout = await deps.workspaceWhere(owner, directoryId);
         if (checkout.local) {
-          return await writeLocalArtifact(
-            checkout.path,
-            relPath,
-            bytes,
-            overwrite,
-          );
+          return writeLocalArtifact(checkout.path, relPath, bytes, overwrite);
         }
         if (checkout.machine.artifactWriteWorkspace === undefined) {
           throw new Refusal(
@@ -1007,7 +1053,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
             "This workspace machine does not support artifact export",
           );
         }
-        return await checkout.machine.artifactWriteWorkspace({
+        return checkout.machine.artifactWriteWorkspace({
           root: checkout.path,
           path: relPath,
           dataBase64: bytes.toString("base64"),
@@ -1021,7 +1067,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "artifacts",
       "diff",
       async (args): Promise<ArtifactResults["diff"]> =>
-        await artifacts.diff(
+        artifacts.diff(
           args.string("artifactId"),
           args.integer("fromVersion"),
           args.integer("toVersion"),
@@ -1034,7 +1080,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "artifacts",
       "kvGet",
       async (args): Promise<ArtifactResults["kvGet"]> =>
-        await artifacts.kvGet(args.string("artifactId"), args.string("key")),
+        artifacts.kvGet(args.string("artifactId"), args.string("key")),
       { unordered: true },
     ),
 
@@ -1045,7 +1091,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvSet"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvSet(
+        return artifacts.kvSet(
           artifactId,
           args.string("key"),
           args.raw("value"),
@@ -1061,7 +1107,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvDelete"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvDelete(
+        return artifacts.kvDelete(
           artifactId,
           args.string("key"),
           args.optionalInteger("expectedVersion"),
@@ -1076,7 +1122,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvClear"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvClear(
+        return artifacts.kvClear(
           artifactId,
           args.optionalInteger("expectedVersion"),
         );
@@ -1088,12 +1134,14 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       "artifacts",
       "kvList",
       async (args): Promise<ArtifactResults["kvList"]> =>
-        await artifacts.kvList(args.string("artifactId")),
+        artifacts.kvList(args.string("artifactId")),
       { unordered: true },
     ),
   ];
 
   return () => {
-    for (const off of offs.reverse()) off();
+    for (const off of offs.toReversed()) {
+      off();
+    }
   };
 }

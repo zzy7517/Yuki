@@ -3,6 +3,7 @@
  * operations determine hello.ops. Bind consumers before recovery starts work and
  * register each disposer as soon as its resource is available.
  */
+import type { SessionMemoryScope } from "./plugins/types";
 import { type HostTool } from "@botiverse/oar/mcp";
 import {
   type GlobalLeaderView,
@@ -14,7 +15,8 @@ import { HostSchedules } from "./schedules";
 import { registerLayerOps } from "./layerfs-ops";
 import { prepareProjectWorkspace } from "@yuki/reposcan";
 import { basename, dirname, join } from "node:path";
-import { Agents, type AgentSnapshot } from "./agents";
+import type { Agents, AgentSnapshot } from "./agents";
+
 import { Artifacts } from "./artifacts";
 import { registerArtifactsWire } from "./artifacts/wire";
 import { attachmentBytes, Attachments } from "./attachments";
@@ -34,7 +36,8 @@ import { type Projects } from "./projects";
 import { type RustAccelerationService } from "./rust-acceleration";
 import { RuntimeProfiles } from "./runtime-profiles";
 import { RUNTIME_UNNAMED, type Offering } from "@yuki/runtimes";
-import { Sessions, spokeIn } from "./sessions";
+import { type Sessions, spokeIn } from "./sessions";
+
 import { machineInSentence } from "./sessions/failure";
 import { describeConversation } from "./conversations/scope";
 import { ConversationDrafts } from "./conversations/drafts";
@@ -55,7 +58,7 @@ import { productMemory } from "./memory/product";
 import { type LocalDaemon } from "./local-daemon";
 import { type SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
-import { messageOf, type Store } from "./store";
+import { messageOf, type Store } from "@yuki/host-core/store";
 import { Tasks } from "./tasks";
 import { type TaskBrowsersDeps } from "./tasks/browser";
 import { type LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
@@ -71,7 +74,7 @@ import { SubscriptionUsage } from "./subscription";
 import { subscriptionRoute } from "./subscription/route";
 import { interruptibleWork } from "./upgrade/busy";
 import { conversationRuntimes } from "./conversations/runtimes";
-import { type Wire } from "./pipe/wire-service";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 import { registerProductTargets } from "./product-targets";
 import { registerAgentOps, type AgentPlacementsHook } from "./agent-ops";
 import { registerProjectOps } from "./project-ops";
@@ -160,26 +163,35 @@ export interface Product {
   interruptible(): UpgradeBusy[];
   /** The chat-platform accounts. Stopped before the replies, so a reply is not sent back as the host goes. */
   channels: { stop(): void };
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
-export function registerProduct(deps: ProductDeps): Product {
+type ProductRelease = () => void | Promise<void>;
+
+export async function registerProduct(deps: ProductDeps): Promise<Product> {
   // Register each release as soon as its owner exists. On failure no Product escapes to
   // startHost, so this boundary must unwind its own partial construction.
-  const offs: (() => void)[] = [];
-  const dispose = () => {
+  const offs: ProductRelease[] = [];
+  const release = async (): Promise<void> => {
     for (const off of offs.splice(0).reverse()) {
       try {
-        off();
+        const pending = off();
+        if (pending) {
+          await pending;
+        }
       } catch (error) {
         deps.warn(`[product] cleanup failed: ${messageOf(error)}`);
       }
     }
   };
+  let releasing: Promise<void> | undefined = undefined;
+  const dispose = async (): Promise<void> => {
+    await (releasing ??= release());
+  };
   try {
     return assembleProduct(deps, offs, dispose);
   } catch (error) {
-    dispose();
+    await dispose();
     throw error;
   }
 }
@@ -187,25 +199,31 @@ export function registerProduct(deps: ProductDeps): Product {
 /** Construct services, connect collaborators, then publish operations. Recovery runs separately. */
 function assembleProduct(
   deps: ProductDeps,
-  offs: (() => void)[],
-  dispose: () => void,
+  offs: ProductRelease[],
+  dispose: () => Promise<void>,
 ): Product {
-  let releaseSsh = () => deps.ssh.dispose();
-  offs.push(() => releaseSsh());
+  let releaseSsh = (): void => {
+    deps.ssh.dispose();
+  };
+  offs.push(() => {
+    releaseSsh();
+  });
   const { store, wire, agents, projects, sessions, runtimes, primary, ssh } =
     deps;
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
     agents.get(agentId);
 
   // Send user actions immediately. Sessions pace token updates separately.
-  const pushChats = () => {
+  const pushChats = (): void => {
     wire.pushNow("conversations");
     wire.pushNow("archivedConversations");
   };
   const moved = (conversationIds: readonly string[]): void => {
     pushChats();
     wire.pushNow("agents");
-    for (const id of conversationIds) wire.pushNow(`conversations.${id}`);
+    for (const id of conversationIds) {
+      wire.pushNow(`conversations.${id}`);
+    }
   };
   const listsMoved = (): void => {
     wire.pushNow("agents");
@@ -220,7 +238,9 @@ function assembleProduct(
       : (runtimes.seats.get(id)?.label ?? RUNTIME_UNNAMED);
   const machineNamed = (machineId?: string | null): string | null => {
     const record = machineId == null ? undefined : ssh.byMachine(machineId);
-    if (record === undefined) return null;
+    if (record === undefined) {
+      return null;
+    }
     return machineInSentence(record.label);
   };
   const attachments = new Attachments(store, {
@@ -230,7 +250,9 @@ function assembleProduct(
     send: async (machineId, path, bytes) => {
       try {
         const link = ssh.linkOf(machineId);
-        if (link === undefined) return undefined;
+        if (link === undefined) {
+          return;
+        }
         const remote = `"$HOME"/.yuki-remote/uploads/${shellQuote(basename(dirname(path)))}/${shellQuote(basename(path))}`;
         return await link.putFile(remote, bytes);
       } catch {
@@ -250,7 +272,9 @@ function assembleProduct(
   ): Promise<string | undefined> => {
     try {
       const link = ssh.linkOf(machineId);
-      if (link === undefined) return undefined;
+      if (link === undefined) {
+        return undefined;
+      }
       const remote = `"$HOME"/.yuki-remote/artifacts-cache/${shellQuote(cacheFilename)}`;
       return await link.putFile(remote, bytes);
     } catch {
@@ -260,7 +284,7 @@ function assembleProduct(
   const conversations = new Conversations(store, clock);
   const timeline = new Timeline(store, clock);
   const settings = new Settings(store);
-  const leaderInstructions = () => {
+  const leaderInstructions = (): string => {
     const value = settings.get("leader.instructions");
     return typeof value === "string" ? value : "";
   };
@@ -296,14 +320,17 @@ function assembleProduct(
   const globalLeader = (): GlobalLeaderView | null => {
     const id = settings.get("leader.globalChat");
     const chat = typeof id === "string" ? conversations.get(id) : undefined;
-    if (!chat) return null;
+    if (!chat) {
+      return null;
+    }
     const policy = describeConversation(chat, projects.get(chat.projectId));
     if (
       !policy.canBeGlobalLeader ||
       chat.stewardId === null ||
       agents.get(chat.stewardId)?.systemRole !== null
-    )
+    ) {
       return null;
+    }
     return { conversationId: chat.id, agentId: chat.stewardId };
   };
   const isLeadingTurn = (who: {
@@ -326,11 +353,7 @@ function assembleProduct(
     warn: deps.warn,
     wire,
   });
-  offs.push(() => {
-    void plugins
-      .stop()
-      .catch((error) => deps.warn(`[plugins] ${messageOf(error)}`));
-  });
+  offs.push(plugins.stop.bind(plugins));
   registerBuiltinPlugins(plugins);
 
   const {
@@ -400,11 +423,15 @@ function assembleProduct(
           : ssh.standing(machineId),
       daemonHosted: (machineId) => sessions.isDaemonHosted(machineId),
     },
-    onAsks: () => wire.pushNow("inbox"),
+    onAsks: (): void => {
+      wire.pushNow("inbox");
+    },
     globalLeader,
     leaderInstructions,
     factsDelta: (who) => {
-      if (!isLeadingTurn(who)) return undefined;
+      if (!isLeadingTurn(who)) {
+        return;
+      }
       return leaderFactsDelta.for({
         conversationId: who.conversationId,
         upToSeq: who.upToSeq,
@@ -418,7 +445,8 @@ function assembleProduct(
     projectId?: string;
     taskId?: string;
   }): { tools: readonly HostTool[]; instructions?: string } => {
-    const resolveMemoryScope = () => sessionMemoryScope(context);
+    const resolveMemoryScope = (): SessionMemoryScope | undefined =>
+      sessionMemoryScope(context);
     const initialScope = resolveMemoryScope();
     const bundle = plugins.sessionToolBundle({
       agentId: context.agentId,
@@ -431,7 +459,9 @@ function assembleProduct(
         ? {}
         : { memoryScope: initialScope, resolveMemoryScope }),
     });
-    if (bundle.tools.length === 0) return { tools: [] };
+    if (bundle.tools.length === 0) {
+      return { tools: [] };
+    }
     return {
       tools: bundle.tools,
       ...(bundle.instructions.length === 0
@@ -444,9 +474,10 @@ function assembleProduct(
   );
 
   const drafts = new ConversationDrafts();
-  const checkIdle = (chat: ConversationRecord) =>
+  const checkIdle = (chat: ConversationRecord): void => {
     engine.requireIdleProjectChat(chat.id);
-  const defaultAgent = () => settings.get("chat.defaultAgent");
+  };
+  const defaultAgent = (): unknown => settings.get("chat.defaultAgent");
   const channels = registerChannels({
     defaultAgent,
     hasAgent: (id) => !!agents.get(id),
@@ -476,7 +507,9 @@ function assembleProduct(
         attachments.save({ kind: "conversation", id: conversationId }, file),
       read: async (id) => {
         const found = await attachments.read(id);
-        if (found === undefined) return undefined;
+        if (found === undefined) {
+          return;
+        }
         return {
           name: found.attachment.name,
           contentType: found.attachment.contentType,
@@ -485,7 +518,9 @@ function assembleProduct(
       },
     },
   });
-  offs.push(() => channels.dispose());
+  offs.push(() => {
+    channels.dispose();
+  });
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
   const titles = new ChatTitles({
@@ -540,8 +575,8 @@ function assembleProduct(
     conversationDrafts: drafts,
     hostRuntimes: async (machineId) =>
       machineId === primary.id
-        ? await runtimes.rows()
-        : await ssh.requireRuntimes(machineId).infos(),
+        ? runtimes.rows()
+        : ssh.requireRuntimes(machineId).infos(),
     engine,
     store,
     wire,
@@ -549,15 +584,17 @@ function assembleProduct(
     attachments,
     artifacts,
     pushArtifactToRemote,
-    conversationChanged: (id) => moved([id]),
+    conversationChanged: (id): void => {
+      moved([id]);
+    },
     projects,
     machineOf,
     conversations,
     // A draft an agent proposes is a row of the conversation's timeline (`tasks/drafts.ts`), and
     // moves the conversation as any row does: its readers are told as it is written.
-    drafts: new TaskDrafts(timeline, (conversationId) =>
-      moved([conversationId]),
-    ),
+    drafts: new TaskDrafts(timeline, (conversationId) => {
+      moved([conversationId]);
+    }),
     settings,
     sessions,
     runtimeLabel: labelOf,
@@ -613,7 +650,9 @@ function assembleProduct(
     },
   });
 
-  offs.push(() => tasks.dispose());
+  offs.push(() => {
+    tasks.dispose();
+  });
   const { workspaceRuntime, conversationRuntime } = conversationRuntimes({
     agents,
     projects,
@@ -649,8 +688,12 @@ function assembleProduct(
     warn: deps.warn,
   });
 
-  let releaseSchedules = () => schedules.stop();
-  offs.push(() => releaseSchedules());
+  let releaseSchedules = (): void => {
+    schedules.stop();
+  };
+  offs.push(() => {
+    releaseSchedules();
+  });
   const prompts = new PromptShortcuts({
     store,
     wire,
@@ -664,7 +707,9 @@ function assembleProduct(
     projects,
     engine,
     warn: deps.warn,
-    changed: () => wire.push("collaboration"),
+    changed: (): void => {
+      wire.push("collaboration");
+    },
   });
   const usage = new UsageLedger(store, {
     pricing,
@@ -749,7 +794,7 @@ function assembleProduct(
       views,
       wire,
       drafts,
-      engine,
+      conversations: engine.conversations,
       usage,
       offs,
       settings,
@@ -798,7 +843,7 @@ function assembleProduct(
     sessions,
     agents,
   });
-  const { createFreeChat } = registerConversationWire({
+  const { draftFreeChat } = registerConversationWire({
     drafts,
     engine,
     projects,
@@ -854,18 +899,20 @@ function assembleProduct(
     ssh,
     agents,
     projects,
-    sessions,
     settings,
     store,
     engine,
-    board: tasks.board,
     worktreesDir: deps.worktreesDir,
     dataDir: deps.dataDir,
     defaultAgent,
-    createFreeChat,
+    draftFreeChat,
     globalLeaderAgent: () => globalLeader()?.agentId ?? null,
-    notifyChanged: (conversationId) => moved([conversationId]),
-    updateSlots: (machineId, slots) => tasks.updateLayerSlots(machineId, slots),
+    notifyChanged: (conversationId) => {
+      moved([conversationId]);
+    },
+    updateSlots: (machineId, slots) => {
+      tasks.updateLayerSlots(machineId, slots);
+    },
     warn: deps.warn,
   });
   offs.push(...layer.offs);
@@ -878,12 +925,16 @@ function assembleProduct(
         showConversation(conversationId);
         listsMoved();
       },
-      onWorking: (reply, conversation) => channels.working(reply, conversation),
+      onWorking: (reply, conversation) => {
+        channels.working(reply, conversation);
+      },
       onReply(reply, conversation) {
         channels.deliver(reply, conversation);
         void layer.onReply(conversation.id);
       },
-      onEnd: (reply) => channels.done(reply),
+      onEnd: (reply) => {
+        channels.done(reply);
+      },
       onUserMessage(conversationId, messageId) {
         memory.enqueue(messageId);
         void titles.afterUserMessage(conversationId, messageId);
@@ -926,7 +977,9 @@ function assembleProduct(
     schedules,
     showChat: (id) => {
       showConversation(id);
-      return () => hideConversation(id);
+      return (): void => {
+        hideConversation(id);
+      };
     },
     collaboration: collaboration.tools({
       agents,
@@ -946,7 +999,9 @@ function assembleProduct(
       runsIn: (agentId, projectId) => {
         const agent = agents.get(agentId);
         const project = projects.get(projectId);
-        if (agent === undefined || project === undefined) return false;
+        if (agent === undefined || project === undefined) {
+          return false;
+        }
         const machineId = agent.machineId ?? primary.id;
         return project.mode === "git"
           ? projects.checkoutsOnMachine(project.id, machineId).length > 0
@@ -977,9 +1032,12 @@ function assembleProduct(
       projects,
       workspaceWhere: (owner, directoryId) =>
         tasks.workspaceWhere(owner, directoryId),
-      recordTaskArtifact: (taskId, actor, entry) =>
-        tasks.board.recordArtifact(taskId, actor, entry),
-      conversationChanged: (id) => moved([id]),
+      recordTaskArtifact: (taskId, actor, entry) => {
+        tasks.board.recordArtifact(taskId, actor, entry);
+      },
+      conversationChanged: (id) => {
+        moved([id]);
+      },
       taskChanged: (taskId) => {
         wire.pushNow(`tasks.${taskId}`);
         wire.push("tasks");
@@ -1026,8 +1084,9 @@ function assembleProduct(
         // Hard-deleting a task cascades its task-workspace free chats in SQLite; unpublish any
         // targets whose conversation row vanished and refresh conversation lists.
         for (const id of [...shown.keys()]) {
-          if (!drafts.has(id) && conversations.get(id) === undefined)
+          if (!drafts.has(id) && conversations.get(id) === undefined) {
             hideConversation(id);
+          }
         }
         pushChats();
       } else {
@@ -1037,21 +1096,24 @@ function assembleProduct(
         ];
         if (boundChats.length > 0) {
           pushChats();
-          for (const chatId of boundChats)
+          for (const chatId of boundChats) {
             wire.pushNow(`conversations.${chatId}`);
+          }
         }
       }
     }),
   );
   // Backfill the repository flag once for projects created before probing was available.
-  void projects
-    .probeExisting()
-    .then((written) => {
-      if (written > 0) wire.pushNow("projects");
-    })
-    .catch((error: unknown) =>
-      deps.warn(`[projects] git could not be asked: ${messageOf(error)}`),
-    );
+  const probeProjects = async (): Promise<void> => {
+    try {
+      if ((await projects.probeExisting()) > 0) {
+        wire.pushNow("projects");
+      }
+    } catch (error) {
+      deps.warn(`[projects] git could not be asked: ${messageOf(error)}`);
+    }
+  };
+  void probeProjects();
 
   return {
     engine,

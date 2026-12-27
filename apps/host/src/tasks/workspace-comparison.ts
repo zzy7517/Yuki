@@ -1,6 +1,7 @@
 import {
   formatComparisonSnapshot,
   type WorkspaceComparison,
+  type WorkspaceChangeView,
 } from "@yuki/client-contracts";
 import {
   CHANGES_MAX,
@@ -14,8 +15,8 @@ import {
   selectAutomaticComparisonTarget,
 } from "@yuki/reposcan/workspace-ops";
 import { sanitizeSecretText } from "../redact";
-import { messageOf } from "../store";
-import { Refusal } from "../wire";
+import { messageOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { gitFailed, type Checkout } from "./workspace-git";
 
 export { isValidBranchRef };
@@ -44,13 +45,15 @@ class ComparisonGitFailure extends Error {
   }
 }
 
-async function git(where: Checkout, ...args: string[]) {
+async function git(where: Checkout, ...args: string[]): Promise<string> {
   const reply = await where.machine.git(
     ["--no-replace-objects", ...args],
     where.path,
     "comparing branches",
   );
-  if (!reply.ok) throw new ComparisonGitFailure(`${args[0]}: ${reply.said}`);
+  if (!reply.ok) {
+    throw new ComparisonGitFailure(`${args[0]}: ${reply.said}`);
+  }
   return reply.stdout;
 }
 
@@ -61,7 +64,9 @@ function saidOf(error: unknown): string {
   );
 }
 
-export async function remoteRefs(where: Checkout) {
+export async function remoteRefs(
+  where: Checkout,
+): Promise<{ refs: Map<string, string>; defaults: Map<string, string> }> {
   const out = await git(
     where,
     "for-each-ref",
@@ -73,25 +78,30 @@ export async function remoteRefs(where: Checkout) {
 
 // Network access only on a deliberate refresh. Never honor configured fetch
 // destinations (which can point at local heads), prune or write FETCH_HEAD.
-async function fetchRemote(where: Repository, target: string | null) {
+async function fetchRemote(
+  where: Repository,
+  target: string | null,
+): Promise<boolean> {
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
-    /^[\w.][\w.-]*$/.test(name),
+    /^[\w.][\w.-]*$/u.test(name),
   );
-  const remote = target
-    ? remotes.find((name) => target.startsWith(name + "/"))
-    : where.remoteName
-      ? remotes.find((name) => name === where.remoteName)
-      : remotes.includes("origin")
-        ? "origin"
-        : remotes[0];
-  if (!remote) return false;
-  const targetBranch = target ? target.slice(remote.length + 1) : null;
+  let remote = remotes.includes("origin") ? "origin" : remotes[0];
+  if (target !== null && target !== "") {
+    remote = remotes.find((name) => target.startsWith(`${name}/`));
+  } else if (where.remoteName !== undefined && where.remoteName !== "") {
+    remote = remotes.find((name) => name === where.remoteName);
+  }
+  if (remote === undefined || remote === "") {
+    return false;
+  }
+  const targetBranch =
+    target !== null && target !== "" ? target.slice(remote.length + 1) : null;
   const safeBranch =
     targetBranch !== null && isValidBranchRef(targetBranch)
       ? targetBranch
       : null;
-  const refspec = (branch: string) =>
-    "+refs/heads/" + branch + ":" + prefix + remote + "/" + branch;
+  const refspec = (branch: string): string =>
+    `+refs/heads/${branch}:${prefix}${remote}/${branch}`;
   // A tracked branch may have disappeared on the server. An explicit
   // refspec makes that a failure even when the local snapshot still exists.
   await git(
@@ -104,7 +114,7 @@ async function fetchRemote(where: Repository, target: string | null) {
     "--refmap=",
     "--",
     remote,
-    ...(safeBranch ? [refspec(safeBranch)] : []),
+    ...(safeBranch !== null && safeBranch !== "" ? [refspec(safeBranch)] : []),
     // Discover new options on the same remote as well.
     refspec("*"),
   );
@@ -113,8 +123,14 @@ async function fetchRemote(where: Repository, target: string | null) {
 
 // --raw and --numstat describe the same diff in the same order. -z keeps
 // tabs, newlines and both names of a rename out of the metadata.
-async function changesBetween(where: Checkout, base: string, head: string) {
-  if (base === head) return [];
+async function changesBetween(
+  where: Checkout,
+  base: string,
+  head: string,
+): Promise<WorkspaceChangeView[]> {
+  if (base === head) {
+    return [];
+  }
   const out = await git(
     where,
     ...diffArgs,
@@ -142,7 +158,9 @@ export async function refreshComparisonRemote(
     typeof saved === "string" ? saved : null,
   ]);
   const existing = inFlightFetches.get(key);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    return existing;
+  }
   const running = (async (): Promise<"fetched" | "failed"> => {
     try {
       const available = await remoteRefs(where);
@@ -159,7 +177,9 @@ export async function refreshComparisonRemote(
       return "failed";
     }
   })().finally(() => {
-    if (inFlightFetches.get(key) === running) inFlightFetches.delete(key);
+    if (inFlightFetches.get(key) === running) {
+      inFlightFetches.delete(key);
+    }
   });
   inFlightFetches.set(key, running);
   return running;
@@ -170,7 +190,9 @@ async function resolve(
   saved: unknown,
   refresh: RefreshMode,
   view: WorkspaceComparison,
-) {
+): Promise<
+  { head: string; base: string; oid: string; snapshot: string } | undefined
+> {
   // Fetch remote refs and HEAD commit OID concurrently when no remote fetch is needed.
   const tipPromise = where.machine.git(
     ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
@@ -180,7 +202,7 @@ async function resolve(
   // Ensure unhandled rejections never escape if `remoteRefs` throws before `tipPromise` is awaited.
   tipPromise.catch(() => undefined);
   let available = await remoteRefs(where);
-  const target = () =>
+  const target = (): string | null =>
     typeof saved === "string"
       ? saved
       : selectAutomaticComparisonTarget(available, where);
@@ -202,8 +224,16 @@ async function resolve(
   }
   view.branches = [...available.refs.keys()];
   const targetName = view.target;
-  const oid = targetName ? available.refs.get(targetName) : undefined;
-  if (!targetName || !oid) {
+  const oid =
+    targetName !== null && targetName !== ""
+      ? available.refs.get(targetName)
+      : undefined;
+  if (
+    targetName === null ||
+    targetName === "" ||
+    oid === undefined ||
+    oid === ""
+  ) {
     view.state = "missing";
     return;
   }
@@ -229,7 +259,9 @@ async function resolve(
   // compare from is not git's to say, so nothing is compared. Said apart from a failure, for
   // nothing failed, and comparing again would change nothing.
   if (bases.length !== 1) {
-    if (bases.length > 1) view.cause = "crossed";
+    if (bases.length > 1) {
+      view.cause = "crossed";
+    }
     return;
   }
   const base = bases[0]!;
@@ -256,11 +288,13 @@ export async function compareCheckout(
   branch: string | null,
   saved: unknown,
   refresh: RefreshMode,
-) {
+): Promise<WorkspaceComparison> {
   const view = initial(saved);
   try {
     const range = await resolve(where, saved, refresh, view);
-    if (!range) return view;
+    if (!range) {
+      return view;
+    }
     const { head, base, oid, snapshot } = range;
     const mightBeDiverged =
       view.freshness !== "failed" &&
@@ -271,7 +305,7 @@ export async function compareCheckout(
     const [changes, treesOut, countsOut] = await Promise.all([
       changesBetween(where, base, head),
       mightBeDiverged
-        ? git(where, "rev-parse", head + "^{tree}", oid + "^{tree}")
+        ? git(where, "rev-parse", `${head}^{tree}`, `${oid}^{tree}`)
         : Promise.resolve(undefined),
       oid === head
         ? Promise.resolve("0\t0")
@@ -302,18 +336,23 @@ export async function compareCheckout(
     };
     // Only ancestry proves integration. Identical trees after a non-empty
     // change can suggest a squash or rebase, never prove one.
-    if (view.freshness === "failed") view.state = "error";
-    else if (!branch) view.state = "detached";
-    else if (branch === view.target?.slice(view.target.indexOf("/") + 1))
+    if (view.freshness === "failed") {
+      view.state = "error";
+    } else if (branch === null || branch === "") {
+      view.state = "detached";
+    } else if (branch === view.target?.slice(view.target.indexOf("/") + 1)) {
       view.state = "same";
-    else if (base === head) view.state = "merged";
-    else if (base === oid) view.state = "ahead";
-    else {
+    } else if (base === head) {
+      view.state = "merged";
+    } else if (base === oid) {
+      view.state = "ahead";
+    } else {
       view.state = "diverged";
       if (changes.length && treesOut !== undefined) {
         const trees = rowsOf(treesOut);
-        if (trees.length === 2 && trees[0] === trees[1])
+        if (trees.length === 2 && trees[0] === trees[1]) {
           view.state = "equivalent";
+        }
       }
     }
   } catch (error) {
@@ -324,6 +363,8 @@ export async function compareCheckout(
   }
   return view;
 }
+const gone = (): Refusal =>
+  new Refusal("no_such_change", "No committed change for this path");
 
 export async function committedDiff(
   where: Repository,
@@ -335,12 +376,13 @@ export async function committedDiff(
   try {
     // The client token only detects stale rows. Never pass it to Git as a revision.
     const range = await resolve(where, saved, false, initial(saved));
-    const gone = () =>
-      new Refusal("no_such_change", "No committed change for this path");
-    if (!range || range.snapshot !== snapshot)
+    if (!range || range.snapshot !== snapshot) {
       throw new Refusal("stale_comparison", "Refresh the comparison");
+    }
     const { base, head } = range;
-    if (base === head) throw gone();
+    if (base === head) {
+      throw gone();
+    }
     const raw = await git(
       where,
       ...diffArgs,
@@ -349,10 +391,12 @@ export async function committedDiff(
       base,
       head,
       "--",
-      ...(from ? [from, path] : []),
+      ...(from !== undefined && from !== "" ? [from, path] : []),
     );
     const entry = parseRawEntries(raw).get(path);
-    if (!entry) throw gone();
+    if (!entry) {
+      throw gone();
+    }
     const out = await git(
       where,
       "--literal-pathspecs",
@@ -361,11 +405,13 @@ export async function committedDiff(
       base,
       head,
       "--",
-      ...(entry.from ? [entry.from] : []),
+      ...(entry.from !== null && entry.from !== "" ? [entry.from] : []),
       path,
     );
     const diff = readDiffOutput(path, out);
-    if (!diff) throw gone();
+    if (!diff) {
+      throw gone();
+    }
     return { ...diff, change: entry.change, from: entry.from };
   } catch (error) {
     if (error instanceof ComparisonGitFailure) {

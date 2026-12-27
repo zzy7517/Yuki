@@ -6,7 +6,7 @@ import {
   type MarketSnapshotQuote,
   type MarketInterval,
 } from "@yuki/client-contracts";
-import { Refusal } from "../../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 const candleLimit = 80;
 const tickerTtlMs = 3000;
@@ -155,7 +155,9 @@ async function fetchTickers(
   const { rows, updatedAt } = await marketData("tickers", signal);
   const bySymbol = new Map<string, MarketSnapshotQuote>();
   for (const row of rows) {
-    if (!isRecord(row)) continue;
+    if (!isRecord(row)) {
+      continue;
+    }
     const quote = ticker(row);
     const asOf = decimal(row.ts ?? updatedAt);
     if (quote && Number.isSafeInteger(asOf) && asOf > 0 && asOf <= 8.64e15) {

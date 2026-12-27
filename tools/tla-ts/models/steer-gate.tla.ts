@@ -30,11 +30,16 @@ let sentToAStaleSession = 0;
 const turn: Running = new Running(
   {
     steer: (sessionId: string, text: string): Promise<boolean> => {
-      if (startedWith === null) sentBeforeAccepted += 1;
-      else if (sessionId !== startedWith) sentToAStaleSession += 1;
+      if (startedWith === null) {
+        sentBeforeAccepted += 1;
+      } else if (sessionId !== startedWith) {
+        sentToAStaleSession += 1;
+      }
       sent.push(`${sessionId}:${text}`);
       return new Promise<boolean>((resolve) => {
-        waiting.push((ok) => resolve(ok));
+        waiting.push((ok) => {
+          resolve(ok);
+        });
       });
     },
     stop: (): Promise<void> => {
@@ -48,7 +53,9 @@ const turn: Running = new Running(
 );
 
 export const userSteers = (text: "a" | "b") => {
-  if (steered.length >= 2) return;
+  if (steered.length >= 2) {
+    return;
+  }
   const at = steered.length;
   steered.push(text);
   answers.push(null);
@@ -59,13 +66,17 @@ export const userSteers = (text: "a" | "b") => {
 
 /** The runtime accepted this turn's first prompt; the live session may be a different one. */
 export const runtimeAcceptsTurn = (session: "session-at-open" | "reopened") => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   turn.markStarted(session);
   startedWith = session;
 };
 
 export const userStops = () => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   closed = true;
   sentWhenClosed = sent.length;
   turn.stop();
@@ -73,7 +84,9 @@ export const userStops = () => {
 
 /** The turn ended on its own; the engine drains the steers before it collects what did not land. */
 export const turnEnds = () => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   closed = true;
   sentWhenClosed = sent.length;
   void turn.finish();
@@ -83,7 +96,9 @@ export const turnEnds = () => {
 let runtimeSaid: boolean[] = [];
 
 export const runtimeAnswers = (ok: boolean) => {
-  if (waiting.length === 0) return;
+  if (waiting.length === 0) {
+    return;
+  }
   const [head, ...rest] = waiting;
   waiting = rest;
   runtimeSaid.push(ok);

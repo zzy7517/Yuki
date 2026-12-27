@@ -53,7 +53,7 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
         highWaterBytes: 256,
         maxQueueBytes: 4096,
         maxQueueFrames: 16,
-        stallWindowMs: 1_000,
+        stallWindowMs: 1000,
         stallMinBytesPerSec: 128,
         budget,
       },
@@ -99,7 +99,7 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
         highWaterBytes: 256 * 1024,
         maxQueueBytes: 4 * 1024 * 1024,
         maxQueueFrames: 64,
-        stallWindowMs: 1_000,
+        stallWindowMs: 1000,
         stallMinBytesPerSec: 64 * 1024,
         budget,
         onClose: (reason) => {
@@ -141,7 +141,7 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
         highWaterBytes: 256 * 1024,
         maxQueueBytes: 4 * 1024 * 1024,
         maxQueueFrames: 64,
-        stallWindowMs: 1_000,
+        stallWindowMs: 1000,
         stallMinBytesPerSec: 64 * 1024,
         budget,
         onClose: (reason) => {
@@ -154,7 +154,7 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     expect(client.paused).toBe(true);
 
     // No bytes drain over the full stall window.
-    vi.advanceTimersByTime(1_050);
+    vi.advanceTimersByTime(1050);
     expect(closeReason).toBe("wedged_relay_link");
     expect(client.closedWith?.code).toBe(RelayCloseCode.OverloadedOrWedged);
     expect(host.closedWith?.code).toBe(RelayCloseCode.OverloadedOrWedged);
@@ -227,7 +227,7 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
         highWaterBytes: 256,
         maxQueueBytes: 4096,
         maxQueueFrames: 16,
-        stallWindowMs: 1_000,
+        stallWindowMs: 1000,
         stallMinBytesPerSec: 128,
         budget,
         onClose: (reason) => {

@@ -1,3 +1,4 @@
+import type { WorkspaceReply } from "@yuki/reposcan/workspace-file";
 /*
  * The daemon (`daemon/daemon.ts`), run from the built bundle on a scratch directory with the
  * scripted runtime: what it says of itself; one daemon to a socket; the places, repositories
@@ -9,6 +10,7 @@
  * left off; the same control asked twice; what a host is sent before it acknowledges; the
  * CLI's MCP server bridged to the host over two connections; and the ways the daemon ends.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   execFileSync,
   type ChildProcess,
@@ -39,7 +41,7 @@ import {
   FrameType,
   type JsonRpcMessage,
   parseJson,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import {
   app,
   built,
@@ -53,6 +55,14 @@ import {
   type Note,
 } from "./yard";
 
+const journal = (root: string): string => {
+  const dir = join(root, "journal", "unread");
+  mkdirSync(dir, { recursive: true });
+  const segment = join(dir, "0.jsonl");
+  writeFileSync(segment, "pending");
+  return segment;
+};
+
 const daemons: Daemon[] = [];
 const dirs: string[] = [];
 /** Processes of the test's own that are to outlive a step: ended when the test is over. */
@@ -62,9 +72,12 @@ afterEach(async () => {
     await daemon.stop("SIGKILL");
     remove(daemon);
   }
-  for (const one of strangers.splice(0)) one.kill("SIGKILL");
-  for (const dir of dirs.splice(0))
+  for (const one of strangers.splice(0)) {
+    one.kill("SIGKILL");
+  }
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function daemon(
@@ -78,6 +91,7 @@ async function daemon(
 /** The daemon on a root of its own, waited for to end: for the starts that are refused. */
 async function daemonAlone(
   root: string,
+  idleMs = 60_000,
 ): Promise<{ code: number | null; said: string }> {
   const bundle = await built();
   const child: ChildProcess = spawn(
@@ -88,20 +102,28 @@ async function daemonAlone(
       "--root",
       root,
       "--no-login-shell",
+      "--idle-ms",
+      String(idleMs),
       "--with-runtimes",
       join(app, "test", "fixtures", "scripted-runtime.cjs"),
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
   let said = "";
-  child.stdout?.on("data", (chunk: Buffer) => (said += chunk.toString("utf8")));
-  child.stderr?.on("data", (chunk: Buffer) => (said += chunk.toString("utf8")));
+  child.stdout?.on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
   const gone = await new Promise<{
     code: number | null;
     signal: string | null;
-  }>((resolve) =>
-    child.on("exit", (code, signal) => resolve({ code, signal })),
-  );
+  }>((resolve) => {
+    child.on("exit", (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
   const logged = join(root, "logs", "daemon.log");
   return {
     code: gone.code,
@@ -149,10 +171,11 @@ function loginShell(exported: Record<string, string>): string {
       "#!/bin/sh",
       'case "$1" in',
       "  -ilc) shift ;;",
-      '  *) printf "the login shell was asked as %s\\n" "$1" >&2; exit 2 ;;',
+      String.raw`  *) printf "the login shell was asked as %s\n" "$1" >&2; exit 2 ;;`,
       "esac",
       ...Object.entries(exported).map(
-        ([name, value]) => `export ${name}='${value.replaceAll("'", "'\\''")}'`,
+        ([name, value]) =>
+          `export ${name}='${value.replaceAll("'", String.raw`'\''`)}'`,
       ),
       'exec /bin/sh -c "$1"',
       "",
@@ -213,8 +236,9 @@ function answerMcp(
         note.method !== "mcp.write" ||
         note.params.bridgeId !== bridgeId ||
         answered.has(note)
-      )
+      ) {
         continue;
+      }
       answered.add(note);
       const line = JSON.parse(String(note.params.data)) as {
         id?: number | string;
@@ -237,7 +261,9 @@ function answerMcp(
           ),
         );
       };
-      if (line.method === undefined || hold.has(line.method)) continue;
+      if (line.method === undefined || hold.has(line.method)) {
+        continue;
+      }
       switch (line.method) {
         case "initialize":
           reply({
@@ -272,7 +298,12 @@ function answerMcp(
       }
     }
   }, 10);
-  return { calls, stop: () => clearInterval(timer) };
+  return {
+    calls,
+    stop: () => {
+      clearInterval(timer);
+    },
+  };
 }
 
 /** What the CLI said it was started with (its ready frame, `fixtures/scripted-cli.mjs`). */
@@ -325,8 +356,21 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const b = await Client.open(one.paths.socket);
     const bindA = { scope: "A", localIds: [] };
     try {
-      expect((await a.ask("hello")).capabilities).toContain("schedules.bind");
-      await a.ask("schedules.bind", bindA);
+      const { capabilities } = await a.ask("hello");
+      expect(capabilities).toContain("schedules.bind");
+      expect(capabilities).toContain("schedules.guard");
+      const { endpoint } = await a.ask<{ endpoint: string }>(
+        "schedules.bind",
+        bindA,
+      );
+      expect(endpoint).toBeTruthy();
+      const prepare = {
+        phase: "prepare",
+        operation: "delete",
+        ids: ["private"],
+        token: "proof",
+      };
+      await b.refuse("schedules.guard", prepare, ErrorCode.bad_request);
       await b.refuse(
         "schedules.sync",
         { schedules: [] },
@@ -344,6 +388,30 @@ describe("the daemon", { timeout: 90_000 }, () => {
         status: "paused",
       };
       await a.ask("schedules.upsert", { schedule });
+      await a.refuse(
+        "schedules.guard",
+        { ...prepare, ids: [] },
+        ErrorCode.bad_request,
+      );
+      await a.refuse(
+        "schedules.guard",
+        { ...prepare, phase: "erase" },
+        ErrorCode.bad_request,
+      );
+      expect(await b.ask("schedules.guard", prepare)).toMatchObject({
+        status: "unknown",
+      });
+      expect(await a.ask("schedules.guard", prepare)).toMatchObject({
+        status: "ready",
+      });
+      await a.refuse("schedules.runNow", { id: schedule.id }, ErrorCode.busy);
+      expect(
+        await b.ask("schedules.guard", { phase: "release", token: "proof" }),
+      ).toMatchObject({ status: "unknown" });
+      await a.refuse("schedules.upsert", { schedule }, ErrorCode.bad_request);
+      expect(
+        await a.ask("schedules.guard", { phase: "release", token: "proof" }),
+      ).toMatchObject({ status: "released" });
       await a.refuse("schedules.sync", {}, ErrorCode.bad_request);
       // A conflict anywhere rejects the entire snapshot, including the new ID.
       await b.refuse(
@@ -376,10 +444,15 @@ describe("the daemon", { timeout: 90_000 }, () => {
         },
         { params: { run, scope: "A" } },
       ]);
+      expect(await a.ask("schedules.guard", prepare)).toMatchObject({
+        status: "ready",
+      });
       a.drop();
       const again = await Client.open(one.paths.socket);
       try {
-        await again.ask("schedules.bind", bindA);
+        expect(await again.ask("schedules.bind", bindA)).toMatchObject({
+          endpoint,
+        });
         expect(await again.ask("schedules.pullRuns")).toMatchObject({
           runs: [run],
           schedules: [schedule],
@@ -572,7 +645,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     ).toEqual({ kind: "failed", reason: "unsupported" });
     // pi is not in the build: said so, with what is.
     for (const kind of ["tools", "mcpServers"]) {
-      const read = await client.ask("runtime." + kind, {
+      const read = await client.ask(`runtime.${kind}`, {
         runtimeId: "vibe",
         installation: {
           kind: "available",
@@ -640,6 +713,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
 
   it("is one to a socket: a second leaves the first to it, and a pid file naming the living one is refused", async () => {
     const one = await daemon();
+    const liveSegment = journal(one.paths.root);
     const second = await startDaemon({
       root: one.paths.root,
       waitForTakeover: false,
@@ -648,10 +722,15 @@ describe("the daemon", { timeout: 90_000 }, () => {
     // The second found the first's socket answered and went, touching nothing of the first's.
     const gone = await Promise.race([
       second.exited,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+      new Promise<null>((resolve) => {
+        setTimeout(() => {
+          resolve(null);
+        }, 8000);
+      }),
     ]);
     expect(gone?.code).toBe(0);
     expect(one.child.exitCode).toBeNull();
+    expect(readFileSync(liveSegment, "utf8")).toBe("pending");
     expect(one.log()).toContain(
       "another daemon is listening on this socket: leaving it to it",
     );
@@ -665,8 +744,10 @@ describe("the daemon", { timeout: 90_000 }, () => {
     mkdirSync(join(other, "run"), { recursive: true });
     const kept = readFileSync(one.paths.pidFile, "utf8");
     writeFileSync(join(other, "run", "agent-1.pid"), kept);
+    const orphan = journal(other);
     const refused = await daemonAlone(other);
     expect(refused.code).toBe(3);
+    expect(readFileSync(orphan, "utf8")).toBe("pending");
     expect(refused.said).toContain(
       "refusing to start: the pid file names a living process",
     );
@@ -685,6 +766,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     );
     const third = await startDaemon({ root: other });
     daemons.push(third);
+    expect(existsSync(orphan)).toBe(false);
     expect(readFileSync(join(other, "run", "agent-1.pid"), "utf8")).toMatch(
       new RegExp(`^${third.child.pid} `),
     );
@@ -716,6 +798,44 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(readFileSync(join(other, "run", "agent-1.pid"), "utf8")).toMatch(
       new RegExp(`^${fifth.child.pid} `),
     );
+  });
+
+  it("protects the socket and journal while the first daemon is still loading its runtimes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-daemon-race-"));
+    dirs.push(root);
+    const init = join(root, "slow.cjs");
+    const pending = join(root, "loading");
+    writeFileSync(
+      init,
+      `
+      const fs = require("node:fs");
+      module.exports = async () => {
+        const pending = require("node:path").join(__dirname, "loading");
+        fs.writeFileSync(pending, "");
+        while (fs.existsSync(pending)) await new Promise(done => setTimeout(done, 10));
+        return [];
+      };
+    `,
+    );
+    const first = daemon({
+      root,
+      scripted: false,
+      extraArgs: ["--with-runtimes", init],
+    });
+    await until(
+      () => existsSync(pending),
+      "the first daemon to enter runtime setup",
+    );
+    try {
+      const second = await daemonAlone(root, 10);
+      expect(second.said).toContain("another daemon is starting");
+    } finally {
+      rmSync(pending, { force: true });
+      const one = await first;
+      const client = await Client.open(one.paths.socket);
+      expect(await client.ask("ping")).toMatchObject({ pid: one.child.pid });
+      client.end();
+    }
   });
 
   it("takes its pid file away again when it cannot listen on its socket", async () => {
@@ -783,7 +903,8 @@ describe("the daemon", { timeout: 90_000 }, () => {
       (one) => body(one.record).type === "yuki/record-left-out",
     );
     expect(left).toHaveLength(1);
-    expect(body(left[0]!.record)).toMatchObject({
+    const omitted = expectPresent(left[0]);
+    expect(body(omitted.record)).toMatchObject({
       type: "yuki/record-left-out",
       events: [],
       native: {
@@ -793,16 +914,14 @@ describe("the daemon", { timeout: 90_000 }, () => {
         bytes: expect.any(Number),
       },
     });
-    expect(
-      (body(left[0]!.record).native.bytes as number) > 4 * 1024 * 1024,
-    ).toBe(true);
+    expect(body(omitted.record).native.bytes).toBeGreaterThan(4 * 1024 * 1024);
     // The host is told as it happens, and the daemon keeps it in its log.
     expect(client.notes).toContainEqual(
       expect.objectContaining({
         method: "session.record_left_out",
         params: expect.objectContaining({
           sessionId,
-          seq: left[0]!.seq,
+          seq: omitted.seq,
           kind: "frame",
         }),
       }),
@@ -958,24 +1077,25 @@ describe("the daemon", { timeout: 90_000 }, () => {
     for (const note of client.notes.filter(
       (each) =>
         each.method === "places.event" && each.params.callId === "clone",
-    ))
+    )) {
       expect(typeof (note.params.event as { phase: unknown }).phase).toBe(
         "string",
       );
+    }
     // What cannot be cloned is the machine's answer too.
-    expect(
-      await client.ask("places.serve", {
-        callId: "clone-again",
-        op: {
-          op: "clone",
-          url: `file://${source}`,
-          target: join(home, "cloned"),
-        },
-      }),
-    ).toMatchObject({
-      ok: false,
-      failure: { code: expect.stringMatching(/^(exists|other)$/) },
+    const failedClone = await client.ask<{
+      ok: boolean;
+      failure: { code: string };
+    }>("places.serve", {
+      callId: "clone-again",
+      op: {
+        op: "clone",
+        url: `file://${source}`,
+        target: join(home, "cloned"),
+      },
     });
+    expect(failedClone.ok).toBe(false);
+    expect(failedClone.failure.code).toMatch(/^(exists|other)$/u);
     client.end();
   });
 
@@ -988,14 +1108,16 @@ describe("the daemon", { timeout: 90_000 }, () => {
     symlinkSync(one.dir, join(root, "outside"));
     const ask = (path: string, save?: { version: string; text: string }) =>
       client.ask<{
-        value: import("../src/workspace-file").WorkspaceReply;
+        value: WorkspaceReply;
       }>("places.serve", {
         callId: "edit",
         op: { op: "workspace", root, scope: "chat", path, save },
       });
     const { value } = await ask("note");
-    if (!("file" in value)) throw new Error("Missing remote file");
-    const version = value.file.edit!.version;
+    if (!("file" in value)) {
+      throw new Error("Missing remote file");
+    }
+    const version = expectPresent(value.file.edit).version;
     expect(value.file.edit?.finalNewline).toBe(true);
     const save = { version, text: "saved\n" };
     expect((await ask("note", save)).value).toMatchObject({
@@ -1018,8 +1140,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "src/main.ts",
       "src/deep/a.ts",
       "node_modules/x/i.js",
-    ])
+    ]) {
       writeFileSync(join(dir, path), "");
+    }
     symlinkSync(join(dir, "src"), join(dir, "link"));
     const walk = (path: string, limit?: number) =>
       client.ask<{
@@ -1120,12 +1243,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
         cwd: join(home, "a"),
       }),
     ).toMatchObject({ code: 128 });
-    expect(
-      await client.ask("git.run", { args: ["--version"], cwd: home }),
-    ).toMatchObject({
-      code: 0,
-      stdout: expect.stringMatching(/^git version /),
-    });
+    const version = await client.ask<{ code: number; stdout: string }>(
+      "git.run",
+      { args: ["--version"], cwd: home },
+    );
+    expect(version.code).toBe(0);
+    expect(version.stdout).toMatch(/^git version /u);
     expect(
       await client.ask("git.run", {
         args: ["log", "--oneline"],
@@ -1223,7 +1346,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         client.end();
       }
     },
-    30000,
+    30_000,
   );
 
   it("makes a task's worktree under its root, the same one when asked again, and removes it when clean", async () => {
@@ -1390,7 +1513,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "The worktree could not be made: what it starts at, no-such-branch, is not in the repository. Git's own words are in the SSH host's Details.",
     );
     expect(String((refused.data as { said?: string })?.said)).toMatch(
-      /invalid reference: no-such-branch/,
+      /invalid reference: no-such-branch/u,
     );
     expect(one.log()).toContain("worktree.create refused");
     expect(one.log()).toContain("invalid reference: no-such-branch");
@@ -1668,7 +1791,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
       branch: "kept",
     });
     expect(gitOf(project, "log", "--oneline", "-1", "yuki/task-7")).toMatch(
-      /Work$/,
+      /Work$/u,
     );
     // Nothing git can read goes as plain files; a leftover whose repository is gone does.
     await client.ask("worktree.create", {
@@ -1956,7 +2079,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("says a gap when the ring let go of what the host asks for, and the session is not touched", async () => {
-    const one = await daemon({ retainBytes: 3_000 });
+    const one = await daemon({ retainBytes: 3000 });
     const client = await Client.open(one.paths.socket);
     const started = await client.ask<{ sessionId: string }>("session.start", {
       ...sessionStart(one, "task-2", {
@@ -2019,14 +2142,16 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("refuses an in-flight attach if replay falls behind the ring, then allows a fresh attach", async () => {
-    const one = await daemon({ ackWindow: 2, retainBytes: 6_000 });
+    const one = await daemon({ ackWindow: 2, retainBytes: 6000 });
     const owner = await Client.open(one.paths.socket);
     const watcher = await Client.open(one.paths.socket);
     const ack = (client: Client) =>
       client.socket.write(
         encodeFrame(FrameType.KeepAlive, 1, client.records.length, ""),
       );
-    owner.socket.on("data", () => ack(owner));
+    owner.socket.on("data", () => {
+      ack(owner);
+    });
     try {
       const { sessionId } = await owner.ask<{ sessionId: string }>(
         "session.start",
@@ -2089,16 +2214,20 @@ describe("the daemon", { timeout: 90_000 }, () => {
         if (
           frame.type !== FrameType.Regular &&
           frame.type !== FrameType.Handshake
-        )
+        ) {
           continue;
+        }
         const message = parseJson(frame.payload);
-        if (!("method" in message)) replies.push(message);
-        else if (message.method === "session.record") {
+        if (!("method" in message)) {
+          replies.push(message);
+        } else if (message.method === "session.record") {
           records += 1;
           mostUnacked = Math.max(mostUnacked, records - acked);
         }
       }
-      if (autoAck && records - acked >= 2) ack();
+      if (autoAck && records - acked >= 2) {
+        ack();
+      }
     });
     client.socket.write(
       encodeJson(
@@ -2116,7 +2245,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
       ),
     );
     // Nothing acknowledged: the window's worth, and the reply (which waits for the records) not yet.
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 600);
+    });
     expect(records).toBe(2);
     expect(replies).toEqual([]);
     autoAck = true;
@@ -2354,7 +2485,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     );
     await until(
       () =>
-        /\[mcp\] shim connected \{"bridgeId":"bridge-early"/.test(one.log()),
+        /\[mcp\] shim connected \{"bridgeId":"bridge-early"/u.test(one.log()),
       "the daemon log to record shim connection",
     );
     expect(one.log()).not.toContain("shim asked for an unknown bridge");
@@ -2436,13 +2567,14 @@ describe("the daemon", { timeout: 90_000 }, () => {
           bridges: { bridgeId: string; connected: boolean; shim: boolean }[];
         }>("daemon.status")
       ).bridges;
-    const toldItWent = async (count: number): Promise<void> =>
+    const toldItWent = async (count: number): Promise<void> => {
       await until(
         () =>
           host.notes.filter((note) => note.method === "mcp.close").length ===
           count,
         `the host to be told ${count} of the CLI's servers went`,
       );
+    };
     // What a CLI starts first: a probe, which it ends as a CLI ends one (stdin's end).
     const probe = await starts();
     await until(() => joined() === 1, "the probe to be joined to its bridge");
@@ -2764,7 +2896,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.drop();
     await client.closed;
     // Past the idle time, with the session live and no host: still here.
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1500);
+    });
     expect(one.child.exitCode).toBeNull();
     const back = await Client.open(one.paths.socket);
     await back.ask("session.attach", {
@@ -2781,7 +2915,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
     // The turn over and the host gone, the session is still a session: not idle.
     back.drop();
     await back.closed;
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1500);
+    });
     expect(one.child.exitCode).toBeNull();
     // Ended, and nobody connected: idle from then, and out.
     const last = await Client.open(one.paths.socket);
@@ -2793,7 +2929,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
     await last.closed;
     const gone = await Promise.race([
       one.exited,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+      new Promise<null>((resolve) => {
+        setTimeout(() => {
+          resolve(null);
+        }, 8000);
+      }),
     ]);
     expect(gone?.code).toBe(0);
     expect(one.log()).toContain('"why":"idle"');
@@ -2803,7 +2943,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("lets a session go that is only open with no host connected for long, and keeps one with a turn under way until the turn ends", async () => {
-    const one = await daemon({ idleMs: 700, unattendedMs: 1_500 });
+    const one = await daemon({ idleMs: 700, unattendedMs: 1500 });
     const client = await Client.open(one.paths.socket);
     // A turn that outlasts the time, in one; the other only opened.
     const running = await client.ask<{ sessionId: string }>(
@@ -2828,14 +2968,14 @@ describe("the daemon", { timeout: 90_000 }, () => {
         readyIn(client, running.sessionId) !== undefined,
       "both CLIs",
     );
-    const idleCli = readyIn(client, idle.sessionId)!.pid;
-    const runningCli = readyIn(client, running.sessionId)!.pid;
+    const idleCli = expectPresent(readyIn(client, idle.sessionId)).pid;
+    const runningCli = expectPresent(readyIn(client, running.sessionId)).pid;
     // Said of itself, as a host that comes to put another build in its place asks.
     const status = await client.ask<{
       unattendedMs: number;
       sessions: { sessionId: string; live: boolean; running: boolean }[];
     }>("daemon.status");
-    expect(status.unattendedMs).toBe(1_500);
+    expect(status.unattendedMs).toBe(1500);
     expect(
       Object.fromEntries(
         status.sessions.map((each) => [
@@ -2880,7 +3020,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
     await until(() => !living(runningCli), "its CLI to be gone", 10_000);
     // No session is alive and no host connected, and the daemon does not leave: the turn it
     // finished was read by nobody, and is kept for the host that comes back.
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1500);
+    });
     expect(one.child.exitCode).toBeNull();
     // The host comes back and reads it from where it stood: the whole turn is there, and the
     // session is over, as the daemon let it go.
@@ -2910,7 +3052,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
     await back.closed;
     const gone = await Promise.race([
       one.exited,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+      new Promise<null>((resolve) => {
+        setTimeout(() => {
+          resolve(null);
+        }, 8000);
+      }),
     ]);
     expect(gone?.code).toBe(0);
     expect(one.log()).toContain('"why":"idle"');
@@ -2918,7 +3064,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("counts the time of a session left open again from when a host that came back goes", async () => {
-    const one = await daemon({ idleMs: 60_000, unattendedMs: 1_500 });
+    const one = await daemon({ idleMs: 60_000, unattendedMs: 1500 });
     const first = await Client.open(one.paths.socket);
     const { sessionId } = await first.ask<{ sessionId: string }>(
       "session.start",
@@ -2928,18 +3074,24 @@ describe("the daemon", { timeout: 90_000 }, () => {
       () => readyIn(first, sessionId) !== undefined,
       "the CLI's ready",
     );
-    const cli = readyIn(first, sessionId)!.pid;
+    const cli = expectPresent(readyIn(first, sessionId)).pid;
     first.drop();
     await first.closed;
     // Nearly all of the time with nobody connected; then a host comes, as one does whose
     // connection was made again, and goes at once.
-    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1300);
+    });
     const back = await Client.open(one.paths.socket);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
     back.drop();
     await back.closed;
     // Had the count gone on from the first host's going, the session would be let go by now.
-    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1400);
+    });
     expect(saidOf(one, sessionId, "let go")).toEqual([]);
     expect(living(cli)).toBe(true);
     // It is let go a whole time after the last host went.
@@ -2949,9 +3101,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
       10_000,
     );
     const quiet = Number(
-      saidOf(one, sessionId, "let go")[0]?.match(/"quietForMs":(\d+)/)?.[1],
+      saidOf(one, sessionId, "let go")[0]?.match(/"quietForMs":(\d+)/u)?.[1],
     );
-    expect(quiet).toBeGreaterThanOrEqual(1_500);
+    expect(quiet).toBeGreaterThanOrEqual(1500);
     expect(one.child.exitCode).toBeNull();
   });
 
@@ -2963,7 +3115,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
       sessionStart(one, "task-4"),
     );
     await until(() => cliOf(client) !== undefined, "the CLI's ready");
-    const cli = cliOf(client)!;
+    const cli = expectPresent(cliOf(client));
     expect(living(cli)).toBe(true);
     await client.ask("session.control", {
       sessionId: started.sessionId,
@@ -3024,7 +3176,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(hello.loginShell.shell).not.toBe("");
     await client.ask("session.start", sessionStart(one, "task-5"));
     await until(() => cliOf(client) !== undefined, "the CLI's ready");
-    const native = readyOf(client)!;
+    const native = expectPresent(readyOf(client));
     // The probe's markers are not the CLI's (the capture's own variables, not the login
     // shell's); what the daemon was started with is; and its PATH is the login shell's.
     expect(native.probe).toEqual([]);
@@ -3057,7 +3209,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     });
     await client.ask("session.start", sessionStart(one, "task-5"));
     await until(() => cliOf(client) !== undefined, "the CLI's ready");
-    const native = readyOf(client)!;
+    const native = expectPresent(readyOf(client));
     expect(native.login).toEqual({
       ANTHROPIC_AUTH_TOKEN: values.ANTHROPIC_AUTH_TOKEN,
       ANTHROPIC_BASE_URL: values.ANTHROPIC_BASE_URL,
@@ -3069,9 +3221,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(native.sshClient).toBeNull();
     // Said by name, in the log and to the host: never a value.
     const said = `${one.log()}${JSON.stringify(saidOfIt)}`;
-    for (const name of Object.keys(values)) expect(said).toContain(name);
-    for (const value of Object.values(values))
+    for (const name of Object.keys(values)) {
+      expect(said).toContain(name);
+    }
+    for (const value of Object.values(values)) {
       expect(said).not.toContain(value);
+    }
     client.end();
   });
 
@@ -3294,7 +3449,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
 
       // Closing the previous host (host1) must NOT clear host2's ownership or emit mcp.hostLost.
       host1.end();
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 100);
+      });
 
       const req2 = JSON.stringify({
         jsonrpc: "2.0",
@@ -3391,7 +3548,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         const reply = await reader2.ask<{ replayed: number; toSeq: number }>(
           "session.attach",
           { sessionId: first.sessionId, afterSeq: lastSeqA - 1 },
-          3_000,
+          3000,
         );
         expect(reply).toMatchObject({ replayed: 1, toSeq: lastSeqA });
       } finally {

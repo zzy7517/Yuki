@@ -9,7 +9,7 @@
 import {
   nodeProjectFilesFs,
   walkProjectFiles,
-} from "@yuki/remote/project-files";
+} from "@yuki/reposcan/project-files";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -30,8 +30,9 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync("git", ["-C", cwd, ...WHO, ...args], {
     encoding: "utf8",
   }).trim();
-const write = (path: string, content: string): void =>
+const write = (path: string, content: string): void => {
   writeFileSync(path, content);
+};
 
 let root = "";
 /** The project's own checkout. */
@@ -406,7 +407,7 @@ describe("a task's workspace, asked of git itself", () => {
   it("commits everything there is on the task's branch, and then has nothing to", async () => {
     const here = panel();
     const made = await here.commit("t2", "Add the login check");
-    expect(made.commit).toMatch(/^[0-9a-f]{7,40}$/);
+    expect(made.commit).toMatch(/^[0-9a-f]{7,40}$/u);
     expect(git(worktree, "log", "-1", "--format=%s")).toBe(
       "Add the login check",
     );
@@ -429,10 +430,11 @@ describe("a task's workspace, asked of git itself", () => {
       "/etc/passwd",
       "",
       "a/../../b",
-    ])
+    ]) {
       await expect(here.file("t2", path)).rejects.toMatchObject({
         problem: { code: "bad_path" },
       });
+    }
     // A name that starts with a dash is a file, never an option.
     expect(await here.diff("t2", "-dash.txt")).toMatchObject({
       change: "untracked",

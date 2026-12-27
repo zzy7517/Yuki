@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
   MachineResourcesResult,
@@ -12,7 +13,7 @@ import type {
   SshFailure,
   SshHostView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { signal, type Signal } from "nsh";
 import { createHost } from "../../src/services/host";
 
@@ -150,7 +151,7 @@ const labUp = (variant: string): SshHostView => {
   return {
     ...rest,
     connection: {
-      ...standing!,
+      ...expectPresent(standing),
       program: programOf(variant),
     },
   };
@@ -381,11 +382,12 @@ export function sshFakeHost(variant: string): {
   const layer = layerMachine(variant);
   const phase2 = variant.includes("phase2");
   const calls = signal<string[]>([]);
-  const log = (target: string, action: string, args: unknown) =>
+  const log = (target: string, action: string, args: unknown) => {
     calls.update((lines) => [
       ...lines,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
+  };
   // The second phase's host has no connection to show: what it has is the last test's result.
   const strip = (one: SshHostView): SshHostView => {
     const { connection: _, ...rest } = one;
@@ -436,8 +438,9 @@ export function sshFakeHost(variant: string): {
                 ? { ...one, home: "/home/dev", os: "linux" }
                 : one,
   );
-  if (variant.includes("same-name"))
+  if (variant.includes("same-name")) {
     hosts = [lab, { ...vault, name: lab.name }];
+  }
   let prompt: SshCredentialPrompt | null = null;
   const removedConfigAliases = new Set<string>();
   const projects: ProjectView[] = [];
@@ -468,7 +471,7 @@ export function sshFakeHost(variant: string): {
     one.connection.program?.status !== "failed"
       ? { ...one, resources: labResourcesAlert }
       : one;
-  const publish = () =>
+  const publish = () => {
     host.state.update((prev) => ({
       ...prev,
       status: "open",
@@ -526,6 +529,7 @@ export function sshFakeHost(variant: string): {
           : {}),
       },
     }));
+  };
   publish();
   // A host the client was shown to already: what Settings lists follows what the host has, not
   // the hope that it has everything.
@@ -534,7 +538,7 @@ export function sshFakeHost(variant: string): {
   // With "self-reconnect" in the URL, `lab`'s connection drops by itself two seconds in and is
   // brought back by the host a second later, as a connection that dropped is: a row that is on
   // screen meanwhile sees it come and go. The drop is logged (`self.drop`), for a test to wait by.
-  if (variant.includes("self-reconnect"))
+  if (variant.includes("self-reconnect")) {
     setTimeout(() => {
       hosts = hosts.map((one) =>
         one.id === "s-lab"
@@ -566,23 +570,24 @@ export function sshFakeHost(variant: string): {
         publish();
       }, 1000);
     }, 2000);
+  }
 
   /** The connection a connect comes to, a moment later, as a real one does. */
   function comeUp(id: string) {
-    const one = hosts.find((entry) => entry.id === id)!;
+    const one = expectPresent(hosts.find((entry) => entry.id === id));
     let next: SshHostView;
-    if (one.id === "s-nas")
+    if (one.id === "s-nas") {
       next = {
         ...one,
         connection: connection("auth-failed", { failure: refused, at: now }),
       };
-    else if (one.id === "s-vault")
+    } else if (one.id === "s-vault") {
       // Tried again, it stops before signing in as before: the key is still not the one trusted.
       next = {
         ...one,
         connection: connection("error", { failure: changedKey, at: now }),
       };
-    else
+    } else {
       next = {
         ...one,
         home: "/home/ada",
@@ -594,6 +599,7 @@ export function sshFakeHost(variant: string): {
           program: one.id === "s-lab" ? programOf(variant) : undefined,
         }),
       };
+    }
     hosts = hosts.map((entry) => (entry.id === id ? next : entry));
     publish();
   }
@@ -601,7 +607,7 @@ export function sshFakeHost(variant: string): {
   const askedOf = new Map<string, number>();
   /** The word ssh waits for while `box` is connected, with "prompt" in the URL. */
   function ask(id: string) {
-    const one = hosts.find((entry) => entry.id === id)!;
+    const one = expectPresent(hosts.find((entry) => entry.id === id));
     const times = (askedOf.get(id) ?? 0) + 1;
     askedOf.set(id, times);
     prompt = {
@@ -631,10 +637,11 @@ export function sshFakeHost(variant: string): {
   host.call = async <T>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, string>;
-    if (target === "layerfs")
+    if (target === "layerfs") {
       return variant.includes("layer-")
         ? ((await layer(action, String(input.machineId))) as T)
         : ("available" as T);
+    }
     if (target === "machines" && action === "resources") {
       const machineId = String(input.machineId ?? "");
       if (variant.includes("legacy-remote") && machineId === "m-lab") {
@@ -731,6 +738,10 @@ export function sshFakeHost(variant: string): {
         configHosts.find(
           (one) => one.alias.toLowerCase() === input.alias?.toLowerCase(),
         ) ?? edgeConfig;
+      const configuredFiles =
+        entry.identityFile !== undefined && entry.identityFile !== ""
+          ? [entry.identityFile]
+          : [];
       return {
         alias: entry.alias,
         hostname: entry.hostname,
@@ -739,9 +750,7 @@ export function sshFakeHost(variant: string): {
         identityFiles:
           entry.alias === "edge"
             ? ["/home/dev/.ssh/id_edge", "/home/dev/.ssh/id_old"]
-            : entry.identityFile
-              ? [entry.identityFile]
-              : [],
+            : configuredFiles,
         proxyCommand: entry.proxyCommand ?? "",
         jumpHost: entry.jumpHost ?? "",
       } satisfies SshConfigHostResolved as T;
@@ -757,8 +766,9 @@ export function sshFakeHost(variant: string): {
         current &&
         current !== "disconnected" &&
         !["auth-failed", "error", "reconnection-failed"].includes(current)
-      )
+      ) {
         return { host: hosts.find((one) => one.id === input.hostId) } as T;
+      }
       hosts = hosts.map((one) =>
         one.id === input.hostId
           ? {
@@ -773,12 +783,14 @@ export function sshFakeHost(variant: string): {
       publish();
       // A connection takes a moment, as a real one does: with "connect-slow" in the URL, long
       // enough to be said to be being brought up.
-      await new Promise((done) =>
-        setTimeout(done, variant.includes("connect-slow") ? 1500 : 60),
-      );
-      if (variant.includes("prompt") && input.hostId === "s-box")
+      await new Promise((resolve) => {
+        setTimeout(resolve, variant.includes("connect-slow") ? 1500 : 60);
+      });
+      if (variant.includes("prompt") && input.hostId === "s-box") {
         ask(input.hostId);
-      else comeUp(input.hostId);
+      } else {
+        comeUp(input.hostId);
+      }
       return { host: hosts.find((one) => one.id === input.hostId) } as T;
     }
     if (target === "sshHosts" && action === "disconnect") {
@@ -799,7 +811,7 @@ export function sshFakeHost(variant: string): {
       const asked = prompt;
       prompt = null;
       const declined = !input.value;
-      if (asked)
+      if (asked) {
         hosts = hosts.map((entry) =>
           entry.id === asked.hostId
             ? {
@@ -810,25 +822,31 @@ export function sshFakeHost(variant: string): {
               }
             : entry,
         );
+      }
       publish();
       return {} as T;
     }
     if (target === "sshHosts" && action === "details") {
-      const id = input.hostId!;
+      const id = expectPresent(input.hostId);
       const times = (detailsCount.get(id) ?? 0) + 1;
       detailsCount.set(id, times);
-      if (variant.includes("log-slow-first") && id === "s-lab" && times === 1)
-        await new Promise((done) => setTimeout(done, 180));
-      if (variant.includes("log-fail-once") && times === 1)
+      if (variant.includes("log-slow-first") && id === "s-lab" && times === 1) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 180);
+        });
+      }
+      if (variant.includes("log-fail-once") && times === 1) {
         throw new WireError("server", "log_unavailable", {
           code: "internal",
           params: {},
         });
-      if (variant.includes("log-refresh-fail") && times === 2)
+      }
+      if (variant.includes("log-refresh-fail") && times === 2) {
         throw new WireError("server", "refresh_unavailable", {
           code: "internal",
           params: {},
         });
+      }
       const current = hosts.find((one) => one.id === id);
       const name = current?.name ?? "lab";
       const lines =
@@ -851,8 +869,9 @@ export function sshFakeHost(variant: string): {
                 "probing: linux x64, node v24.11.1",
                 "program 9f2c71e started (pid 4821)",
               ];
-      if (lines.length > 0 && times > 1)
+      if (lines.length > 0 && times > 1) {
         lines.push(`refreshed ${name} log (#${times})`);
+      }
       return {
         host: current,
         log: lines.join("\n"),
@@ -867,10 +886,12 @@ export function sshFakeHost(variant: string): {
     if (target === "sshHosts" && action === "test") {
       // A connection takes a moment, as a real one does: the row says it is being tested (with
       // "slow" in the URL, long enough to read).
-      await new Promise((done) =>
-        setTimeout(done, variant.includes("slow") ? 1500 : 60),
+      await new Promise((resolve) => {
+        setTimeout(resolve, variant.includes("slow") ? 1500 : 60);
+      });
+      const one = expectPresent(
+        hosts.find((entry) => entry.id === input.hostId),
       );
-      const one = hosts.find((entry) => entry.id === input.hostId)!;
       const ok = one.id !== "s-nas";
       const failure = one.id === "s-nas" ? refused : null;
       hosts = hosts.map((entry) =>
@@ -888,9 +909,10 @@ export function sshFakeHost(variant: string): {
       return { host: hosts.find((entry) => entry.id === input.hostId) } as T;
     }
     if (target === "sshHosts" && action === "remove") {
-      const gone = hosts.find((one) => one.id === input.hostId)!;
-      if (gone.configHost)
+      const gone = expectPresent(hosts.find((one) => one.id === input.hostId));
+      if (gone.configHost !== null && gone.configHost !== "") {
         removedConfigAliases.add(gone.configHost.toLowerCase());
+      }
       hosts = hosts.filter((one) => one.id !== input.hostId);
       publish();
       return {
@@ -901,11 +923,12 @@ export function sshFakeHost(variant: string): {
     }
     if (target === "sshHosts" && action === "add") {
       // A key file that is not there on this machine is refused.
-      if (input.identityFile === "/nope/id")
+      if (input.identityFile === "/nope/id") {
         throw new WireError("server", "identity_missing", {
           code: "identity_missing",
           params: { path: input.identityFile },
         });
+      }
       const added: SshHostView = {
         ...base,
         id: "s-added",

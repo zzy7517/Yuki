@@ -1,16 +1,29 @@
 import type { ConversationSummary } from "@yuki/client-contracts";
-import type { Point } from "nsh";
-import { View } from "nsh";
-import { colors, focusRing, Label, row, sizes } from "../components";
+import { type Point, View, type JSX } from "nsh";
+
 import { touchScreen } from "../ui/pointer";
-import { hoverFade } from "../components/motion";
+
 import { RuntimeMark } from "../components/runtime-mark";
-import { StatusDot } from "../components/status-dot";
-import { avatar, border, radius, space, weight } from "../components/tokens";
+
 import { uiText } from "../i18n";
 import { clock, relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
-import { hint, UnreadPill } from "../ui";
+import {
+  hint,
+  UnreadPill,
+  colors,
+  focusRing,
+  Label,
+  row,
+  sizes,
+  hoverFade,
+  StatusDot,
+  avatar,
+  border,
+  radius,
+  space,
+  weight,
+} from "../ui";
 import { RunningChats } from "./project-folder";
 import { YukiMark } from "./yuki-mark";
 
@@ -31,66 +44,83 @@ export function GlobalLeaderRow(props: {
   running?: boolean;
   onPress: () => void;
   onMenu?: (at: Point) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const narrow = () => props.width < sizes.sidebar;
-  const captionMark = () => (narrow() ? undefined : props.agentMark);
-  const captionText = () =>
-    narrow() ? undefined : props.agentMark ? props.agentText : props.agent;
-  const face = () =>
-    props.collapsed ? railPortrait : narrow() ? space[48] : portrait;
-  const count = () => props.group?.unread ?? 0;
-  const preview = () =>
-    props.group?.preview?.trim().replace(/\s+/g, " ") ||
+  const narrow = (): boolean => props.width < sizes.sidebar;
+  const captionMark = (): string | undefined =>
+    narrow() ? undefined : props.agentMark;
+  const captionText = (): string | undefined => {
+    if (narrow()) {
+      return undefined;
+    }
+    return props.agentMark !== undefined && props.agentMark !== ""
+      ? props.agentText
+      : props.agent;
+  };
+  const face = (): 48 | 36 | 52 => {
+    if (props.collapsed === true) {
+      return railPortrait;
+    }
+    return narrow() ? space[48] : portrait;
+  };
+  const count = (): number => props.group?.unread ?? 0;
+  const preview = (): string =>
+    (props.group?.preview.trim().replaceAll(/\s+/gu, " ") ?? "") ||
     uiText("noMessagesYet");
-  const time = () => {
+  const time = (): string => {
     const at = props.group?.lastMessageAt;
-    if (!at) return "";
+    if (at === undefined || at === null || at === 0) {
+      return "";
+    }
     return new Date(at).toDateString() === new Date().toDateString()
       ? clock(at)
       : relativeTime(at);
   };
-  const description = () =>
+  const description = (): string =>
     [
       props.agent,
-      props.running ? uiText("running") : time(),
+      props.running === true ? uiText("running") : time(),
       preview(),
       formatUnread(count()),
     ]
       .filter(Boolean)
       .join(" · ");
-  const menu = (event: { position: Point }) => props.onMenu?.(event.position);
+  const menu = (event: { position: Point }): void =>
+    props.onMenu?.(event.position);
   return (
     <View
       testID="global-leader-row"
       role="button"
       accessibilityLabel={uiText("globalLeader")}
       accessibilityHint={description()}
-      accessibilityState={{ selected: !!props.selected }}
+      accessibilityState={{ selected: props.selected === true }}
       tooltip={
-        props.collapsed
-          ? hint(uiText("globalLeader") + " · " + description(), c)
+        props.collapsed === true
+          ? hint(`${uiText("globalLeader")} · ${description()}`, c)
           : undefined
       }
-      onPress={() => props.onPress()}
+      onPress={() => {
+        props.onPress();
+      }}
       onContextMenu={props.onMenu ? menu : undefined}
       onLongPress={props.onMenu && touchScreen ? menu : undefined}
       focusVisibleStyle={focusRing(c(), "inset")}
       hoverStyle={{
-        backgroundColor: props.selected ? c().selected : c().selectedSoft,
+        backgroundColor:
+          props.selected === true ? c().selected : c().selectedSoft,
       }}
       style={{
         ...row,
         ...hoverFade(),
         flexShrink: 0,
-        height: props.collapsed ? portrait : rowHeight,
+        height: props.collapsed === true ? portrait : rowHeight,
         marginHorizontal: space[8],
         marginVertical: space[8] + space[2],
-        paddingHorizontal: props.collapsed ? 0 : space[8],
+        paddingHorizontal: props.collapsed === true ? 0 : space[8],
         gap: narrow() ? space[8] : space[12],
         justifyContent: "center",
         borderRadius: radius.lg,
-        backgroundColor: props.selected ? c().selected : "transparent",
+        backgroundColor: props.selected === true ? c().selected : "transparent",
         cursor: "pointer",
       }}
     >
@@ -124,7 +154,7 @@ export function GlobalLeaderRow(props: {
           </View>
         </If>
       </View>
-      <If when={!props.collapsed}>
+      <If when={props.collapsed !== true}>
         <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
           <View style={{ ...row, gap: space[8] }}>
             <Label

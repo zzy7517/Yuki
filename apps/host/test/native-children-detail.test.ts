@@ -2,6 +2,8 @@
  * Native subagent routing, bounded SQLite persistence, sanitization, authorization,
  * on-demand streaming, and SSH reconnect (Ring replay, nativeWorkPrefix eviction, session.gap).
  */
+import { sqlText, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentMessage,
   AgentResults,
@@ -29,8 +31,9 @@ import { puppet, registryOf, type Say, World } from "./world";
 import { fakeClaude, longTurns, standing } from "./ssh-agents-helpers";
 import { anotherBuild, usual, yard } from "./sshyard";
 
-const end = (emit: (body: Say) => void) =>
+const end = (emit: (body: Say) => void) => {
   emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+};
 
 function openLive(
   p: ReturnType<typeof puppet>,
@@ -62,7 +65,9 @@ function openLive(
     resumed: false,
     instructed: false,
     warn: () => undefined,
-    onCommit: (_live, rows) => commits.push(...rows),
+    onCommit: (_live, rows) => {
+      commits.push(...rows);
+    },
     onChange: () => undefined,
     onIdle: () => undefined,
     onContext: () => undefined,
@@ -190,23 +195,21 @@ describe("native subagent routing across runtimes", () => {
       // Verify both children are isolated and distinct.
       const views = live.nativeChildren.view();
       expect(views).toHaveLength(2);
-      const alpha = views.find((item) => item.name === "Worker Alpha")!;
-      const beta = views.find((item) => item.name === "Worker Beta")!;
+      const alpha = expectPresent(
+        views.find((item) => item.name === "Worker Alpha"),
+      );
+      const beta = expectPresent(
+        views.find((item) => item.name === "Worker Beta"),
+      );
       expect(alpha.model).toBe("gpt-5-codex-a");
       expect(beta.model).toBe("gpt-5-codex-b");
 
-      const alphaDetail1 = live.nativeChildren.detail(
-        "sess-1",
-        alpha.id,
-        "stream-a",
-        true,
-      )!;
-      const betaDetail = live.nativeChildren.detail(
-        "sess-1",
-        beta.id,
-        "stream-b",
-        true,
-      )!;
+      const alphaDetail1 = expectPresent(
+        live.nativeChildren.detail("sess-1", alpha.id, "stream-a", true),
+      );
+      const betaDetail = expectPresent(
+        live.nativeChildren.detail("sess-1", beta.id, "stream-b", true),
+      );
       expect(
         alphaDetail1.steps.some(
           (step) => step.kind === "text" && step.text.includes("Alpha round 1"),
@@ -268,15 +271,14 @@ describe("native subagent routing across runtimes", () => {
 
       const viewsAfter = live.nativeChildren.view();
       expect(viewsAfter).toHaveLength(2);
-      const alphaAfter = viewsAfter.find((item) => item.id === alpha.id)!;
+      const alphaAfter = expectPresent(
+        viewsAfter.find((item) => item.id === alpha.id),
+      );
       expect(alphaAfter.rounds).toBe(2);
       expect(alphaAfter.status).toBe("completed");
-      const alphaDetail2 = live.nativeChildren.detail(
-        "sess-1",
-        alpha.id,
-        "stream-a",
-        true,
-      )!;
+      const alphaDetail2 = expectPresent(
+        live.nativeChildren.detail("sess-1", alpha.id, "stream-a", true),
+      );
       expect(
         alphaDetail2.steps.some(
           (step) =>
@@ -461,9 +463,15 @@ describe("native subagent routing across runtimes", () => {
 
       const views = live.nativeChildren.view();
       expect(views).toHaveLength(3);
-      const fg = views.find((item) => item.name === "Foreground Reviewer")!;
-      const grand = views.find((item) => item.name === "Grandchild Inspector")!;
-      const bg = views.find((item) => item.name === "Background Runner")!;
+      const fg = expectPresent(
+        views.find((item) => item.name === "Foreground Reviewer"),
+      );
+      const grand = expectPresent(
+        views.find((item) => item.name === "Grandchild Inspector"),
+      );
+      const bg = expectPresent(
+        views.find((item) => item.name === "Background Runner"),
+      );
 
       expect(fg.depth).toBe(0);
       expect(fg.parentId).toBeUndefined();
@@ -472,24 +480,15 @@ describe("native subagent routing across runtimes", () => {
       expect(bg.depth).toBe(0);
       expect(bg.background).toBe(true);
 
-      const fgDetail = live.nativeChildren.detail(
-        "sess-1",
-        fg.id,
-        "s-fg",
-        true,
-      )!;
-      const grandDetail = live.nativeChildren.detail(
-        "sess-1",
-        grand.id,
-        "s-gr",
-        true,
-      )!;
-      const bgDetail = live.nativeChildren.detail(
-        "sess-1",
-        bg.id,
-        "s-bg",
-        true,
-      )!;
+      const fgDetail = expectPresent(
+        live.nativeChildren.detail("sess-1", fg.id, "s-fg", true),
+      );
+      const grandDetail = expectPresent(
+        live.nativeChildren.detail("sess-1", grand.id, "s-gr", true),
+      );
+      const bgDetail = expectPresent(
+        live.nativeChildren.detail("sess-1", bg.id, "s-bg", true),
+      );
 
       expect(JSON.stringify(fgDetail.steps)).toContain(
         "Foreground parent note",
@@ -726,12 +725,13 @@ describe("native subagent routing across runtimes", () => {
         reattaching: true,
         replayFromSeq: 50,
       });
+      const taskStarted = expectPresent(ok1[0]);
+      if (taskStarted.kind !== "task_started") {
+        throw new TypeError("Expected a task_started event");
+      }
       reconnected.seePrefix(
         {
-          ...(ok1[0]! as Extract<
-            (typeof ok1)[number],
-            { kind: "task_started" }
-          >),
+          ...taskStarted,
           sessionId: "native-1",
           agentPath: [],
           seq: 5,
@@ -903,7 +903,7 @@ describe("native subagent routing across runtimes", () => {
       },
       "root",
     );
-    const id = tracker.view()[0]!.id;
+    const id = expectPresent(tracker.view()[0]).id;
     tracker.see(
       {
         kind: "tool_call_started",
@@ -941,7 +941,9 @@ describe("native subagent routing across runtimes", () => {
       "root",
     );
 
-    const detail = tracker.detail("sess-1", id, "stream-1", true)!;
+    const detail = expectPresent(
+      tracker.detail("sess-1", id, "stream-1", true),
+    );
     const serialized = JSON.stringify(detail);
     expect(serialized).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(serialized).not.toContain("sk-1234567890abcdefghij");
@@ -950,10 +952,12 @@ describe("native subagent routing across runtimes", () => {
     expect(serialized).not.toContain("my-password");
     expect(serialized).toContain("[REDACTED]");
 
-    const toolStep = detail.steps.find(
-      (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
-        step.kind === "tool",
-    )!;
+    const toolStep = expectPresent(
+      detail.steps.find(
+        (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+          step.kind === "tool",
+      ),
+    );
     expect(toolStep.outputTruncated).toBe(true);
     expect((toolStep.output ?? "").length).toBeLessThanOrEqual(120);
     // Per-step output clipping marks only the step itself, not the child-wide retention banner.
@@ -976,7 +980,9 @@ describe("native subagent routing across runtimes", () => {
         "root",
       );
     }
-    const capped = tracker.detail("sess-1", id, "stream-1", true)!;
+    const capped = expectPresent(
+      tracker.detail("sess-1", id, "stream-1", true),
+    );
     expect(capped.steps.length).toBeLessThanOrEqual(10);
     expect(
       Buffer.byteLength(JSON.stringify(capped.steps), "utf8"),
@@ -1207,7 +1213,7 @@ describe("native subagent routing across runtimes", () => {
       },
       "root",
     );
-    const id = tracker.view()[0]!.id;
+    const id = expectPresent(tracker.view()[0]).id;
 
     // 1. Per-step text clipping (single chunk and streamed continuation) within total budget.
     tracker.see(
@@ -1222,7 +1228,9 @@ describe("native subagent routing across runtimes", () => {
       },
       "root",
     );
-    const seqAfterFirstText = tracker.detail("sess-1", id, "s1", true)!.seq;
+    const seqAfterFirstText = expectPresent(
+      tracker.detail("sess-1", id, "s1", true),
+    ).seq;
     tracker.see(
       {
         kind: "text_delta",
@@ -1235,12 +1243,9 @@ describe("native subagent routing across runtimes", () => {
       },
       "root",
     );
-    const seqBeforeOverflowDelta = tracker.detail(
-      "sess-1",
-      id,
-      "s1",
-      true,
-    )!.seq;
+    const seqBeforeOverflowDelta = expectPresent(
+      tracker.detail("sess-1", id, "s1", true),
+    ).seq;
     tracker.see(
       {
         kind: "text_delta",
@@ -1253,7 +1258,9 @@ describe("native subagent routing across runtimes", () => {
       },
       "root",
     );
-    const afterTextClip = tracker.detail("sess-1", id, "s1", true)!;
+    const afterTextClip = expectPresent(
+      tracker.detail("sess-1", id, "s1", true),
+    );
     expect(afterTextClip.seq).toBeGreaterThan(seqAfterFirstText);
     expect(afterTextClip.seq).toBeGreaterThan(seqBeforeOverflowDelta);
     expect(
@@ -1293,17 +1300,21 @@ describe("native subagent routing across runtimes", () => {
       "root",
     );
 
-    const afterStepClips = tracker.detail("sess-1", id, "s1", true)!;
-    const toolStep = afterStepClips.steps.find(
-      (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
-        step.kind === "tool" && step.callId === "exec-1",
-    )!;
+    const afterStepClips = expectPresent(
+      tracker.detail("sess-1", id, "s1", true),
+    );
+    const toolStep = expectPresent(
+      afterStepClips.steps.find(
+        (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+          step.kind === "tool" && step.callId === "exec-1",
+      ),
+    );
     expect(toolStep.outputTruncated).toBe(true);
     expect((toolStep.output ?? "").length).toBe(120);
     expect(afterStepClips.truncated).toBe(false);
     expect(afterStepClips.truncationReasons).toEqual([]);
-    expect(tracker.view()[0]!.truncated).toBeUndefined();
-    expect(tracker.view()[0]!.truncationReasons).toBeUndefined();
+    expect(expectPresent(tracker.view()[0]).truncated).toBeUndefined();
+    expect(expectPresent(tracker.view()[0]).truncationReasons).toBeUndefined();
 
     // 3. Exhausting maxTotalBytes genuinely triggers child-wide size_limit.
     for (let i = 0; i < 40; i++) {
@@ -1335,7 +1346,7 @@ describe("native subagent routing across runtimes", () => {
         "root",
       );
     }
-    const exhausted = tracker.detail("sess-1", id, "s1", true)!;
+    const exhausted = expectPresent(tracker.detail("sess-1", id, "s1", true));
     expect(exhausted.truncated).toBe(true);
     expect(exhausted.truncationReasons).toContain("size_limit");
   });
@@ -1423,23 +1434,26 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
           ],
         },
       );
-      const taskA = createdA.tasks[0]!;
-      const taskB = createdB.tasks[0]!;
+      const taskA = expectPresent(createdA.tasks[0]);
+      const taskB = expectPresent(createdB.tasks[0]);
 
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
             taskA.id,
           ) === "completed",
         "Task A run completed",
         8000,
       );
-      const sessionId = world.host.store.value<string>(
-        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
-        taskA.id,
+      const sessionId = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+          taskA.id,
+        ),
       );
-      assert.isDefined(sessionId);
 
       // Verify sessions.nativeChildDetail is advertised in hello.ops
       expect(world.client.state().ops).toContain("sessions.nativeChildDetail");
@@ -1462,7 +1476,7 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
         "steps" in (summaryList[0] as unknown as Record<string, unknown>),
       ).toBe(false);
 
-      const childKey = summaryList[0]!.id;
+      const childKey = expectPresent(summaryList[0]).id;
 
       // Cross-task & invalid sessionId & invalid childKey requests MUST be rejected
       await expect(
@@ -1470,21 +1484,21 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
           session: "nonexistent-session",
           childKey,
         }),
-      ).rejects.toThrow(/not found/i);
+      ).rejects.toThrow(/not found/iu);
       await expect(
         world.call("sessions", "nativeChildDetail", {
           session: sessionId,
           taskId: taskB.id,
           childKey,
         }),
-      ).rejects.toThrow(/does not belong/i);
+      ).rejects.toThrow(/does not belong/iu);
       await expect(
         world.call("sessions", "nativeChildDetail", {
           session: sessionId,
           taskId: taskA.id,
           childKey: "wrong-child-key",
         }),
-      ).rejects.toThrow(/not found/i);
+      ).rejects.toThrow(/not found/iu);
 
       // Valid request returns detail snapshot + streamTarget and allows subscribing
       const detail = await world.call<NativeChildDetail>(
@@ -1609,7 +1623,9 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
         emit({
           kind: "task_started",
           taskId: spec.convId ?? spec.callId,
-          ...(spec.convId ? { childSessionId: spec.convId } : {}),
+          ...(spec.convId !== undefined && spec.convId !== ""
+            ? { childSessionId: spec.convId }
+            : {}),
           toolCallId: spec.callId,
           taskType: "agent",
           nativeType: "research",
@@ -1647,21 +1663,24 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
             task.id,
           ) === "completed",
         "Antigravity task run completed",
         8000,
       );
-      const sessionId = world.host.store.value<string>(
-        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
-        task.id,
+      const sessionId = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+          task.id,
+        ),
       );
-      assert.isDefined(sessionId);
 
       // All 3 Antigravity subagents converged to completed in memory, SQLite, and client wire!
       await world.follow(`sessions.${sessionId}`);
@@ -1800,26 +1819,32 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
             task.id,
           ) === "completed",
         "stream task parent turn completed",
       );
-      const sessionId = world.host.store.value<string>(
-        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
-        task.id,
-      )!;
+      const sessionId = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+          task.id,
+        ),
+      );
       await world.follow(`sessions.${sessionId}`);
-      const list = section<NativeChildView[]>(
-        world.client,
-        `sessions.${sessionId}`,
-        "nativeChildren",
-      )!;
-      const childKey = list[0]!.id;
+      const list = expectPresent(
+        section<NativeChildView[]>(
+          world.client,
+          `sessions.${sessionId}`,
+          "nativeChildren",
+        ),
+      );
+      const childKey = expectPresent(list[0]).id;
 
       const detail = await world.call<NativeChildDetail>(
         "sessions",
@@ -1946,20 +1971,24 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
             task.id,
           ) === "completed",
         "initial SSH run completed",
         15_000,
       );
-      const session = world.host.store.value<string>(
-        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
-        task.id,
-      )!;
+      const session = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+          task.id,
+        ),
+      );
       const target = `sessions.${session}`;
       await world.follow(target);
       const list = () =>
@@ -1974,7 +2003,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
 
       // Simulate missing local history for one child (as if it started while host was offline
       // and fell out of the daemon's ring buffer before host reconnected)
-      const secondKey = list()[1]!.id;
+      const secondKey = expectPresent(list()[1]).id;
       world.host.store.run(
         "DELETE FROM session_native_child WHERE session_id = ? AND child_key = ?",
         session,
@@ -1995,7 +2024,9 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       );
 
       // The child whose start fell out of the Ring must explicitly report prefix_evicted truncation
-      const restoredSecond = list().find((item) => item.id === secondKey)!;
+      const restoredSecond = expectPresent(
+        list().find((item) => item.id === secondKey),
+      );
       expect(restoredSecond.truncated).toBe(true);
       expect(restoredSecond.truncationReasons).toContain("prefix_evicted");
 
@@ -2065,21 +2096,20 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
     });
     try {
       await live.prompt("start");
-      const childKey = live.nativeChildren.view()[0]!.id;
-      expect(live.nativeChildren.view()[0]!.truncated).toBeUndefined();
+      const childKey = expectPresent(live.nativeChildren.view()[0]).id;
+      expect(
+        expectPresent(live.nativeChildren.view()[0]).truncated,
+      ).toBeUndefined();
 
       // Remote daemon emits session.gap for this session
       triggerGap?.(live.session.id);
 
-      const afterGap = live.nativeChildren.view()[0]!;
+      const afterGap = expectPresent(live.nativeChildren.view()[0]);
       expect(afterGap.truncated).toBe(true);
       expect(afterGap.truncationReasons).toContain("session_gap");
-      const detail = live.nativeChildren.detail(
-        "sess-1",
-        childKey,
-        "stream-gap",
-        false,
-      )!;
+      const detail = expectPresent(
+        live.nativeChildren.detail("sess-1", childKey, "stream-gap", false),
+      );
       expect(detail.truncated).toBe(true);
       expect(detail.truncationReasons).toContain("session_gap");
     } finally {
@@ -2108,7 +2138,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const id = tracker.view()[0]!.id;
+    const id = expectPresent(tracker.view()[0]).id;
     tracker.see(
       {
         kind: "tool_call_started",
@@ -2133,7 +2163,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const afterFull = tracker.detail("sess-1", id, "s1", true)!;
+    const afterFull = expectPresent(tracker.detail("sess-1", id, "s1", true));
     expect(
       Buffer.byteLength(JSON.stringify(afterFull.steps), "utf8"),
     ).toBeLessThanOrEqual(600);
@@ -2161,7 +2191,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const deltaId = deltaTracker.view()[0]!.id;
+    const deltaId = expectPresent(deltaTracker.view()[0]).id;
     deltaTracker.see(
       {
         kind: "tool_call_started",
@@ -2186,7 +2216,9 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const afterDelta = deltaTracker.detail("sess-1", deltaId, "s2", true)!;
+    const afterDelta = expectPresent(
+      deltaTracker.detail("sess-1", deltaId, "s2", true),
+    );
     expect(
       Buffer.byteLength(JSON.stringify(afterDelta.steps), "utf8"),
     ).toBeLessThanOrEqual(600);
@@ -2209,7 +2241,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const reuseId = reuseTracker.view()[0]!.id;
+    const reuseId = expectPresent(reuseTracker.view()[0]).id;
     reuseTracker.see(
       {
         kind: "tool_call_started",
@@ -2282,14 +2314,12 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       },
       "root",
     );
-    const round2Tool = reuseTracker
-      .detail("sess-1", reuseId, "s3", true)!
-      .steps.find(
-        (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
-          step.kind === "tool" &&
-          step.round === 2 &&
-          step.callId === "tc-reuse",
-      );
+    const round2Tool = expectPresent(
+      reuseTracker.detail("sess-1", reuseId, "s3", true),
+    ).steps.find(
+      (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+        step.kind === "tool" && step.round === 2 && step.callId === "tc-reuse",
+    );
     expect(round2Tool?.input).toEqual({ fresh: true });
   });
 
@@ -2377,20 +2407,24 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlNullableText,
             "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
             task.id,
           ) !== undefined,
         "session created",
         8000,
       );
-      const sessionId = world.host.store.value<string>(
-        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
-        task.id,
-      )!;
+      const sessionId = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+          task.id,
+        ),
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () =>
@@ -2402,11 +2436,15 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
         "child visible",
         8000,
       );
-      const childKey = section<NativeChildView[]>(
-        world.client,
-        `sessions.${sessionId}`,
-        "nativeChildren",
-      )![0]!.id;
+      const childKey = expectPresent(
+        expectPresent(
+          section<NativeChildView[]>(
+            world.client,
+            `sessions.${sessionId}`,
+            "nativeChildren",
+          ),
+        )[0],
+      ).id;
       const detail = await world.call<NativeChildDetail>(
         "sessions",
         "nativeChildDetail",
@@ -2481,7 +2519,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       const sessionId = "sess-lru-test";
       world.host.store.run(
         `INSERT INTO session (
@@ -2541,7 +2579,7 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       }
 
       // Keep child-2 actively watched; touch child-0 so it becomes MRU (leaving child-1 as LRU inactive).
-      await world.follow(targets[2]!);
+      await world.follow(expectPresent(targets[2]));
       const touched0 = await world.call<NativeChildDetail>(
         "sessions",
         "nativeChildDetail",

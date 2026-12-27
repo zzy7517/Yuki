@@ -31,7 +31,7 @@ import {
 import { parseSelfCgroupV2Path, readFileSafe } from "./system-probes";
 
 export const MAX_SESSION_RESOURCE_ROWS = 50;
-const OAR_FALLBACK_TIMEOUT_MS = 1_500;
+const OAR_FALLBACK_TIMEOUT_MS = 1500;
 const OAR_FALLBACK_CONCURRENCY = 4;
 
 export interface MonitoredSessionInput {
@@ -80,7 +80,9 @@ interface CpuBaseline {
 async function defaultReadDaemonCgroupPath(
   platform: NodeJS.Platform,
 ): Promise<string | null> {
-  if (platform !== "linux") return null;
+  if (platform !== "linux") {
+    return null;
+  }
   const raw = await readFileSafe("/proc/self/cgroup");
   return raw === null ? null : parseSelfCgroupV2Path(raw);
 }
@@ -94,14 +96,18 @@ async function withTimeout<T>(
     return await Promise.race([
       promise,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer = setTimeout(() => {
+          resolve(null);
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
   } catch {
     return null;
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -132,11 +138,14 @@ function computeCpuCores(
   baseline: CpuBaseline | undefined,
   sampledAtMs: number,
 ): number | null {
-  if (currentCpuMicros === null || baseline === undefined) return null;
+  if (currentCpuMicros === null || baseline === undefined) {
+    return null;
+  }
   const windowMs = sampledAtMs - baseline.sampledAtMs;
-  if (windowMs <= 0 || currentCpuMicros < baseline.cpuTimeMicros) return null;
-  const cores =
-    (currentCpuMicros - baseline.cpuTimeMicros) / (windowMs * 1_000);
+  if (windowMs <= 0 || currentCpuMicros < baseline.cpuTimeMicros) {
+    return null;
+  }
+  const cores = (currentCpuMicros - baseline.cpuTimeMicros) / (windowMs * 1000);
   return Number.isFinite(cores) && cores >= 0
     ? Math.round(cores * 100) / 100
     : null;
@@ -152,11 +161,17 @@ export function compareSessionResources(
     "running" | "memoryBytes" | "cpuCores" | "startedAt"
   >,
 ): number {
-  if (a.running !== b.running) return a.running ? -1 : 1;
+  if (a.running !== b.running) {
+    return a.running ? -1 : 1;
+  }
   const memDiff = (b.memoryBytes ?? -1) - (a.memoryBytes ?? -1);
-  if (memDiff !== 0) return memDiff;
+  if (memDiff !== 0) {
+    return memDiff;
+  }
   const cpuDiff = (b.cpuCores ?? -1) - (a.cpuCores ?? -1);
-  if (cpuDiff !== 0) return cpuDiff;
+  if (cpuDiff !== 0) {
+    return cpuDiff;
+  }
   return b.startedAt - a.startedAt;
 }
 
@@ -185,21 +200,19 @@ export class SessionResourceMonitor {
     this.#listSessions = deps.listSessions;
     this.#platform = deps.platform ?? process.platform;
     this.#ownPid = deps.ownPid ?? process.pid;
-    this.#now = deps.now ?? (() => Date.now());
+    this.#now = deps.now ?? ((): number => Date.now());
     this.#maxSessions = deps.maxSessions ?? MAX_SESSION_RESOURCE_ROWS;
     this.#readProcessTable =
-      deps.readProcessTable ?? (() => readProcessTable(this.#platform));
+      deps.readProcessTable ?? readProcessTable.bind(null, this.#platform);
     this.#readDaemonCgroupPath =
       deps.readDaemonCgroupPath ??
-      (() => defaultReadDaemonCgroupPath(this.#platform));
-    this.#readCgroupSession =
-      deps.readCgroupSession ??
-      ((rootPid, daemonPath) => readCgroupSessionUsage(rootPid, daemonPath));
+      defaultReadDaemonCgroupPath.bind(null, this.#platform);
+    this.#readCgroupSession = deps.readCgroupSession ?? readCgroupSessionUsage;
     this.#readOwnMemoryBytes =
-      deps.readOwnMemoryBytes ?? (() => process.memoryUsage.rss());
+      deps.readOwnMemoryBytes ?? ((): number => process.memoryUsage.rss());
     this.#readOwnCpuTimeMicros =
       deps.readOwnCpuTimeMicros ??
-      (() => {
+      ((): number => {
         const usage = process.cpuUsage();
         return usage.user + usage.system;
       });
@@ -207,13 +220,17 @@ export class SessionResourceMonitor {
 
   /** Deduplicated on-demand snapshot of machine + active session resources. */
   async sample(): Promise<RemoteMachineResourceSnapshot> {
-    if (this.#inFlight !== null) return await this.#inFlight;
+    if (this.#inFlight !== null) {
+      return this.#inFlight;
+    }
     const run = this.#sampleNow();
     this.#inFlight = run;
     try {
       return await run;
     } finally {
-      if (this.#inFlight === run) this.#inFlight = null;
+      if (this.#inFlight === run) {
+        this.#inFlight = null;
+      }
     }
   }
 
@@ -227,7 +244,9 @@ export class SessionResourceMonitor {
     // Prune baselines for sessions that are no longer live.
     const liveIds = new Set(sessions.map((one) => one.sessionId));
     for (const id of this.#sessionBaselines.keys()) {
-      if (!liveIds.has(id)) this.#sessionBaselines.delete(id);
+      if (!liveIds.has(id)) {
+        this.#sessionBaselines.delete(id);
+      }
     }
 
     const needsProcessTable = sessions.some(
@@ -270,7 +289,9 @@ export class SessionResourceMonitor {
           session.shimPpid,
           this.#ownPid,
         );
-        if (resolved !== null) roots.push(resolved);
+        if (resolved !== null) {
+          roots.push(resolved);
+        }
       }
       if (roots.length > 0) {
         resolvedRoots.set(session.sessionId, roots);
@@ -363,7 +384,9 @@ export class SessionResourceMonitor {
             processCount = oar.processes;
             memoryKind = "rss-sum";
             quality = "oar-rss";
-            if (oar.scope === "shared_process") shared = true;
+            if (oar.scope === "shared_process") {
+              shared = true;
+            }
           }
         }
 

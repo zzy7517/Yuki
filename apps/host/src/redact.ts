@@ -47,7 +47,7 @@ export function redactSecrets(
   options?: { readonly normalizeLineEndings?: boolean },
 ): { text: string; redacted: boolean } {
   let text =
-    options?.normalizeLineEndings === true ? raw.replace(/\r\n/gu, "\n") : raw;
+    options?.normalizeLineEndings === true ? raw.replaceAll("\r\n", "\n") : raw;
   let redacted = false;
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     const next = text.replace(pattern, replacement);
@@ -77,8 +77,12 @@ export function redactJsonValue(
 ): unknown {
   const maxDepth = options?.maxDepth ?? 8;
   const maxArrayLength = options?.maxArrayLength ?? 64;
-  if (depth > maxDepth) return "[Truncated]";
-  if (typeof value === "string") return sanitizeSecretText(value);
+  if (depth > maxDepth) {
+    return "[Truncated]";
+  }
+  if (typeof value === "string") {
+    return sanitizeSecretText(value);
+  }
   if (
     value === null ||
     typeof value === "number" ||

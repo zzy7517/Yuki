@@ -1,7 +1,12 @@
-import type { PanEvent, Point, PressEvent, ViewRef } from "nsh";
-import { signal } from "nsh";
-import { dropIndexAt } from "./group-sort";
-import type { DrawnRow } from "./group-sort";
+import {
+  type PanEvent,
+  type Point,
+  type PressEvent,
+  type ViewRef,
+  signal,
+} from "nsh";
+
+import { dropIndexAt, type DrawnRow } from "./group-sort";
 
 /**
  * Dragging a group's row up or down the sidebar.
@@ -45,19 +50,23 @@ export function groupRowsDrag(
   const gesture = (id: string) => {
     let origin: Point | undefined;
     return {
-      onPressDown(event: PressEvent) {
+      onPressDown(event: PressEvent): void {
         origin = event.pagePosition;
       },
-      onPanStart() {
+      onPanStart(): void {
         active.set(id);
       },
-      async onPanEnd(event: PanEvent) {
+      async onPanEnd(event: PanEvent): Promise<void> {
         const start = origin;
         origin = undefined;
         active.set("");
-        if (!start || event.cancelled) return;
+        if (!start || event.cancelled) {
+          return;
+        }
         // A press that moved a point or two is a press: it goes through as one.
-        if (Math.abs(event.translation.y) < 4) return;
+        if (Math.abs(event.translation.y) < 4) {
+          return;
+        }
         const y = start.y + event.translation.y;
         drop(id, dropIndexAt(await drawn(), id, y));
       },
@@ -67,8 +76,11 @@ export function groupRowsDrag(
     active,
     gesture,
     register: (id: string, view: ViewRef | null) => {
-      if (view) rows.set(id, view);
-      else rows.delete(id);
+      if (view) {
+        rows.set(id, view);
+      } else {
+        rows.delete(id);
+      }
     },
   };
 }

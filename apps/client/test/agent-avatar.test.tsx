@@ -1,15 +1,16 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const choose = "label:Choose picture";
 const change = "label:Change picture";
 const reset = "label:Restore default";
 const png = "image:data:image/png;base64,";
-const first =
-  png +
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-const second =
-  png +
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const first = `${
+  png
+}iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==`;
+const second = `${
+  png
+}iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==`;
 
 async function editing(
   options: {
@@ -21,16 +22,16 @@ async function editing(
   } = {},
 ) {
   const app = await open("./fixtures/agent-avatar.tsx", {
-    width: options.phone ? 320 : 1440,
-    height: options.phone ? 844 : 900,
+    width: options.phone === true ? 320 : 1440,
+    height: options.phone === true ? 844 : 900,
     locale: "en-US",
-    platform: options.phone ? "ios" : "web",
+    platform: options.phone === true ? "ios" : "web",
     clock: {},
     colorScheme: options.mode ?? "light",
     storage: {
       seeds: JSON.stringify(options.seeds ?? []),
       save: options.save ?? "ok",
-      phone: options.phone ? "1" : "0",
+      phone: options.phone === true ? "1" : "0",
       runtime: options.runtime ?? "acp.custom",
     },
   });
@@ -41,7 +42,7 @@ async function editing(
 type App = Awaited<ReturnType<typeof editing>>;
 const sent = (app: App) => app.texts().find((text) => text.startsWith("Sent:"));
 const kept = (app: App) => app.texts().find((text) => text.startsWith("Kept:"));
-const pick = (app: App, seed: string) =>
+const pick = (app: App, seed: string) => {
   app.onPick(() => [
     {
       name: "face.png",
@@ -51,6 +52,7 @@ const pick = (app: App, seed: string) =>
       ),
     },
   ]);
+};
 
 async function reopen(app: App) {
   await app.press("label:Cancel");
@@ -71,10 +73,12 @@ for (const phone of [false, true]) {
       expect(app.count("label:Character")).toBe(0);
       expect(app.count("label:Recent faces")).toBe(0);
       expect(app.count("id:recent:0:char:🦊")).toBe(0);
-      for (let i = 1; i <= 8; i++) expect(app.count(`id:pattern:${i}`)).toBe(0);
+      for (let i = 1; i <= 8; i++) {
+        expect(app.count(`id:pattern:${i}`)).toBe(0);
+      }
       expect(app.enabled(choose)).toBe(true);
       expect(app.enabled(reset)).toBe(true);
-      const button = app.layout(reset)!;
+      const button = expectPresent(app.layout(reset));
       expect(button.x + button.width).toBeLessThanOrEqual(phone ? 320 : 1440);
       expect(sent(app)).toBe("Sent: ");
     });
@@ -143,7 +147,7 @@ test("preview changes while the host still holds the old avatar", async () => {
 
 test("an unreadable picture leaves the saved avatar untouched", async () => {
   const app = await editing({ seeds: ["char:Z"] });
-  pick(app, png + "AAEC");
+  pick(app, `${png}AAEC`);
   await app.press(choose);
   await app.waitFor("text:The picture could not be read");
   expect(sent(app)).toBe("Sent: ");
@@ -188,6 +192,7 @@ test("agent settings stay independent of workspace discovery", async () => {
     "MCP servers",
     "Skills",
     "Tools",
-  ])
+  ]) {
     expect(app.shows("label:" + label)).toBe(false);
+  }
 });

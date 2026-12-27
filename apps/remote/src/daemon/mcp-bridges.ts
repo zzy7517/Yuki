@@ -58,7 +58,9 @@ const OFFLINE =
   "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects";
 
 function clearHeld(bridge: Bridge): void {
-  for (const { timer } of bridge.held.values()) clearTimeout(timer);
+  for (const { timer } of bridge.held.values()) {
+    clearTimeout(timer);
+  }
   bridge.held.clear();
   bridge.notifications.length = 0;
 }
@@ -131,26 +133,36 @@ export class McpBridges {
   endSession(ids: readonly string[], reason?: string): void {
     for (const bridgeId of ids) {
       const bridge = this.#byId.get(bridgeId);
-      if (!bridge) continue;
+      if (!bridge) {
+        continue;
+      }
       const { owner, shim } = bridge;
       clearHeld(bridge);
       this.#byId.delete(bridgeId);
       owner?.bridges.delete(bridgeId);
       shim?.bridges.delete(bridgeId);
-      if (owner && reason !== undefined)
+      if (owner && reason !== undefined) {
         this.notify(owner, "mcp.close", { bridgeId, reason });
-      if (shim)
+      }
+      if (shim) {
         this.notify(shim, "mcp.close", {
           bridgeId,
           reason: reason ?? OPEN_FAILED,
         });
+      }
     }
   }
 
-  attach(client: Client, hostId: string, waitForClaim: boolean) {
+  attach(
+    client: Client,
+    hostId: string,
+    waitForClaim: boolean,
+  ): { bridges: { bridgeId: string; name: string }[]; flush: () => void } {
     const owned: Bridge[] = [];
     for (const bridge of this.#byId.values()) {
-      if (bridge.hostId !== hostId) continue;
+      if (bridge.hostId !== hostId) {
+        continue;
+      }
       setOwner(bridge, client, !waitForClaim);
       owned.push(bridge);
     }
@@ -158,8 +170,12 @@ export class McpBridges {
       bridges: owned.map(({ bridgeId, name }) => ({ bridgeId, name })),
       // Legacy hosts receive held traffic only after session.attach queues its reply.
       flush: () => {
-        if (waitForClaim) return;
-        for (const bridge of owned) this.#flush(bridge);
+        if (waitForClaim) {
+          return;
+        }
+        for (const bridge of owned) {
+          this.#flush(bridge);
+        }
       },
     };
   }
@@ -167,7 +183,9 @@ export class McpBridges {
   claim(client: Client, ids: readonly string[]): void {
     for (const id of ids) {
       const bridge = this.#byId.get(id);
-      if (!bridge) continue;
+      if (!bridge) {
+        continue;
+      }
       setOwner(bridge, client, true);
       this.#flush(bridge);
     }
@@ -208,43 +226,56 @@ export class McpBridges {
     const bridge = this.#byId.get(bridgeId);
     const ids = jsonRpcIdsOf(data);
     if (!bridge) {
-      if (client.kind === "shim")
+      if (client.kind === "shim") {
         for (const id of ids)
           this.#reject(client, bridgeId, id, `no bridge ${bridgeId}`);
+      }
       return;
     }
     if (client.kind === "shim") {
       const { owner } = bridge;
       const [first] = ids;
       if (!owner || owner.closed || !bridge.claimed) {
-        if (first !== undefined) this.#hold(bridge, first, data, OFFLINE, ids);
-        else if (
+        if (first !== undefined) {
+          this.#hold(bridge, first, data, OFFLINE, ids);
+        } else if (
           this.holdMs > 0 &&
           bridge.notifications.length < MAX_NOTIFICATIONS
-        )
+        ) {
           bridge.notifications.push(data);
+        }
         return;
       }
-      if (first !== undefined) bridge.pending.set(first, data);
+      if (first !== undefined) {
+        bridge.pending.set(first, data);
+      }
       this.notify(owner, "mcp.write", { bridgeId, data });
       return;
     }
 
     // A direct reply can transfer ownership even before a host claims the session.
     setOwner(bridge, client, true);
-    for (const id of ids) bridge.pending.delete(id);
-    if (!bridge.shim || bridge.shim.closed)
+    for (const id of ids) {
+      bridge.pending.delete(id);
+    }
+    if (!bridge.shim || bridge.shim.closed) {
       this.notify(client, "mcp.close", { bridgeId, reason: SHIM_GONE });
-    else this.notify(bridge.shim, "mcp.write", { bridgeId, data });
+    } else {
+      this.notify(bridge.shim, "mcp.write", { bridgeId, data });
+    }
   }
 
   /** An explicit close ends the peer's participation without starting a reconnect window. */
   close(client: Client, bridgeId: string, reason: unknown): void {
     const bridge = this.#byId.get(bridgeId);
-    if (!bridge) return;
+    if (!bridge) {
+      return;
+    }
     client.bridges.delete(bridgeId);
     if (client.kind === "shim") {
-      if (bridge.shim !== client) return;
+      if (bridge.shim !== client) {
+        return;
+      }
       this.log("mcp", "shim closed", {
         bridgeId,
         pending: bridge.pending.size,
@@ -256,30 +287,40 @@ export class McpBridges {
       );
       return;
     }
-    if (bridge.owner && bridge.owner !== client) return;
+    if (bridge.owner && bridge.owner !== client) {
+      return;
+    }
     setOwner(bridge, null, false);
     clearHeld(bridge);
-    if (bridge.shim)
+    if (bridge.shim) {
       this.notify(bridge.shim, "mcp.close", {
         bridgeId,
         reason: String(reason ?? "closed by the host"),
       });
+    }
   }
 
   disconnect(client: Client): void {
     for (const bridgeId of client.bridges) {
       const bridge = this.#byId.get(bridgeId);
-      if (!bridge) continue;
-      if (client.kind === "shim") {
-        if (bridge.shim === client) this.#detachShim(bridge, SHIM_GONE);
+      if (!bridge) {
         continue;
       }
-      if (bridge.owner !== client) continue;
+      if (client.kind === "shim") {
+        if (bridge.shim === client) {
+          this.#detachShim(bridge, SHIM_GONE);
+        }
+        continue;
+      }
+      if (bridge.owner !== client) {
+        continue;
+      }
       setOwner(bridge, null, false);
       bridge.disconnectedAt = Date.now();
       if (bridge.shim && !bridge.shim.closed) {
-        for (const [id, data] of bridge.pending)
+        for (const [id, data] of bridge.pending) {
           this.#hold(bridge, id, data, DISCONNECTED);
+        }
         this.notify(bridge.shim, "mcp.hostLost", { bridgeId });
       }
       bridge.pending.clear();
@@ -292,11 +333,12 @@ export class McpBridges {
     bridge.shim = null;
     bridge.pending.clear();
     clearHeld(bridge);
-    if (bridge.owner)
+    if (bridge.owner) {
       this.notify(bridge.owner, "mcp.close", {
         bridgeId: bridge.bridgeId,
         reason,
       });
+    }
   }
 
   #reject(
@@ -323,17 +365,25 @@ export class McpBridges {
     ids: readonly RequestId[] = [id],
   ): void {
     const previous = bridge.held.get(id);
-    if (previous) clearTimeout(previous.timer);
+    if (previous) {
+      clearTimeout(previous.timer);
+    }
     const expire = (): void => {
       bridge.held.delete(id);
-      if (!bridge.shim || bridge.shim.closed) return;
-      for (const each of ids)
+      if (!bridge.shim || bridge.shim.closed) {
+        return;
+      }
+      for (const each of ids) {
         this.#reject(bridge.shim, bridge.bridgeId, each, message);
+      }
     };
     // All calls in one outage share the same deadline.
     bridge.disconnectedAt ??= Date.now();
     const remaining = bridge.disconnectedAt + this.holdMs - Date.now();
-    if (remaining <= 0) return expire();
+    if (remaining <= 0) {
+      expire();
+      return;
+    }
     const timer = setTimeout(expire, remaining);
     timer.unref();
     bridge.held.set(id, { data, timer });
@@ -341,10 +391,13 @@ export class McpBridges {
 
   #flush(bridge: Bridge): void {
     const { owner, bridgeId } = bridge;
-    if (!owner || owner.closed || !bridge.claimed) return;
+    if (!owner || owner.closed || !bridge.claimed) {
+      return;
+    }
     bridge.disconnectedAt = null;
-    for (const data of bridge.notifications.splice(0))
+    for (const data of bridge.notifications.splice(0)) {
       this.notify(owner, "mcp.write", { bridgeId, data });
+    }
     for (const [id, { data, timer }] of bridge.held) {
       clearTimeout(timer);
       bridge.pending.set(id, data);
@@ -354,7 +407,9 @@ export class McpBridges {
   }
 
   clearTimers(): void {
-    for (const bridge of this.#byId.values()) clearHeld(bridge);
+    for (const bridge of this.#byId.values()) {
+      clearHeld(bridge);
+    }
   }
 
   status() {
@@ -376,8 +431,9 @@ export class McpBridges {
         !shim ||
         shim.closed ||
         (shim.pid === undefined && shim.ppid === undefined)
-      )
+      ) {
         continue;
+      }
       return {
         ...(shim.pid === undefined ? {} : { shimPid: shim.pid }),
         ...(shim.ppid === undefined ? {} : { shimPpid: shim.ppid }),

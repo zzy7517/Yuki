@@ -1,7 +1,5 @@
-import { View } from "nsh";
-import { colors } from "./theme";
-import { dotSize, StatusDot } from "./status-dot";
-import { radius, space } from "./tokens";
+import { colors, dotSize, StatusDot, radius, space } from "../ui";
+import { View, type JSX } from "nsh";
 
 /**
  * A status dot on an icon's top-right corner, on a ring of the page's own colour, so it reads
@@ -10,7 +8,10 @@ import { radius, space } from "./tokens";
  * means is said beside it or in the destination's label: a colour is not a state by itself
  * (docs/DESIGN.md §9).
  */
-export function CornerMark(props: { color: string; testID?: string }) {
+export function CornerMark(props: {
+  color: string;
+  testID?: string;
+}): JSX.Element {
   const c = colors();
   return (
     <View

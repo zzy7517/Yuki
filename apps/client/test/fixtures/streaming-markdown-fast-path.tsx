@@ -1,7 +1,9 @@
+import { Button, Palette } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type { MemberView, MessageView } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
-import { Button, palette, Palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { chatText } from "../../src/components/editor";
 import { lookCacheSize } from "../../src/components/editor/text-system";
 import { Message } from "../../src/pages/chat/message";
@@ -13,7 +15,9 @@ let parseCount = 0;
 const parseCalls = signal(0);
 TextView.parse = ((...args: Parameters<typeof TextView.parse>) => {
   parseCount += 1;
-  queueMicrotask(() => parseCalls.set(parseCount));
+  queueMicrotask(() => {
+    parseCalls.set(parseCount);
+  });
   return originalParse(...args);
 }) as typeof TextView.parse;
 
@@ -93,7 +97,7 @@ function Fixture() {
     replyFiles(() => (file) => {
       openedFiles.update((list) => [
         ...list,
-        `stream:${file.path}${file.line ? `:${file.line}` : ""}`,
+        `stream:${file.path}${file.line !== undefined && Boolean(file.line) ? `:${file.line}` : ""}`,
       ]);
     }),
   ];
@@ -106,16 +110,27 @@ function Fixture() {
         <View style={{ gap: 8, padding: 8 }}>
           <Button
             label="Next chunk"
-            onPress={() => chunkIndex.set(Math.min(1, chunkIndex() + 1))}
+            onPress={() => {
+              chunkIndex.set(Math.min(1, chunkIndex() + 1));
+            }}
           />
-          <Button label="Finish stream" onPress={() => streaming.set(false)} />
+          <Button
+            label="Finish stream"
+            onPress={() => {
+              streaming.set(false);
+            }}
+          />
           <Button
             label="Finish message"
-            onPress={() => streamingMessage.set(false)}
+            onPress={() => {
+              streamingMessage.set(false);
+            }}
           />
           <Button
             label="Read cache"
-            onPress={() => cacheProbe.update((n) => n + 1)}
+            onPress={() => {
+              cacheProbe.update((n) => n + 1);
+            }}
           />
           <Button
             label="Cycle messages"
@@ -137,7 +152,7 @@ function Fixture() {
           </Text>
 
           <chatText.View
-            text={{ text: chunks[chunkIndex()]! }}
+            text={{ text: expectPresent(chunks[chunkIndex()]) }}
             plugins={streamPlugins}
             streaming={streaming()}
             label="Streamed reply"
@@ -156,9 +171,9 @@ function Fixture() {
               onInsert={() => {}}
               phone={false}
               members={members}
-              onOpenFileInCenter={(file) =>
-                openInCenter.update((list) => [...list, file.path])
-              }
+              onOpenFileInCenter={(file) => {
+                openInCenter.update((list) => [...list, file.path]);
+              }}
               onWidgetDraft={() => {}}
               onTask={() => {}}
               onReadDraft={() => {}}
@@ -192,18 +207,18 @@ function Fixture() {
                     onInsert={() => {}}
                     phone={false}
                     members={members}
-                    onMember={(agentId) =>
+                    onMember={(agentId) => {
                       openedMembers.update((list) => [
                         ...list,
                         `${entry().tag}:${agentId}`,
-                      ])
-                    }
-                    onOpenFile={(file) =>
+                      ]);
+                    }}
+                    onOpenFile={(file) => {
                       openedFiles.update((list) => [
                         ...list,
                         `${entry().tag}:${file.path}`,
-                      ])
-                    }
+                      ]);
+                    }}
                     onWidgetDraft={() => {}}
                     onTask={() => {}}
                     onReadDraft={() => {}}

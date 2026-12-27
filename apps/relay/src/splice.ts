@@ -41,8 +41,12 @@ interface DirectionState {
 }
 
 function toBuffer(data: WebSocket.RawData): Buffer {
-  if (Buffer.isBuffer(data)) return data;
-  if (Array.isArray(data)) return Buffer.concat(data);
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data);
+  }
   return Buffer.from(data);
 }
 
@@ -89,6 +93,7 @@ export function spliceSockets(
   ];
 
   let closed = false;
+  const isClosed = (): boolean => closed;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
 
   const needsFlush = (): boolean =>
@@ -102,7 +107,9 @@ export function spliceSockets(
   };
 
   const pauseDirection = (dir: DirectionState): void => {
-    if (dir.paused) return;
+    if (dir.paused) {
+      return;
+    }
     dir.paused = true;
     dir.stallSince = Date.now();
     dir.drainedBytesDuringStall = 0;
@@ -137,14 +144,18 @@ export function spliceSockets(
         socket.terminate();
       }
       const force = setTimeout(() => {
-        if (socket.readyState !== WebSocket.CLOSED) socket.terminate();
-      }, 1_000);
+        if (socket.readyState !== WebSocket.CLOSED) {
+          socket.terminate();
+        }
+      }, 1000);
       force.unref();
     }
   };
 
   const endBoth = (code: number, reason: string): void => {
-    if (closed) return;
+    if (closed) {
+      return;
+    }
     closed = true;
     stopFlushTimer();
     releaseQueues();
@@ -154,16 +165,22 @@ export function spliceSockets(
   };
 
   const drainDirection = (dir: DirectionState): void => {
-    if (closed) return;
+    if (closed) {
+      return;
+    }
     const beforeBuffered = dir.target.bufferedAmount;
     if (dir.stallSince !== null && beforeBuffered < dir.lastBufferedAmount) {
       dir.drainedBytesDuringStall += dir.lastBufferedAmount - beforeBuffered;
     }
 
     while (dir.queue.length > 0 && dir.target.readyState === WebSocket.OPEN) {
-      if (dir.target.bufferedAmount >= highWater) break;
+      if (dir.target.bufferedAmount >= highWater) {
+        break;
+      }
       const frame = dir.queue.shift();
-      if (frame === undefined) break;
+      if (frame === undefined) {
+        break;
+      }
       dir.queuedBytes -= frame.data.byteLength;
       options.budget.usedBytes = Math.max(
         0,
@@ -190,11 +207,15 @@ export function spliceSockets(
   };
 
   const onFlushTick = (): void => {
-    if (closed) return;
+    if (closed) {
+      return;
+    }
     const now = Date.now();
     for (const dir of directions) {
       drainDirection(dir);
-      if (closed) return;
+      if (isClosed()) {
+        return;
+      }
       if (dir.paused && dir.stallSince !== null) {
         const elapsed = now - dir.stallSince;
         if (elapsed >= stallWindowMs) {
@@ -214,14 +235,18 @@ export function spliceSockets(
   };
 
   const ensureFlushTimer = (): void => {
-    if (closed || flushTimer !== undefined) return;
+    if (closed || flushTimer !== undefined) {
+      return;
+    }
     flushTimer = setInterval(onFlushTick, 25);
     flushTimer.unref();
   };
 
   for (const dir of directions) {
     dir.source.on("message", (raw, isBinary) => {
-      if (closed) return;
+      if (closed) {
+        return;
+      }
       const buf = toBuffer(raw);
       if (
         dir.queue.length === 0 &&
@@ -266,16 +291,17 @@ export function spliceSockets(
       }
     });
 
-    dir.source.on("close", () =>
-      endBoth(RelayCloseCode.PeerGone, "peer_closed"),
-    );
-    dir.source.on("error", () =>
-      endBoth(RelayCloseCode.PeerGone, "peer_error"),
-    );
+    dir.source.on("close", () => {
+      endBoth(RelayCloseCode.PeerGone, "peer_closed");
+    });
+    dir.source.on("error", () => {
+      endBoth(RelayCloseCode.PeerGone, "peer_error");
+    });
   }
 
   return {
-    close: (code = RelayCloseCode.PeerGone, reason = "closed") =>
-      endBoth(code, reason),
+    close: (code = RelayCloseCode.PeerGone, reason = "closed") => {
+      endBoth(code, reason);
+    },
   };
 }

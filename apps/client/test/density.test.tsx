@@ -1,5 +1,4 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 // A part of the app that says `compact` (a side panel, a menu, a board card) draws what is in it
 // in the compact defaults: small text, and Markdown whose heading, table and code are no larger

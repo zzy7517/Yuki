@@ -1,5 +1,7 @@
+import { avatar, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
-import { avatar, space } from "../src/components/tokens";
+
 import { test as asyncTest } from "./async-test";
 
 // A group's system rows say what happened in the reader's language, naming agents as they are
@@ -33,7 +35,7 @@ const unknown = "The launch checklist was archived by the host.";
 for (const [locale, lines] of [
   ["en-US", english],
   ["zh-CN", chinese],
-] as const)
+] as const) {
   test(`each event reads in the reader's language (${locale})`, async () => {
     const app = await open(fixture, { width: 1440, height: 1400, locale });
     for (const line of lines) expect(app.shows(`text:${line}`)).toBe(true);
@@ -41,6 +43,7 @@ for (const [locale, lines] of [
     // The host's English for a known event is not what the reader sees.
     expect(app.shows("text:Created by Captain.")).toBe(false);
   });
+}
 
 test("a renamed agent's notices use its new name", async () => {
   const app = await open(fixture, {
@@ -82,8 +85,10 @@ test("a notice is one centred line with the face of the member it is about, and 
   const centre = (box: { x: number; width: number }) => box.x + box.width / 2;
   /** The notice's own middle, and that of its words, as drawn. */
   const middles = (index: number, words: string) => {
-    const notice = app.layout(`id:system-notice >> nth=${index}`)!;
-    const text = app.layout(`text:${words}`)!;
+    const notice = expectPresent(
+      app.layout(`id:system-notice >> nth=${index}`),
+    );
+    const text = expectPresent(app.layout(`text:${words}`));
     return { notice, text, offset: centre(text) - centre(notice) };
   };
   // A short notice is one line tall. With a face before its words, they sit half a face and
@@ -111,21 +116,24 @@ test("a notice is one centred line with the face of the member it is about, and 
 for (const [locale, expected] of [
   ["en-US", "New session · Context cleared"],
   ["zh-CN", "新会话 · 上下文已清空"],
-] as const)
+] as const) {
   test(`context_cleared renders a centred horizontal divider (${locale})`, async () => {
     const app = await open(fixture, { width: 1440, height: 1400, locale });
     expect(app.shows("id:context-cleared-divider")).toBe(true);
     expect(app.shows(`id:context-cleared-divider >> text:${expected}`)).toBe(
       true,
     );
-    const divider = app.layout("id:context-cleared-divider")!;
-    const label = app.layout(`id:context-cleared-divider >> text:${expected}`)!;
+    const divider = expectPresent(app.layout("id:context-cleared-divider"));
+    const label = expectPresent(
+      app.layout(`id:context-cleared-divider >> text:${expected}`),
+    );
     expect(divider.height).toBe(28);
     const dividerMid = divider.x + divider.width / 2;
     const labelMid = label.x + label.width / 2;
     expect(Math.abs(labelMid - dividerMid)).toBeLessThanOrEqual(1);
     expect(divider.width).toBeGreaterThan(label.width + 80);
   });
+}
 
 for (const [locale, singleHeading, batchHeading] of [
   ["en-US", "Task #461 question", "2 task updates"],

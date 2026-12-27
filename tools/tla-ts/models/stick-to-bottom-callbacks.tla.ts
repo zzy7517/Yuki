@@ -69,15 +69,21 @@ const stb = createStickToBottom({
   now: () => clock,
   callbacks: {
     onStickingChange: (value) => {
-      if (value === lastStickingCb) doubleFire += 1;
+      if (value === lastStickingCb) {
+        doubleFire += 1;
+      }
       lastStickingCb = value;
     },
     onNearEndChange: (value) => {
-      if (value === lastNearEndCb) doubleFire += 1;
+      if (value === lastNearEndCb) {
+        doubleFire += 1;
+      }
       lastNearEndCb = value;
     },
     onFarFromEndChange: (value) => {
-      if (value === lastFarFromEndCb) doubleFire += 1;
+      if (value === lastFarFromEndCb) {
+        doubleFire += 1;
+      }
       lastFarFromEndCb = value;
     },
   },
@@ -109,8 +115,11 @@ const scrollEvent = (scrollOnly: boolean): void => {
   seenScroll = true;
   // Nothing moved up, so this is growth, a shrink or a layout change: it is not the reader detaching.
   if (result.detachedByUser && !movedUp) {
-    if (hadBaseline) detachWhileStayingPut += 1;
-    else firstEventDetach += 1;
+    if (hadBaseline) {
+      detachWhileStayingPut += 1;
+    } else {
+      firstEventDetach += 1;
+    }
   }
   // 24pt of upward displacement in one scroll event that goes away from the bottom detaches at once.
   const distanceBefore = Math.max(0, content - viewport - previousTop);
@@ -131,22 +140,27 @@ const scrollEvent = (scrollOnly: boolean): void => {
 };
 
 const begin = (focus: "geometry" | "callbacks" = "geometry"): boolean => {
-  if (steps >= STEP_LIMIT || (FOCUS === "geometry" && focus !== "geometry"))
+  if (steps >= STEP_LIMIT || (FOCUS === "geometry" && focus !== "geometry")) {
     return false;
+  }
   steps += 1;
   return true;
 };
 
 /** The reader scrolls by one of the offsets. */
 export const scrolls = (which: 0 | 1 | 2 | 3) => {
-  if (!begin()) return;
+  if (!begin()) {
+    return;
+  }
   top = Math.max(0, top + SCROLLS[which]);
   scrollEvent(true);
 };
 
 /** Content streams in: it grows while the scroll position stays. */
 export const grows = (which: 0 | 1 | 2) => {
-  if (!begin()) return;
+  if (!begin()) {
+    return;
+  }
   content += GROWS[which];
   scrollEvent(false);
   stb.onContentSizeChange(content);
@@ -155,7 +169,9 @@ export const grows = (which: 0 | 1 | 2) => {
 
 /** Content shrinks (a fold closes, a row is replaced by a shorter one). */
 export const shrinks = (which: 0 | 1) => {
-  if (!begin()) return;
+  if (!begin()) {
+    return;
+  }
   content = Math.max(viewport, content - SHRINKS[which]);
   scrollEvent(false);
   stb.onContentSizeChange(content);
@@ -164,66 +180,85 @@ export const shrinks = (which: 0 | 1) => {
 
 /** The viewport changes size (the composer grows, the keyboard opens or closes). */
 export const viewportChanges = (which: 0 | 1) => {
-  if (!begin()) return;
+  if (!begin()) {
+    return;
+  }
   const next = VIEWPORTS[which];
   const shrank = next < viewport;
   viewport = next;
   const lockedBefore = stb.snapshot().sticking && !detached && !suppressed;
   const action = stb.onLayout(next);
   // Viewport shrinkage keeps the bottom locked while it was locked.
-  if (shrank && lockedBefore && action.type !== "scrollToEnd")
+  if (shrank && lockedBefore && action.type !== "scrollToEnd") {
     shrinkUnlocked += 1;
+  }
   checkCallbacks();
 };
 
 /** The reader sends a message or presses return-to-latest. */
 export const asksForEnd = () => {
-  if (!begin()) return;
+  if (!begin()) {
+    return;
+  }
   stb.requestStickToBottom({ animated: false });
   checkCallbacks();
 };
 
 export const scrollEnds = () => {
-  if (!begin("callbacks")) return;
+  if (!begin("callbacks")) {
+    return;
+  }
   stb.onScrollEnd();
   checkCallbacks();
 };
 
 /** A tap inside the timeline, then the clock moves on. */
 export const taps = () => {
-  if (!begin("callbacks")) return;
+  if (!begin("callbacks")) {
+    return;
+  }
   clock += 1;
   stb.markTapInTimeline();
   checkCallbacks();
 };
 
 export const timePasses = () => {
-  if (!begin("callbacks")) return;
+  if (!begin("callbacks")) {
+    return;
+  }
   clock += 1;
 };
 
 export const navigates = () => {
-  if (!begin("callbacks")) return;
+  if (!begin("callbacks")) {
+    return;
+  }
   stb.detachForNavigation();
   checkCallbacks();
 };
 
 export const listVisibility = (next: boolean) => {
-  if (!begin("callbacks") || detached === next) return;
+  if (!begin("callbacks") || detached === next) {
+    return;
+  }
   detached = next;
   stb.setDetached(next);
   checkCallbacks();
 };
 
 export const suppression = (next: boolean) => {
-  if (!begin("callbacks") || suppressed === next) return;
+  if (!begin("callbacks") || suppressed === next) {
+    return;
+  }
   suppressed = next;
   stb.setSuppressed(next);
   checkCallbacks();
 };
 
 export const resets = (nextSticking: boolean) => {
-  if (!begin("callbacks")) return;
+  if (!begin("callbacks")) {
+    return;
+  }
   stb.reset(nextSticking);
   seenScroll = false;
   checkCallbacks();

@@ -9,13 +9,13 @@
 ## 根因
 
 - [插件管理器](../apps/host/src/plugins/manager.ts)在启停时增删操作，主机却只推送插件状态。仅凭开关无法知道当前版本和配置实际提供了哪些操作。
-- [客户端 Wire](../packages/client-contracts/src/wire.ts) 一直沿用握手时的 `hello.ops`。每次重连都会拿到新名单，只测启动和重连就看不出问题。
+- [客户端 Wire](../packages/client-transport/src/index.ts) 一直沿用握手时的 `hello.ops`。每次重连都会拿到新名单，只测启动和重连就看不出问题。
 
 ## 修复
 
 - [主机](../apps/host/src/plugins/wire.ts)在插件状态变化后读取注册表，广播完整的 `ops`。客户端握手成功后用新名单整体替换旧名单，保留当前连接、快照和订阅。
 - 重连时以新连接的 `hello.ops` 为准。旧主机仍通过握手声明能力，旧客户端需重连才能刷新名单。
-- [同连接测试](../apps/host/test/generative-ui-plugin.test.ts)连续启停两轮，验证操作随之增删且智能体快照引用不变。[协议测试](../packages/client-contracts/test/wire.test.ts)验证忽略握手前的更新、接受空名单和重新握手。
+- [同连接测试](../apps/host/test/generative-ui-plugin.test.ts)连续启停两轮，验证操作随之增删且智能体快照引用不变。[协议测试](../packages/client-transport/test/wire.test.ts)验证忽略握手前的更新、接受空名单和重新握手。
 
 ## 记住什么
 

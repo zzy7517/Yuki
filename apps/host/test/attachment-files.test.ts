@@ -4,8 +4,12 @@
  * port answers for it, and what the agent that wakes is told of it (`attachments.ts`, and the
  * briefing and the runner that read it).
  */
-import type { AttachmentView, TaskResults } from "@yuki/client-contracts";
-import { ATTACH_CHUNK_BYTES } from "@yuki/client-contracts";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type AttachmentView,
+  ATTACH_CHUNK_BYTES,
+} from "@yuki/client-contracts";
+
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -46,7 +50,7 @@ async function attach(
     );
     made = result.attachment;
   }
-  return made!;
+  return expectPresent(made);
 }
 
 describe("a message with a file", () => {
@@ -134,7 +138,7 @@ describe("a message with a file", () => {
         text: "look",
         attachments: [made.id],
       });
-      const reply = sent.replies[0]!;
+      const reply = expectPresent(sent.replies[0]);
       const settled = await world.settled(conversation.id, reply.id, "done");
       expect(settled.status).toBe("done");
       expect(told[0]).toContain(
@@ -180,10 +184,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [firstFile.id],
       });
-      expect(
-        (await world.settled(conversation.id, first.replies[0]!.id, "done"))
-          .status,
-      ).toBe("done");
+      const settledReply = await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
+      expect(settledReply.status).toBe("done");
       expect(told[0]).toContain(
         `- shot.png (image/png, ${PICTURE.byteLength} B): open it at `,
       );
@@ -204,10 +210,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [secondFile.id],
       });
-      expect(
-        (await world.settled(conversation.id, second.replies[0]!.id, "done"))
-          .status,
-      ).toBe("done");
+      const secondReply = await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
+      expect(secondReply.status).toBe("done");
       expect(told[1]).toContain("open it at");
       expect(seen).toEqual([1, 1]);
     } finally {
@@ -255,10 +263,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [made.id],
       });
-      expect(
-        (await world.settled(conversation.id, sent.replies[0]!.id, "done"))
-          .status,
-      ).toBe("done");
+      const settledReply = await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
+      expect(settledReply.status).toBe("done");
       expect(told[0]).toContain(
         `- shot.png (image/png, ${PICTURE.byteLength} B): this runtime takes no images`,
       );
@@ -290,12 +300,10 @@ describe("a message with a file", () => {
       const work = join(world.dataDir, "work-acp");
       mkdirSync(work, { recursive: true });
       const { project } = await world.project(work);
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [{ title: "Inspect screenshot", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const made = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Inspect screenshot", assignee: agent.id }],
+      });
       const file = await attach(
         world,
         "tasks",
@@ -320,7 +328,11 @@ describe("a message with a file", () => {
 
   it("serves anything that is not a picture as bytes to save, never as a page", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const { conversation } = await world.chat();
@@ -350,7 +362,11 @@ describe("a message with a file", () => {
 
   it("takes files back to their own conversation, and to a message's only once", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const first = await world.chat("Ada");
@@ -441,7 +457,11 @@ describe("a message that carries a file and no words", () => {
         mentions: [ada.id],
         attachments: [made.id],
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       // A file and no words is still a message: the bot's agent is told where the file is.
       expect(told.at(-1)).toContain("It carries this file");
       expect(told.at(-1)).toContain("shot.png");
@@ -461,7 +481,9 @@ describe("a comment with a file", () => {
           // A comment reaches a run that is going as a steer: read both, as a model does.
           for (let waited = 0; waited < 300 && !turn.signal.aborted; waited++) {
             told.push(...turn.steered);
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await new Promise((resolve) => {
+              setTimeout(resolve, 10);
+            });
           }
           turn.say("Reading it now.");
         }),
@@ -473,12 +495,10 @@ describe("a comment with a file", () => {
       const work = join(world.dataDir, "work");
       mkdirSync(work, { recursive: true });
       const { project } = await world.project(work);
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [{ title: "Look at the screenshot", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const made = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Look at the screenshot", assignee: agent.id }],
+      });
       const file = await attach(world, "tasks", made.id, "upload-5", PICTURE);
       const { message } = await world.sendTask(made.id, {
         text: "",
@@ -491,19 +511,17 @@ describe("a comment with a file", () => {
         () => told.some((one) => one.includes("It carries this file:")),
         "the comment's file to reach the run",
       );
-      const carried = told.find((one) =>
-        one.includes("It carries this file:"),
-      )!;
+      const carried = expectPresent(
+        told.find((one) => one.includes("It carries this file:")),
+      );
       expect(carried).toContain(
         `open it at ${join(world.dataDir, "attachments", `task-${made.id}`, `${file.id}-shot.png`)}`,
       );
       // A comment cannot name a file of another task's, or one nobody uploaded.
-      const other = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [{ title: "Another one", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const other = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Another one", assignee: agent.id }],
+      });
       await refused(
         world.sendTask(other.id, { text: "here", attachments: [file.id] }),
         "unknown_attachment",
@@ -542,7 +560,11 @@ describe("a comment with a file", () => {
         mentions: [bob.id],
         text: "warmup",
       });
-      await world.settled(group.id, warmup.replies[0]!.id, "done");
+      await world.settled(
+        group.id,
+        expectPresent(warmup.replies[0]).id,
+        "done",
+      );
 
       const shot = await attach(
         world,
@@ -557,7 +579,7 @@ describe("a comment with a file", () => {
         text: "see attached",
         attachments: [shot.id],
       });
-      await world.settled(group.id, first.replies[0]!.id, "done");
+      await world.settled(group.id, expectPresent(first.replies[0]).id, "done");
 
       // Now wake Bob: the earlier user message with the attachment is folded into `Since you last looked:`.
       const second = await world.send({
@@ -565,8 +587,12 @@ describe("a comment with a file", () => {
         mentions: [bob.id],
         text: "please check the earlier screenshot",
       });
-      await world.settled(group.id, second.replies[0]!.id, "done");
-      const bobPrompt = told.at(-1)!;
+      await world.settled(
+        group.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
+      const bobPrompt = expectPresent(told.at(-1));
       expect(bobPrompt).toContain("Since you last looked:");
       expect(bobPrompt).toContain(
         `open it at ${join(world.dataDir, "attachments", group.id, `${shot.id}-shot.png`)}`,

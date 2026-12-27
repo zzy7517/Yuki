@@ -1,3 +1,4 @@
+import { Label, Fonts, Palette, row } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -11,7 +12,7 @@ import type {
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, Storage, UrlScheme, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { Label, Fonts, Palette, palette, row } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
@@ -111,8 +112,9 @@ const conversations: ConversationSummary[] = [
 ];
 // Push the chat linked to inbox tasks below the fold to exercise navigation in a long list.
 if (many) {
-  for (let i = 1; i <= 30; i++)
+  for (let i = 1; i <= 30; i++) {
     conversations.push(chat("extra-" + i, "group", "Extra " + i, now + i));
+  }
 }
 const captainIdentity: CaptainIdentitySection = {
   agentId: "captain",
@@ -274,7 +276,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 onArchived={() => {}}
                 onPalette={() => {}}
                 collapsed={collapsed()}
-                onToggle={() => collapsed.set(!collapsed())}
+                onToggle={() => {
+                  collapsed.set(!collapsed());
+                }}
                 taskId={task()}
                 taskLinks={
                   singleLeader

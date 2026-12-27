@@ -2,6 +2,27 @@ import { describe, expect, it, vi } from "vitest";
 import { Running } from "../src/conversations/execution";
 
 describe("controls for one conversation turn", () => {
+  it("finishes without waiting for an unfinished upload and never dispatches it later", async () => {
+    const upload = Promise.withResolvers<{ text: string }>();
+    const sessions = {
+      steer: vi.fn(async () => true),
+      stop: vi.fn(async () => {}),
+    };
+    const running = new Running(sessions, "reply", "session");
+    const started = Promise.withResolvers<void>();
+    const first = running.steerPrepared(async () => {
+      started.resolve();
+      return upload.promise;
+    });
+    const second = running.steer("later");
+    await started.promise;
+    await running.finish();
+    upload.resolve({ text: "late" });
+    expect(await first).toBe(false);
+    expect(await second).toBe(false);
+    expect(sessions.steer).not.toHaveBeenCalled();
+  });
+
   it("stops once and drains an in-flight steer without sending the next into a reused session", async () => {
     const pending = Promise.withResolvers<boolean>();
     const sessions = {

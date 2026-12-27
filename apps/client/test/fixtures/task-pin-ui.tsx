@@ -1,21 +1,16 @@
-import type {
-  AgentView,
-  BoardTaskDetail,
-  BoardTaskView,
-  ConversationSummary,
-  ProjectView,
+import { Button, Label, Palette, row, Screen } from "../../src/ui";
+import {
+  type AgentView,
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type ConversationSummary,
+  type ProjectView,
+  isTaskPinnable,
 } from "@yuki/client-contracts";
-import { isTaskPinnable } from "@yuki/client-contracts";
+
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, computed, mount, signal, UrlScheme, View } from "nsh";
-import {
-  Button,
-  Label,
-  palette,
-  Palette,
-  row,
-  Screen,
-} from "../../src/components";
+import { palette } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
 import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
@@ -136,22 +131,22 @@ const initialTasks: BoardTaskView[] = [
   makeTask("t-pinned", 202, "Older pinned task", {
     status: "in_progress",
     runStatus: "starting",
-    updatedAt: now - 5_000,
-    lastActivityAt: now - 5_000,
+    updatedAt: now - 5000,
+    lastActivityAt: now - 5000,
     pinned: true,
   }),
   makeTask("t-parent", 203, "Parent with pinned child", {
     status: "in_progress",
     subtasks: { total: 1, done: 0 },
-    updatedAt: now - 8_000,
-    lastActivityAt: now - 8_000,
+    updatedAt: now - 8000,
+    lastActivityAt: now - 8000,
     pinned: false,
   }),
   makeTask("t-child", 204, "Pinned child task", {
     parentId: "t-parent",
     status: "todo",
-    updatedAt: now - 7_000,
-    lastActivityAt: now - 7_000,
+    updatedAt: now - 7000,
+    lastActivityAt: now - 7000,
     pinned: true,
   }),
   makeTask("t-later", 205, "Later task", {
@@ -286,7 +281,9 @@ function Fixture() {
     if (target === "tasks" && op === "update" && args) {
       const id = String(args.taskId ?? "");
       const next = tasks().map((item) => {
-        if (item.id !== id) return item;
+        if (item.id !== id) {
+          return item;
+        }
         const nextStatus =
           (args.status as BoardTaskView["status"] | undefined) ?? item.status;
         const requestedPinned =
@@ -349,11 +346,15 @@ function Fixture() {
                 <View style={{ flex: 1, alignItems: "flex-start" }}>
                   <Button
                     label="Classic mode"
-                    onPress={() => sidebarMode.set("classic")}
+                    onPress={() => {
+                      sidebarMode.set("classic");
+                    }}
                   />
                   <Button
                     label="Tasks mode"
-                    onPress={() => sidebarMode.set("tasks")}
+                    onPress={() => {
+                      sidebarMode.set("tasks");
+                    }}
                   />
                 </View>
               </View>
@@ -363,19 +364,27 @@ function Fixture() {
                 <View style={{ ...row }}>
                   <Button
                     label="Select recent"
-                    onPress={() => activeTaskId.set("t-recent")}
+                    onPress={() => {
+                      activeTaskId.set("t-recent");
+                    }}
                   />
                   <Button
                     label="Select later"
-                    onPress={() => activeTaskId.set("t-later")}
+                    onPress={() => {
+                      activeTaskId.set("t-later");
+                    }}
                   />
                   <Button
                     label="Select done"
-                    onPress={() => activeTaskId.set("t-done")}
+                    onPress={() => {
+                      activeTaskId.set("t-done");
+                    }}
                   />
                   <Button
                     label="Select archived"
-                    onPress={() => activeTaskId.set("t-archived")}
+                    onPress={() => {
+                      activeTaskId.set("t-archived");
+                    }}
                   />
                 </View>
                 <Each of={[activeTaskId()]} key={(id) => id}>
@@ -412,11 +421,15 @@ function Fixture() {
                 <View style={{ ...row }}>
                   <Button
                     label="By parent"
-                    onPress={() => groupByParent.set(true)}
+                    onPress={() => {
+                      groupByParent.set(true);
+                    }}
                   />
                   <Button
                     label="By status"
-                    onPress={() => groupByParent.set(false)}
+                    onPress={() => {
+                      groupByParent.set(false);
+                    }}
                   />
                 </View>
                 <TaskWorkspaceList

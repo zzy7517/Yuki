@@ -1,7 +1,7 @@
+import { border, icon, space, weight } from "../../../ui";
 import type { TextTheme } from "../look";
 import type { TextPlugin } from "../plugin";
 import { markdown, StarterKit } from "nsh/base";
-import { border, icon, space, weight } from "../../tokens";
 
 /**
  * Formatted text, written as Markdown is: `# ` a heading, `- ` / `1. ` / `[ ] ` a list, `> ` a

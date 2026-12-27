@@ -1,5 +1,12 @@
-import type { ViewStyle } from "nsh";
-import { createMotion, effect, reduceMotion, View } from "nsh";
+import {
+  type ViewStyle,
+  createMotion,
+  effect,
+  reduceMotion,
+  View,
+  type JSX,
+} from "nsh";
+
 import { colors } from "./theme";
 import { radius, space } from "./tokens";
 import { uiText } from "../i18n";
@@ -25,12 +32,14 @@ export function Progress(props: {
   tone?: ProgressTone;
   monochrome?: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const indeterminate = () => props.value === undefined;
-  const clamped = () => Math.max(0, Math.min(100, props.value ?? 0));
-  const fillColor = () => {
-    if (props.monochrome) return c().ink;
+  const indeterminate = (): boolean => props.value === undefined;
+  const clamped = (): number => Math.max(0, Math.min(100, props.value ?? 0));
+  const fillColor = (): string => {
+    if (props.monochrome === true) {
+      return c().ink;
+    }
     switch (props.tone ?? "info") {
       case "neutral":
         return c().ink;
@@ -91,7 +100,7 @@ export function Progress(props: {
 export function DownloadProgressBar(props: {
   value?: number;
   monochrome?: boolean;
-}) {
+}): JSX.Element {
   return (
     <If when={props.value !== undefined}>
       <Progress value={props.value} monochrome={props.monochrome} />

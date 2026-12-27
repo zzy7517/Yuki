@@ -5,9 +5,9 @@ import type {
   PluginActionView,
 } from "@yuki/client-contracts";
 import type { SlashEntry } from "../conversations/slash";
-import type { OpMeta } from "../pipe/types";
-import type { Wire } from "../pipe/wire-service";
-import { Args, Refusal } from "../wire";
+import type { OpMeta } from "@yuki/host-core/pipe/types";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Args, Refusal } from "@yuki/host-core/wire";
 import type {
   DomainEventListener,
   HostPlugin,
@@ -31,7 +31,96 @@ interface RegisteredPlugin {
   readonly plugin: HostPlugin;
   readonly capabilities: ReadonlySet<HostPluginCapability>;
   enabled: boolean;
-  disposers: (() => void)[];
+  activation: PluginActivation | undefined;
+}
+
+/** Own registrations for exactly one activation. The context can outlive the
+ * plugin, so every returned release is idempotent and belongs to this instance. */
+class PluginActivation {
+  readonly #controller = new AbortController();
+  readonly #releases = new Set<() => void>();
+  readonly #warn: (message: string) => void;
+  #pending: (() => void)[] | undefined = [];
+
+  constructor(warn: (message: string) => void) {
+    this.#warn = warn;
+  }
+
+  get signal(): AbortSignal {
+    return this.#controller.signal;
+  }
+
+  requireActive(): void {
+    if (this.signal.aborted) {
+      throw new Refusal(
+        "plugin_disabled",
+        "This plugin activation is inactive.",
+      );
+    }
+  }
+
+  track(release: () => void): () => void {
+    const once = (): void => {
+      if (this.#releases.delete(once)) {
+        release();
+      }
+    };
+    this.#releases.add(once);
+    if (this.signal.aborted) {
+      this.#release(once);
+    }
+    return once;
+  }
+
+  /** Publish contributions together after activate() succeeds, including
+   * operations that a newly connecting client could otherwise discover. */
+  mount(register: () => () => void): () => void {
+    this.requireActive();
+    let off: (() => void) | undefined = undefined;
+    let active = true;
+    const start = (): void => {
+      if (active) {
+        off = register();
+      }
+    };
+    const release = this.track(() => {
+      active = false;
+      off?.();
+    });
+    if (this.#pending) {
+      this.#pending.push(start);
+    } else {
+      start();
+    }
+    return release;
+  }
+
+  publish(): void {
+    this.requireActive();
+    const pending = this.#pending;
+    this.#pending = undefined;
+    for (const start of pending ?? []) {
+      start();
+    }
+  }
+
+  close(): void {
+    this.#controller.abort();
+    this.#pending = undefined;
+    for (const release of [...this.#releases].toReversed()) {
+      this.#release(release);
+    }
+  }
+
+  #release(release: () => void): void {
+    try {
+      release();
+    } catch (error) {
+      this.#warn(
+        `dispose failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
 }
 
 interface SessionToolRegistration {
@@ -71,6 +160,7 @@ export class HostPluginManager {
   #reviewSession: PluginReviewSessionService | undefined;
   readonly #plugins = new Map<string, RegisteredPlugin>();
   readonly #locks = new Map<string, Promise<void>>();
+  #stopping: Promise<void> | undefined;
   readonly #sessionToolProviders = new Map<
     SessionToolProvider,
     SessionToolRegistration
@@ -97,13 +187,21 @@ export class HostPluginManager {
 
   /** Attach top-level host services once product dependencies are constructed. */
   attachServices(services: HostPluginServices): void {
-    if (services.wire !== undefined) this.#wire = services.wire;
-    if (services.workspace !== undefined) this.#workspace = services.workspace;
-    if (services.reviewSession !== undefined)
+    if (services.wire !== undefined) {
+      this.#wire = services.wire;
+    }
+    if (services.workspace !== undefined) {
+      this.#workspace = services.workspace;
+    }
+    if (services.reviewSession !== undefined) {
       this.#reviewSession = services.reviewSession;
+    }
   }
 
   register(plugin: HostPlugin): void {
+    if (this.#stopping) {
+      throw new Error("Plugin manager is stopping");
+    }
     const id = plugin.manifest.id;
     if (this.#plugins.has(id)) {
       throw new Error(`host plugin already registered: ${id}`);
@@ -112,7 +210,7 @@ export class HostPluginManager {
       plugin,
       capabilities: new Set(plugin.manifest.capabilities),
       enabled: false,
-      disposers: [],
+      activation: undefined,
     });
     this.#notifyChange();
   }
@@ -127,7 +225,9 @@ export class HostPluginManager {
 
   get(id: string): HostPluginStatus | undefined {
     const entry = this.#plugins.get(id);
-    if (!entry) return undefined;
+    if (!entry) {
+      return undefined;
+    }
     return this.#statusOf(entry);
   }
 
@@ -139,7 +239,9 @@ export class HostPluginManager {
   listActions(): PluginActionView[] {
     const out: PluginActionView[] = [];
     for (const entry of this.#actions.values()) {
-      if (!this.isEnabled(entry.pluginId)) continue;
+      if (!this.isEnabled(entry.pluginId)) {
+        continue;
+      }
       const { registration, pluginId } = entry;
       out.push({
         id: registration.id,
@@ -189,7 +291,9 @@ export class HostPluginManager {
   slashCommands(): SlashEntry[] {
     const entries: SlashEntry[] = [];
     for (const action of this.listActions()) {
-      if (!action.slash) continue;
+      if (action.slash === undefined || action.slash === "") {
+        continue;
+      }
       entries.push({
         name: action.slash,
         ...(action.description === undefined
@@ -217,6 +321,12 @@ export class HostPluginManager {
       );
     }
     const result = await entry.registration.run(context);
+    if (this.#actions.get(actionId) !== entry) {
+      throw new Refusal(
+        "plugin_disabled",
+        "The plugin was disabled during the action.",
+      );
+    }
     return {
       ...result,
       pluginId: result.pluginId ?? entry.pluginId,
@@ -237,14 +347,14 @@ export class HostPluginManager {
     const name = match[1]!.toLowerCase();
     const rest = match[2]?.trim() ?? "";
     const actionId = this.#slashToActionId.get(name);
-    if (!actionId) {
+    if (actionId === undefined || actionId === "") {
       throw new Refusal(
         "unknown_plugin_slash",
         `Plugin command "/${name}" is not enabled.`,
         { command: name },
       );
     }
-    return await this.invokeAction(actionId, {
+    return this.invokeAction(actionId, {
       ...context,
       ...(rest !== "" ? { args: rest } : {}),
     });
@@ -255,7 +365,9 @@ export class HostPluginManager {
     for (const [listener, pluginId] of [
       ...this.#domainEventListeners.entries(),
     ]) {
-      if (!this.isEnabled(pluginId)) continue;
+      if (!this.isEnabled(pluginId)) {
+        continue;
+      }
       try {
         listener(event);
       } catch (error) {
@@ -274,205 +386,53 @@ export class HostPluginManager {
   }
 
   async enable(id: string): Promise<void> {
-    if (!this.#plugins.has(id)) throw new Error(`unknown host plugin: ${id}`);
+    if (this.#stopping) {
+      throw new Refusal(
+        "plugin_manager_stopped",
+        "Plugin manager is stopping.",
+      );
+    }
+    const entry = this.#plugins.get(id);
+    if (!entry) {
+      throw new Error(`unknown host plugin: ${id}`);
+    }
     await this.#serialize(id, async () => {
-      const entry = this.#plugins.get(id);
-      if (!entry) throw new Error(`unknown host plugin: ${id}`);
-      if (entry.enabled) return;
-
-      const disposers: (() => void)[] = [];
-      const requireCapability = (capability: HostPluginCapability): void => {
-        if (!entry.capabilities.has(capability)) {
-          throw new Error(
-            `plugin ${id} lacks required capability: ${capability}`,
-          );
-        }
-      };
-
-      const ctx: HostPluginContext = {
-        dataDir: this.#dataDir,
-        hasCapability: (capability) => entry.capabilities.has(capability),
-        track: (disposer) => {
-          disposers.push(disposer);
-        },
-        registerSessionTools: (
-          provider,
-          options?: SessionToolRegistrationOptions,
-        ) => {
-          requireCapability("mcp:tools");
-          this.#sessionToolProviders.set(provider, {
-            pluginId: id,
-            ...(options?.instructions
-              ? { instructions: options.instructions }
-              : {}),
-          });
-          const dispose = (): void => {
-            this.#sessionToolProviders.delete(provider);
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        registerPromptNote: (provider) => {
-          requireCapability("prompt:note");
-          this.#promptNoteProviders.set(provider, id);
-          const dispose = (): void => {
-            this.#promptNoteProviders.delete(provider);
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        registerWireOp: (
-          target: string,
-          action: string,
-          handler: PluginWireOpHandler,
-          meta: OpMeta = {},
-        ) => {
-          requireCapability("wire:ops");
-          const wire = this.#wire;
-          if (!wire) {
-            this.#warn(
-              `[plugin:${id}] registerWireOp(${target}.${action}) skipped: no wire attached`,
-            );
-            return () => undefined;
-          }
-          let active = true;
-          const subscriptions = new Set<() => void>();
-          const off = wire.handle(
-            target,
-            action,
-            async (call, { socketId, reply }) => ({
-              result: await handler(
-                new Args(call),
-                socketId === undefined
-                  ? undefined
-                  : {
-                      id: socketId,
-                      emit(name, data) {
-                        if (active)
-                          reply({ type: "event", target, name, data });
-                      },
-                      onDrop(listener) {
-                        if (!active) return () => undefined;
-                        const detach = wire.onSocketDrop((id) => {
-                          if (id !== socketId) return;
-                          release();
-                          listener();
-                        });
-                        function release() {
-                          if (subscriptions.delete(release)) detach();
-                        }
-                        subscriptions.add(release);
-                        return release;
-                      },
-                    },
-              ),
-            }),
-            meta,
-          );
-          const dispose = () => {
-            if (!active) return;
-            active = false;
-            off();
-            for (const release of subscriptions) release();
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        registerAction: (registration: PluginActionRegistration) => {
-          requireCapability("ui:actions");
-          if (this.#actions.has(registration.id)) {
-            throw new Error(`duplicate plugin action id: ${registration.id}`);
-          }
-          const normalizedSlash = registration.slash
-            ?.trim()
-            .replace(/^\/+/u, "")
-            .toLowerCase();
-          if (
-            normalizedSlash !== undefined &&
-            normalizedSlash !== "" &&
-            this.#slashToActionId.has(normalizedSlash)
-          ) {
-            throw new Error(
-              `duplicate plugin slash command: /${normalizedSlash}`,
-            );
-          }
-          const cleaned: PluginActionRegistration = {
-            ...registration,
-            ...(normalizedSlash === undefined || normalizedSlash === ""
-              ? {}
-              : { slash: normalizedSlash }),
-          };
-          this.#actions.set(cleaned.id, {
-            pluginId: id,
-            registration: cleaned,
-          });
-          if (normalizedSlash !== undefined && normalizedSlash !== "") {
-            this.#slashToActionId.set(normalizedSlash, cleaned.id);
-          }
-          const dispose = (): void => {
-            this.#actions.delete(cleaned.id);
-            if (
-              normalizedSlash !== undefined &&
-              this.#slashToActionId.get(normalizedSlash) === cleaned.id
-            ) {
-              this.#slashToActionId.delete(normalizedSlash);
-            }
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        onDomainEvent: (listener: DomainEventListener) => {
-          requireCapability("events:read");
-          this.#domainEventListeners.set(listener, id);
-          const dispose = (): void => {
-            this.#domainEventListeners.delete(listener);
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        readWorkspace: () => {
-          requireCapability("workspace:read");
-          if (!this.#workspace) {
-            throw new Refusal(
-              "workspace_unavailable",
-              "Read-only workspace service is unavailable on this host.",
-            );
-          }
-          return this.#workspace;
-        },
-        reviewSession: () => {
-          requireCapability("review:session");
-          return this.#reviewSession ?? DEFAULT_REVIEW_SESSION;
-        },
-        warn: (line) => {
-          this.#warn(`[plugin:${id}] ${line}`);
-        },
-      };
-
+      if (entry.enabled) {
+        return;
+      }
+      const activation = new PluginActivation((line) => {
+        this.#warn(`[plugin:${id}] ${line}`);
+      });
+      const ctx = this.#context(entry, activation);
       try {
         const result = entry.plugin.activate(ctx);
         if (result instanceof Promise) {
           await result;
         }
-        entry.disposers = disposers;
+        activation.publish();
+        entry.activation = activation;
         entry.enabled = true;
         this.#notifyChange();
       } catch (error) {
-        this.#runDisposers(id, disposers);
+        activation.close();
         throw error;
       }
     });
   }
 
   async disable(id: string): Promise<void> {
-    if (!this.#plugins.has(id)) return;
+    const entry = this.#plugins.get(id);
+    if (!entry) {
+      return;
+    }
     await this.#serialize(id, async () => {
-      const entry = this.#plugins.get(id);
-      if (!entry || !entry.enabled) return;
+      if (!entry.enabled) {
+        return;
+      }
       entry.enabled = false;
-      const disposers = entry.disposers;
-      entry.disposers = [];
-      this.#runDisposers(id, disposers);
+      const activation = entry.activation;
+      entry.activation = undefined;
+      activation?.close();
       try {
         const result = entry.plugin.deactivate?.();
         if (result instanceof Promise) {
@@ -487,6 +447,243 @@ export class HostPluginManager {
     });
   }
 
+  #context(
+    entry: RegisteredPlugin,
+    activation: PluginActivation,
+  ): HostPluginContext {
+    const id = entry.plugin.manifest.id;
+    const requireCapability = (capability: HostPluginCapability): void => {
+      activation.requireActive();
+      if (!entry.capabilities.has(capability)) {
+        throw new Error(
+          `plugin ${id} lacks required capability: ${capability}`,
+        );
+      }
+    };
+    return {
+      dataDir: this.#dataDir,
+      signal: activation.signal,
+      hasCapability: (capability) => entry.capabilities.has(capability),
+      track: (disposer) => {
+        activation.track(disposer);
+      },
+      registerSessionTools: (provider, options) => {
+        requireCapability("mcp:tools");
+        return activation.mount(() =>
+          this.#registerTools(id, activation, provider, options),
+        );
+      },
+      registerPromptNote: (provider) => {
+        requireCapability("prompt:note");
+        return activation.mount(() => {
+          const scoped: PromptNoteProvider = async (...args) => {
+            activation.requireActive();
+            const note = await provider(...args);
+            return activation.signal.aborted ? "" : note;
+          };
+          this.#promptNoteProviders.set(scoped, id);
+          return () => {
+            this.#promptNoteProviders.delete(scoped);
+          };
+        });
+      },
+      registerWireOp: (target, action, handler, meta = {}) => {
+        requireCapability("wire:ops");
+        return activation.mount(() =>
+          this.#registerWire(id, activation, target, action, handler, meta),
+        );
+      },
+      registerAction: (registration) => {
+        requireCapability("ui:actions");
+        return activation.mount(() => this.#registerAction(id, registration));
+      },
+      onDomainEvent: (listener) => {
+        requireCapability("events:read");
+        return activation.mount(() => {
+          const scoped: DomainEventListener = (event) => {
+            if (!activation.signal.aborted) {
+              listener(event);
+            }
+          };
+          this.#domainEventListeners.set(scoped, id);
+          return () => {
+            this.#domainEventListeners.delete(scoped);
+          };
+        });
+      },
+      readWorkspace: () => {
+        requireCapability("workspace:read");
+        if (!this.#workspace) {
+          throw new Refusal(
+            "workspace_unavailable",
+            "Read-only workspace service is unavailable on this host.",
+          );
+        }
+        return this.#workspace;
+      },
+      reviewSession: () => {
+        requireCapability("review:session");
+        return this.#reviewSession ?? DEFAULT_REVIEW_SESSION;
+      },
+      warn: (line) => {
+        this.#warn(`[plugin:${id}] ${line}`);
+      },
+    };
+  }
+
+  #registerTools(
+    id: string,
+    activation: PluginActivation,
+    provider: SessionToolProvider,
+    options?: SessionToolRegistrationOptions,
+  ): () => void {
+    const scoped: SessionToolProvider = (context) => {
+      const tools: HostTool[] = [];
+      for (const tool of provider(context)) {
+        tools.push({
+          ...tool,
+          handler: (input, call): ReturnType<HostTool["handler"]> => {
+            if (activation.signal.aborted) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: "This plugin is disabled for the current session.",
+                  },
+                ],
+              };
+            }
+            return tool.handler(input, call);
+          },
+        });
+      }
+      return tools;
+    };
+    this.#sessionToolProviders.set(scoped, {
+      pluginId: id,
+      ...(options?.instructions !== undefined && options.instructions !== ""
+        ? { instructions: options.instructions }
+        : {}),
+    });
+    return () => {
+      this.#sessionToolProviders.delete(scoped);
+    };
+  }
+
+  #registerWire(
+    id: string,
+    activation: PluginActivation,
+    target: string,
+    action: string,
+    handler: PluginWireOpHandler,
+    meta: OpMeta,
+  ): () => void {
+    const wire = this.#wire;
+    if (!wire) {
+      this.#warn(
+        `[plugin:${id}] registerWireOp(${target}.${action}) skipped: no wire attached`,
+      );
+      return () => {};
+    }
+    let active = true;
+    const subscriptions = new Set<() => void>();
+    const off = wire.handle(
+      target,
+      action,
+      async (call, { socketId, reply }) => {
+        activation.requireActive();
+        const result = await handler(
+          new Args(call),
+          socketId === undefined
+            ? undefined
+            : {
+                id: socketId,
+                emit(name, data): void {
+                  if (active) {
+                    reply({ type: "event", target, name, data });
+                  }
+                },
+                onDrop(listener): () => void {
+                  if (!active) {
+                    return () => {};
+                  }
+                  const detach = wire.onSocketDrop((dropped) => {
+                    if (dropped !== socketId) {
+                      return;
+                    }
+                    release();
+                    listener();
+                  });
+                  function release(): void {
+                    if (subscriptions.delete(release)) {
+                      detach();
+                    }
+                  }
+                  subscriptions.add(release);
+                  return release;
+                },
+              },
+        );
+        activation.requireActive();
+        return { result };
+      },
+      meta,
+    );
+    return () => {
+      if (!active) {
+        return;
+      }
+      active = false;
+      off();
+      for (const release of subscriptions) {
+        release();
+      }
+    };
+  }
+
+  #registerAction(
+    id: string,
+    registration: PluginActionRegistration,
+  ): () => void {
+    if (this.#actions.has(registration.id)) {
+      throw new Error(`duplicate plugin action id: ${registration.id}`);
+    }
+    const normalizedSlash = registration.slash
+      ?.trim()
+      .replace(/^\/+/u, "")
+      .toLowerCase();
+    if (
+      normalizedSlash !== undefined &&
+      normalizedSlash !== "" &&
+      this.#slashToActionId.has(normalizedSlash)
+    ) {
+      throw new Error(`duplicate plugin slash command: /${normalizedSlash}`);
+    }
+    const cleaned: PluginActionRegistration = {
+      ...registration,
+      ...(normalizedSlash === undefined || normalizedSlash === ""
+        ? {}
+        : { slash: normalizedSlash }),
+    };
+    this.#actions.set(cleaned.id, {
+      pluginId: id,
+      registration: cleaned,
+    });
+    if (normalizedSlash !== undefined && normalizedSlash !== "") {
+      this.#slashToActionId.set(normalizedSlash, cleaned.id);
+    }
+    return () => {
+      this.#actions.delete(cleaned.id);
+      if (
+        normalizedSlash !== undefined &&
+        this.#slashToActionId.get(normalizedSlash) === cleaned.id
+      ) {
+        this.#slashToActionId.delete(normalizedSlash);
+      }
+    };
+  }
+
   /** Collect tools and matching MCP instructions across all enabled plugins, guarding against name collisions. */
   sessionToolBundle(context: SessionToolContext): SessionToolBundle {
     const tools: HostTool[] = [];
@@ -495,7 +692,9 @@ export class HostPluginManager {
     const seenInstructions = new Set<string>();
 
     for (const [provider, reg] of [...this.#sessionToolProviders.entries()]) {
-      if (!this.isEnabled(reg.pluginId)) continue;
+      if (!this.isEnabled(reg.pluginId)) {
+        continue;
+      }
       try {
         let addedForProvider = 0;
         for (const tool of provider(context)) {
@@ -512,7 +711,8 @@ export class HostPluginManager {
         }
         if (
           addedForProvider > 0 &&
-          reg.instructions &&
+          reg.instructions !== undefined &&
+          reg.instructions !== "" &&
           !seenInstructions.has(reg.instructions)
         ) {
           seenInstructions.add(reg.instructions);
@@ -538,10 +738,14 @@ export class HostPluginManager {
   ): Promise<string[]> {
     const notes: string[] = [];
     for (const [provider, id] of [...this.#promptNoteProviders.entries()]) {
-      if (!this.isEnabled(id)) continue;
+      if (!this.isEnabled(id)) {
+        continue;
+      }
       try {
         const note = await provider(scope, query);
-        if (note.trim()) notes.push(note.trim());
+        if (note.trim()) {
+          notes.push(note.trim());
+        }
       } catch (error) {
         this.#warn(
           `[plugin:${id}] promptNotes failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -552,10 +756,21 @@ export class HostPluginManager {
   }
 
   async stop(): Promise<void> {
-    const ids = [...this.#plugins.keys()];
-    for (const id of ids) {
-      await this.disable(id);
+    if (!this.#stopping) {
+      // Reserve the shared stop before deactivation callbacks can reenter.
+      const stopped = Promise.withResolvers<void>();
+      this.#stopping = stopped.promise;
+      stopped.resolve(this.#disableAll());
     }
+    await this.#stopping;
+  }
+
+  async #disableAll(): Promise<void> {
+    const releases: Promise<void>[] = [];
+    for (const id of this.#plugins.keys()) {
+      releases.push(this.disable(id));
+    }
+    await Promise.all(releases);
   }
 
   #statusOf(entry: RegisteredPlugin): HostPluginStatus {
@@ -586,35 +801,22 @@ export class HostPluginManager {
     }
   }
 
-  #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
+  async #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
     const prev = this.#locks.get(id);
-    // Start synchronously up to the first `await` when idle so synchronous plugins
-    // (e.g. built-ins at host startup) are active immediately without a microtask race.
-    const run = prev === undefined ? work() : prev.then(work, work);
-    const settled = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.#locks.set(id, settled);
-    void settled.finally(() => {
-      if (this.#locks.get(id) === settled) {
+    // Reserve before activation. A synchronous callback may itself request
+    // another transition, but a synchronous plugin remains visible at once.
+    const lock = Promise.withResolvers<void>();
+    this.#locks.set(id, lock.promise);
+    try {
+      if (prev) {
+        await prev;
+      }
+      return await work();
+    } finally {
+      if (this.#locks.get(id) === lock.promise) {
         this.#locks.delete(id);
       }
-    });
-    return run;
-  }
-
-  #runDisposers(id: string, disposers: (() => void)[]): void {
-    for (let i = disposers.length - 1; i >= 0; i -= 1) {
-      const dispose = disposers[i];
-      if (!dispose) continue;
-      try {
-        dispose();
-      } catch (error) {
-        this.#warn(
-          `[plugin:${id}] dispose failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+      lock.resolve();
     }
   }
 }

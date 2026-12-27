@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { MemberView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { Composer } from "../../src/pages/chat/composer";
 import { createHost, Host } from "../../src/services/host";
 
@@ -36,8 +37,13 @@ function Fixture() {
       agentId,
       sessionId: null,
       lastSeq: 1,
-      status: activeReplyId ? "working" : "idle",
-      ...(activeReplyId ? { activeReplyId } : {}),
+      status:
+        activeReplyId !== undefined && activeReplyId !== ""
+          ? "working"
+          : "idle",
+      ...(activeReplyId !== undefined && activeReplyId !== ""
+        ? { activeReplyId }
+        : {}),
     };
   }
   return (
@@ -52,8 +58,18 @@ function Fixture() {
           members={[member("Ada", ada()), member("Lin", "lin-1")]}
           held={[]}
         />
-        <Button label="Finish Ada" onPress={() => ada.set(undefined)} />
-        <Button label="Another Ada reply" onPress={() => ada.set("ada-2")} />
+        <Button
+          label="Finish Ada"
+          onPress={() => {
+            ada.set(undefined);
+          }}
+        />
+        <Button
+          label="Another Ada reply"
+          onPress={() => {
+            ada.set("ada-2");
+          }}
+        />
         <Button label="Deliver stop response" onPress={() => resolveStop?.()} />
         <Text>{calls().join("\n")}</Text>
       </View>

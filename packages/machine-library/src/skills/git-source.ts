@@ -42,19 +42,31 @@ const WITH_PASSWORD =
   "an address with a password in it is not kept: give one without, and let git's own credentials answer";
 
 /** What no address, ref or folder may hold: what git would read as the end of its own line. */
-const CONTROL = /[\u0000-\u001f\u007f]/;
+function hasControl(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** A folder in a repository as the disk writes it: no backslash, NUL, empty part, `.`, or `..`. */
 function folderOf(path: string): string | null {
-  if (path.includes("\\") || path.includes("\0"))
+  if (path.includes("\\") || path.includes("\0")) {
     throw refused(`a folder in a repository does not climb out of it: ${path}`);
+  }
   const parts: string[] = [];
   for (const part of path.split("/")) {
-    if (part === "") continue;
-    if (part === "." || part === "..")
+    if (part === "") {
+      continue;
+    }
+    if (part === "." || part === "..") {
       throw refused(
         `a folder in a repository does not climb out of it: ${path}`,
       );
+    }
     parts.push(part);
   }
   return parts.length === 0 ? null : parts.join("/");
@@ -62,7 +74,9 @@ function folderOf(path: string): string | null {
 
 /** The folder a path names when it is that of the skill's own file (`…/SKILL.md`): the one above it. */
 const folderNotFile = (path: string | null): string | null => {
-  if (path === "SKILL.md") return null;
+  if (path === "SKILL.md") {
+    return null;
+  }
   return path?.endsWith("/SKILL.md") === true
     ? folderOf(path.slice(0, -"/SKILL.md".length))
     : path;
@@ -72,11 +86,11 @@ const folderNotFile = (path: string | null): string | null => {
 export function repositoryName(url: string): string {
   const last =
     url
-      .replace(/[?#].*$/, "")
-      .replace(/\/+$/, "")
+      .replace(/[?#].*$/u, "")
+      .replace(/\/+$/u, "")
       .split("/")
       .pop() ?? "";
-  return last.replace(/\.git$/i, "") || "skill";
+  return last.replace(/\.git$/iu, "") || "skill";
 }
 
 /**
@@ -89,48 +103,62 @@ export function parseAddress(
   given: { ref?: string | undefined; subPath?: string | undefined } = {},
 ): Address {
   const address = raw.trim();
-  if (address === "") throw refused("the address is empty");
+  if (address === "") {
+    throw refused("the address is empty");
+  }
   // Before anything is read off it: an option, or one of git's own transports, is not a repository.
-  if (address.startsWith("-"))
+  if (address.startsWith("-")) {
     throw refused("an address does not start with `-`");
-  const transport = /^([a-z]+)::/i.exec(address);
-  if (transport !== null)
+  }
+  const transport = /^([a-z]+)::/iu.exec(address);
+  if (transport !== null) {
     throw refused(
       `${transport[1]!}:: is one of git's own transports, which run a command; a repository's address is wanted`,
     );
-  if (CONTROL.test(address))
+  }
+  if (hasControl(address)) {
     throw refused("the address has a control character in it");
+  }
   let url = address;
   let ref: string | null = null;
   let subPath: string | null = null;
-  const page = /^(.+?)\/(?:tree|blob)\/([^/]+)(?:\/(.*))?$/.exec(address);
-  if (page !== null) {
+  const page = /^(.+?)\/(?:tree|blob)\/([^/]+)(?:\/(.*))?$/u.exec(address);
+  if (page?.[1] !== undefined && page[2] !== undefined) {
     // GitLab writes a page of a repository as `/<repo>/-/tree/<ref>/…`: the `/-` is its own
     // marker and not the repository's, so the fetch is not of `…/repo/-`.
-    url = page[1]!.replace(/\/-$/, "");
-    ref = page[2]!;
+    url = page[1].replace(/\/-$/u, "");
+    ref = page[2];
     subPath = folderOf(page[3] ?? "");
-  } else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(address))
-    url = `${githubBase.replace(/\/+$/, "")}/${address}`;
-  if (given.ref !== undefined && given.ref.trim() !== "")
+  } else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(address)) {
+    url = `${githubBase.replace(/\/+$/u, "")}/${address}`;
+  }
+  if (given.ref !== undefined && given.ref.trim() !== "") {
     ref = given.ref.trim();
-  if (given.subPath !== undefined && given.subPath.trim() !== "")
+  }
+  if (given.subPath !== undefined && given.subPath.trim() !== "") {
     subPath = folderOf(given.subPath.trim());
-  if (ref?.startsWith("-")) throw refused("a ref does not start with `-`");
-  if (ref !== null && CONTROL.test(ref))
+  }
+  if (ref?.startsWith("-") === true) {
+    throw refused("a ref does not start with `-`");
+  }
+  if (ref !== null && hasControl(ref)) {
     throw refused("the ref has a control character in it");
-  if (subPath !== null && CONTROL.test(subPath))
+  }
+  if (subPath !== null && hasControl(subPath)) {
     throw refused("the folder in the repository has a control character in it");
+  }
   // The page of the file itself, or that path typed as the folder, is taken as the folder.
   subPath = folderNotFile(subPath);
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(url)) {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(url)) {
     let parsed: URL;
     try {
       parsed = new URL(url);
     } catch {
       throw refused(`${url} is not an address`);
     }
-    if (parsed.password !== "") throw refused(WITH_PASSWORD);
+    if (parsed.password !== "") {
+      throw refused(WITH_PASSWORD);
+    }
     // In an http(s) address what is typed as the user name is usually a token. An `ssh://` one
     // is a user, and stays.
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
@@ -138,8 +166,9 @@ export function parseAddress(
       parsed.password = "";
       url = parsed.toString();
     }
-  } else if (/^[^/:@\\]+:[^/@\\]+@[^/:]+:/.test(url))
+  } else if (/^[^/:@\\]+:[^/@\\]+@[^/:]+:/u.test(url)) {
     throw refused(WITH_PASSWORD);
+  }
   return { url, ref, subPath };
 }
 
@@ -151,7 +180,9 @@ export function fetchEnv(of: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   delete env.GIT_SSH;
   env.GIT_TERMINAL_PROMPT = "0";
   // ssh is not to wait on a person either, unless the user set how it is run.
-  if (!env.GIT_SSH_COMMAND) env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+  if (env.GIT_SSH_COMMAND === undefined || env.GIT_SSH_COMMAND === "") {
+    env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+  }
   return env;
 }
 
@@ -169,7 +200,9 @@ export type RunGit = (
 /** What git said when it did not answer as asked: its own words, or why there are none. */
 export function saidByGit(error: unknown): string {
   const stderr = (error as { stderr?: unknown } | null)?.stderr;
-  if (typeof stderr === "string" && stderr.trim() !== "") return stderr.trim();
+  if (typeof stderr === "string" && stderr.trim() !== "") {
+    return stderr.trim();
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -186,11 +219,11 @@ const asked = (args: readonly string[]): string[] => [...RULES, ...args];
 
 /** An empty folder of this host's own, for git to run in. The caller takes it away. */
 export async function scratch(): Promise<string> {
-  return await mkdtemp(join(tmpdir(), "yuki-skill-"));
+  return mkdtemp(join(tmpdir(), "yuki-skill-"));
 }
 
 /** A line of what `ls-remote` says: a commit and the ref it is at. */
-const SAID = /^([0-9a-f]{40,64})\s+(\S*)$/;
+const SAID = /^([0-9a-f]{40,64})\s+(\S*)$/u;
 
 /**
  * The commit a repository's ref is at; undefined when the repository has no such ref. A name

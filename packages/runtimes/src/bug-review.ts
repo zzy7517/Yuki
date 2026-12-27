@@ -4,8 +4,10 @@ import type { SessionOptions } from "@botiverse/oar";
 export function bugReviewRuntimeOptions(
   runtime: string,
 ): Partial<SessionOptions> {
-  if (runtime === "codex") return { env: { OAR_CODEX_SANDBOX: "read-only" } };
-  if (runtime === "claude")
+  if (runtime === "codex") {
+    return { env: { OAR_CODEX_SANDBOX: "read-only" } };
+  }
+  if (runtime === "claude") {
     return {
       disallowedTools: [
         "Write",
@@ -16,5 +18,6 @@ export function bugReviewRuntimeOptions(
         "AskUserQuestion",
       ],
     };
+  }
   return {};
 }

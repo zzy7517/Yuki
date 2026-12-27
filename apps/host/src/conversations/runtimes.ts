@@ -7,7 +7,7 @@ import {
 } from "../projects";
 import type { SshHosts } from "../ssh/hosts";
 import type { Tasks } from "../tasks";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import { describeConversation } from "./scope";
 import type { ConversationRecord } from "./store";
 
@@ -35,13 +35,17 @@ export function conversationRuntimes({
       machineId === primaryId
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
-    if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+    if (!runtime) {
+      throw new Refusal("unknown_runtime", "Unknown runtime");
+    }
     return { runtime, cwd, machineId };
   }
 
   function workspaceRuntime(agentId: string, projectId: string) {
     const agent = agents.get(agentId);
-    if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
+    if (!agent) {
+      throw new Refusal("unknown_agent", "Unknown agent");
+    }
     const project = projects.require(projectId);
     const machineId = agent.machineId ?? primaryId;
     let cwd: string;
@@ -56,8 +60,9 @@ export function conversationRuntimes({
       }
       cwd = dirs[0]!.path;
     } else {
-      if (project.machineId !== machineId)
+      if (project.machineId !== machineId) {
         throw agentOtherMachine(agent, project.machineId);
+      }
       cwd = projects.requirePrimary(project).path;
     }
     return at(agent, machineId, cwd);
@@ -71,10 +76,13 @@ export function conversationRuntimes({
       conversation,
       projects.get(conversation.projectId),
     );
-    if (policy.workspace.kind !== "task_workspace")
+    if (policy.workspace.kind !== "task_workspace") {
       return workspaceRuntime(agentId, conversation.projectId);
+    }
     const agent = agents.get(agentId);
-    if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
+    if (!agent) {
+      throw new Refusal("unknown_agent", "Unknown agent");
+    }
     const resolved = await tasks.workspaceLocation(
       policy.workspace.taskId,
       policy.workspace.directoryId,

@@ -1,4 +1,6 @@
-import type { Layout } from "../../components";
+import type { Layout } from "../../ui";
+import type { JSX } from "nsh";
+
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { TaskDetail } from "../tasks/task-detail";
@@ -13,7 +15,7 @@ export function PanelTask(props: {
   onClose: () => void;
   onTask: (id: string) => void;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   return (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <TaskDetail

@@ -1,12 +1,17 @@
-import { executorOf } from "@yuki/client-contracts";
-import type { AgentView, BoardTaskView } from "@yuki/client-contracts";
-import type { JSX, Signal } from "nsh";
-import type { Layout } from "../../components";
-import type { EmptyAction } from "../../components/empty-state";
-import type { LoadState } from "../../services/load-status";
-import { computed, signal, View } from "nsh";
-import { SearchField } from "../../ui";
 import {
+  executorOf,
+  type AgentView,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
+
+import { type JSX, type Signal, computed, signal, View } from "nsh";
+
+import { type EmptyAction, EmptyState } from "../../components/empty-state";
+import { type LoadState, useLoadState } from "../../services/load-status";
+
+import {
+  SearchField,
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -16,23 +21,31 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
+  foldNext,
+  avatar,
+  control,
+  icon,
+  space,
+  weight,
+  Segmented,
+  type ActiveFilter,
+  FilterBar,
+} from "../../ui";
+
 import { AgentFace } from "../../components/agent-face";
-import { EmptyState } from "../../components/empty-state";
-import { foldNext } from "../../components/motion";
-import { avatar, control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
-import { useLoadState } from "../../services/load-status";
+
 import { PhoneTaskList, TabletTaskList } from "./list";
 import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
-import { Segmented } from "../../ui/tabs";
+
 import { TaskListSkeleton } from "./skeleton";
 import { PluginActionSlot } from "../../plugins";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
-import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
+
 import { TaskWorkspaceList } from "./workspace-list";
 import { TaskWorkspaceOverview } from "./workspace-overview";
 import { type OverviewFilter, taskMatcher } from "./overview-model";
@@ -63,18 +76,23 @@ export function Tasks(props: {
   canCreate?: boolean;
   onOpen: (id: string) => void;
   onCreate: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   follow(() => "tasks");
-  const canCreate = () => props.canCreate !== false;
-  const hasOverview = () => !props.projectId && !props.condensed;
+  const canCreate = (): boolean => props.canCreate !== false;
+  const hasOverview = (): boolean =>
+    (props.projectId === undefined || props.projectId === "") &&
+    props.condensed !== true;
   const view = signal<keyof typeof taskViews>(
-    !props.projectId && !props.condensed ? "Overview" : "List",
+    (props.projectId === undefined || props.projectId === "") &&
+      props.condensed !== true
+      ? "Overview"
+      : "List",
   );
   const shownView = (): keyof typeof taskViews =>
     !hasOverview() && view() === "Overview" ? "List" : view();
-  const overview = () =>
+  const overview = (): boolean =>
     hasOverview() && !archive() && (phone() || shownView() === "Overview");
   const listGrouping = signal<"Part of" | "Status">("Part of");
   const foldedParents = signal<string[]>([]);
@@ -91,19 +109,19 @@ export function Tasks(props: {
   const partOpen = signal(false);
   const project = signal("");
   const projectOpen = signal(false);
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   /**
    * A project's own page lists that project's tasks alone, a task of several included; a task the
    * host does not say the project of (a host older than this field) is nowhere's.
    */
-  const own = () => props.projectId;
-  const inProject = (task: BoardTaskView) => {
+  const own = (): string | undefined => props.projectId;
+  const inProject = (task: BoardTaskView): boolean => {
     const id = own();
-    return !id || projectsOf(task).includes(id);
+    return id === undefined || id === "" || projectsOf(task).includes(id);
   };
   /** The Project filter's choice, on the board; the page's own project is not offered there. */
-  const inFilter = (task: BoardTaskView) =>
+  const inFilter = (task: BoardTaskView): boolean =>
     !project() || projectsOf(task).includes(project());
   // Keep the archive by section identity. Unrelated streaming updates must not re-index it.
   const archived = computed(() => host.section("tasks", "archived"));
@@ -113,7 +131,8 @@ export function Tasks(props: {
   const shown = computed(() =>
     (archive() ? (archived() ?? []) : host.tasks()).filter(inProject),
   );
-  const parents = () => shown().filter((entry) => entry.subtasks?.total);
+  const parents = (): BoardTaskView[] =>
+    shown().filter((entry) => (entry.subtasks?.total ?? 0) > 0);
   const archivedCount = computed(
     () => (archived() ?? []).filter(inProject).length,
   );
@@ -123,24 +142,30 @@ export function Tasks(props: {
     // Every project a task works in, in any position: a task of several is under each of them.
     const ids = new Set(shown().flatMap(projectsOf));
     if (overview()) {
-      for (const id of archivedProjects()) ids.add(id);
+      for (const id of archivedProjects()) {
+        ids.add(id);
+      }
     }
-    if (project()) ids.add(project());
+    if (project()) {
+      ids.add(project());
+    }
     return host
       .projects()
       .filter((entry) => entry.kind === "project" && ids.has(entry.id))
       .sort((a, b) => a.name.localeCompare(b.name));
   });
   /** The agents that execute a task on the board, and the one picked, once each. */
-  const executors = () => {
+  const executors = (): AgentView[] => {
     const ids = shown().map(executorOf);
-    if (executor()) ids.push(executor());
+    if (executor()) {
+      ids.push(executor());
+    }
     return [...new Set(ids)].flatMap((id) => {
-      const agent = id ? host.agent(id) : undefined;
+      const agent = id !== null && id !== "" ? host.agent(id) : undefined;
       return agent ? [agent] : [];
     });
   };
-  const inScope = (task: BoardTaskView) =>
+  const inScope = (task: BoardTaskView): boolean =>
     (!executor() || executorOf(task) === executor()) &&
     (!part() || task.parentId === part() || task.id === part()) &&
     inFilter(task);
@@ -159,11 +184,11 @@ export function Tasks(props: {
   const archivedMatches = computed(() =>
     shown().filter(taskMatcher(archiveQuery(), projectNames())),
   );
-  const groupByParent = () =>
+  const groupByParent = (): boolean =>
     shownView() === "List" &&
     !archive() &&
     (props.layout !== "desktop" || listGrouping() === "Part of");
-  const collapse = (status: string) => {
+  const collapse = (status: string): void => {
     foldNext();
     expanded.update((items) =>
       items.includes(status)
@@ -177,7 +202,12 @@ export function Tasks(props: {
   const noMatchActions = (): EmptyAction[] =>
     [
       query().trim()
-        ? { label: uiText("clearSearch"), onPress: () => query.set("") }
+        ? {
+            label: uiText("clearSearch"),
+            onPress: () => {
+              query.set("");
+            },
+          }
         : executor() || part() || project()
           ? {
               label: uiText("clearFilters"),
@@ -186,18 +216,18 @@ export function Tasks(props: {
           : undefined,
     ].filter((action) => action !== undefined);
   /** The name the Project filter shows: the project chosen, or every project's. */
-  const projectLabel = () =>
+  const projectLabel = (): string =>
     uiText("projectFilter", {
       value1:
         projectsWithTasks().find((entry) => entry.id === project())?.name ??
         uiText("allProjects"),
     });
-  function clearFilters() {
+  function clearFilters(): void {
     executor.set("");
     part.set("");
     project.set("");
   }
-  const partLabel = () =>
+  const partLabel = (): string =>
     uiText("partOf", {
       value1:
         parents().find((entry) => entry.id === part())?.title ??
@@ -205,34 +235,45 @@ export function Tasks(props: {
     });
   const activeFilters = computed(() => {
     const items: ActiveFilter[] = [];
-    if (project())
+    if (project()) {
       items.push({
         id: "project",
         label: projectLabel(),
-        remove: () => project.set(""),
+        remove: () => {
+          project.set("");
+        },
       });
-    if (executor())
+    }
+    if (executor()) {
       items.push({
         id: "executor",
         label:
           host.agentDisplay(executor())?.name ?? uiText("taskDeletedAgent"),
-        remove: () => executor.set(""),
+        remove: () => {
+          executor.set("");
+        },
       });
-    if (part())
+    }
+    if (part()) {
       items.push({
         id: "part",
         label: partLabel(),
-        remove: () => part.set(""),
+        remove: () => {
+          part.set("");
+        },
       });
+    }
     return items;
   });
   /** The Project filter's rows: the same off a phone, where its trigger is a folder to press. */
-  const ProjectItems = () => (
+  const ProjectItems = (): JSX.Element => (
     <>
       <TaskMenuItem
         label={uiText("allProjects")}
         checked={!project()}
-        onSelect={() => project.set("")}
+        onSelect={() => {
+          project.set("");
+        }}
       />
       <If when={projectsWithTasks().length}>
         <TaskMenuRule />
@@ -242,13 +283,15 @@ export function Tasks(props: {
           <TaskMenuItem
             label={entry().name}
             checked={project() === entry().id}
-            onSelect={() => project.set(entry().id)}
+            onSelect={() => {
+              project.set(entry().id);
+            }}
           />
         )}
       </Each>
     </>
   );
-  const Filters = () => (
+  const Filters = (): JSX.Element => (
     <>
       <ExecutorMenu
         tablet={tablet()}
@@ -269,7 +312,7 @@ export function Tasks(props: {
           />
         }
       />
-      <If when={!own()}>
+      <If when={(own() ?? "") === ""}>
         <TaskMenu
           width={menuWidth.project}
           caption={uiText("filterProject")}
@@ -306,7 +349,9 @@ export function Tasks(props: {
         <TaskMenuItem
           label={uiText("allItems")}
           checked={!part()}
-          onSelect={() => part.set("")}
+          onSelect={() => {
+            part.set("");
+          }}
         />
         <If when={parents().length}>
           <TaskMenuRule />
@@ -318,17 +363,30 @@ export function Tasks(props: {
               suffix={`#${entry().number}`}
               leading={<TaskGlyph status={entry().status} size={icon.sm} />}
               checked={part() === entry().id}
-              onSelect={() => part.set(entry().id)}
+              onSelect={() => {
+                part.set(entry().id);
+              }}
             />
           )}
         </Each>
       </TaskMenu>
     </>
   );
+  const resolveDescription = ():
+    | "projectRemoteNoTasks"
+    | "noTasksYetDescription"
+    | "noTasksYetInProjectDescription" => {
+    if (!canCreate()) {
+      return "projectRemoteNoTasks";
+    }
+    return (own() ?? "") !== ""
+      ? "noTasksYetInProjectDescription"
+      : "noTasksYetDescription";
+  };
   return (
     <View testID="task-page" style={{ ...grow, backgroundColor: c().canvas }}>
       <If
-        when={!props.condensed}
+        when={props.condensed !== true}
         else={
           <Header
             title={uiText("tasks2")}
@@ -391,7 +449,7 @@ export function Tasks(props: {
         >
           <If when={phone()}>
             <View style={{ flex: 1 }} />
-            <If when={!own() && !archive()}>
+            <If when={(own() ?? "") === "" && !archive()}>
               <TaskMenu
                 width={menuWidth.project}
                 caption={uiText("filterProject")}
@@ -499,7 +557,9 @@ export function Tasks(props: {
                           mode() === "Part of" ? "groupByPartOf" : "status",
                         )}
                         checked={listGrouping() === mode()}
-                        onSelect={() => listGrouping.set(mode())}
+                        onSelect={() => {
+                          listGrouping.set(mode());
+                        }}
                       />
                     )}
                   </Each>
@@ -521,9 +581,11 @@ export function Tasks(props: {
                 slot="tasks.toolbar"
                 compact={phone()}
                 tone="plain"
-                context={() => ({
-                  ...(props.projectId ? { projectId: props.projectId } : {}),
-                })}
+                context={() =>
+                  props.projectId !== undefined && props.projectId !== ""
+                    ? { projectId: props.projectId }
+                    : {}
+                }
               />
               <Button
                 label={uiText("new")}
@@ -548,7 +610,7 @@ export function Tasks(props: {
         />
       </If>
       <If
-        when={archive() && !phone() && !props.condensed}
+        when={archive() && !phone() && props.condensed !== true}
         else={
           <If
             when={
@@ -588,13 +650,7 @@ export function Tasks(props: {
                               title: uiText("noTasksYet"),
                               // On a project's page the task needs no conversation: the project
                               // is where it works. Where none can be started, that is said.
-                              description: uiText(
-                                !canCreate()
-                                  ? "projectRemoteNoTasks"
-                                  : own()
-                                    ? "noTasksYetInProjectDescription"
-                                    : "noTasksYetDescription",
-                              ),
+                              description: uiText(resolveDescription()),
                               actions: canCreate()
                                 ? [
                                     {
@@ -611,7 +667,7 @@ export function Tasks(props: {
                   }
                 >
                   <If
-                    when={!phone() && !props.condensed}
+                    when={!phone() && props.condensed !== true}
                     else={
                       <If
                         when={props.condensed}
@@ -647,7 +703,10 @@ export function Tasks(props: {
             <TaskWorkspaceOverview
               filter={overviewFilter}
               statistics={statistics}
-              hidden={props.hidden || !!props.selected}
+              hidden={
+                (props.hidden ?? false) ||
+                (props.selected !== undefined && props.selected !== "")
+              }
               items={scoped()}
               archived={scopedArchive()}
               names={projectNames()}
@@ -699,7 +758,7 @@ function ExecutorMenu(props: {
   value: string;
   onChange: (id: string) => void;
   trigger: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <TaskMenu
       width={menuWidth.executor}
@@ -713,7 +772,9 @@ function ExecutorMenu(props: {
       <TaskMenuItem
         label={uiText("allExecutors")}
         checked={!props.value}
-        onSelect={() => props.onChange("")}
+        onSelect={() => {
+          props.onChange("");
+        }}
       />
       <If when={props.executors.length}>
         <TaskMenuRule />
@@ -724,7 +785,9 @@ function ExecutorMenu(props: {
             label={agent().name}
             leading={<AgentFace id={agent().id} size={avatar.sm} />}
             checked={props.value === agent().id}
-            onSelect={() => props.onChange(agent().id)}
+            onSelect={() => {
+              props.onChange(agent().id);
+            }}
           />
         )}
       </Each>
@@ -738,7 +801,7 @@ function ArchiveToggle(props: {
   tablet: boolean;
   selected: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -788,7 +851,7 @@ function ArchivedTasks(props: {
   backLabel: string;
   onBack: () => void;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -868,7 +931,9 @@ function ArchivedTasks(props: {
                       actions: [
                         {
                           label: uiText("clearSearch"),
-                          onPress: () => props.onQuery(""),
+                          onPress: () => {
+                            props.onQuery("");
+                          },
                         },
                       ],
                     }

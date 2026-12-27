@@ -1,5 +1,6 @@
+import { ActionItem, Palette, Screen } from "../../src/ui";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { ActionItem, palette, Palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { EntityRow } from "../../src/pages/settings/section";
 
 function App() {
@@ -25,13 +26,17 @@ function App() {
               menu={
                 <ActionItem
                   label="Edit"
-                  onSelect={() => menuSelects.update((n) => n + 1)}
+                  onSelect={() => {
+                    menuSelects.update((n) => n + 1);
+                  }}
                 />
               }
-              controlRef={(node) => {
-                if (node) refReady.set(true);
+              controlRef={() => {
+                refReady.set(true);
               }}
-              onPress={() => rowPresses.update((n) => n + 1)}
+              onPress={() => {
+                rowPresses.update((n) => n + 1);
+              }}
             />
           </View>
           <View testID="row-with-caret">
@@ -40,7 +45,9 @@ function App() {
               meta="3 models"
               status={{ label: "Working", color: c().green }}
               caret
-              onPress={() => caretPresses.update((n) => n + 1)}
+              onPress={() => {
+                caretPresses.update((n) => n + 1);
+              }}
             />
           </View>
           <View testID="row-stacked">
@@ -52,7 +59,9 @@ function App() {
               caret
               menuLabel="Phone agent"
               menu={<ActionItem label="Hidden menu" onSelect={() => {}} />}
-              onPress={() => stackedPresses.update((n) => n + 1)}
+              onPress={() => {
+                stackedPresses.update((n) => n + 1);
+              }}
             />
           </View>
           <View testID="row-static-caret">
@@ -67,7 +76,9 @@ function App() {
               menu={
                 <ActionItem
                   label="Restore"
-                  onSelect={() => archiveRestores.update((n) => n + 1)}
+                  onSelect={() => {
+                    archiveRestores.update((n) => n + 1);
+                  }}
                 />
               }
             />

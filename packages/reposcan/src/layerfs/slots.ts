@@ -17,8 +17,9 @@ import {
   parseLayerCliError,
 } from "./cli";
 import { serializeLayer } from "./serialize";
-import { isRecord, readLayerJsonRecord } from "./storage";
-import { parseLayerRecordData } from "./workspace";
+import { isRecord } from "@yuki/json";
+import { readLayerJsonRecord } from "./storage";
+import { parseLayerRecordData } from "./records";
 
 export interface LayerMountSnapshot {
   readonly slots: LayerMountSlots;
@@ -59,23 +60,29 @@ export async function layerMountSnapshot(
   options: { readonly includeWhenInactive?: boolean } = {},
 ): Promise<LayerMountSnapshot | undefined> {
   const machine = hostMachineName();
-  if (!machine) return undefined;
+  if (!machine) {
+    return undefined;
+  }
   const root = resolve(directory);
   const settings = await layerSettings(root).catch(() => undefined);
   const bin = await installedLayer(root, settings, true).catch(() => undefined);
-  if (!bin) return undefined;
+  if (bin === undefined || bin === "") {
+    return undefined;
+  }
 
-  const activeForNew = () =>
-    layerBinary(root, false).then(
+  const activeForNew = async (): Promise<boolean> => {
+    const outcome = await layerBinary(root, false).then(
       (found) => found !== undefined,
       () => false,
     );
+    return outcome;
+  };
 
   const homeInfo = await lstat(join(root, ".layerfs", "runtime", "home")).catch(
     () => undefined,
   );
-  if (!homeInfo?.isDirectory()) {
-    if (!options.includeWhenInactive && !(await activeForNew())) {
+  if (homeInfo?.isDirectory() !== true) {
+    if (options.includeWhenInactive !== true && !(await activeForNew())) {
       return undefined;
     }
     return {
@@ -110,20 +117,25 @@ export async function layerMountSnapshot(
     if (Array.isArray(reply.workspaces)) {
       mountedCount = reply.workspaces.length;
       for (const item of reply.workspaces) {
-        if (!isRecord(item)) continue;
-        if (typeof item.workspace === "string")
+        if (!isRecord(item)) {
+          continue;
+        }
+        if (typeof item.workspace === "string") {
           mountedHandles.add(item.workspace);
+        }
         if (typeof item.path === "string" && item.path !== "") {
           mountedPaths.add(resolve(item.path));
         }
       }
     }
   } catch (error) {
-    if (parseLayerCliError(error)?.error !== "NotFound") return undefined;
+    if (parseLayerCliError(error)?.error !== "NotFound") {
+      return undefined;
+    }
   }
 
   if (
-    !options.includeWhenInactive &&
+    options.includeWhenInactive !== true &&
     mountedCount === 0 &&
     !(await activeForNew())
   ) {
@@ -197,19 +209,29 @@ export async function setLayerMaxWorkspaces(
   directory: string,
   maxWorkspaces: number,
 ): Promise<LayerUpdateLimitResult> {
-  if (!validLimit(maxWorkspaces)) return { ok: false, reason: "invalid" };
+  if (!validLimit(maxWorkspaces)) {
+    return { ok: false, reason: "invalid" };
+  }
   const machine = hostMachineName();
-  if (!machine) return { ok: false, reason: "unavailable" };
+  if (!machine) {
+    return { ok: false, reason: "unavailable" };
+  }
   const root = resolve(directory);
   const settings = await layerSettings(root).catch(() => undefined);
   const bin = await installedLayer(root, settings, true).catch(() => undefined);
-  if (!bin) return { ok: false, reason: "unavailable" };
+  if (bin === undefined || bin === "") {
+    return { ok: false, reason: "unavailable" };
+  }
 
   const layerDir = join(root, ".layerfs");
-  const probeSlots = () =>
-    layerMountSnapshot(root, { includeWhenInactive: true })
+  const probeSlots = async (): Promise<LayerMountSlots | undefined> => {
+    const outcome = await layerMountSnapshot(root, {
+      includeWhenInactive: true,
+    })
       .then((snap) => snap?.slots)
       .catch(() => undefined);
+    return outcome;
+  };
 
   return serializeLayer(layerDir, async () => {
     await mkdir(layerDir, { recursive: true, mode: 0o700 });
@@ -224,7 +246,9 @@ export async function setLayerMaxWorkspaces(
         String(maxWorkspaces),
         "--detail",
       );
-      if (reply.ok !== true) return { ok: false, reason: "failed" };
+      if (reply.ok !== true) {
+        return { ok: false, reason: "failed" };
+      }
       const slots: LayerMountSlots = (await probeSlots()) ?? {
         mountedCount: 0,
         maxWorkspaces,

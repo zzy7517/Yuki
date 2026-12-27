@@ -8,13 +8,14 @@
  * Everything runs in temporary directories; nothing reads or writes the live data directory.
  * The real-PTY cases skip with a said reason where there is no python3 to open one.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { LivePty, OpenPty } from "../src/terminal/pty";
-import { findPython } from "../src/terminal/pty";
+import { type LivePty, type OpenPty, findPython } from "../src/terminal/pty";
+
 import {
   TERMINAL_LIMITS,
   TerminalSet,
@@ -85,14 +86,17 @@ describe("terminalSize", () => {
   });
 });
 
+/** One macrotask: the keys a turn held have reached the PTY by the time it resolves. */
+const nextTurn = async () =>
+  new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+
 describe("TerminalSet", () => {
   let set: TerminalSet;
   let fake: ReturnType<typeof fakePty>;
   const events: { id: string; text: string; end: number }[] = [];
   const exits: { id: string; code: number | null }[] = [];
-
-  /** One macrotask: the keys a turn held have reached the PTY by the time it resolves. */
-  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   beforeEach(() => {
     fake = fakePty();
@@ -100,12 +104,18 @@ describe("TerminalSet", () => {
     exits.length = 0;
     set = new TerminalSet({
       open: fake.open,
-      onData: (id, text, end) => events.push({ id, text, end }),
-      onExit: (id, code) => exits.push({ id, code }),
+      onData: (id, text, end) => {
+        events.push({ id, text, end });
+      },
+      onExit: (id, code) => {
+        exits.push({ id, code });
+      },
     });
   });
 
-  afterEach(() => set.dispose());
+  afterEach(() => {
+    set.dispose();
+  });
 
   it("opens, lists by tag, and attaches with the kept output and its end", async () => {
     const info = await set.open({ tag: "a", spawn });
@@ -117,7 +127,9 @@ describe("TerminalSet", () => {
     expect(events).toEqual([{ id: info.terminalId, text: "hello ", end: 6 }]);
     fake.emit("world");
     // A burst inside the window still coalesces on the flush timer.
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
     expect(events).toEqual([
       { id: info.terminalId, text: "hello ", end: 6 },
       { id: info.terminalId, text: "world", end: 11 },
@@ -138,7 +150,7 @@ describe("TerminalSet", () => {
     // One flush at the limit: pending reaches flushChars and goes out at once.
     fake.emit("x".repeat(TERMINAL_LIMITS.flushChars));
     fake.emit("y".repeat(TERMINAL_LIMITS.keepChars));
-    const replay = set.attach(info.terminalId)!;
+    const replay = expectPresent(set.attach(info.terminalId));
     expect(replay.text.length).toBeLessThanOrEqual(TERMINAL_LIMITS.keepChars);
     expect(replay.end).toBe(
       TERMINAL_LIMITS.flushChars + TERMINAL_LIMITS.keepChars,
@@ -153,7 +165,7 @@ describe("TerminalSet", () => {
     fake.emit(
       "a".repeat(TERMINAL_LIMITS.keepChars - 1) + emoji + "z".repeat(10),
     );
-    const replay = set.attach(info.terminalId)!;
+    const replay = expectPresent(set.attach(info.terminalId));
     expect(replay.text.length).toBeLessThanOrEqual(TERMINAL_LIMITS.keepChars);
     expect(replay.text.startsWith("\udc00")).toBe(false);
   });
@@ -173,7 +185,9 @@ describe("TerminalSet", () => {
         fake.emit(piece);
         said += piece;
       }
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
       const replay = set.attach(info.terminalId);
       // The tail never grows past keepChars however long the flood runs, and `end` keeps
       // counting every character.
@@ -306,8 +320,10 @@ describe("TerminalSet", () => {
       opened.push((await set.open({ tag: "a", spawn })).terminalId);
     }
     // open is synchronous now: the refusal throws at the call, not as a rejected promise.
-    expect(() => set.open({ tag: "a", spawn })).toThrow(/at most/);
-    for (const id of opened) set.close(id);
+    expect(() => set.open({ tag: "a", spawn })).toThrow(/at most/u);
+    for (const id of opened) {
+      set.close(id);
+    }
   });
 
   it("dispose ends every terminal", async () => {
@@ -316,7 +332,7 @@ describe("TerminalSet", () => {
     set.dispose();
     expect(set.attach(one.terminalId)).toBeUndefined();
     expect(set.attach(two.terminalId)).toBeUndefined();
-    expect(() => set.open({ tag: "a", spawn })).toThrow(/closed/);
+    expect(() => set.open({ tag: "a", spawn })).toThrow(/closed/u);
   });
 });
 
@@ -336,7 +352,9 @@ describe("a real PTY on this machine", () => {
     output.length = 0;
     exited = undefined;
     set = new TerminalSet({
-      onData: (_id, text, end) => output.push({ text, end }),
+      onData: (_id, text, end) => {
+        output.push({ text, end });
+      },
       onExit: (_id, code) => {
         exited = { code };
       },
@@ -355,8 +373,12 @@ describe("a real PTY on this machine", () => {
   const untilSaid = async (needle: string, ms = 10_000): Promise<string> => {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-      if (said().includes(needle)) return said();
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (said().includes(needle)) {
+        return said();
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
     }
     return said();
   };
@@ -394,15 +416,21 @@ describe("a real PTY on this machine", () => {
 
       // A resize reaches the program: the kernel sends SIGWINCH to the foreground group.
       set.resize(info.terminalId, 132, 43);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 300);
+      });
       send("stty size\n");
       expect(await untilSaid("43 132")).toContain("43 132");
 
       // Ctrl-C interrupts a running command; the shell answers 130.
       send("sleep 30\n");
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 400);
+      });
       send("\x03");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 300);
+      });
       send("echo AFTER-$?\n");
       expect(await untilSaid("AFTER-130")).toContain("AFTER-130");
 
@@ -410,7 +438,9 @@ describe("a real PTY on this machine", () => {
       send("exit 42\n");
       const end = Date.now() + 10_000;
       while (exited === undefined && Date.now() < end) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
       }
       expect(exited).toEqual({ code: 42 });
       expect(set.attach(info.terminalId)?.open).toBe(false);
@@ -423,8 +453,9 @@ describe("a real PTY on this machine", () => {
       process.kill(pid, 0);
       return true;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ESRCH")
+      if (error instanceof Error && "code" in error && error.code === "ESRCH") {
         return false;
+      }
       throw error;
     }
   }
@@ -435,7 +466,9 @@ describe("a real PTY on this machine", () => {
     await expect
       .poll(
         () => {
-          if (!alive(pid)) return undefined;
+          if (!alive(pid)) {
+            return undefined;
+          }
           const ps = spawnSync(
             "ps",
             ["-o", "pid,ppid,pgid,stat,comm", "-p", String(pid)],
@@ -455,13 +488,13 @@ describe("a real PTY on this machine", () => {
       await untilSaid("$ ");
       set.input(info.terminalId, "sleep 100 & echo BG-$!\n");
       // The echo of the command itself contains BG- but no numeric pid.
-      await expect.poll(said, { timeout: 10000 }).toMatch(/BG-\d+/);
-      const child = Number(/BG-(\d+)/.exec(said())?.[1]);
+      await expect.poll(said, { timeout: 10_000 }).toMatch(/BG-\d+/u);
+      const child = Number(/BG-(\d+)/u.exec(said())?.[1]);
       expect(alive(child)).toBe(true);
       set.close(info.terminalId);
       await expectGone(child);
     },
-    30000,
+    30_000,
   );
 
   realPty(
@@ -473,15 +506,17 @@ describe("a real PTY on this machine", () => {
         info.terminalId,
         "(trap '' HUP; exec sleep 100) & echo HUP-$!\n",
       );
-      await expect.poll(said, { timeout: 10000 }).toMatch(/HUP-\d+/);
-      const child = Number(/HUP-(\d+)/.exec(said())?.[1]);
+      await expect.poll(said, { timeout: 10_000 }).toMatch(/HUP-\d+/u);
+      const child = Number(/HUP-(\d+)/u.exec(said())?.[1]);
       expect(alive(child)).toBe(true);
       // Let the background job settle into its own process group and install the HUP trap.
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
       set.close(info.terminalId);
       await expectGone(child);
     },
-    30000,
+    30_000,
   );
 
   realPty(
@@ -490,16 +525,16 @@ describe("a real PTY on this machine", () => {
       async function busy() {
         const { terminalId } = set.open({ tag: "a", spawn: shellSpawn(root) });
         const output = () => set.attach(terminalId)?.text ?? "";
-        await expect.poll(output, { timeout: 10000 }).toContain("$ ");
+        await expect.poll(output, { timeout: 10_000 }).toContain("$ ");
         set.input(
           terminalId,
           "echo SHELL-$$; sh -c 'echo JOB-$$; exec sleep 60'\n",
         );
         await expect
-          .poll(output, { timeout: 10000 })
-          .toMatch(/SHELL-\d+.*JOB-\d+/s);
-        const shell = Number(/SHELL-(\d+)/.exec(output())?.[1]);
-        const job = Number(/JOB-(\d+)/.exec(output())?.[1]);
+          .poll(output, { timeout: 10_000 })
+          .toMatch(/SHELL-\d+.*JOB-\d+/su);
+        const shell = Number(/SHELL-(\d+)/u.exec(output())?.[1]);
+        const job = Number(/JOB-(\d+)/u.exec(output())?.[1]);
         expect(alive(shell)).toBe(true);
         expect(alive(job)).toBe(true);
         return { terminalId, shell, job, output };
@@ -518,11 +553,11 @@ describe("a real PTY on this machine", () => {
       set.input(second.terminalId, "\x03");
       await expectGone(second.job);
       set.input(second.terminalId, "echo OK-$((20+22))\n");
-      await expect.poll(second.output, { timeout: 10000 }).toContain("OK-42");
+      await expect.poll(second.output, { timeout: 10_000 }).toContain("OK-42");
       set.close(second.terminalId);
       await expectGone(second.shell);
     },
-    60000,
+    60_000,
   );
 
   realPty(
@@ -549,7 +584,9 @@ describe("a real PTY on this machine", () => {
       expect(said1).not.toContain("FD3-OPEN");
       const end = Date.now() + 10_000;
       while (exited === undefined && Date.now() < end) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
       }
       expect(exited).toEqual({ code: 0 });
       expect(set.attach(info.terminalId)?.open).toBe(false);
@@ -571,7 +608,9 @@ describe("a real PTY on this machine", () => {
       });
       const end = Date.now() + 10_000;
       while (exited === undefined && Date.now() < end) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
       }
       expect(exited).toEqual({ code: 127 });
       expect(said()).toContain("could not start");

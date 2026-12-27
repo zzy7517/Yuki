@@ -1,4 +1,4 @@
-import { View } from "nsh";
+import { View, type JSX } from "nsh";
 import { row, Screen } from "./theme";
 import { space } from "./tokens";
 import { Selectable } from "./selectable";
@@ -15,9 +15,9 @@ const labelWidth = 84;
 export function Descriptions(props: {
   items: DescriptionItem[];
   layout?: "horizontal" | "vertical";
-}) {
+}): JSX.Element {
   const screen = Screen();
-  const stacked = () =>
+  const stacked = (): boolean =>
     props.layout ? props.layout === "vertical" : screen() === "phone";
   return (
     <If when={props.items.length > 0}>

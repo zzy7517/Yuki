@@ -1,11 +1,14 @@
+import { scriptedCall } from "./scripted-call";
+import { type Layout, Button, Screen } from "../../src/ui";
 import type {
+  OperationResults,
   ConversationSummary,
   MemberView,
   MessageView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -45,7 +48,7 @@ function Fixture() {
   const host = createHost();
   const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "idle";
   const initialMessages = (): MessageView[] => {
-    if (scenario === "running")
+    if (scenario === "running") {
       return [
         row(1, "user", "First prompt"),
         row(2, "agent", "", {
@@ -54,6 +57,7 @@ function Fixture() {
           rootMessageId: "m1",
         }),
       ];
+    }
     return [row(1, "user", "First prompt"), row(2, "agent", "First reply.")];
   };
   const messages = signal<MessageView[]>(initialMessages());
@@ -129,19 +133,24 @@ function Fixture() {
 
   publish();
   host.address.set({ origin: "http://example.invalid" });
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     calls.update((list) => [
       ...list,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
-    if (action === "commands")
+    if (action === "commands") {
       return {
         commands: Array.from({ length: 7 }, (_, i) => ({
           name: "ship" + i,
           argumentHint: "<project>",
         })),
         status: "partial",
-      } as T;
+      };
+    }
     if (target === "conversations" && action === "resetContext") {
       messages.update((list) => [
         ...list,
@@ -151,7 +160,10 @@ function Fixture() {
         }),
       ]);
       publish();
-      return { cleared: 1 } as T;
+      return {
+        cleared: 1,
+        conversations: ["group"],
+      } satisfies OperationResults["conversations"]["resetContext"];
     }
     if (target === "conversations" && action === "retract") {
       const { messageId, keepMessage } = args as {
@@ -159,16 +171,20 @@ function Fixture() {
         keepMessage?: boolean;
       };
       const found = messages().find((entry) => entry.id === messageId);
-      if (!found) return { retracted: false } as T;
+      if (!found) {
+        return {
+          retracted: false,
+        } satisfies OperationResults["conversations"]["retract"];
+      }
       messages.update((list) =>
         list.filter((entry) =>
-          keepMessage ? entry.seq <= found.seq : entry.seq < found.seq,
+          keepMessage === true ? entry.seq <= found.seq : entry.seq < found.seq,
         ),
       );
       publish();
-      return (
-        keepMessage ? { retracted: true } : { retracted: true, message: found }
-      ) as T;
+      return keepMessage === true
+        ? { retracted: true }
+        : { retracted: true, message: found };
     }
     if (target === "conversations" && action === "send") {
       const input = args as { clientId?: string; text: string };
@@ -177,10 +193,11 @@ function Fixture() {
       });
       messages.update((list) => [...list, msg]);
       publish();
-      return { message: msg, replies: [], joined: [], nobody: false } as T;
+      return { message: msg, replies: [], joined: [], nobody: false };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
 
   function settleStopped(partialText: string) {
     messages.update((list) =>
@@ -204,11 +221,15 @@ function Fixture() {
           <View style={{ flexDirection: "row", gap: 8 }}>
             <Button
               label="Finish stop empty"
-              onPress={() => settleStopped("")}
+              onPress={() => {
+                settleStopped("");
+              }}
             />
             <Button
               label="Finish stop partial"
-              onPress={() => settleStopped("Some partial words")}
+              onPress={() => {
+                settleStopped("Some partial words");
+              }}
             />
           </View>
           <Conversation

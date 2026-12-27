@@ -1,33 +1,6 @@
+import { dark, light, border } from "../ui";
 import type { ViewStyle } from "nsh";
-import type { PaletteId } from "./palettes";
-import { setPalette } from "./palettes";
-import { dark, light } from "../ui/theme";
-import { border } from "../ui/tokens";
-
-export {
-  colors,
-  densityDefaults,
-  fill,
-  focusRing,
-  fontFamily,
-  Fonts,
-  groupHeaderStyle,
-  inCompact,
-  type Layout,
-  light,
-  media,
-  monoFontFamily,
-  monospaceFont,
-  Palette,
-  row,
-  Screen,
-  systemFont,
-  type TextFace,
-  textFaces,
-  textSmoothing,
-  textStyle,
-  type TextVariant,
-} from "../ui/theme";
+import { type PaletteId, setPalette } from "./palettes";
 
 /** A missing or still-loading local theme uses the built-in pair. */
 export function palette(

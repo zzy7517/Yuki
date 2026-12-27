@@ -1,6 +1,12 @@
 import type { ProjectView, ProjectDirectoryView } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { signal, View, type JSX } from "nsh";
+
+import { uiText } from "../../i18n";
+import { hasProjectChats } from "../../services/project-chats";
+import { useHost } from "../../services/host";
 import {
+  ConfirmDialog,
+  Selectable,
   ActionMenu,
   ActionItem,
   Label,
@@ -10,31 +16,31 @@ import {
   dialogWidth,
   grow,
   row,
-} from "../../components";
-import { control, space, icon } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { hasProjectChats } from "../../services/project-chats";
-import { useHost } from "../../services/host";
-import { ConfirmDialog, Selectable } from "../../ui";
+  control,
+  space,
+  icon,
+} from "../../ui";
 import { GitBranchDialog } from "./git-branch-dialog";
 import { FolderBrowser } from "./add/folder-browser";
 import { projectFailure } from "./project-failure";
 import type { createDirectoryChoice } from "./directory-choice";
 
-export function projectLocation(project: ProjectView) {
+export function projectLocation(project: ProjectView): string {
   const count = project.directories?.length;
-  if (count === 0) return uiText("noProjectDirectories");
-  return count && count > 1
-    ? uiText("directoryCount", { count }) + " · " + project.display
+  if (count === 0) {
+    return uiText("noProjectDirectories");
+  }
+  return count !== undefined && Boolean(count) && count > 1
+    ? `${uiText("directoryCount", { count })} · ${project.display}`
     : project.display;
 }
 
 export function DirectoryPicker(props: {
   choice: ReturnType<typeof createDirectoryChoice>;
   phone: boolean;
-}) {
+}): JSX.Element {
   const choice = props.choice;
-  const summary = () =>
+  const summary = (): string =>
     choice
       .ids()
       .map((id) => {
@@ -69,7 +75,7 @@ export function DirectoryPicker(props: {
       >
         <Each of={choice.options()} key={(d) => d.id}>
           {(d) => {
-            const position = () => choice.ids().indexOf(d().id);
+            const position = (): number => choice.ids().indexOf(d().id);
             return (
               <ActionItem
                 label={d().display}
@@ -82,7 +88,9 @@ export function DirectoryPicker(props: {
                       ? String(position() + 1)
                       : ""
                 }
-                onSelect={() => choice.toggle(d().id)}
+                onSelect={() => {
+                  choice.toggle(d().id);
+                }}
               />
             );
           }}
@@ -95,15 +103,15 @@ export function DirectoryPicker(props: {
 export function ProjectDirectories(props: {
   project: ProjectView;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const dirs = () => props.project.directories ?? [];
-  const editingBranch = signal<ProjectDirectoryView | undefined>(undefined);
-  const removing = signal<ProjectDirectoryView | undefined>(undefined);
+  const dirs = (): ProjectDirectoryView[] => props.project.directories ?? [];
+  const editingBranch = signal<ProjectDirectoryView | undefined>();
+  const removing = signal<ProjectDirectoryView | undefined>();
   const browsing = signal(false);
   const busy = signal(false);
-  const error = signal<string | undefined>(undefined);
-  function close() {
+  const error = signal<string | undefined>();
+  function close(): void {
     removing.set(undefined);
     browsing.set(false);
     error.set(undefined);
@@ -118,8 +126,10 @@ export function ProjectDirectories(props: {
       | { directoryId: string }
       | { path: string }
       | { directoryIds: string[] },
-  ) {
-    if (busy()) return;
+  ): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {
@@ -134,10 +144,12 @@ export function ProjectDirectories(props: {
       busy.set(false);
     }
   }
-  function move(index: number, delta: number) {
+  function move(index: number, delta: number): void {
     const ids = dirs().map((d) => d.id);
     const [id] = ids.splice(index, 1);
-    if (!id) return;
+    if (!id) {
+      return;
+    }
     ids.splice(index + delta, 0, id);
     void change("reorderDirectories", { directoryIds: ids });
   }
@@ -196,7 +208,9 @@ export function ProjectDirectories(props: {
               >
                 <ActionItem
                   label={uiText("gitEditBranch")}
-                  onSelect={() => editingBranch.set(d())}
+                  onSelect={() => {
+                    editingBranch.set(d());
+                  }}
                 />
               </If>
               <If when={index() > 0}>
@@ -210,13 +224,17 @@ export function ProjectDirectories(props: {
               <If when={index() > 1}>
                 <ActionItem
                   label={uiText("directoryMoveUp")}
-                  onSelect={() => move(index(), -1)}
+                  onSelect={() => {
+                    move(index(), -1);
+                  }}
                 />
               </If>
               <If when={index() + 1 < dirs().length}>
                 <ActionItem
                   label={uiText("directoryMoveDown")}
-                  onSelect={() => move(index(), 1)}
+                  onSelect={() => {
+                    move(index(), 1);
+                  }}
                 />
               </If>
               <ActionItem
@@ -236,8 +254,12 @@ export function ProjectDirectories(props: {
             project={props.project}
             phone={props.phone}
             repo={target()}
-            onSaved={() => editingBranch.set(undefined)}
-            onClose={() => editingBranch.set(undefined)}
+            onSaved={() => {
+              editingBranch.set(undefined);
+            }}
+            onClose={() => {
+              editingBranch.set(undefined);
+            }}
           />
         )}
       </If>

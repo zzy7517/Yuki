@@ -2,18 +2,20 @@
 import {
   ARTIFACT_CHUNK_BYTES,
   type ArtifactReadChunkResult,
+  type ArtifactDetail,
+  type ArtifactVersionView,
 } from "@yuki/client-contracts";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type { Artifacts } from "./index";
 import { compileArtifactScript, usesCompanionScripts } from "./jsx";
 import { artifactLibrary } from "./libs";
 
-const libraryPath = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/;
-const blobPath = /^(?:artifacts\/)?_blob\/([\w-]+)$/;
-const compiledScript = /\.(?:jsx|tsx|ts)$/i;
+const libraryPath = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/u;
+const blobPath = /^(?:artifacts\/)?_blob\/([\w-]+)$/u;
+const compiledScript = /\.(?:jsx|tsx|ts)$/iu;
 
 function missing(): never {
   throw new Refusal("not_found", "No such artifact resource");
@@ -23,10 +25,12 @@ export function artifactVersion(
   artifacts: Artifacts,
   id: string,
   version: number,
-) {
+): { detail: ArtifactDetail; view: ArtifactVersionView } {
   const detail = artifacts.get(id);
   const view = detail?.versions.find((row) => row.version === version);
-  if (detail?.kind !== "html" || !view) return missing();
+  if (detail?.kind !== "html" || !view) {
+    return missing();
+  }
   return { detail, view };
 }
 
@@ -40,19 +44,28 @@ export async function artifactResource(
 ) {
   const view = artifacts.version(id, version, "html");
   const lib = libraryPath.exec(path);
-  if (lib?.[1]) return (await artifactLibrary(lib[1])) ?? missing();
+  if (lib?.[1] !== undefined && lib[1] !== "") {
+    return (await artifactLibrary(lib[1])) ?? missing();
+  }
   const blob = blobPath.exec(path);
-  if (blob?.[1]) return artifacts.blob(id, blob[1]);
+  if (blob?.[1] !== undefined && blob[1] !== "") {
+    return artifacts.blob(id, blob[1]);
+  }
   const resource = await artifacts.readPart(id, version, path);
   if (compiledScript.test(path) || moduleScript) {
     const source = resource.bytes.toString("utf8");
     const imports = usesCompanionScripts(source);
     // Native modules without package imports can keep their original ESM semantics.
-    if (moduleScript && !imports && !compiledScript.test(path)) return resource;
+    if (moduleScript && !imports && !compiledScript.test(path)) {
+      return resource;
+    }
     const companions = new Map<string, string>();
     if (imports) {
       for (const file of view.files ?? []) {
-        if (file.path !== path && /\.(?:[cm]?[jt]sx?|json)$/i.test(file.path)) {
+        if (
+          file.path !== path &&
+          /\.(?:[cm]?[jt]sx?|json)$/iu.test(file.path)
+        ) {
           const part = await artifacts.readPart(id, version, file.path);
           companions.set(file.path, part.bytes.toString("utf8"));
         }
@@ -74,10 +87,11 @@ export async function resourceChunk(
   offset: number,
   module = false,
 ): Promise<ArtifactReadChunkResult> {
-  if (!Number.isSafeInteger(offset) || offset < 0)
+  if (!Number.isSafeInteger(offset) || offset < 0) {
     throw new Refusal("bad_args", "Invalid resource offset");
+  }
   const blob = blobPath.exec(path);
-  if (blob?.[1]) {
+  if (blob?.[1] !== undefined && blob[1] !== "") {
     artifacts.version(id, version, "html");
     const { chunk } = await artifacts.asset(id, {
       action: "read",
@@ -86,9 +100,10 @@ export async function resourceChunk(
     });
     return chunk ?? missing();
   }
-  const moduleScript = module && /\.m?js$/i.test(path);
-  if (!libraryPath.test(path) && !compiledScript.test(path) && !moduleScript)
+  const moduleScript = module && /\.m?js$/iu.test(path);
+  if (!libraryPath.test(path) && !compiledScript.test(path) && !moduleScript) {
     return artifacts.readPartChunk(id, version, path, offset);
+  }
   const { bytes, contentType } = await artifactResource(
     artifacts,
     id,
@@ -111,35 +126,39 @@ export async function resourceChunk(
 
 /** A sandboxed document works both inside the viewer shell and as a single-use
  * CDP target. Its opaque origin never receives a client bridge or shell grant. */
-export function readOnlyPage(html: string, base: string, embedded = true) {
+export function readOnlyPage(
+  html: string,
+  base: string,
+  embedded = true,
+): { policy: string; html: string } {
   // The caller creates the base, including a per-preview random path. No user-supplied URLs.
-  const content = html.replace(
-    /(^|[\s"'(=\x60])\/(?:(?:artifacts|a)\/)?(_libs|_blob)\//g,
-    "$1" + base + "$2/",
+  const content = html.replaceAll(
+    /(^|[\s"'(=\u0060])\/(?:(?:artifacts|a)\/)?(_libs|_blob)\//gu,
+    `$1${base}$2/`,
   );
   const policy = [
     "default-src 'none'",
-    "base-uri " + base,
+    `base-uri ${base}`,
     "form-action 'none'",
     embedded ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
     "frame-src 'none'",
     "sandbox allow-scripts allow-forms",
     "object-src 'none'",
     "worker-src 'none'",
-    "script-src 'unsafe-inline' " + base,
-    "style-src 'unsafe-inline' " + base,
-    "font-src data: " + base,
-    "img-src data: blob: " + base,
-    "media-src data: blob: " + base,
-    "connect-src " + base,
+    `script-src 'unsafe-inline' ${base}`,
+    `style-src 'unsafe-inline' ${base}`,
+    `font-src data: ${base}`,
+    `img-src data: blob: ${base}`,
+    `media-src data: blob: ${base}`,
+    `connect-src ${base}`,
   ].join("; ");
   return {
     policy,
-    html:
-      '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><link rel="icon" href="data:,"><base href="' +
-      base +
-      '"><script>Object.defineProperty(window,"claude",{value:Object.freeze({use:async()=>null})})</script>' +
-      content,
+    html: `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><link rel="icon" href="data:,"><base href="${
+      base
+    }"><script>Object.defineProperty(window,"claude",{value:Object.freeze({use:async()=>null})})</script>${
+      content
+    }`,
   };
 }
 
@@ -148,10 +167,10 @@ export async function openCheckPreview(
   artifacts: Artifacts,
   id: string,
   version: number,
-) {
+): Promise<{ url: string; close: () => Promise<void> }> {
   artifactVersion(artifacts, id, version);
   const page = await artifacts.readText(id, version);
-  const prefix = "/" + randomBytes(24).toString("hex") + "/";
+  const prefix = `/${randomBytes(24).toString("hex")}/`;
   let authority = "";
   let url = "";
   let opened = false;
@@ -161,7 +180,7 @@ export async function openCheckPreview(
     res.setHeader("Cache-Control", "no-store");
     const path = req.url?.split("?")[0];
     if (
-      !path?.startsWith(prefix) ||
+      path?.startsWith(prefix) !== true ||
       req.headers.host !== authority ||
       req.method !== "GET"
     ) {
@@ -205,11 +224,13 @@ export async function openCheckPreview(
     server.close();
     throw new Error("Preview port unavailable");
   }
-  authority = "127.0.0.1:" + address.port;
-  url = "http://" + authority + prefix;
+  authority = `127.0.0.1:${address.port}`;
+  url = `http://${authority}${prefix}`;
   const close = async (): Promise<void> => {
     clearTimeout(expiry);
-    if (!server.listening) return;
+    if (!server.listening) {
+      return;
+    }
     const closed = once(server, "close");
     server.close();
     server.closeAllConnections();

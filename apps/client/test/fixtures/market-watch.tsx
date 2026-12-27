@@ -1,7 +1,8 @@
+import { Button, Palette } from "../../src/ui";
 import type { MarketQuote } from "@yuki/client-contracts";
-import type { WireEvent } from "@yuki/client-contracts/wire";
+import type { WireEvent } from "@yuki/client-transport";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
-import { Button, Palette, palette } from "../../src/components";
+import { palette } from "../../src/components";
 import {
   createMarketWatch,
   MarketContext,
@@ -33,7 +34,12 @@ function Market() {
   const market = createMarketWatch(page);
   return (
     <MarketContext.Provider value={market}>
-      <Button label="Switch view" onPress={() => page.set(!page())} />
+      <Button
+        label="Switch view"
+        onPress={() => {
+          page.set(!page());
+        }}
+      />
       <If when={page()} else={<MarketLine />}>
         <MarketWatchPage layout="desktop" />
       </If>
@@ -57,13 +63,15 @@ function Fixture() {
   }));
   const subscribers = new Set<(event: WireEvent) => void>();
   host.onEvent = (target, fn) => {
-    if (target === "marketWatch") subscribers.add(fn);
+    if (target === "marketWatch") {
+      subscribers.add(fn);
+    }
     return () => {
       subscribers.delete(fn);
     };
   };
   const push = (offset: number, sentAt?: number) => {
-    for (const listener of subscribers)
+    for (const listener of subscribers) {
       listener({
         name: "quote",
         data: {
@@ -72,6 +80,7 @@ function Fixture() {
           sentAt,
         },
       });
+    }
   };
   let release: () => void = () => {};
   const pending = new Promise<void>((resolve) => {
@@ -88,11 +97,15 @@ function Fixture() {
     action: string,
     args: { symbols?: string[]; symbol?: string; interval?: string } = {},
   ) => {
-    if (target !== "marketWatch") throw new Error(target);
+    if (target !== "marketWatch") {
+      throw new Error(target);
+    }
     switch (action) {
       case "watch":
         watched.set(args.symbols?.join(",") ?? "");
-        if (!args.symbols?.length) stops.update((count) => count + 1);
+        if ((args.symbols?.length ?? 0) === 0) {
+          stops.update((count) => count + 1);
+        }
         return { ok: true };
       case "symbols":
         if (failSymbols) {
@@ -112,14 +125,16 @@ function Fixture() {
           failQuotes = false;
           throw new Error("Unavailable quotes");
         }
-        if (variant.includes("hold")) await pending;
+        if (variant.includes("hold")) {
+          await pending;
+        }
         return {
           quotes: args.symbols?.map((symbol) => ({
             ...quote(symbol, prices[symbol] ?? 502),
             asOf: timestamp,
           })),
           // The HTTP envelope is newer than the streamed quote, but its price is older.
-          updatedAt: timestamp + (variant.includes("stale") ? 60000 : 2000),
+          updatedAt: timestamp + (variant.includes("stale") ? 60_000 : 2000),
         };
       case "candles": {
         if (variant.includes("slow-bars") && args.symbol === "BTCUSDT") {
@@ -154,12 +169,24 @@ function Fixture() {
       <Palette.Provider value={() => palette("light", "default")}>
         <View style={{ flex: 1 }}>
           <View style={{ flexDirection: "row" }}>
-            <Button label="Push quote" onPress={() => push(1000)} />
+            <Button
+              label="Push quote"
+              onPress={() => {
+                push(1000);
+              }}
+            />
             <Button
               label="Late tick"
-              onPress={() => push(1000, timestamp + 60000)}
+              onPress={() => {
+                push(1000, timestamp + 60_000);
+              }}
             />
-            <Button label="Fresh tick" onPress={() => push(61000)} />
+            <Button
+              label="Fresh tick"
+              onPress={() => {
+                push(61_000);
+              }}
+            />
             <Button label="Release snapshot" onPress={release} />
             <Text>{`watch=${watched()}`}</Text>
             <Text>{`stops=${stops()}`}</Text>

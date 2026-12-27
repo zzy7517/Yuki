@@ -1,9 +1,5 @@
-import type { SshHostView } from "@yuki/client-contracts";
-import type { ViewStyle } from "nsh";
-import type { Layout } from "../../components";
-import { Popover, Sheet } from "nsh/base";
-import { reduceMotion, safeArea, signal, View } from "nsh";
 import {
+  type Layout,
   Button,
   colors,
   focusRing,
@@ -12,22 +8,34 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { menuMotion } from "../../components/motion";
-import { screenInsets } from "../../ui/safe-area";
-import { showToast } from "../../components/toast";
-import {
+  menuMotion,
+  screenInsets,
   control,
   icon,
   radius,
   shadow,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import type { SshHostView } from "@yuki/client-contracts";
+import {
+  type ViewStyle,
+  reduceMotion,
+  safeArea,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+
+import { Popover, Sheet } from "nsh/base";
+
+import { canHover } from "../../ui/pointer";
+
+import { showToast } from "../../components/toast";
+
 import { uiText } from "../../i18n";
 import { SshHostForm } from "../settings/ssh/ssh-host-form";
-import { isHostChoice, useHostChoices } from "./host-choices";
+import { isHostChoice, useHostChoices, type HostChoice } from "./host-choices";
 import { HostList, useHostConnect } from "./host-list";
 
 /** The popup's width: a name, the line under it (a status word and what it is), and Connect beside them. */
@@ -52,14 +60,14 @@ export function HostSelector(props: {
   triggerStyle?: ViewStyle;
   /** Hears of a connection brought up from here once it is up or has given up; a failure is a toast without it. */
   onSettled?: (host: SshHostView) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const choices = useHostChoices();
   const open = signal(false);
   const adding = signal(false);
-  const phone = () => props.layout === "phone";
-  const thisComputer = () => choices()[0];
-  const chosen = () =>
+  const phone = (): boolean => props.layout === "phone";
+  const thisComputer = (): HostChoice => choices()[0];
+  const chosen = (): HostChoice | undefined =>
     choices().find((one) => isHostChoice(props.value, one, thisComputer()));
   const rise = () => menuMotion("start", reduceMotion());
   const connect = useHostConnect((one) => {
@@ -68,14 +76,15 @@ export function HostSelector(props: {
       return;
     }
     const failure = one.connection?.failure;
-    if (failure)
+    if (failure) {
       showToast({ title: failure.text, body: failure.next, tone: "red" });
+    }
   });
-  function pick(machineId: string | undefined) {
+  function pick(machineId: string | undefined): void {
     props.onChange(machineId);
     open.set(false);
   }
-  const list = (sheet: boolean) => (
+  const list = (sheet: boolean): JSX.Element => (
     <HostList
       sheet={sheet}
       value={props.value}
@@ -89,9 +98,10 @@ export function HostSelector(props: {
   );
 
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   /** The picker's trigger. A popup's is the pressable and names itself; a sheet's sits nameless in a pressable of its own. */
-  const trigger = (pressable: boolean) => (
+  const trigger = (pressable: boolean): JSX.Element => (
     <View
       role={pressable ? "button" : undefined}
       accessibilityLabel={pressable ? uiText("sshHostLabel") : undefined}
@@ -123,7 +133,7 @@ export function HostSelector(props: {
       <Icon name="down" size={icon.sm} tone="muted" />
     </View>
   );
-  const title = () => chosen()?.name ?? uiText("sshHostThisComputer");
+  const title = (): string => chosen()?.name ?? uiText("sshHostThisComputer");
   return (
     <>
       <If
@@ -135,7 +145,9 @@ export function HostSelector(props: {
             offset={3}
             margin={8}
             open={open()}
-            onOpenChange={(event) => open.set(event.open)}
+            onOpenChange={(event) => {
+              open.set(event.open);
+            }}
             popupStyle={{
               width: popupWidth,
               borderWidth: 1,
@@ -179,7 +191,9 @@ export function HostSelector(props: {
           accessibilityLabel={uiText("sshHostLabel")}
           accessibilityState={{ expanded: open() }}
           accessibilityValue={{ text: chosen()?.name ?? "" }}
-          onPress={() => open.set(!open())}
+          onPress={() => {
+            open.set(!open());
+          }}
           focusVisibleStyle={focusRing(c())}
           style={{ minWidth: 0, cursor: "pointer" }}
         >
@@ -188,7 +202,9 @@ export function HostSelector(props: {
         <Sheet
           side="bottom"
           open={open()}
-          onOpenChange={(event) => open.set(event.open)}
+          onOpenChange={(event) => {
+            open.set(event.open);
+          }}
           popupStyle={{
             width: "100%",
             borderTopWidth: 1,
@@ -233,7 +249,9 @@ export function HostSelector(props: {
               iconSize={icon.md}
               tone="ghost"
               size={control.lg}
-              onPress={() => open.set(false)}
+              onPress={() => {
+                open.set(false);
+              }}
             />
           </View>
           <SmoothScroll role="menu" style={{ flexShrink: 1 }} scrollbar={false}>
@@ -242,7 +260,12 @@ export function HostSelector(props: {
         </Sheet>
       </If>
       <If when={adding()}>
-        <SshHostForm phone={phone()} onClose={() => adding.set(false)} />
+        <SshHostForm
+          phone={phone()}
+          onClose={() => {
+            adding.set(false);
+          }}
+        />
       </If>
     </>
   );

@@ -4,6 +4,8 @@
  * multi-terminal PTY state with live event emission and disconnect/reconnect simulation, and
  * multi-turn temporary sessions (`taskWorkspace.sessionCreate` / `sessionList`).
  */
+import { fixtureList, fixtureRecord } from "../fixture-values";
+import { expectPresent } from "../../../../test/expect-present";
 import {
   workspaceMatches,
   type BoardTaskDetail,
@@ -17,7 +19,7 @@ import {
   type WorkspaceStatusView,
   type WorkspaceTerminalInfo,
 } from "@yuki/client-contracts";
-import { initialWireState, WireError } from "@yuki/client-contracts/wire";
+import { initialWireState, WireError } from "@yuki/client-transport";
 import {
   colorScheme,
   mount,
@@ -29,7 +31,7 @@ import {
   windowSize,
 } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Palette, Screen, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
 import { resetShortcuts } from "../../src/ui/behaviors/workspace-shortcuts";
 import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
@@ -37,7 +39,7 @@ import { createTaskLinks } from "../../src/app/task-links";
 import { FreeChatsControl } from "../../src/navigation/free-chats";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
-import { Button, Modal } from "../../src/ui";
+import { Button, Modal, Palette, Screen, type Layout } from "../../src/ui";
 
 const now = Date.UTC(2026, 11, 21, 8, 30);
 
@@ -265,8 +267,9 @@ function Fixture(props: {
     };
   };
   const emit = (target: string, name: string, data: unknown) => {
-    for (const listener of listeners.get(target) ?? [])
+    for (const listener of listeners.get(target) ?? []) {
       listener({ name, data });
+    }
   };
 
   // Seed files on disk.
@@ -511,7 +514,7 @@ function Fixture(props: {
           { agentId: "ada", sessionId: "s-main-2", lastSeq: 1, status: "idle" },
         ],
         timeline: {
-          messages: convTimelines.get("exec-t2")!,
+          messages: expectPresent(convTimelines.get("exec-t2")),
           hasMore: false,
           held: [],
         },
@@ -538,7 +541,7 @@ function Fixture(props: {
           { agentId: "ada", sessionId: "s-main-3", lastSeq: 1, status: "idle" },
         ],
         timeline: {
-          messages: convTimelines.get("exec-t3")!,
+          messages: expectPresent(convTimelines.get("exec-t3")),
           hasMore: false,
           held: [],
         },
@@ -580,8 +583,9 @@ function Fixture(props: {
     "taskWorkspace.sessionDiscard",
   ];
 
-  if (props.scenario === "sessionOnly" || props.scenario === "none")
+  if (props.scenario === "sessionOnly" || props.scenario === "none") {
     ops.splice(ops.indexOf("taskWorkspace.terminalOpen"), 1);
+  }
   if (props.scenario === "terminalOnly" || props.scenario === "none") {
     ops.splice(ops.indexOf("taskWorkspace.sessionCreate"), 1);
     ops.splice(ops.indexOf("conversations.discardDraft"), 1);
@@ -750,7 +754,9 @@ function Fixture(props: {
       };
       if (props.scenario === "runtimeContext") {
         for (const member of members) {
-          if (!member.sessionId) continue;
+          if (member.sessionId === null || member.sessionId === "") {
+            continue;
+          }
           nextTargets[`sessions.${member.sessionId}`] = {
             sections: {
               context: {
@@ -799,7 +805,9 @@ function Fixture(props: {
     record(label);
 
     if (target === "sessions") {
-      if (action === "resync") return { ok: true };
+      if (action === "resync") {
+        return { ok: true };
+      }
       if (action === "breakdown") {
         return {
           breakdown: {
@@ -835,7 +843,10 @@ function Fixture(props: {
         const requested =
           typeof args.runtime === "string" ? args.runtime : undefined;
         return {
-          runtimes: requested ? all.filter((one) => one.id === requested) : all,
+          runtimes:
+            requested !== undefined && requested !== ""
+              ? all.filter((one) => one.id === requested)
+              : all,
         };
       }
       if (action === "resolveRuntime") {
@@ -863,7 +874,9 @@ function Fixture(props: {
     }
 
     if (target === "conversations") {
-      if (action === "read") return { ok: true };
+      if (action === "read") {
+        return { ok: true };
+      }
       if (action === "create") {
         const wt = args.workspaceTask as
           | { taskId?: string; directoryId?: string; resumeId?: string }
@@ -958,7 +971,9 @@ function Fixture(props: {
       if (action === "discardDraft") {
         const id = String(args.conversationId);
         const pending = tempSessions.get(id);
-        if (!pending?.draft) return { discarded: false };
+        if (!pending?.draft) {
+          return { discarded: false };
+        }
         tempSessions.delete(id);
         convInfos.delete(id);
         convMembers.delete(id);
@@ -973,10 +988,11 @@ function Fixture(props: {
             code: "no_workspace",
           });
         }
-        if (props.scenario === "sending")
+        if (props.scenario === "sending") {
           await new Promise<void>((done) => {
             finishSend = done;
           });
+        }
         const list = convTimelines.get(cid) ?? [];
         const seq1 = list.length + 1;
         const clientId =
@@ -984,7 +1000,9 @@ function Fixture(props: {
             ? args.clientId
             : undefined;
         const prior = list.find((one) => one.id === clientId);
-        if (prior) return { message: prior };
+        if (prior) {
+          return { message: prior };
+        }
         const msgId = clientId ?? `u-${cid}-${seq1}`;
         const userMsg: MessageView = {
           id: msgId,
@@ -1000,7 +1018,7 @@ function Fixture(props: {
           mentions: [],
           rootMessageId: msgId,
           replyToId: null,
-          data: clientId ? { clientId } : {},
+          data: clientId !== undefined && clientId !== "" ? { clientId } : {},
           createdAt: now + seq1,
           updatedAt: now + seq1,
         };
@@ -1030,18 +1048,17 @@ function Fixture(props: {
         const session = tempSessions.get(cid);
         if (session) {
           delete session.draft;
-          if (seq1 === 1) {
-            const derived = String(args.text ?? "").trim();
-            if (derived) {
-              session.name = derived;
-              const info = convInfos.get(cid);
-              if (info)
-                convInfos.set(cid, {
-                  ...info,
-                  name: derived,
-                  nameSource: "derived",
-                });
-            }
+        }
+        const derived = userMsg.text.trim();
+        if (session && seq1 === 1 && derived !== "") {
+          session.name = derived;
+          const info = convInfos.get(cid);
+          if (info) {
+            convInfos.set(cid, {
+              ...info,
+              name: derived,
+              nameSource: "derived",
+            });
           }
         }
         pushState();
@@ -1069,7 +1086,9 @@ function Fixture(props: {
         }
         return { ok: true };
       }
-      if (action === "stop") return { stopped: true };
+      if (action === "stop") {
+        return { stopped: true };
+      }
       return { ok: true };
     }
 
@@ -1109,7 +1128,9 @@ function Fixture(props: {
             releaseStatus = resolve;
           });
         }
-        if (taskId === "t3") return t3Status;
+        if (taskId === "t3") {
+          return t3Status;
+        }
         if (delayedDiffs) {
           const paths = [
             ...Array.from({ length: 17 }, (_, index) => `src/${index}.ts`),
@@ -1122,8 +1143,9 @@ function Fixture(props: {
             minus: 0,
           };
         }
-        if (props.scenario === "emptyCategory" && statusCallCount >= 2)
+        if (props.scenario === "emptyCategory" && statusCallCount >= 2) {
           return { ...t2Status, truncated: true };
+        }
         if (
           props.scenario === "changeCategories" ||
           props.scenario === "emptyCategory" ||
@@ -1165,7 +1187,9 @@ function Fixture(props: {
         }
         if (props.scenario === "staleCacheRevalidate") {
           const changes = [...t2Status.changes, changedFile("tests/login.ts")];
-          if (statusCallCount >= 2) changes.push(changedFile("README.md"));
+          if (statusCallCount >= 2) {
+            changes.push(changedFile("README.md"));
+          }
           return {
             ...t2Status,
             changes,
@@ -1173,7 +1197,9 @@ function Fixture(props: {
           };
         }
         if (props.scenario === "compare-fetch") {
-          if (args.refreshRemote === true) fetchedCompare = true;
+          if (args.refreshRemote === true) {
+            fetchedCompare = true;
+          }
           return {
             ...t2Status,
             comparison: {
@@ -1291,7 +1317,7 @@ function Fixture(props: {
               path,
               hunks: [
                 {
-                  ...loginDiff.hunks[0]!,
+                  ...expectPresent(loginDiff.hunks[0]),
                   lines: [
                     {
                       kind: "add",
@@ -1372,9 +1398,20 @@ function Fixture(props: {
         return { ...loginDiff, path };
       }
       if (action === "diffBatch") {
-        const rawItems = Array.isArray(args.items) ? args.items : [];
+        const rawItems = fixtureList(args.items).map((value) => {
+          const { path, from } = fixtureRecord(value);
+          if (
+            typeof path !== "string" ||
+            (from !== undefined && typeof from !== "string")
+          ) {
+            throw new TypeError("Invalid diff path");
+          }
+          return { path, from };
+        });
         if (delayedDiffs) {
-          for (const item of rawItems) record(`requested:${item.path}`);
+          for (const item of rawItems) {
+            record(`requested:${item.path}`);
+          }
           await diffGate;
         }
         if (
@@ -1394,7 +1431,7 @@ function Fixture(props: {
           | { ok: true; diff: WorkspaceDiffView }
           | { ok: false; code: string; message: string }
         > = {};
-        for (const item of rawItems as { path: string; from?: string }[]) {
+        for (const item of rawItems) {
           const key = JSON.stringify([item.path, item.from ?? null]);
           const diff = args.committed
             ? { ...committedLoginDiff, path: item.path }
@@ -1473,9 +1510,13 @@ function Fixture(props: {
       if (action === "terminalInput") {
         const id = String(args.terminalId);
         const term = terminals.get(id);
-        if (!term) return { ok: false };
+        if (!term) {
+          return { ok: false };
+        }
         const chunk = String(args.data ?? "");
-        if (chunk === "\x17") record("Ctrl+W");
+        if (chunk === "\u0017") {
+          record("Ctrl+W");
+        }
         if ((term.output + chunk).endsWith("exit\r")) {
           term.info.open = false;
           term.info.code = 0;
@@ -1489,7 +1530,9 @@ function Fixture(props: {
         });
         return { ok: true };
       }
-      if (action === "terminalResize") return { ok: true };
+      if (action === "terminalResize") {
+        return { ok: true };
+      }
       if (action === "terminalClose") {
         const id = String(args.terminalId);
         const term = terminals.get(id);
@@ -1552,8 +1595,9 @@ function Fixture(props: {
       if (action === "sessionDiscard") {
         const id = String(args.conversationId);
         const pending = tempSessions.get(id);
-        if (!pending?.draft || pending.taskId !== taskId)
+        if (!pending?.draft || pending.taskId !== taskId) {
           return { discarded: false };
+        }
         tempSessions.delete(id);
         convInfos.delete(id);
         convMembers.delete(id);
@@ -1614,15 +1658,15 @@ function Fixture(props: {
                 </If>
                 <Button
                   label="Switch task"
-                  onPress={() =>
-                    activeTask.set(activeTask() === "t2" ? "t3" : "t2")
-                  }
+                  onPress={() => {
+                    activeTask.set(activeTask() === "t2" ? "t3" : "t2");
+                  }}
                 />
                 <Button
                   label="Toggle offline"
-                  onPress={() =>
-                    pushState(hostStatus === "open" ? "reconnecting" : "open")
-                  }
+                  onPress={() => {
+                    pushState(hostStatus === "open" ? "reconnecting" : "open");
+                  }}
                 />
                 <Button
                   label="Break workspace"
@@ -1642,11 +1686,11 @@ function Fixture(props: {
                 />
                 <Button
                   label="Check drafts"
-                  onPress={() =>
+                  onPress={() => {
                     restartState.set(
                       hasWorkspaceDrafts(host) ? "Dirty" : "Clean",
-                    )
-                  }
+                    );
+                  }}
                 />
                 <If when={props.scenario === "restart"}>
                   <Button
@@ -1654,8 +1698,10 @@ function Fixture(props: {
                     onPress={() => {
                       const missing: Record<string, true> = {};
                       for (const [id, session] of tempSessions) {
-                        if (!session.draft) continue;
-                        missing["conversations." + id] = true;
+                        if (!session.draft) {
+                          continue;
+                        }
+                        missing[`conversations.${id}`] = true;
                         tempSessions.delete(id);
                         convInfos.delete(id);
                         convMembers.delete(id);

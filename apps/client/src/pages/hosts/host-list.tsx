@@ -1,5 +1,3 @@
-import type { SshHostView } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -8,18 +6,20 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { shownWhile } from "../../ui/pending";
-import { StatusDot } from "../../components/status-dot";
-import {
+  StatusDot,
   control,
   icon,
   opacity,
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import type { SshHostView } from "@yuki/client-contracts";
+import { effect, signal, View, type JSX } from "nsh";
+
+import { canHover } from "../../ui/pointer";
+import { shownWhile } from "../../ui/pending";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import {
@@ -33,7 +33,7 @@ import { type HostChoice, isHostChoice, useHostChoices } from "./host-choices";
 export const hostRowHeight = { popup: 48, sheet: 52 } as const;
 
 /** The selected row's mark: a dot in the slot every row keeps for it. */
-function Mark(props: { chosen: () => boolean }) {
+function Mark(props: { chosen: () => boolean }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -69,21 +69,27 @@ export function useHostConnect(onSettled?: (host: SshHostView) => void) {
   const keeps = useSshConnections();
   const sshHosts = useSshHosts();
   /** The SSH host whose connection was started here. */
-  const watched = signal<string | undefined>(undefined);
+  const watched = signal<string | undefined>();
   // A status that never moved from "disconnected" is one the host never took up: let it go.
   let sawItMove = false;
   effect(() => {
     const id = watched();
-    if (!id) return;
+    if (id === undefined || id === "") {
+      return;
+    }
     const one = sshHosts().find((entry) => entry.id === id);
     const status = one?.connection?.status;
     if (status === undefined || status === "disconnected") {
-      if (sawItMove) watched.set(undefined);
+      if (sawItMove) {
+        watched.set(undefined);
+      }
       return;
     }
     sawItMove = true;
     // Dropped on the way: still the host's to bring back, and still watched here.
-    if (status === "reconnecting") return;
+    if (status === "reconnecting") {
+      return;
+    }
     if (status === "connected") {
       // Up: what was started here is done, and the page hears of it (the row stops saying it is
       // being connected).
@@ -98,13 +104,17 @@ export function useHostConnect(onSettled?: (host: SshHostView) => void) {
     }
   });
   /** Connect `one`; how it goes is read off the host afterwards. */
-  async function connect(one: SshHostView) {
-    if (!keeps() || !host.can("sshHosts.connect")) return;
+  async function connect(one: SshHostView): Promise<void> {
+    if (!keeps() || !host.can("sshHosts.connect")) {
+      return;
+    }
     sawItMove = false;
     const result = await host.action(() =>
       host.call("sshHosts", "connect", { hostId: one.id }),
     );
-    if (result !== undefined) watched.set(one.id);
+    if (result !== undefined) {
+      watched.set(one.id);
+    }
   }
   return {
     connect,
@@ -129,18 +139,21 @@ export function HostList(props: {
   connect: ReturnType<typeof useHostConnect>;
   /** "Add remote host" was chosen; the row is drawn when the host adds SSH hosts. */
   onAddHost?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const keeps = useSshConnections();
   const choices = useHostChoices();
-  const thisComputer = () => choices()[0];
-  function pick(one: HostChoice) {
-    if (one.closed !== undefined) return;
+  const thisComputer = (): HostChoice => choices()[0];
+  function pick(one: HostChoice): void {
+    if (one.closed !== undefined) {
+      return;
+    }
     props.onPick(one.machineId);
     // A host that keeps connections has to be up before a folder is asked of it.
-    if (one.ssh && keeps() && !sshUp(one.ssh))
+    if (one.ssh && keeps() && !sshUp(one.ssh)) {
       void props.connect.connect(one.ssh);
+    }
   }
   return (
     <>
@@ -151,7 +164,9 @@ export function HostList(props: {
             chosen={isHostChoice(props.value, one(), thisComputer())}
             sheet={props.sheet}
             connecting={props.connect.connecting(one().ssh!)}
-            onPick={() => pick(one())}
+            onPick={() => {
+              pick(one());
+            }}
           />
         )}
       </Each>
@@ -224,20 +239,22 @@ function HostRow(props: {
   /** Its connection is being brought up from the page that lists it. */
   connecting: boolean;
   onPick: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const closed = () => props.choice.closed !== undefined;
+  const closed = (): boolean => props.choice.closed !== undefined;
   /** Its connection is being brought up, by the host on its own or from the page that lists it. */
-  const busy = () => props.choice.settling || props.connecting;
+  const busy = (): boolean => props.choice.settling || props.connecting;
   /** Said to be so only once it has lasted a moment (DESIGN §12): until then the row is as it stood, and Connect beside it is not to be pressed. */
   const saying = shownWhile(busy);
   let stood = props.choice;
   effect(() => {
-    if (!busy()) stood = props.choice;
+    if (!busy()) {
+      stood = props.choice;
+    }
   });
-  const said = () => (busy() && !saying() ? stood : props.choice);
+  const said = (): HostChoice => (busy() && !saying() ? stood : props.choice);
   /** An SSH host that is not up and not said to be being brought up: Connect beside it does what choosing it does. */
-  const notUp = () => !said().up && !said().settling;
+  const notUp = (): boolean => !said().up && !said().settling;
   return (
     <View
       role="menuitemradio"

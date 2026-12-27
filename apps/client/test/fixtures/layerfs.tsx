@@ -1,3 +1,5 @@
+import type { OperationResults } from "@yuki/client-contracts";
+import { scriptedCall } from "./scripted-call";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { LayerPanel } from "../../src/pages/settings/layerfs-panel";
 import { createHost, Host } from "../../src/services/host";
@@ -23,10 +25,9 @@ function Fixture() {
   const calls = signal<string[]>([]);
   const opened = signal<string[]>([]);
   const sent = signal("");
-  const openTask = (id: string) =>
-    opened.update((all) => [...all, "opened:" + id]);
-  const openChat = (id: string) =>
-    opened.update((all) => [...all, "opened-chat:" + id]);
+  const openChat = (id: string) => {
+    opened.update((all) => [...all, `opened-chat:${id}`]);
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -38,9 +39,7 @@ function Fixture() {
       "layerfs.disable",
       "conversations.ensureGlobalLeader",
       "conversations.send",
-      "tasks.create",
       ...(chatScenario ? ["layerfs.installChat"] : []),
-      ...(url.includes("old") ? [] : ["layerfs.installTask"]),
     ],
     targets: {
       ...state.targets,
@@ -57,25 +56,25 @@ function Fixture() {
       },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     const given = (args ?? {}) as {
       machineId?: string;
       maxWorkspaces?: number;
       conversationId?: string;
       title?: string;
-      description?: string;
-      projectId?: string;
       agentId?: string;
       locale?: string;
     };
     const id = given.machineId ?? given.conversationId ?? "";
     calls.update((all) => [
       ...all,
-      target +
-        "." +
-        action +
-        (id ? " " + id : "") +
-        (given.maxWorkspaces !== undefined ? " " + given.maxWorkspaces : ""),
+      `${target}.${action}${
+        id ? ` ${id}` : ""
+      }${given.maxWorkspaces !== undefined ? ` ${given.maxWorkspaces}` : ""}`,
     ]);
     if (action === "setLimit") {
       if (inUseScenario) {
@@ -87,7 +86,7 @@ function Fixture() {
             maxWorkspaces,
             daemonRunning: true,
           },
-        } as T;
+        };
       }
       maxWorkspaces = given.maxWorkspaces ?? maxWorkspaces;
       return {
@@ -98,52 +97,51 @@ function Fixture() {
           maxWorkspaces,
           daemonRunning: false,
         },
-      } as T;
+      };
     }
     if (action === "installChat") {
       if (fail) {
         fail = false;
         throw new Error("offline");
       }
-      if (url.includes("need-agent") && !given.agentId)
-        return { kind: "agent" } as T;
+      if (url.includes("slow")) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      if (url.includes("recheck")) {
+        states.set(id, "automatic");
+        return {
+          kind: "changed",
+        } satisfies OperationResults["layerfs"]["installChat"];
+      }
+      if (
+        url.includes("need-agent") &&
+        (given.agentId === undefined || given.agentId === "")
+      ) {
+        return {
+          kind: "agent",
+        } satisfies OperationResults["layerfs"]["installChat"];
+      }
+      if (!chatScenario) {
+        throw new Error("Installation chat not available");
+      }
       sent.set([given.machineId, given.title, given.locale].join(" "));
       return {
         kind: "chat",
-        conversationId: "chat-" + given.machineId,
+        conversationId: `chat-${given.machineId}`,
         created: true,
-      } as T;
+      } satisfies OperationResults["layerfs"]["installChat"];
     }
-    if (action === "installTask") {
-      if (fail) {
-        fail = false;
-        throw new Error("offline");
-      }
-      if (url.includes("slow"))
-        await new Promise<void>((done) => {
-          release = done;
-        });
-      if (url.includes("choose") && !given.projectId)
-        return {
-          kind: "project",
-          choices: [
-            { id: "site", name: "Website" },
-            { id: "app", name: "Mobile" },
-          ],
-        } as T;
-      if (url.includes("worker"))
-        return { kind: "worker", projectId: "site" } as T;
-      sent.set([given.projectId, given.title, given.description].join(" "));
-      states.set("local", "automatic");
-      return { kind: "task", taskId: "task-37", created: true } as T;
+    if (action === "install" && failures.length > 0) {
+      return failures.shift();
     }
-    if (action === "install" && failures.length) return failures.shift() as T;
-    if (action === "install" || action === "disable")
+    if (action === "install" || action === "disable") {
       states.set(id, action === "install" ? "enabled" : "disabled");
-    if (states.has(id))
-      return (
-        action === "guide" ? { status: states.get(id) } : states.get(id)
-      ) as T;
+    }
+    if (states.has(id)) {
+      return action === "guide" ? { status: states.get(id) } : states.get(id);
+    }
     if (action === "guide") {
       if (slotsScenario) {
         return {
@@ -163,7 +161,7 @@ function Fixture() {
               daemonRunning: inUseScenario,
             },
           },
-        } as T;
+        };
       }
       reads++;
       const checks = {
@@ -183,23 +181,21 @@ function Fixture() {
         status:
           reads <= 2 ? "needsFuse" : reads === 3 ? "noPackage" : "installable",
         checks,
-      } as T;
+      };
     }
-    if (action === "status")
-      return (
-        askScenario
-          ? id === "blocked" && chatScenario
-            ? "needsFuse"
-            : "noPackage"
-          : id === "local"
-            ? "installable"
-            : id === "blocked"
-              ? "needsFuse"
-              : "disabled"
-      ) as T;
-    return (action === "disable" ? "disabled" : "enabled") as T;
-  };
-  if (guided || slotsScenario)
+    if (action === "status") {
+      if (id === "blocked") {
+        return "needsFuse";
+      }
+      if (askScenario) {
+        return "noPackage";
+      }
+      return id === "local" ? "installable" : "disabled";
+    }
+    return action === "disable" ? "disabled" : "enabled";
+  }
+  host.call = scriptedCall(replyToHost);
+  if (guided || slotsScenario) {
     return (
       <Host.Provider value={host}>
         <View style={{ flex: 1 }}>
@@ -208,6 +204,7 @@ function Fixture() {
         </View>
       </Host.Provider>
     );
+  }
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
@@ -219,14 +216,23 @@ function Fixture() {
             machineId={local()}
             projectId={url.includes("project") ? "site" : undefined}
             online
-            onTask={openTask}
             onConversation={chatScenario ? openChat : undefined}
           />
         </If>
-        <View testID="switch" onPress={() => local.set("dev")}>
+        <View
+          testID="switch"
+          onPress={() => {
+            local.set("dev");
+          }}
+        >
           <Text>Switch</Text>
         </View>
-        <View testID="leave" onPress={() => shown.set(false)}>
+        <View
+          testID="leave"
+          onPress={() => {
+            shown.set(false);
+          }}
+        >
           <Text>Leave</Text>
         </View>
         <View testID="release" onPress={() => release?.()}>
@@ -235,7 +241,6 @@ function Fixture() {
         <LayerPanel
           machineId="dev"
           online
-          onTask={openTask}
           onConversation={chatScenario ? openChat : undefined}
         />
         <LayerPanel

@@ -239,7 +239,9 @@ const FIELD_BOUNDS: readonly {
 ];
 
 function parseNonNegativeInt(raw: string): number | null {
-  if (!/^\d+$/.test(raw)) return null;
+  if (!/^\d+$/u.test(raw)) {
+    return null;
+  }
   const value = Number.parseInt(raw, 10);
   return Number.isSafeInteger(value) ? value : null;
 }
@@ -254,23 +256,29 @@ function parseField(
   },
 ): ParsedCronField | string {
   const trimmed = raw.trim();
-  if (trimmed === "") return `Empty ${bounds.name} field`;
+  if (trimmed === "") {
+    return `Empty ${bounds.name} field`;
+  }
   const values = new Set<number>();
   const isWildcard = trimmed === "*";
   const parts = trimmed.split(",");
 
   for (const part of parts) {
-    if (part === "") return `Empty list entry in ${bounds.name} field`;
+    if (part === "") {
+      return `Empty list entry in ${bounds.name} field`;
+    }
     const slashParts = part.split("/");
-    if (slashParts.length > 2)
+    if (slashParts.length > 2) {
       return `Invalid step syntax '${part}' in ${bounds.name} field`;
+    }
 
     const base = slashParts[0]!;
     let step = 1;
     if (slashParts.length === 2) {
       const parsedStep = parseNonNegativeInt(slashParts[1]!);
-      if (parsedStep === null || parsedStep <= 0)
+      if (parsedStep === null || parsedStep <= 0) {
         return `Invalid step '${slashParts[1]!}' in ${bounds.name} field`;
+      }
       step = parsedStep;
     }
 
@@ -278,11 +286,12 @@ function parseField(
     let end: number;
     if (base === "*") {
       start = bounds.min;
-      end = bounds.wrapSeven ? 6 : bounds.max;
+      end = bounds.wrapSeven === true ? 6 : bounds.max;
     } else if (base.includes("-")) {
       const rangeParts = base.split("-");
-      if (rangeParts.length !== 2)
+      if (rangeParts.length !== 2) {
         return `Invalid range '${base}' in ${bounds.name} field`;
+      }
       const lo = parseNonNegativeInt(rangeParts[0]!);
       const hi = parseNonNegativeInt(rangeParts[1]!);
       if (
@@ -291,39 +300,47 @@ function parseField(
         lo < bounds.min ||
         hi > bounds.max ||
         lo > hi
-      )
+      ) {
         return `Range '${base}' out of bounds in ${bounds.name} field`;
+      }
       start = lo;
       end = hi;
     } else {
-      if (slashParts.length === 2)
+      if (slashParts.length === 2) {
         return `Step '${part}' requires '*' or a range in ${bounds.name} field`;
+      }
       const single = parseNonNegativeInt(base);
-      if (single === null || single < bounds.min || single > bounds.max)
+      if (single === null || single < bounds.min || single > bounds.max) {
         return `Value '${base}' out of bounds in ${bounds.name} field`;
+      }
       start = single;
       end = single;
     }
 
     for (let current = start; current <= end; current += step) {
-      values.add(bounds.wrapSeven && current === 7 ? 0 : current);
+      values.add(bounds.wrapSeven === true && current === 7 ? 0 : current);
     }
   }
 
-  if (values.size === 0) return `No matching values in ${bounds.name} field`;
+  if (values.size === 0) {
+    return `No matching values in ${bounds.name} field`;
+  }
   return { isWildcard, values };
 }
 
 export function parseCronExpression(expression: string): ParsedCronExpression {
-  const tokens = expression.trim().split(/\s+/);
-  if (tokens.length !== 5)
+  const tokens = expression.trim().split(/\s+/u);
+  if (tokens.length !== 5) {
     throw new Error(
       `Cron expression must have 5 fields (got ${String(tokens.length)})`,
     );
+  }
   const fields: ParsedCronField[] = [];
   for (let index = 0; index < 5; index++) {
     const parsed = parseField(tokens[index]!, FIELD_BOUNDS[index]!);
-    if (typeof parsed === "string") throw new Error(parsed);
+    if (typeof parsed === "string") {
+      throw new TypeError(parsed);
+    }
     fields.push(parsed);
   }
   return {
@@ -346,7 +363,9 @@ export function validateCronExpression(expression: string): string | null {
 
 export function validateScheduleTimezone(timezone: string): string | null {
   const trimmed = timezone.trim();
-  if (trimmed === "") return "Timezone is required";
+  if (trimmed === "") {
+    return "Timezone is required";
+  }
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).format(new Date(0));
     return null;
@@ -365,7 +384,9 @@ function createOffsetReader(timeZone: string): (timeMs: number) => number {
       .formatToParts(timeMs)
       .find((entry) => entry.type === "timeZoneName");
     const zone = part?.value ?? "GMT";
-    if (zone === "GMT" || zone === "UTC") return 0;
+    if (zone === "GMT" || zone === "UTC") {
+      return 0;
+    }
     const sign = zone[3] === "-" ? -1 : 1;
     const segments = zone.slice(4).split(":").map(Number);
     const hours = segments[0] ?? 0;
@@ -385,8 +406,11 @@ function findOffsetChange(
   let hi = end;
   while (hi - lo > MINUTE_MS) {
     const mid = Math.floor((lo + hi) / (2 * MINUTE_MS)) * MINUTE_MS;
-    if (readOffset(mid) === offset) lo = mid;
-    else hi = mid;
+    if (readOffset(mid) === offset) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
   }
   return hi;
 }
@@ -394,7 +418,9 @@ function findOffsetChange(
 function matchingMinutesOfDay(cron: ParsedCronExpression): number[] {
   const minutes: number[] = [];
   for (let hour = 0; hour < 24; hour++) {
-    if (!cron.hour.values.has(hour)) continue;
+    if (!cron.hour.values.has(hour)) {
+      continue;
+    }
     for (let minute = 0; minute < 60; minute++) {
       if (cron.minute.values.has(minute)) {
         minutes.push((hour * 60 + minute) * MINUTE_MS);
@@ -415,7 +441,9 @@ export function computeNextCronRunAt(
   afterMs: number,
 ): number | null {
   const tzError = validateScheduleTimezone(timezone);
-  if (tzError !== null) throw new Error(tzError);
+  if (tzError !== null) {
+    throw new Error(tzError);
+  }
 
   const cron = parseCronExpression(expression);
   const wildcardDay = cron.dayOfMonth.isWildcard || cron.dayOfWeek.isWildcard;
@@ -447,7 +475,9 @@ export function computeNextCronRunAt(
       ? undefined
       : createOffsetReader(normalizedTz);
   const matchingMinutes = matchingMinutesOfDay(cron);
-  if (matchingMinutes.length === 0) return null;
+  if (matchingMinutes.length === 0) {
+    return null;
+  }
 
   const findInSegment = (
     segStart: number,
@@ -460,13 +490,17 @@ export function computeNextCronRunAt(
       skipLocalBefore ?? Number.NEGATIVE_INFINITY,
     );
     const localEnd = segEnd + offset;
-    if (localStart >= localEnd) return null;
+    if (localStart >= localEnd) {
+      return null;
+    }
     for (
       let day = Math.floor(localStart / DAY_MS) * DAY_MS;
       day < localEnd;
       day += DAY_MS
     ) {
-      if (!matchesUtcDate(day)) continue;
+      if (!matchesUtcDate(day)) {
+        continue;
+      }
       const minuteOffset = matchingMinutes.find(
         (value) => day + value >= localStart,
       );
@@ -510,7 +544,9 @@ export function computeNextCronRunAt(
       startOffset,
       firstSkipLocalBefore,
     );
-    if (first !== null) return first;
+    if (first !== null) {
+      return first;
+    }
 
     if (change < end) {
       // On a fall-back transition (startOffset > endOffset), local times in
@@ -519,7 +555,9 @@ export function computeNextCronRunAt(
       const skipLocalBefore =
         startOffset > endOffset ? change + startOffset : undefined;
       const second = findInSegment(change, end, endOffset, skipLocalBefore);
-      if (second !== null) return second;
+      if (second !== null) {
+        return second;
+      }
     }
   }
 
@@ -533,7 +571,9 @@ export function advanceCronRunPast(
   currentNextRunAt: number,
   nowMs: number,
 ): number | null {
-  if (currentNextRunAt > nowMs) return currentNextRunAt;
+  if (currentNextRunAt > nowMs) {
+    return currentNextRunAt;
+  }
   return computeNextCronRunAt(expression, timezone, nowMs);
 }
 
@@ -551,7 +591,9 @@ export function previewNextCronRuns(
   let cursor = afterMs;
   for (let i = 0; i < limit; i++) {
     const next = computeNextCronRunAt(expression, timezone, cursor);
-    if (next === null) break;
+    if (next === null) {
+      break;
+    }
     out.push(next);
     cursor = next;
   }
@@ -569,20 +611,26 @@ export function minCronIntervalMinutes(expression: string): number | null {
   const cron = parseCronExpression(expression);
   const minutesOfDay: number[] = [];
   for (let hour = 0; hour < 24; hour++) {
-    if (!cron.hour.values.has(hour)) continue;
+    if (!cron.hour.values.has(hour)) {
+      continue;
+    }
     for (let minute = 0; minute < 60; minute++) {
       if (cron.minute.values.has(minute)) {
         minutesOfDay.push(hour * 60 + minute);
       }
     }
   }
-  if (minutesOfDay.length === 0) return null;
+  if (minutesOfDay.length === 0) {
+    return null;
+  }
 
   const wildcardDay = cron.dayOfMonth.isWildcard || cron.dayOfWeek.isWildcard;
   const matchesDate = (dayIndex: number): boolean => {
     const date = new Date(GREGORIAN_EPOCH_MS + dayIndex * DAY_MS);
     const month = date.getUTCMonth() + 1;
-    if (!cron.month.values.has(month)) return false;
+    if (!cron.month.values.has(month)) {
+      return false;
+    }
     const domMatch = cron.dayOfMonth.values.has(date.getUTCDate());
     const dowMatch = cron.dayOfWeek.values.has(date.getUTCDay());
     return wildcardDay ? domMatch && dowMatch : domMatch || dowMatch;
@@ -592,30 +640,44 @@ export function minCronIntervalMinutes(expression: string): number | null {
   let prevMatchDay: number | null = null;
   let minDayGap = Number.POSITIVE_INFINITY;
   for (let day = 0; day < GREGORIAN_CYCLE_DAYS; day++) {
-    if (!matchesDate(day)) continue;
+    if (!matchesDate(day)) {
+      continue;
+    }
     if (firstMatchDay === null) {
       firstMatchDay = day;
     } else if (prevMatchDay !== null) {
       const gap = day - prevMatchDay;
-      if (gap < minDayGap) minDayGap = gap;
-      if (minDayGap === 1) break;
+      if (gap < minDayGap) {
+        minDayGap = gap;
+      }
+      if (minDayGap === 1) {
+        break;
+      }
     }
     prevMatchDay = day;
   }
-  if (firstMatchDay === null || prevMatchDay === null) return null;
+  if (firstMatchDay === null || prevMatchDay === null) {
+    return null;
+  }
 
   const cycleWrapDays = GREGORIAN_CYCLE_DAYS - prevMatchDay + firstMatchDay;
-  if (cycleWrapDays < minDayGap) minDayGap = cycleWrapDays;
+  if (cycleWrapDays < minDayGap) {
+    minDayGap = cycleWrapDays;
+  }
 
   let minGap = Number.POSITIVE_INFINITY;
   for (let i = 1; i < minutesOfDay.length; i++) {
     const gap = minutesOfDay[i]! - minutesOfDay[i - 1]!;
-    if (gap < minGap) minGap = gap;
+    if (gap < minGap) {
+      minGap = gap;
+    }
   }
   const crossDayGap =
     minDayGap * 1440 -
     minutesOfDay[minutesOfDay.length - 1]! +
     minutesOfDay[0]!;
-  if (crossDayGap < minGap) minGap = crossDayGap;
+  if (crossDayGap < minGap) {
+    minGap = crossDayGap;
+  }
   return Number.isFinite(minGap) ? minGap : null;
 }

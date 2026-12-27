@@ -8,11 +8,19 @@ export function rowTime(item: InboxItemView): number {
 /** Newest first. Equal times fall back to `at`, then id, so the order is stable. */
 export function compareInboxRows(a: InboxItemView, b: InboxItemView): number {
   const bySurface = rowTime(b) - rowTime(a);
-  if (bySurface !== 0) return bySurface;
+  if (bySurface !== 0) {
+    return bySurface;
+  }
   const byAt = b.at - a.at;
-  if (byAt !== 0) return byAt;
-  if (a.id < b.id) return -1;
-  if (a.id > b.id) return 1;
+  if (byAt !== 0) {
+    return byAt;
+  }
+  if (a.id < b.id) {
+    return -1;
+  }
+  if (a.id > b.id) {
+    return 1;
+  }
   return 0;
 }
 

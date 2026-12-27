@@ -1,6 +1,7 @@
+import { avatar } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { codexLeaderCaption } from "../src/components/runtime-mark";
-import { avatar } from "../src/components/tokens";
 
 const fixture = "./fixtures/leader-codex-mark.tsx";
 const list = "id:leader-list >> ";
@@ -13,29 +14,29 @@ async function page(width = 1440) {
     height: 900,
     locale: "en-US",
   });
-  await app.waitFor(list + "id:global-leader-row");
-  await app.waitFor(settings + "id:runtime-picker");
+  await app.waitFor(`${list}id:global-leader-row`);
+  await app.waitFor(`${settings}id:runtime-picker`);
   return app;
 }
 
 test("Codex Leader shows one mark and keeps the model, thinking and machine", async () => {
   const app = await page();
-  expect(app.count(list + "id:global-leader-runtime-mark")).toBe(1);
+  expect(app.count(`${list}id:global-leader-runtime-mark`)).toBe(1);
   expect(
-    app.shows(list + "id:global-leader-row >> text:gpt-6.3-astra · high"),
+    app.shows(`${list}id:global-leader-row >> text:gpt-6.3-astra · high`),
   ).toBe(true);
-  expect(app.shows(list + "id:global-leader-row >> text:codex")).toBe(false);
-  expect(app.shows(list + "id:global-leader-row >> text:Codex")).toBe(false);
-  expect(app.accessibility(list + "id:global-leader-row")?.name).toBe("Leader");
+  expect(app.shows(`${list}id:global-leader-row >> text:codex`)).toBe(false);
+  expect(app.shows(`${list}id:global-leader-row >> text:Codex`)).toBe(false);
+  expect(app.accessibility(`${list}id:global-leader-row`)?.name).toBe("Leader");
 
-  expect(app.count(settings + "id:runtime-picker-mark")).toBe(1);
+  expect(app.count(`${settings}id:runtime-picker-mark`)).toBe(1);
   expect(
     app.shows(
-      settings + "id:runtime-picker >> text:gpt-6.3-astra · high · dev",
+      `${settings}id:runtime-picker >> text:gpt-6.3-astra · high · dev`,
     ),
   ).toBe(true);
-  expect(app.shows(settings + "id:runtime-picker >> text:Codex")).toBe(false);
-  expect(app.accessibility(settings + "id:runtime-picker")?.name).toBe(
+  expect(app.shows(`${settings}id:runtime-picker >> text:Codex`)).toBe(false);
+  expect(app.accessibility(`${settings}id:runtime-picker`)?.name).toBe(
     "Codex · gpt-6.3-astra · high · dev",
   );
 
@@ -49,7 +50,7 @@ test("Codex Leader shows one mark and keeps the model, thinking and machine", as
 
 test("switching the default Leader keeps a custom name and leaves other runtimes named", async () => {
   const app = await page();
-  await app.press(settings + "id:runtime-picker");
+  await app.press(`${settings}id:runtime-picker`);
   await app.waitFor("role:radio[Ada]");
   expect(app.shows("text:Codex · gpt-6.3-astra · high · dev")).toBe(true);
   await app.press("role:radio[Ada]");
@@ -62,40 +63,41 @@ test("switching the default Leader keeps a custom name and leaves other runtimes
         ),
       ),
   );
-  await app.waitFor(list + "id:global-leader-row >> text:Ada");
-  expect(app.shows(list + "id:global-leader-runtime-mark")).toBe(false);
-  expect(app.shows(list + "id:global-leader-row >> text:Ada")).toBe(true);
+  await app.waitFor(`${list}id:global-leader-row >> text:Ada`);
+  expect(app.shows(`${list}id:global-leader-runtime-mark`)).toBe(false);
+  expect(app.shows(`${list}id:global-leader-row >> text:Ada`)).toBe(true);
   // The named agent keeps her name; the Codex runtime word on the button becomes the mark.
   expect(
     app.shows(
-      settings + "id:runtime-picker >> text:Ada · gpt-6.3-astra · high · dev",
+      `${settings}id:runtime-picker >> text:Ada · gpt-6.3-astra · high · dev`,
     ),
   ).toBe(true);
-  expect(app.shows(settings + "id:runtime-picker-mark")).toBe(true);
-  expect(app.shows(settings + "id:runtime-picker >> text:Codex")).toBe(false);
-  expect(app.accessibility(settings + "id:runtime-picker")?.name).toContain(
+  expect(app.shows(`${settings}id:runtime-picker-mark`)).toBe(true);
+  expect(app.shows(`${settings}id:runtime-picker >> text:Codex`)).toBe(false);
+  expect(app.accessibility(`${settings}id:runtime-picker`)?.name).toContain(
     "Ada · Codex",
   );
 
   await app.press("label:Use Codex helper");
-  await app.waitFor(list + "id:global-leader-row >> text:Codex helper");
-  expect(app.shows(list + "id:global-leader-runtime-mark")).toBe(false);
+  await app.waitFor(`${list}id:global-leader-row >> text:Codex helper`);
+  expect(app.shows(`${list}id:global-leader-runtime-mark`)).toBe(false);
   expect(
     app.shows(
-      settings +
-        "id:runtime-picker >> text:Codex helper · gpt-6.3-astra · high · dev",
+      `${
+        settings
+      }id:runtime-picker >> text:Codex helper · gpt-6.3-astra · high · dev`,
     ),
   ).toBe(true);
 
   await app.press("label:Use Grok runtime");
   await app.waitFor(
-    list + "id:global-leader-row >> text:grok · grok-4.7 · high",
+    `${list}id:global-leader-row >> text:grok · grok-4.7 · high`,
   );
-  expect(app.shows(list + "id:global-leader-runtime-mark")).toBe(false);
-  expect(app.shows(settings + "id:runtime-picker-mark")).toBe(false);
+  expect(app.shows(`${list}id:global-leader-runtime-mark`)).toBe(false);
+  expect(app.shows(`${settings}id:runtime-picker-mark`)).toBe(false);
   expect(
     app.shows(
-      settings + "id:runtime-picker >> text:Grok Build · grok-4.7 · high · dev",
+      `${settings}id:runtime-picker >> text:Grok Build · grok-4.7 · high · dev`,
     ),
   ).toBe(true);
   await app.dispose();
@@ -104,13 +106,18 @@ test("switching the default Leader keeps a custom name and leaves other runtimes
 test("a narrow sidebar hides the Leader caption, and a long model truncates beside the mark", async () => {
   const app = await page();
   await app.press("label:Use long Codex model");
-  await app.waitFor(list + "id:global-leader-runtime-mark");
-  const row = app.layout(list + "id:global-leader-row")!;
-  const logo = app.layout(list + "id:global-leader-runtime-mark")!;
-  const model = app.layout(
-    list +
-      "id:global-leader-row >> text:a-very-long-model-name-that-must-ellipsize-in-the-sidebar · high",
-  )!;
+  await app.waitFor(`${list}id:global-leader-runtime-mark`);
+  const row = expectPresent(app.layout(`${list}id:global-leader-row`));
+  const logo = expectPresent(
+    app.layout(`${list}id:global-leader-runtime-mark`),
+  );
+  const model = expectPresent(
+    app.layout(
+      `${
+        list
+      }id:global-leader-row >> text:a-very-long-model-name-that-must-ellipsize-in-the-sidebar · high`,
+    ),
+  );
   expect(logo.clipped).toBe(false);
   expect(logo.width).toBe(avatar.sm);
   expect(model.x).toBeGreaterThanOrEqual(logo.x + logo.width);
@@ -118,17 +125,20 @@ test("a narrow sidebar hides the Leader caption, and a long model truncates besi
   expect(row.height).toBe(76);
 
   await app.press("label:Narrow sidebar");
-  await app.waitUntil(
-    () => app.shows(list + "id:global-leader-runtime-mark") === false,
-  );
+  await app.waitUntil(() => !app.shows(`${list}id:global-leader-runtime-mark`));
   expect(
     app.shows(
-      list +
-        "id:global-leader-row >> text:a-very-long-model-name-that-must-ellipsize-in-the-sidebar",
+      `${
+        list
+      }id:global-leader-row >> text:a-very-long-model-name-that-must-ellipsize-in-the-sidebar`,
     ),
   ).toBe(false);
-  expect(app.layout(list + "id:global-leader-row")!.height).toBe(76);
-  expect(app.layout(list + "id:global-leader-avatar")!.clipped).toBe(false);
+  expect(expectPresent(app.layout(`${list}id:global-leader-row`)).height).toBe(
+    76,
+  );
+  expect(
+    expectPresent(app.layout(`${list}id:global-leader-avatar`)).clipped,
+  ).toBe(false);
   await app.dispose();
 });
 
@@ -159,7 +169,7 @@ test("a tablet Leader row renders the Codex mark and model caption in the !phone
   });
   const tabletRow = "label:Leader · codex · gpt-6.3-astra · high";
   await app.waitFor(tabletRow);
-  expect(app.count(list + "id:global-leader-runtime-mark")).toBe(1);
+  expect(app.count(`${list}id:global-leader-runtime-mark`)).toBe(1);
   expect(app.shows(`${tabletRow} >> text:gpt-6.3-astra · high`)).toBe(true);
   expect(app.shows(`${tabletRow} >> text:codex`)).toBe(false);
   expect(app.shows(`${tabletRow} >> text:Codex`)).toBe(false);

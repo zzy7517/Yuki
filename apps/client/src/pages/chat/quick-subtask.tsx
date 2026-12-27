@@ -1,9 +1,3 @@
-import type {
-  ConversationResults,
-  TaskBoardSettings,
-  TaskResults,
-} from "@yuki/client-contracts";
-import { type JSX, signal, View } from "nsh";
 import {
   Button,
   Field,
@@ -11,9 +5,19 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
+  control,
+  icon,
+  space,
+} from "../../ui";
+import type {
+  ConversationResults,
+  TaskBoardSettings,
+  TaskResults,
+} from "@yuki/client-contracts";
+import { type JSX, signal, View } from "nsh";
+
 import { showToast } from "../../components/toast";
-import { control, icon, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";

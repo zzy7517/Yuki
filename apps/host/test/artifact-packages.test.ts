@@ -18,7 +18,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Artifacts } from "../src/artifacts";
 import { resourceChunk } from "../src/artifacts/preview";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const fs = vi.hoisted(() => ({ allowLinks: true, bytesRead: 0 }));
 vi.mock("@yuki/reposcan/workspace-artifact", async (original) => {
@@ -46,10 +46,11 @@ vi.mock("node:fs/promises", async (original) => {
   const api = await original<typeof import("node:fs/promises")>();
   return {
     ...api,
-    link: async (...args: Parameters<typeof api.link>) => {
-      if (!fs.allowLinks)
+    async link(...args: Parameters<typeof api.link>) {
+      if (!fs.allowLinks) {
         throw Object.assign(new Error("no links"), { code: "EPERM" });
-      return await api.link(...args);
+      }
+      await api.link(...args);
     },
   };
 });
@@ -212,7 +213,7 @@ it("rejects reserved paths, portable collisions, oversized or malformed changes 
     "../escape",
     "a/../../b",
     "C:/etc",
-    "a\\b",
+    String.raw`a\b`,
     "a//b",
     "a/.hidden",
     "a/trailing.",
@@ -242,8 +243,9 @@ it("rejects reserved paths, portable collisions, oversized or malformed changes 
     [{ path: "bad", contentBase64: "abc!" }],
     [{ path: "a.ts", content: "x".repeat(MAX_TEXT_ARTIFACT_BYTES + 1) }],
     Array.from({ length: 256 }, (_, i) => ({ path: String(i), content: "a" })),
-  ])
+  ]) {
     await expect(art.write({ actor, artifactId, files })).rejects.toThrow();
+  }
   const dir = art.versionDir(artifactId, 1);
   writeFileSync(join(dir, "extra.js"), "bad");
   await expect(art.readPart(artifactId, 1, "extra.js")).rejects.toMatchObject({
@@ -356,7 +358,9 @@ async function put(
     contentType,
     contentBase64: Buffer.from(body).toString("base64"),
   });
-  if (!asset) throw new Error("missing asset");
+  if (!asset) {
+    throw new Error("missing asset");
+  }
   return asset.id;
 }
 
@@ -367,7 +371,7 @@ it("keeps uploaded bytes across versions and scopes reads, lists, deletion and o
   const {
     artifact: { id: other },
   } = await art.write(entry);
-  const data = "x".repeat(ARTIFACT_CHUNK_BYTES) + "end";
+  const data = `${"x".repeat(ARTIFACT_CHUNK_BYTES)}end`;
   const id = await put(artifactId, "text/plain", data);
   expect(art.assetOwner(id)).toBe(artifactId);
   await art.write({ actor, artifactId, bytes: Buffer.from("changed") });
@@ -426,7 +430,7 @@ it("rebuilds an inert SVG, keeping local fragments and dropping scripts, animati
   expect(text).toContain('fill="url(#paint)"');
   expect(text).toContain("A &amp; B");
   expect(text).not.toMatch(
-    /bad|script|onload|animate|foreignObject|onclick|https:|data:/i,
+    /bad|script|onload|animate|foreignObject|onclick|https:|data:/iu,
   );
 });
 
@@ -446,8 +450,9 @@ it("refuses active, mismatched, malformed, empty and oversized assets before ind
     ["text/csv", ""],
     ["text/plain", "\0"],
     ["text/plain", "a".repeat(MAX_TEXT_ARTIFACT_BYTES + 1)],
-  ] as const)
+  ] as const) {
     await expect(put(id, type, body)).rejects.toThrow();
+  }
   expect((await art.asset(id, { action: "list" })).assets).toEqual([]);
   for (const [type, body] of [
     ["application/pdf", "%PDF-1.4"],

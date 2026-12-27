@@ -1,3 +1,4 @@
+import { readOverWire } from "../src/services/downloads";
 import { buildMenu } from "@yuki/client-contracts/composer-menu";
 import { signal } from "nsh";
 import { expect, open, test } from "nsh/test";
@@ -18,7 +19,6 @@ import {
   hasLiveArtifactsList,
   isArtifactDeleted,
   readArtifactBytes,
-  readArtifactOverWire,
   registerArtifactDraft,
   touchArtifactDrafts,
 } from "../src/services/artifacts";
@@ -495,8 +495,9 @@ test("clearArtifactKv uses atomic artifacts.kvClear and falls back sequentially;
 
   // Premature EOF over Wire throws instead of silently truncating
   await expect(
-    readArtifactOverWire(
-      async () => ({
+    readOverWire({
+      artifact: { artifactId: "art-1", version: 1 },
+      readArtifact: async () => ({
         data: "",
         offset: 0,
         nextOffset: 0,
@@ -505,8 +506,7 @@ test("clearArtifactKv uses atomic artifacts.kvClear and falls back sequentially;
         name: "a.txt",
         done: false,
       }),
-      { artifactId: "art-1", version: 1 },
-    ),
+    }),
   ).rejects.toThrow("Unexpected empty chunk");
 
   // Relay connection without artifacts.readChunk fails fast
@@ -827,7 +827,7 @@ test("exposes template and LAN controls only on capable hosts, never shares unti
       width: 1440,
       height: 900,
       locale: "en-US",
-      urlScheme: "yuki://fixture/" + variant,
+      urlScheme: `yuki://fixture/${variant}`,
     });
     try {
       await app.waitFor("id:desktop-sidebar >> label:Artifacts");
@@ -840,7 +840,9 @@ test("exposes template and LAN controls only on capable hosts, never shares unti
       await app.waitFor("text:Delete artifact");
       expect(app.shows("text:Open in browser")).toBe(variant === "interactive");
       expect(app.shows("text:Share on local network")).toBe(interactive);
-      if (variant !== "interactive") continue;
+      if (variant !== "interactive") {
+        continue;
+      }
       await app.press("text:Share on local network");
       await app.waitFor("label:Start sharing");
       expect(calls(app).some((line) => line.includes('"action":"start"'))).toBe(

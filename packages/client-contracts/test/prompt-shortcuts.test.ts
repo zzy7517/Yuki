@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import {
   hasDistinctPromptName,
@@ -116,8 +117,8 @@ describe("prompt shortcut helpers", () => {
         (c) => c.shortcut.slug,
       ),
     ).toEqual(["review", "review-diff", "triage-bug"]);
-    expect(rankPromptShortcutMatch(list[0]!, "review")).toBe(0);
-    expect(rankPromptShortcutMatch(list[2]!, "review")).toBe(6);
+    expect(rankPromptShortcutMatch(expectPresent(list[0]), "review")).toBe(0);
+    expect(rankPromptShortcutMatch(expectPresent(list[2]), "review")).toBe(6);
 
     expect(selectPromptShortcutCandidates(list, ctx, "deploy")).toEqual([]);
     expect(

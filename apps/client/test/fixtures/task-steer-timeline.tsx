@@ -1,3 +1,4 @@
+import { Button } from "../../src/ui";
 import type {
   AgentMessage,
   AgentView,
@@ -9,7 +10,7 @@ import type {
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { indexInserts } from "../../src/pages/chat/insert-message";
 import { createHost, Host } from "../../src/services/host";
@@ -254,7 +255,7 @@ const members: MemberView[] = [
 ];
 
 function scenarioOf(): string {
-  return UrlScheme.url()?.replace(/^yuki:\/\/fixture\//, "") || "live";
+  return (UrlScheme.url()?.replace(/^yuki:\/\/fixture\//u, "") ?? "") || "live";
 }
 
 function Fixture() {
@@ -397,7 +398,9 @@ function Fixture() {
       <PictureModes.Provider
         value={{
           mode: pictureMode,
-          set: (next) => pictureMode.set(next),
+          set: (next) => {
+            pictureMode.set(next);
+          },
         }}
       >
         <View style={{ flex: 1 }}>
@@ -409,11 +412,11 @@ function Fixture() {
             <Button label="Finish run" onPress={finishRun} />
             <Button
               label="Toggle mode"
-              onPress={() =>
+              onPress={() => {
                 pictureMode.set(
                   pictureMode() === "compact" ? "expanded" : "compact",
-                )
-              }
+                );
+              }}
             />
           </View>
           <View testID="timeline-root" style={{ flex: 1 }}>

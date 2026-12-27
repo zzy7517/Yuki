@@ -105,7 +105,7 @@ function lab(): Lab {
 async function standIn(): Promise<{
   url: string;
   token: string;
-  close(): void;
+  close(): Promise<void>;
 }> {
   const token = "the-token-of-the-test";
   const server: Server = createServer((request, response) => {
@@ -116,21 +116,32 @@ async function standIn(): Promise<{
     }
     response.writeHead(403).end();
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
   const { port } = server.address() as AddressInfo;
   return {
     url: `http://127.0.0.1:${port}`,
     token,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
   };
 }
 
 const hosts: Host[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.stop();
-  for (const dir of dirs.splice(0))
+  for (const host of hosts.splice(0)) {
+    await host.stop();
+  }
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function checked(options: {
@@ -162,18 +173,23 @@ async function checked(options: {
 
 /** What the page is answered by this host's `upgrade.check`. */
 async function checkOf(host: Host): Promise<UpgradeCheckView> {
-  const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+  const client = connect(`${host.url.replace(/^http/u, "ws")}/ws`);
   await client.greeted;
   expect(client.state().ops).toContain("upgrade.check");
-  const view = await client.wire.call<UpgradeCheckView>("upgrade", "check", {});
+  const view = await client.call<UpgradeCheckView>("upgrade", "check", {});
   client.close();
   return view;
 }
 
 describe("upgrade.check", () => {
-  let remote: { url: string; token: string; close(): void };
+  const remote = { url: "", token: "" };
   beforeAll(async () => {
-    remote = await standIn();
+    const server = await standIn();
+    remote.url = server.url;
+    remote.token = server.token;
+    return async () => {
+      await server.close();
+    };
   });
 
   it("a checkout behind its upstream: what it would bring, and nothing in the way", async () => {
@@ -210,20 +226,16 @@ describe("upgrade.check", () => {
       sha: second,
       subject: "the second commit",
     });
-    expect(view.commitAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(view.targetAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(view.commitAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+    expect(view.targetAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
     // What says what is running: the commit the host started on.
     const version = await readJson(`${host.url}/version`);
     expect(version).toEqual({ name: "yuki", version: "0.1.0", commit: first });
     // Fast-forward the files while the original process is still serving.
     git(one.checkout, "merge", "--ff-only", second);
-    const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+    const client = connect(`${host.url.replace(/^http/u, "ws")}/ws`);
     await client.greeted;
-    const after = await client.wire.call<UpgradeCheckView>(
-      "upgrade",
-      "check",
-      {},
-    );
+    const after = await client.call<UpgradeCheckView>("upgrade", "check", {});
     client.close();
     expect(after).toMatchObject({ commit: second, runningCommit: first });
     rmSync(other, { recursive: true, force: true });
@@ -248,8 +260,9 @@ describe("upgrade.check", () => {
     const other = join(one.dir, "other");
     execFileSync("git", ["clone", "--quiet", one.remote, other]);
     git(other, "checkout", "-q", "lab");
-    for (let at = 1; at <= 33; at += 1)
+    for (let at = 1; at <= 33; at += 1) {
       commit(other, "n.txt", `${at}\n`, `commit ${at}`);
+    }
     git(other, "push", "--quiet", "origin", "lab");
     const { view } = await checked({ root: one.checkout, supervisor: remote });
     expect(view.behind).toBe(33);
@@ -356,7 +369,9 @@ describe("upgrade.check", () => {
     const { view, host, dataDir } = await checked({
       root: one.checkout,
       supervisor: remote,
-      prepare: (dir) => writeFileSync(upgradeStatusPath(dir), "{not json"),
+      prepare: (dir) => {
+        writeFileSync(upgradeStatusPath(dir), "{not json");
+      },
     });
     // Nothing is the matter with the checkout; what is in the way is that whether an update is
     // under way cannot be known. Until the page says so, "Update and restart" is pressed to no end.
@@ -385,7 +400,9 @@ describe("upgrade.check", () => {
     const { view } = await checked({
       root: one.checkout,
       supervisor: remote,
-      prepare: (dir) => writeFileSync(upgradeStatusPath(dir), "{not json"),
+      prepare: (dir) => {
+        writeFileSync(upgradeStatusPath(dir), "{not json");
+      },
     });
     expect(view.blocked).toBe("ahead");
     expect(view.reason).toContain("push them first");
@@ -499,7 +516,7 @@ describe("the upgrade on the port", () => {
       const read = await readJson(`${host.url}/upgrade/status`);
       expect(read.state).toBe("running");
       // An upgrade under way by another process: not started over.
-      const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+      const client = connect(`${host.url.replace(/^http/u, "ws")}/ws`);
       await client.greeted;
       await expect(
         client.wire.call("upgrade", "start", { force: true }),
@@ -552,7 +569,7 @@ describe("the upgrade on the port", () => {
     });
     try {
       // The page has nothing to wait for (as above); the guard is not passed for all that.
-      const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+      const client = connect(`${host.url.replace(/^http/u, "ws")}/ws`);
       await client.greeted;
       await expect(
         client.wire.call("upgrade", "start", { force: true }),
@@ -705,7 +722,9 @@ describe("the ssh a fetch runs", () => {
       );
       const run = gitRunner({ root: one.checkout });
       const branch = await branchOf(run);
-      if (branch === null) throw new Error("the lab has no branch");
+      if (branch === null) {
+        throw new Error("the lab has no branch");
+      }
       const step = await fetchUpstream(run, branch, 30_000);
       expect(step).toMatchObject({
         ok: false,
@@ -759,7 +778,7 @@ describe("how pnpm is run", () => {
       before: [],
       shell: true,
     });
-    expect(pnpmCommand("C:\\tools\\pnpm.exe", "win32")).toEqual({
+    expect(pnpmCommand(String.raw`C:\tools\pnpm.exe`, "win32")).toEqual({
       program: "C:\\tools\\pnpm.exe",
       before: [],
       shell: false,
@@ -769,10 +788,11 @@ describe("how pnpm is run", () => {
   it("the words a shell is given: as they are, in quotes with spaces, refused with more", () => {
     expect(shellWord("install")).toBe("install");
     expect(shellWord("--frozen-lockfile")).toBe("--frozen-lockfile");
-    const path = "C:\\Users\\Some One\\yuki\\apps\\remote\\dist\\.upgrade-next";
+    const path = String.raw`C:\Users\Some One\yuki\apps\remote\dist\.upgrade-next`;
     expect(shellWord(path)).toBe(`"${path}"`);
-    for (const word of ['a"b', "a&b", "a%b", "a^b", "a|b", "a\nb"])
-      expect(() => shellWord(word)).toThrow(/run pnpm by its full path/);
+    for (const word of ['a"b', "a&b", "a%b", "a^b", "a|b", "a\nb"]) {
+      expect(() => shellWord(word)).toThrow(/run pnpm by its full path/u);
+    }
   });
 });
 
@@ -793,4 +813,44 @@ describe("the supervisor's address", () => {
       supervisorFromEnv({ YUKI_SUPERVISOR: "http://127.0.0.1:1" }),
     ).toBeUndefined();
   });
+});
+
+it("verifies only the running clean checkout for an upgrade across a protocol change", async () => {
+  const one = lab();
+  const dataDir = mkdtempSync(join(tmpdir(), "yuki-upgrade-data-"));
+  const to = git(one.checkout, "rev-parse", "HEAD");
+  const host = await startHost({
+    dataDir,
+    port: 0,
+    warn: () => undefined,
+    upgrade: { root: one.checkout },
+  });
+  try {
+    const verify = async () => fetch(`${host.url}/upgrade/verification`);
+    const verification = await verify();
+    expect(verification.status).toBe(204);
+    writeUpgradeStatus(dataDir, {
+      id: "u2",
+      from: "previous",
+      to,
+      owner: "supervisor",
+      pid: 0,
+      state: "done",
+      phase: "verifying",
+      startedAt: Date.now(),
+      log: [],
+    });
+    const verifiedCheckout = await verify();
+    expect(await verifiedCheckout.json()).toEqual({ id: "u2", commit: to });
+    writeFileSync(join(one.checkout, "user-file.txt"), "keep");
+    const dirtyCheckout = await verify();
+    expect(dirtyCheckout.status).toBe(204);
+    commit(one.checkout, "later.txt", "later", "move checkout");
+    const movedCheckout = await verify();
+    expect(movedCheckout.status).toBe(204);
+  } finally {
+    await host.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(one.dir, { recursive: true, force: true });
+  }
 });

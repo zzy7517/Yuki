@@ -1,9 +1,8 @@
-import type { JSX, TextStyle } from "nsh";
-import type { IconName } from "./icons";
-import type { light, TextVariant } from "./theme";
-import { Image, Text, View } from "nsh";
-import { iconPaths } from "./icons";
+import { type JSX, type TextStyle, Image, Text, View } from "nsh";
+import { type IconName, iconPaths } from "./icons";
 import {
+  type light,
+  type TextVariant,
   colors,
   densityDefaults,
   fontFamily,
@@ -11,7 +10,9 @@ import {
   monoFontFamily,
   textFaces,
   textSmoothing,
+  type TextFace,
 } from "./theme";
+
 import { icon, opacity, space, tracking, weight } from "./tokens";
 
 export function Label(props: {
@@ -26,13 +27,13 @@ export function Label(props: {
   tracking?: keyof typeof tracking;
   lines?: number;
   style?: TextStyle;
-}) {
+}): JSX.Element {
   const color = colors();
   const fonts = Fonts();
   const type = textFaces();
   const density = densityDefaults();
-  const face = () => type(props.variant ?? density().text);
-  const defaultTone = () =>
+  const face = (): TextFace => type(props.variant ?? density().text);
+  const defaultTone = (): "strongInk" | "foreground" =>
     props.variant === "title" ||
     props.variant === "subtitle" ||
     props.variant === "display"
@@ -41,9 +42,10 @@ export function Label(props: {
   return (
     <Text
       style={{
-        fontFamily: props.mono
-          ? monoFontFamily(fonts())
-          : fontFamily(fonts().interface),
+        fontFamily:
+          props.mono === true
+            ? monoFontFamily(fonts())
+            : fontFamily(fonts().interface),
         fontSize: face().size,
         lineHeight: face().line,
         fontWeight: props.weight ?? weight.regular,
@@ -68,11 +70,11 @@ export function Icon(props: {
   /** When omitted, the icon is decorative and hidden from assistive technologies. */
   accessibilityLabel?: string;
   testID?: string;
-}) {
+}): JSX.Element {
   const color = colors();
   const density = densityDefaults();
-  const size = () => props.size ?? density().icon;
-  const src = () =>
+  const size = (): number => props.size ?? density().icon;
+  const src = (): string =>
     `data:image/svg+xml,${encodeURIComponent(
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="${
         color()[props.tone ?? "ink"]
@@ -84,7 +86,10 @@ export function Icon(props: {
       src={src()}
       fadeDuration={0}
       accessibilityLabel={props.accessibilityLabel}
-      accessibilityElementsHidden={!props.accessibilityLabel}
+      accessibilityElementsHidden={
+        props.accessibilityLabel === undefined ||
+        props.accessibilityLabel === ""
+      }
       style={{
         width: size(),
         height: size(),
@@ -98,7 +103,7 @@ export function Caption(props: {
   text: string;
   tone?: keyof typeof light;
   style?: TextStyle;
-}) {
+}): JSX.Element {
   return (
     <Label
       variant="caption"
@@ -112,7 +117,7 @@ export function Caption(props: {
 }
 
 /** The 14px foreground caret at 45% in a 16px slot that ends phone list rows. */
-export function RowChevron() {
+export function RowChevron(): JSX.Element {
   return (
     <View
       accessibilityElementsHidden

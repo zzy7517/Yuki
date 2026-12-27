@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ServerFrame } from "@yuki/client-wire-proto";
-import { workspaceFile } from "@yuki/remote/workspace-file";
+
+import { workspaceFile } from "@yuki/reposcan/workspace-file";
 import {
   DIFF_LINES_MAX,
   diffBatchKey,
@@ -13,13 +13,10 @@ import {
   workspaceDiffBatch,
   workspaceStatus,
   type WorkspaceOpsDeps,
-} from "@yuki/remote/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 import type { Machine } from "../src/machine-work";
-import { createConnection } from "../src/pipe/connection";
-import { createWire } from "../src/pipe/wire-service";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
 import { gitHere } from "../src/tasks/workspace";
-import { op } from "../src/wire";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -91,7 +88,11 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     };
     return {
       workspace: (opReq: Parameters<typeof workspaceFile>[0]) => {
-        rpcLog.push(opReq.path ? "workspace.file" : "workspace.root");
+        rpcLog.push(
+          opReq.path !== undefined && opReq.path !== ""
+            ? "workspace.file"
+            : "workspace.root",
+        );
         return workspaceFile(opReq);
       },
       workspaceStatus: (req: Parameters<typeof workspaceStatus>[0]) => {
@@ -107,7 +108,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
         return workspaceDiffBatch(req, opsDeps);
       },
       git: async (args: readonly string[], cwd: string, what: string) => {
-        rpcLog.push("git.run:" + args.join(" "));
+        rpcLog.push(`git.run:${args.join(" ")}`);
         return localGit(args, cwd, what);
       },
     } as unknown as Machine;
@@ -200,7 +201,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     git(work, "add", "binary.bin");
     writeFileSync(
       join(work, "a.ts"),
-      "x".repeat(LINE_CHARS_MAX + 1) + "\n" + "y\n".repeat(DIFF_LINES_MAX),
+      `${"x".repeat(LINE_CHARS_MAX + 1)}\n${"y\n".repeat(DIFF_LINES_MAX)}`,
     );
     // Three index stages represent an unresolved merge, without relying on a merge driver.
     const blobs = [
@@ -264,82 +265,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
   });
 });
 
-describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
-  it("does not block file/diff behind a slow in-flight status call on the same connection", async () => {
-    const wire = createWire();
-    const releaseStatus = Promise.withResolvers<void>();
-    op(
-      wire,
-      "taskWorkspace",
-      "status",
-      async () => {
-        await releaseStatus.promise;
-        return {
-          path: work,
-          isGit: true,
-          branch: "main",
-          changes: [],
-          plus: 0,
-          minus: 0,
-          truncated: false,
-        };
-      },
-      { unordered: true },
-    );
-    op(
-      wire,
-      "taskWorkspace",
-      "file",
-      async () => ({
-        path: "a.ts",
-        kind: "text" as const,
-        lines: ["fast"],
-        truncated: false,
-      }),
-      { unordered: true },
-    );
-
-    const replies: ServerFrame[] = [];
-    const conn = createConnection(
-      { id: 1, send: (frame) => replies.push(frame) },
-      { wire, mounted: () => [] },
-    );
-
-    // Fire slow status first, then fast file on the same socket.
-    const slowStatus = conn.handle(
-      JSON.stringify({
-        op: "call",
-        requestId: "r-status",
-        target: "taskWorkspace",
-        action: "status",
-        args: { taskId: "t1" },
-      }),
-    );
-    await conn.handle(
-      JSON.stringify({
-        op: "call",
-        requestId: "r-file",
-        target: "taskWorkspace",
-        action: "file",
-        args: { taskId: "t1", path: "a.ts" },
-      }),
-    );
-
-    // `file` must have replied BEFORE `status` is released.
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-file"),
-    ).toBe(true);
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-status"),
-    ).toBe(false);
-
-    releaseStatus.resolve();
-    await slowStatus;
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-status"),
-    ).toBe(true);
-  });
-
+describe("pull request cache and daemon compatibility", () => {
   it("caches pullRequest per checkout+branch, coalesces in-flight calls, and degrades silently on legacy or failing daemons", async () => {
     let calls = 0;
     const gate = Promise.withResolvers<void>();
@@ -471,73 +397,5 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
     await expect(
       failingPanel.pullRequestDetails("t1", "topic", "unbound"),
     ).rejects.toMatchObject({ problem: { code: "no_workspace" } });
-  });
-
-  it("never blocks taskWorkspace.status behind a slow taskWorkspace.pullRequest call", async () => {
-    const wire = createWire();
-    const releasePr = Promise.withResolvers<void>();
-    op(
-      wire,
-      "taskWorkspace",
-      "pullRequest",
-      async () => {
-        await releasePr.promise;
-        return { pullRequest: null };
-      },
-      { unordered: true },
-    );
-    op(
-      wire,
-      "taskWorkspace",
-      "status",
-      async () => ({
-        path: work,
-        isGit: true,
-        branch: "yuki/task-274",
-        changes: [],
-        plus: 0,
-        minus: 0,
-        truncated: false,
-      }),
-      { unordered: true },
-    );
-
-    const replies: ServerFrame[] = [];
-    const conn = createConnection(
-      { id: 1, send: (frame) => replies.push(frame) },
-      { wire, mounted: () => [] },
-    );
-
-    const slowPr = conn.handle(
-      JSON.stringify({
-        op: "call",
-        requestId: "r-pr",
-        target: "taskWorkspace",
-        action: "pullRequest",
-        args: { taskId: "t1" },
-      }),
-    );
-    await conn.handle(
-      JSON.stringify({
-        op: "call",
-        requestId: "r-status",
-        target: "taskWorkspace",
-        action: "status",
-        args: { taskId: "t1" },
-      }),
-    );
-
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-status"),
-    ).toBe(true);
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-pr"),
-    ).toBe(false);
-
-    releasePr.resolve();
-    await slowPr;
-    expect(
-      replies.some((f) => f.type === "reply" && f.requestId === "r-pr"),
-    ).toBe(true);
   });
 });

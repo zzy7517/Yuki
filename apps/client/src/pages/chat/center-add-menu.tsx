@@ -4,17 +4,28 @@ import {
   type WorkspaceBrowserInfo,
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { cleanup, signal, View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../../components";
+import { cleanup, signal, View, type JSX } from "nsh";
+
 import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
 import { canHover, touchRow, touchScreen, touchSlop } from "../../ui/pointer";
-import { control, icon, radius, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { registerConversationDraft } from "../../services/conversation-drafts";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
-import { hint } from "../../ui";
+import {
+  hint,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  control,
+  icon,
+  radius,
+  space,
+} from "../../ui";
 import { browserProblem, browserTabDisplayTitle } from "./browser-session";
 import {
   sessionInputFromConversation,
@@ -32,7 +43,7 @@ export function CenterAddMenu(props: {
   controller: CenterTabsController;
   target: () => WorkspaceTarget | undefined;
   rootPath: () => string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   let disposed = false;
   cleanup(() => {
@@ -46,31 +57,35 @@ export function CenterAddMenu(props: {
   const banner = props.controller.banner;
   let browserProbeSeq = 0;
 
-  const canTerminal = () =>
+  const canTerminal = (): boolean =>
     Boolean(props.target()) && host.can("taskWorkspace.terminalOpen");
-  const canBrowser = () =>
+  const canBrowser = (): boolean =>
     Boolean(props.target()) && host.can("taskWorkspace.browserOpen");
-  const canBrowserNodes = () =>
+  const canBrowserNodes = (): boolean =>
     canBrowser() && host.can("taskWorkspace.browserNodes");
-  const canBrowserList = () =>
+  const canBrowserList = (): boolean =>
     canBrowser() && host.can("taskWorkspace.browserList");
-  const usesUnifiedCreate = () =>
+  const usesUnifiedCreate = (): boolean =>
     host.can("conversations.discardDraft") && host.can("conversations.create");
-  const canFreeChat = () =>
+  const canFreeChat = (): boolean =>
     Boolean(props.target()?.taskId) &&
     (usesUnifiedCreate() || host.can("taskWorkspace.sessionCreate"));
-  const showAddMenu = () => canTerminal() || canFreeChat() || canBrowser();
+  const showAddMenu = (): boolean =>
+    canTerminal() || canFreeChat() || canBrowser();
   // When opening a terminal is the only possible action, click directly instead of showing a
   // single-item popup menu.
-  const directTerminal = () => canTerminal() && !canFreeChat() && !canBrowser();
+  const directTerminal = (): boolean =>
+    canTerminal() && !canFreeChat() && !canBrowser();
 
-  function loadBrowserChoices() {
+  function loadBrowserChoices(): void {
     const target = props.target();
-    if (!target) return;
+    if (!target) {
+      return;
+    }
     const seq = ++browserProbeSeq;
     const origin = hostIdentity(host.address());
     const key = targetKey(target);
-    const current = () => {
+    const current = (): boolean | undefined => {
       const now = !disposed && props.target();
       return (
         seq === browserProbeSeq &&
@@ -84,7 +99,9 @@ export function CenterAddMenu(props: {
       void host
         .call("taskWorkspace", "browserNodes", { ...target, refresh: true })
         .then(({ nodes, defaultNodeId }) => {
-          if (!current()) return;
+          if (current() !== true) {
+            return;
+          }
           const node =
             nodes.find((one) => one.nodeId === defaultNodeId) ??
             nodes.find((one) => one.isWorkspaceDefault);
@@ -99,21 +116,27 @@ export function CenterAddMenu(props: {
       void host
         .call("taskWorkspace", "browserList", target)
         .then((reply) => {
-          if (current()) openBrowsers.set(reply.browsers);
+          if (current() === true) {
+            openBrowsers.set(reply.browsers);
+          }
         })
         .catch(() => {});
     }
   }
 
-  async function openNewBrowser() {
+  async function openNewBrowser(): Promise<void> {
     const target = props.target();
-    if (!target || !canBrowser() || creating()) return;
+    if (!target || !canBrowser() || creating()) {
+      return;
+    }
     const origin = hostIdentity(host.address());
     creating.set(true);
     banner.set("");
     try {
       const opened = await host.call("taskWorkspace", "browserOpen", target);
-      if (hostIdentity(host.address()) !== origin) return;
+      if (hostIdentity(host.address()) !== origin) {
+        return;
+      }
       const current = !disposed && props.target();
       if (!current || targetKey(target) !== targetKey(current)) {
         if (host.can("taskWorkspace.browserClose")) {
@@ -139,7 +162,9 @@ export function CenterAddMenu(props: {
   }
 
   const detachedBrowsers = (): WorkspaceBrowserInfo[] => {
-    if (!canBrowser()) return [];
+    if (!canBrowser()) {
+      return [];
+    }
     const mountedIds = new Set(
       props.controller
         .tabs()
@@ -151,9 +176,11 @@ export function CenterAddMenu(props: {
     );
   };
 
-  async function openNewTerminal() {
+  async function openNewTerminal(): Promise<void> {
     const target = props.target();
-    if (!target || !canTerminal() || creating()) return;
+    if (!target || !canTerminal() || creating()) {
+      return;
+    }
     const rootPath = props.rootPath();
     creating.set(true);
     banner.set("");
@@ -174,16 +201,32 @@ export function CenterAddMenu(props: {
 
   function taskMachineId(taskId: string): string | undefined {
     const task = host.tasks().find((one) => one.id === taskId);
-    if (task?.machineId) return task.machineId;
-    const project = task?.projectId
-      ? host.projects().find((one) => one.id === task.projectId)
-      : undefined;
+    if (
+      task?.machineId !== undefined &&
+      task.machineId !== null &&
+      task.machineId !== ""
+    ) {
+      return task.machineId;
+    }
+    const project =
+      task?.projectId !== undefined &&
+      task.projectId !== null &&
+      task.projectId !== ""
+        ? host.projects().find((one) => one.id === task.projectId)
+        : undefined;
     return project?.machineId ?? undefined;
   }
 
-  async function openNewFreeChat() {
+  async function openNewFreeChat(): Promise<void> {
     const target = props.target();
-    if (!target?.taskId || !canFreeChat() || creating()) return;
+    if (
+      target?.taskId === undefined ||
+      target.taskId === "" ||
+      !canFreeChat() ||
+      creating()
+    ) {
+      return;
+    }
     const origin = hostIdentity(host.address());
     creating.set(true);
     banner.set("");
@@ -195,24 +238,27 @@ export function CenterAddMenu(props: {
           {
             workspaceTask: {
               taskId: target.taskId,
-              ...(target.directoryId
+              ...(target.directoryId !== undefined && target.directoryId !== ""
                 ? { directoryId: target.directoryId }
                 : {}),
             },
             draft: true,
           },
         );
-        if (hostIdentity(host.address()) !== origin) return;
+        if (hostIdentity(host.address()) !== origin) {
+          return;
+        }
         const current = !disposed && props.target();
         if (
           !current ||
           targetKey(target) !== targetKey(current) ||
           !canFreeChat()
         ) {
-          if (created.draft && host.can("conversations.discardDraft"))
+          if (created.draft && host.can("conversations.discardDraft")) {
             await host.call("conversations", "discardDraft", {
               conversationId: created.conversation.id,
             });
+          }
           return;
         }
         const directoryId =
@@ -225,7 +271,7 @@ export function CenterAddMenu(props: {
           created.conversation.stewardId ??
           created.conversation.leaderId ??
           undefined;
-        if (created.draft && origin) {
+        if (created.draft && origin !== undefined && origin !== "") {
           registerConversationDraft(origin, {
             id: created.conversation.id,
             summary: created.conversation,
@@ -250,18 +296,21 @@ export function CenterAddMenu(props: {
         return;
       }
       const created = await host.call("taskWorkspace", "sessionCreate", target);
-      if (hostIdentity(host.address()) !== origin) return;
+      if (hostIdentity(host.address()) !== origin) {
+        return;
+      }
       const current = !disposed && props.target();
       if (
         !current ||
         targetKey(target) !== targetKey(current) ||
         !canFreeChat()
       ) {
-        if (created.session.draft && host.can("taskWorkspace.sessionDiscard"))
+        if (created.session.draft && host.can("taskWorkspace.sessionDiscard")) {
           await host.call("taskWorkspace", "sessionDiscard", {
             taskId: created.session.taskId,
             conversationId: created.session.conversationId,
           });
+        }
         return;
       }
       props.controller.openSession(created.session);
@@ -276,7 +325,9 @@ export function CenterAddMenu(props: {
   /** Closed task-workspace free chats read directly from `host.conversations()` (no extra RPC). */
   const detachedChats = (): ConversationSummary[] => {
     const taskId = props.target()?.taskId;
-    if (!taskId || !canFreeChat()) return [];
+    if (taskId === undefined || taskId === "" || !canFreeChat()) {
+      return [];
+    }
     const openIds = new Set(
       props.controller
         .tabs()
@@ -346,7 +397,9 @@ export function CenterAddMenu(props: {
           disabled={creating()}
           onOpenChange={(next) => {
             addOpen.set(next);
-            if (next) loadBrowserChoices();
+            if (next) {
+              loadBrowserChoices();
+            }
           }}
           popupStyle={{
             width:
@@ -434,8 +487,8 @@ export function CenterAddMenu(props: {
             />
             <Each of={detachedBrowsers()} key={(item) => item.browserId}>
               {(item) => {
-                const title = () => browserTabDisplayTitle(item(), 1);
-                const text = () =>
+                const title = (): string => browserTabDisplayTitle(item(), 1);
+                const text = (): string =>
                   uiText("centerReopenBrowser", { title: title() });
                 return (
                   <MenuRow
@@ -470,7 +523,7 @@ export function CenterAddMenu(props: {
             />
             <Each of={detachedChats()} key={(item) => item.id}>
               {(item) => {
-                const text = () =>
+                const text = (): string =>
                   uiText("centerReopenFreeChat", { name: item().name });
                 return (
                   <MenuRow
@@ -480,9 +533,13 @@ export function CenterAddMenu(props: {
                       const taskId = props.target()?.taskId;
                       const input = sessionInputFromConversation(
                         item(),
-                        taskId ? taskMachineId(taskId) : undefined,
+                        taskId !== undefined && taskId !== ""
+                          ? taskMachineId(taskId)
+                          : undefined,
                       );
-                      if (input) props.controller.openSession(input);
+                      if (input) {
+                        props.controller.openSession(input);
+                      }
                     }}
                   >
                     <Icon name="chat" size={icon.sm} tone="muted" />

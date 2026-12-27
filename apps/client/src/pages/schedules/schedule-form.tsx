@@ -1,17 +1,27 @@
-import type {
-  AgentView,
-  MachineView,
-  ScheduleIsolation,
-  ScheduleView,
-} from "@yuki/client-contracts";
 import {
+  type AgentView,
+  type MachineView,
+  type ScheduleIsolation,
+  type ScheduleView,
   SCHEDULE_CRON_PRESETS,
   validateCronExpression,
   validateScheduleTimezone,
+  type ProjectView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { signal, View } from "nsh";
+
+import { signal, View, type JSX } from "nsh";
+
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { agentsForMachine } from "../../services/agent-machine";
+import { useHost } from "../../services/host";
 import {
+  Callout,
+  LayoutSelect,
+  Segmented,
+  ToggleSwitch,
+  type Layout,
   Button,
   colors,
   dialogWidth,
@@ -20,13 +30,9 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
-import { showToast } from "../../components/toast";
-import { space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { agentsForMachine } from "../../services/agent-machine";
-import { useHost } from "../../services/host";
-import { Callout, LayoutSelect, Segmented, ToggleSwitch } from "../../ui";
+  space,
+  weight,
+} from "../../ui";
 
 const modalHeight = 620;
 const selectMenuWidth = 300;
@@ -60,7 +66,7 @@ export function scheduleFormAgents(
   primaryId: string | undefined,
 ): AgentView[] {
   return agentsForMachine(
-    agents.filter((agent) => !agent.runtimeOnly && !agent.systemRole),
+    agents.filter((agent) => agent.runtimeOnly !== true && !agent.systemRole),
     machineId,
     primaryId,
   );
@@ -70,17 +76,17 @@ export function ScheduleFormModal(props: {
   layout: Layout;
   editing?: ScheduleView | undefined;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const initial = props.editing;
 
-  const activeProjects = () =>
+  const activeProjects = (): ProjectView[] =>
     host
       .projects()
       .filter((entry) => entry.kind === "project" && !entry.archived);
-  const machines = () => host.list<MachineView>("machines");
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
 
   const name = signal(initial?.name ?? "");
   const prompt = signal(initial?.prompt ?? "");
@@ -96,13 +102,13 @@ export function ScheduleFormModal(props: {
   const saving = signal(false);
   const formError = signal("");
 
-  const selectedProject = () =>
+  const selectedProject = (): ProjectView | undefined =>
     activeProjects().find((entry) => entry.id === projectId());
 
-  const agentsOnProjectMachine = (machineId: string | undefined) =>
+  const agentsOnProjectMachine = (machineId: string | undefined): AgentView[] =>
     scheduleFormAgents(host.agents(), machineId, host.primaryId());
 
-  const machineAgents = () => {
+  const machineAgents = (): AgentView[] => {
     const proj = selectedProject();
     return agentsOnProjectMachine(
       proj?.machineId ?? proj?.checkouts?.[0]?.machineId ?? undefined,
@@ -114,16 +120,18 @@ export function ScheduleFormModal(props: {
     return found?.name ?? machineId;
   };
 
-  const projectItems = () =>
+  const projectItems = (): { value: string; title: string }[] =>
     activeProjects().map((proj) => ({
       value: proj.id,
       title:
-        proj.machineId && machines().length > 1
+        proj.machineId !== null &&
+        proj.machineId !== "" &&
+        machines().length > 1
           ? `${proj.name} · ${machineLabel(proj.machineId)}`
           : proj.name,
     }));
 
-  const agentItems = () => [
+  const agentItems = (): { value: string; title: string }[] => [
     { value: "", title: uiText("schedulesFieldAgentDefault") },
     ...machineAgents().map((agent) => ({
       value: agent.id,
@@ -131,7 +139,7 @@ export function ScheduleFormModal(props: {
     })),
   ];
 
-  const presetItems = () => [
+  const presetItems = (): { value: string; title: string }[] => [
     ...SCHEDULE_CRON_PRESETS.map((entry) => ({
       value: entry.id,
       title: uiText(
@@ -142,11 +150,13 @@ export function ScheduleFormModal(props: {
     { value: CUSTOM_PRESET, title: uiText("schedulesPresetCustom") },
   ];
 
-  const cronError = () => validateCronExpression(cron());
-  const tzError = () => validateScheduleTimezone(timezone());
+  const cronError = (): string | null => validateCronExpression(cron());
+  const tzError = (): string | null => validateScheduleTimezone(timezone());
 
-  async function submit() {
-    if (saving()) return;
+  async function submit(): Promise<void> {
+    if (saving()) {
+      return;
+    }
     const trimmedPrompt = prompt().trim();
     if (trimmedPrompt === "") {
       formError.set(uiText("schedulesErrorPromptRequired"));
@@ -227,7 +237,9 @@ export function ScheduleFormModal(props: {
               label={uiText("schedulesFieldName")}
               value={name()}
               placeholder={uiText("schedulesFieldNameHint")}
-              onChange={(value) => name.set(value)}
+              onChange={(value) => {
+                name.set(value);
+              }}
             />
 
             <Field
@@ -235,7 +247,9 @@ export function ScheduleFormModal(props: {
               value={prompt()}
               placeholder={uiText("schedulesFieldPromptHint")}
               multiline
-              onChange={(value) => prompt.set(value)}
+              onChange={(value) => {
+                prompt.set(value);
+              }}
             />
 
             <View style={{ gap: space[4] }}>
@@ -257,7 +271,9 @@ export function ScheduleFormModal(props: {
                       proj?.checkouts?.[0]?.machineId ??
                       undefined,
                   ).find((a) => a.id === agentId());
-                  if (!validAgent) agentId.set("");
+                  if (!validAgent) {
+                    agentId.set("");
+                  }
                 }}
               />
             </View>
@@ -271,7 +287,9 @@ export function ScheduleFormModal(props: {
                 value={agentId()}
                 items={agentItems()}
                 menuWidth={selectMenuWidth}
-                onChange={({ value }) => agentId.set(value ?? "")}
+                onChange={({ value }) => {
+                  agentId.set(value ?? "");
+                }}
               />
             </View>
 
@@ -288,7 +306,9 @@ export function ScheduleFormModal(props: {
                   const found = SCHEDULE_CRON_PRESETS.find(
                     (entry) => entry.id === value,
                   );
-                  if (found) cron.set(found.cron);
+                  if (found) {
+                    cron.set(found.cron);
+                  }
                 }}
               />
             </View>
@@ -299,7 +319,9 @@ export function ScheduleFormModal(props: {
                 value={cron()}
                 placeholder={uiText("schedulesFieldCronHint")}
                 invalid={cronError() !== null}
-                onChange={(value) => cron.set(value)}
+                onChange={(value) => {
+                  cron.set(value);
+                }}
               />
               <If when={cronError() !== null}>
                 <Label variant="caption" tone="red">
@@ -314,7 +336,9 @@ export function ScheduleFormModal(props: {
                 value={timezone()}
                 placeholder={uiText("schedulesFieldTimezoneHint")}
                 invalid={tzError() !== null}
-                onChange={(value) => timezone.set(value)}
+                onChange={(value) => {
+                  timezone.set(value);
+                }}
               />
               <If when={tzError() !== null}>
                 <Label variant="caption" tone="red">
@@ -336,7 +360,9 @@ export function ScheduleFormModal(props: {
                     label: uiText("schedulesIsolationWorktree"),
                   },
                 ]}
-                onChange={(next) => isolation.set(next)}
+                onChange={(next) => {
+                  isolation.set(next);
+                }}
               />
             </View>
 
@@ -353,7 +379,9 @@ export function ScheduleFormModal(props: {
               <ToggleSwitch
                 label={uiText("schedulesFieldArchive")}
                 checked={archiveOnFinish()}
-                onChange={(next) => archiveOnFinish.set(next)}
+                onChange={(next) => {
+                  archiveOnFinish.set(next);
+                }}
               />
             </View>
 
@@ -361,7 +389,9 @@ export function ScheduleFormModal(props: {
               label={uiText("schedulesFieldMaxRuns")}
               value={maxRunsText()}
               placeholder={uiText("schedulesFieldMaxRunsHint")}
-              onChange={(value) => maxRunsText.set(value)}
+              onChange={(value) => {
+                maxRunsText.set(value);
+              }}
             />
 
             <If when={formError() !== ""}>

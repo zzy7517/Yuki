@@ -3,7 +3,8 @@
  * Single source of truth used by `usage-activity.tsx`, `usage-day-detail.tsx`, and
  * `usage-trend-chart.tsx`.
  */
-import type { colors } from "../../components";
+import type { colors } from "../../ui";
+
 import { formatLocale, uiText } from "../../i18n";
 import {
   formatCost,
@@ -56,7 +57,9 @@ export function seriesColorOf(
   index: number,
   isOther?: boolean,
 ): string {
-  if (isOther) return c.faint;
+  if (isOther === true) {
+    return c.faint;
+  }
   const palette = [
     c.chartInput,
     c.chartOutput,
@@ -77,14 +80,20 @@ export function formatMetricValue(
   locale: string,
   unpriced = 0,
 ): string {
-  if (value === null || value === undefined) return "—";
-  if (metric === "cost") return formatCost(value, unpriced, locale);
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  if (metric === "cost") {
+    return formatCost(value, unpriced, locale);
+  }
   return tokens(value);
 }
 
 /** Non-lying share label: positive slices under 0.5% render as `"<1%"` instead of `"0%"`. */
 export function formatSharePct(share: number): string {
-  if (!Number.isFinite(share) || share <= 0) return "0%";
+  if (!Number.isFinite(share) || share <= 0) {
+    return "0%";
+  }
   const rounded = Math.round(share * 100);
   return rounded === 0 ? "<1%" : `${rounded}%`;
 }
@@ -136,6 +145,8 @@ export function buildTokenMix(
     },
   ].filter((item) => item.value > 0);
   const total = raw.reduce((sum, item) => sum + item.value, 0);
-  if (total <= 0) return [];
+  if (total <= 0) {
+    return [];
+  }
   return raw.map((item) => ({ ...item, share: item.value / total }));
 }

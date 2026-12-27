@@ -1,6 +1,13 @@
 import { effect, type InputRef, type JSX, untracked, View } from "nsh";
-import { control, space, weight } from "../../components/tokens";
+
+import { uiText } from "../../i18n";
 import {
+  Field,
+  Segmented,
+  WarningLine,
+  control,
+  space,
+  weight,
   Button,
   colors,
   Fonts as useFonts,
@@ -10,9 +17,7 @@ import {
   Screen as useScreen,
   textFaces,
   textStyle,
-} from "../../components";
-import { uiText } from "../../i18n";
-import { Field, Segmented, WarningLine } from "../../ui";
+} from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import {
   annotationBlockedText,

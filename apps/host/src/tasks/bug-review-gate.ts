@@ -13,8 +13,12 @@ export function reviewPhase(
   verdict: string | null,
   failed: boolean,
 ): "passed" | "escalated" | "waiting_fix" {
-  if (failed || !verdict) return "escalated";
-  if (verdict === "clean") return "passed";
+  if (failed || verdict === null || verdict === "") {
+    return "escalated";
+  }
+  if (verdict === "clean") {
+    return "passed";
+  }
   return round < limit ? "waiting_fix" : "escalated";
 }
 

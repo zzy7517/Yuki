@@ -1,14 +1,13 @@
-import { Image, View } from "nsh";
+import { fill, Label, row, media, space, weight } from "../../ui";
+import { Image, View, type JSX } from "nsh";
 import photo from "../../../assets/onboard.jpg";
-import { fill, Label, row } from "../../components";
-import { media } from "../../components/theme";
-import { space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 
 /** The photograph atop the welcome step. */
 const photoHeight = { phone: 200, other: 272 } as const;
 
-export function WelcomeStep(props: { phone: boolean }) {
+export function WelcomeStep(props: { phone: boolean }): JSX.Element {
   return (
     <>
       <View

@@ -9,32 +9,22 @@
  * the run will do, not what it hopes.
  */
 import { holdHostWhile } from "./host-switch";
-import type {
-  WorkspaceCleanupSettings,
-  WorkspaceMachineLayerSlots,
-  WorkspaceSections,
-  WorkspaceView,
-  WorkspacesUnmountFinishedResult,
-} from "@yuki/client-contracts";
 import {
+  type WorkspaceCleanupSettings,
+  type WorkspaceMachineLayerSlots,
+  type WorkspaceSections,
+  type WorkspaceView,
+  type WorkspacesUnmountFinishedResult,
   DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
   IDLE_DAYS,
   MERGED_DAYS,
 } from "@yuki/client-contracts";
+
 import { signal, View, type JSX } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  Button,
-  grow,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
 import { showToast } from "../../components/toast";
-import { ToggleSwitch } from "../../ui/selection-controls";
-import { control, space } from "../../components/tokens";
+
 import { LayerSlotsMeter } from "./layerfs-guide";
 import { WorkspaceHistory } from "./workspace-history";
 import { WorkspaceRemoveDialog } from "./workspace-remove-dialog";
@@ -49,6 +39,16 @@ import {
   SettingGroup,
   SettingRow,
   settingTriggerStyle,
+  ActionItem,
+  ActionMenu,
+  Button,
+  grow,
+  Label,
+  row,
+  SmoothScroll,
+  ToggleSwitch,
+  control,
+  space,
 } from "../../ui";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
@@ -62,7 +62,7 @@ function DaysMenu<T extends number>(props: {
   value: T | null;
   disabled?: boolean;
   set: (days: T | null) => void;
-}) {
+}): JSX.Element {
   return (
     <ActionMenu
       label={props.name}
@@ -73,14 +73,18 @@ function DaysMenu<T extends number>(props: {
       <ActionItem
         label={uiText("workspacesRuleOff")}
         checked={props.value === null}
-        onSelect={() => props.set(null)}
+        onSelect={() => {
+          props.set(null);
+        }}
       />
       <Each of={[...props.choices]}>
         {(count) => (
           <ActionItem
             label={daysOf(count())}
             checked={props.value === count()}
-            onSelect={() => props.set(count())}
+            onSelect={() => {
+              props.set(count());
+            }}
           />
         )}
       </Each>
@@ -89,7 +93,7 @@ function DaysMenu<T extends number>(props: {
 }
 
 /** "Never", or a number of days as the menus say it. */
-function daysOf(count: number | null) {
+function daysOf(count: number | null): string {
   return count === null
     ? uiText("workspacesRuleOff")
     : uiText("workspacesDays", { days: count });
@@ -99,20 +103,24 @@ function formatUnmountSummary(result: WorkspacesUnmountFinishedResult): string {
   const { unmounted, skippedBusy, skippedRunning, skippedOther, failed } =
     result.counts;
   const details: string[] = [];
-  if (skippedBusy > 0)
+  if (skippedBusy > 0) {
     details.push(
       uiText("workspacesUnmountSkippedBusy", { count: skippedBusy }),
     );
-  if (skippedRunning > 0)
+  }
+  if (skippedRunning > 0) {
     details.push(
       uiText("workspacesUnmountSkippedRunning", { count: skippedRunning }),
     );
-  if (skippedOther > 0)
+  }
+  if (skippedOther > 0) {
     details.push(
       uiText("workspacesUnmountSkippedOther", { count: skippedOther }),
     );
-  if (failed > 0)
+  }
+  if (failed > 0) {
     details.push(uiText("workspacesUnmountFailedCount", { count: failed }));
+  }
   if (unmounted === 0 && details.length === 0) {
     return uiText("workspacesUnmountNone");
   }
@@ -121,19 +129,27 @@ function formatUnmountSummary(result: WorkspacesUnmountFinishedResult): string {
   return [head, ...details].filter((part) => part !== "").join(" · ");
 }
 
+const time = (at: number): string =>
+  new Intl.DateTimeFormat(formatLocale(), {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(at));
+
 export function WorkspaceSettings(props: {
   phone?: boolean;
   machineId?: string;
   onViewAll?: () => void;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const features = useFeatures();
   const saving = signal(false);
   const working = signal<"scan" | "runNow">();
   const unmounting = signal<string>();
   const unmountResults = signal<Record<string, string>>({});
-  holdHostWhile(() => saving() || !!working() || !!unmounting());
+  holdHostWhile(
+    () => saving() || working() !== undefined || (unmounting() ?? "") !== "",
+  );
   const showHistory = signal(false);
   const picked = signal<readonly string[]>([]);
   // Hello carries a snapshot; without a subscription the page keeps that copy and misses every
@@ -149,28 +165,49 @@ export function WorkspaceSettings(props: {
   const list = (): WorkspaceView[] =>
     (
       host.section<WorkspaceSections["list"]>("workspaces", "list") ?? []
-    ).filter((item) => !props.machineId || item.machineId === props.machineId);
+    ).filter(
+      (item) =>
+        props.machineId === undefined ||
+        props.machineId === "" ||
+        item.machineId === props.machineId,
+    );
   const layerMachines = (): WorkspaceMachineLayerSlots[] =>
     (report()?.layerfsMachines ?? []).filter(
-      (item) => !props.machineId || item.machineId === props.machineId,
+      (item) =>
+        props.machineId === undefined ||
+        props.machineId === "" ||
+        item.machineId === props.machineId,
     );
 
-  async function save(patch: Partial<WorkspaceCleanupSettings>) {
-    if (saving()) return;
+  async function save(patch: Partial<WorkspaceCleanupSettings>): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() => host.call("workspaces", "setSettings", patch));
     saving.set(false);
   }
-  async function run(action: "scan" | "runNow") {
-    if (working() || unmounting() || props.machineId) return;
+  async function run(action: "scan" | "runNow"): Promise<void> {
+    if (
+      working() ||
+      (unmounting() ?? "") !== "" ||
+      (props.machineId !== undefined && props.machineId !== "")
+    ) {
+      return;
+    }
     working.set(action);
     unmountResults.set({});
     await host.action(() => host.call("workspaces", action, {}));
     working.set(undefined);
   }
-  async function unmountFinished(machineId: string) {
-    if (unmounting() || working() || !host.can("workspaces.unmountFinished"))
+  async function unmountFinished(machineId: string): Promise<void> {
+    if (
+      (unmounting() ?? "") !== "" ||
+      working() ||
+      !host.can("workspaces.unmountFinished")
+    ) {
       return;
+    }
     unmounting.set(machineId);
     const result = await host.action(() =>
       host.call<WorkspacesUnmountFinishedResult>(
@@ -180,7 +217,9 @@ export function WorkspaceSettings(props: {
       ),
     );
     unmounting.set(undefined);
-    if (result === undefined) return;
+    if (result === undefined) {
+      return;
+    }
     const summary = formatUnmountSummary(result);
     unmountResults.update((prev) => ({ ...prev, [machineId]: summary }));
     const toastTone =
@@ -196,12 +235,7 @@ export function WorkspaceSettings(props: {
       ...(toastTone !== undefined ? { tone: toastTone } : {}),
     });
   }
-  const time = (at: number) =>
-    new Intl.DateTimeFormat(formatLocale(), {
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(new Date(at));
-  const unsigned = () => {
+  const unsigned = (): number => {
     const scanned = list().filter((one) => one.facts === null);
     return scanned.length;
   };
@@ -237,12 +271,12 @@ export function WorkspaceSettings(props: {
               >
                 <Each of={layerMachines()} key={(item) => item.machineId}>
                   {(machine) => {
-                    const ratioText = () =>
+                    const ratioText = (): string =>
                       uiText("workspacesLayerSlotsRatio", {
                         used: machine().mountedCount,
                         max: machine().maxWorkspaces,
                       });
-                    const feedback = () =>
+                    const feedback = (): string =>
                       unmountResults()[machine().machineId];
                     return (
                       <SettingCell
@@ -283,7 +317,7 @@ export function WorkspaceSettings(props: {
                               tone="plain"
                               busy={unmounting() === machine().machineId}
                               disabled={
-                                !!unmounting() ||
+                                (unmounting() ?? "") !== "" ||
                                 !!working() ||
                                 machine().mountedCount === 0
                               }
@@ -314,7 +348,7 @@ export function WorkspaceSettings(props: {
               </SettingGroup>
             </If>
             <If
-              when={!props.machineId}
+              when={props.machineId === undefined || props.machineId === ""}
               else={
                 <View
                   style={{
@@ -443,7 +477,9 @@ export function WorkspaceSettings(props: {
                     {(entry) => (
                       <WorkspaceRow
                         view={entry()}
-                        onRemove={() => picked.set([entry().key])}
+                        onRemove={() => {
+                          picked.set([entry().key]);
+                        }}
                       />
                     )}
                   </Each>
@@ -466,7 +502,7 @@ export function WorkspaceSettings(props: {
               </If>
             </SettingGroup>
 
-            <If when={!props.machineId}>
+            <If when={props.machineId === undefined || props.machineId === ""}>
               <SettingGroup
                 title={uiText("workspacesReport")}
                 actions={
@@ -475,7 +511,9 @@ export function WorkspaceSettings(props: {
                       label={uiText("cleanupHistory")}
                       size={control.sm}
                       tone="ghost"
-                      onPress={() => showHistory.set(true)}
+                      onPress={() => {
+                        showHistory.set(true);
+                      }}
                     />
                   </If>
                 }
@@ -491,10 +529,10 @@ export function WorkspaceSettings(props: {
                       when={report()?.runs[0]}
                       else={uiText("workspacesNoLookYet")}
                     >
-                      {(run) =>
+                      {(taskRun) =>
                         uiText("workspacesLastLook", {
-                          removed: run().counts.removed,
-                          kept: run().counts.kept,
+                          removed: taskRun().counts.removed,
+                          kept: taskRun().counts.kept,
                         })
                       }
                     </If>
@@ -523,14 +561,18 @@ export function WorkspaceSettings(props: {
         <WorkspaceHistory
           runs={report()?.runs ?? []}
           phone={props.phone}
-          onClose={() => showHistory.set(false)}
+          onClose={() => {
+            showHistory.set(false);
+          }}
         />
       </If>
       <If when={picked().length > 0}>
         <WorkspaceRemoveDialog
           keys={picked()}
           phone={props.phone}
-          onClose={() => picked.set([])}
+          onClose={() => {
+            picked.set([]);
+          }}
         />
       </If>
     </View>
@@ -539,19 +581,22 @@ export function WorkspaceSettings(props: {
 
 /** One worktree: the task it is, where it is, what it holds, and what the rules make of it. What
  * machines name — the task's number, the branch, the path — is monospace, as it is everywhere. */
-function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
-  const task = () => props.view.kind === "task";
+function WorkspaceRow(props: {
+  view: WorkspaceView;
+  onRemove: () => void;
+}): JSX.Element {
+  const task = (): boolean => props.view.kind === "task";
   // What a screen reader says of the row's Remove, since every row has one.
-  const name = () =>
+  const name = (): string =>
     task()
       ? `#${props.view.number ?? "?"} ${props.view.title ?? ""}`.trim()
       : uiText("workspacesLeftover");
-  const isMounted = () => props.view.layerfsMounted === true;
-  const isRunning = () =>
+  const isMounted = (): boolean => props.view.layerfsMounted === true;
+  const isRunning = (): boolean =>
     props.view.running === true ||
     (props.view.verdict?.action === "keep" &&
       props.view.verdict.cause === "run-going");
-  const isFinishedTask = () =>
+  const isFinishedTask = (): boolean =>
     task() &&
     (props.view.status === "done" ||
       props.view.status === "cancelled" ||

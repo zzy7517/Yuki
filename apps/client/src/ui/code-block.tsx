@@ -1,4 +1,4 @@
-import { computed, Scroll, signal, View } from "nsh";
+import { computed, Scroll, signal, View, type JSX } from "nsh";
 import { colors, row } from "./theme";
 import { border, control, radius, space, weight } from "./tokens";
 import { uiText } from "../i18n";
@@ -20,10 +20,10 @@ export function CodeBlock(props: {
   showLineNumbers?: boolean;
   tailLines?: number;
   size?: "compact" | "page";
-}) {
+}): JSX.Element {
   const c = colors();
   const expanded = signal(false);
-  const page = () => props.size === "page";
+  const page = (): boolean => props.size === "page";
   const preview = computed(() => {
     const full = props.code.trimEnd();
     const allLines = full.split("\n");
@@ -129,7 +129,9 @@ export function CodeBlock(props: {
           tone="ghost"
           labelVariant="caption"
           size={control.md}
-          onPress={() => expanded.set(!expanded())}
+          onPress={() => {
+            expanded.set(!expanded());
+          }}
         />
       </If>
     </View>

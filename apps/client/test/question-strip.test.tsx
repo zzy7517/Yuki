@@ -98,8 +98,13 @@ test("scrolling up near the first visible page automatically requests the preced
   const app = await openAt("older");
   await app.waitFor("text:Reply number 40.");
   expect(app.shows("text:No history request")).toBe(true);
-  for (let step = 0; step < 12 && app.shows("text:No history request"); step++)
+  for (
+    let step = 0;
+    step < 12 && app.shows("text:No history request");
+    step++
+  ) {
     await app.scroll("id:conversation-messages", -400);
+  }
   await app.waitFor("text:Before 11");
   // The page is prefetched while the reader can still be a few rows below 11.
   await app.waitFor("text:Prompt number 13.");
@@ -107,8 +112,9 @@ test("scrolling up near the first visible page automatically requests the preced
   await app.scroll("id:conversation-messages", -400);
   await app.waitFor("text:Prompt number 11.");
   await app.waitFor("text:Reply number 12.");
-  if (!app.shows("text:Prompt number 1."))
+  if (!app.shows("text:Prompt number 1.")) {
     await app.scroll("id:conversation-messages", -1800);
+  }
   await app.waitFor("text:Prompt number 1.");
 });
 

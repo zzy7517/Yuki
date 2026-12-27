@@ -19,7 +19,7 @@ import {
 } from "@yuki/runtimes";
 import { effectiveDirectoriesOf } from "../projects";
 import type { ScheduleWork } from "../work-in-flight";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   executionFor,
   titleFor,

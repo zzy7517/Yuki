@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
 import { settingsColumnWidth } from "../src/pages/settings/layout";
@@ -20,9 +21,10 @@ function openPlugins(
   } = {},
 ) {
   const mode = options.mode ?? "ready";
-  const query = options.initial
-    ? `?initial=${encodeURIComponent(options.initial)}`
-    : "";
+  const query =
+    options.initial !== undefined && options.initial !== ""
+      ? `?initial=${encodeURIComponent(options.initial)}`
+      : "";
   return open(fixture, {
     platform: "linux",
     width: options.width ?? 1440,
@@ -60,14 +62,14 @@ for (const [layout, width, height, scheme] of [
     expect(texts).toContain("Prompt context");
     expect(texts).toContain("Client API");
 
-    const sessionGroup = app.layout("id:plugins-session-group")!;
+    const sessionGroup = expectPresent(app.layout("id:plugins-session-group"));
     expect(sessionGroup.clipped).toBe(false);
     if (width >= 1200) {
       expect(sessionGroup.x).toBeGreaterThan(settingsNavWidth);
       expect(sessionGroup.width).toBeLessThanOrEqual(settingsColumnWidth);
     }
 
-    const openMemory = app.layout("label:Open Memory")!;
+    const openMemory = expectPresent(app.layout("label:Open Memory"));
     expect(openMemory.clipped).toBe(false);
     app.dispose();
   });

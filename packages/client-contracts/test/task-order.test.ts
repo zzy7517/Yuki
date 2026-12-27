@@ -1,12 +1,14 @@
-import type {
-  BoardTaskStatus,
-  TaskRunStatus,
-  TaskStatus,
-  TaskStepStatus,
-  TaskStepView,
+import {
+  type BoardTaskStatus,
+  type TaskRunStatus,
+  type TaskStatus,
+  type TaskStepStatus,
+  type TaskStepView,
+  compareTaskRuns,
+  runningFirst,
+  taskRunRank,
 } from "../src/index";
 import { describe, expect, it } from "vitest";
-import { compareTaskRuns, runningFirst, taskRunRank } from "../src/index";
 
 interface Row {
   id: string;
@@ -31,8 +33,9 @@ describe("taskRunRank", () => {
     expect(taskRunRank("running")).toBe(0);
     expect(taskRunRank("starting")).toBe(0);
     expect(taskRunRank("queued")).toBe(1);
-    for (const over of [null, "completed", "failed", "interrupted"] as const)
+    for (const over of [null, "completed", "failed", "interrupted"] as const) {
       expect(taskRunRank(over)).toBe(2);
+    }
   });
 
   it("compares two tasks by it alone", () => {

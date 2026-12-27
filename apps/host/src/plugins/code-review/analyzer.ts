@@ -1,3 +1,4 @@
+import { isList, isRecord } from "@yuki/json";
 import { extractJsonObject } from "../model-output";
 import type {
   CodeReviewFindingSeverity,
@@ -51,7 +52,7 @@ export function buildCodeReviewPrompt(input: {
     `Task: #${String(input.snapshot.taskNumber)} ${input.snapshot.taskTitle}`,
     `Base: ${input.snapshot.baseRef} | Head: ${input.snapshot.headSha}`,
   ];
-  if (input.focusPath) {
+  if (input.focusPath !== undefined && input.focusPath !== "") {
     sections.push(`Focus file: ${input.focusPath}`);
   }
   if (input.docs.length > 0) {
@@ -115,18 +116,23 @@ export function parseModelReviewOutput(
   validFiles: ReadonlySet<string>,
 ): { summary: string; findings: NewCodeReviewFinding[] } | null {
   const parsed = extractJsonObject(text);
-  if (!parsed) return null;
-  const rawFindings = Array.isArray(parsed.findings) ? parsed.findings : [];
+  if (!parsed) {
+    return null;
+  }
+  const rawFindings = isList(parsed.findings) ? parsed.findings : [];
   const findings: NewCodeReviewFinding[] = [];
-  for (const item of rawFindings) {
-    if (findings.length >= MAX_FINDINGS) break;
-    if (typeof item !== "object" || item === null || Array.isArray(item))
+  for (const obj of rawFindings) {
+    if (findings.length >= MAX_FINDINGS) {
+      break;
+    }
+    if (!isRecord(obj)) {
       continue;
-    const obj = item as Record<string, unknown>;
+    }
     const filePath =
       typeof obj.filePath === "string" ? obj.filePath.trim() : "";
-    if (!filePath || (validFiles.size > 0 && !validFiles.has(filePath)))
+    if (!filePath || (validFiles.size > 0 && !validFiles.has(filePath))) {
       continue;
+    }
     const lineStart =
       typeof obj.lineStart === "number" &&
       Number.isInteger(obj.lineStart) &&
@@ -141,7 +147,9 @@ export function parseModelReviewOutput(
         : lineStart;
     const title = typeof obj.title === "string" ? obj.title.trim() : "";
     const body = typeof obj.body === "string" ? obj.body.trim() : "";
-    if (!title || !body) continue;
+    if (!title || !body) {
+      continue;
+    }
     findings.push({
       filePath,
       lineStart,
@@ -190,7 +198,9 @@ export function staticAnalyzeDiffs(
   );
 
   for (const diff of diffs) {
-    if (diff.binary) continue;
+    if (diff.binary) {
+      continue;
+    }
     const isCode = /\.[cm]?[jt]sx?$/u.test(diff.path);
     const isTest =
       diff.path.includes("/test/") || /\.test\.[cm]?[jt]sx?$/u.test(diff.path);
@@ -199,10 +209,14 @@ export function staticAnalyzeDiffs(
     for (const hunk of diff.hunks) {
       let newLine = hunk.newStart;
       for (const line of hunk.lines) {
-        if (line.kind === "del") continue;
+        if (line.kind === "del") {
+          continue;
+        }
         const currentLine = newLine;
         newLine += 1;
-        if (line.kind !== "add") continue;
+        if (line.kind !== "add") {
+          continue;
+        }
         if (
           isCode &&
           !isTest &&
@@ -211,7 +225,9 @@ export function staticAnalyzeDiffs(
         ) {
           touchedProdSrc = { path: diff.path, line: currentLine };
         }
-        if (findings.length >= MAX_FINDINGS) break;
+        if (findings.length >= MAX_FINDINGS) {
+          break;
+        }
 
         if (isCode && !isTest && /\b(?:as\s+any|:\s*any)\b/u.test(line.text)) {
           findings.push({

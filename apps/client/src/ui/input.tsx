@@ -1,8 +1,18 @@
-import type { InputRef, JSX, TextStyle, ViewStyle } from "nsh";
-import { effect, reduceMotion, signal, untracked, View } from "nsh";
+import {
+  type InputRef,
+  type JSX,
+  type TextStyle,
+  type ViewStyle,
+  effect,
+  reduceMotion,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+
 import { Input } from "nsh/base";
 import { pickerTarget } from "./element-picker";
-import { curve, motion, passing } from "./motion";
+import { motion, passing } from "./motion";
 import {
   colors,
   fontFamily,
@@ -16,29 +26,16 @@ import { control, radius, space, weight } from "./tokens";
 import { Label } from "./text";
 
 /**
- * What an error does to a field (`Field`'s `invalid`): its ground fades from the canvas to
- * `redFill` over `motion.error` as the words under it come in, and back as it is fixed — a wash,
- * not a line drawn round it (the line is red at once, the way a focused field's is). With less
- * motion asked for the ground is the one it is at once.
- */
-function errorWash(): ViewStyle {
-  if (reduceMotion()) return {};
-  return {
-    transitionProperty: "background-color",
-    transitionDuration: motion.error,
-    transitionTimingFunction: curve(motion.open),
-  };
-}
-
-/**
  * A line of a form field coming in where it was not (the error under a field): its words fade in
  * over `motion.error`, so it is read as arriving rather than appearing. Only while that plays does
  * it carry an opacity of its own; with less motion asked for it is simply there.
  */
-function FieldLine(props: { children: JSX.Element }) {
+function FieldLine(props: { children: JSX.Element }): JSX.Element {
   const entering = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void entering.play(
       {
         keyframes: { opacity: [0, 1] },
@@ -76,12 +73,16 @@ type FieldInputProps = Pick<
  * showing a problem. Once revealed the error follows edits without another blur. */
 export function createFieldValidation(check: () => string | undefined) {
   const touched = signal(false);
-  const error = () => (touched() ? check() : undefined);
+  const error = (): string | undefined => (touched() ? check() : undefined);
   return {
     error,
-    valid: () => !check(),
-    reveal: () => touched.set(true),
-    reset: () => touched.set(false),
+    valid: (): boolean => (check() ?? "") === "",
+    reveal: (): void => {
+      touched.set(true);
+    },
+    reset: (): void => {
+      touched.set(false);
+    },
   };
 }
 
@@ -103,17 +104,23 @@ export function Field(
     onSubmit?: () => void;
     onBlur?: () => void;
   },
-) {
+): JSX.Element {
   const color = colors();
   const layout = Screen();
   const type = textFaces();
   let composing = false;
-  const phoneSize = () => {
+  const phoneSize = (): number => {
     const size = props.style?.fontSize;
     return Math.max(type("subtitle").size, typeof size === "number" ? size : 0);
   };
   const fonts = Fonts();
   const picker = pickerTarget("Field", "apps/client/src/ui/input.tsx", false);
+  const resolveSubmitBehavior = (): "submit" | "newline" | "blurAndSubmit" => {
+    if (props.onSubmit) {
+      return "submit";
+    }
+    return props.multiline === true ? "newline" : "blurAndSubmit";
+  };
   return (
     <Input
       ref={(ref) => {
@@ -144,38 +151,37 @@ export function Field(
       masked={props.masked}
       maxLength={props.maxLength}
       multiline={props.multiline}
-      submitBehavior={
-        props.onSubmit
-          ? "submit"
-          : props.multiline
-            ? "newline"
-            : "blurAndSubmit"
-      }
-      onChange={({ value }) => props.onChange(value)}
+      submitBehavior={resolveSubmitBehavior()}
+      onChange={({ value }) => {
+        props.onChange(value);
+      }}
       onSubmit={() => {
-        if (!composing) props.onSubmit?.();
+        if (!composing) {
+          props.onSubmit?.();
+        }
       }}
       onBlur={() => {
         composing = false;
         props.onBlur?.();
       }}
-      focusStyle={{ borderColor: props.invalid ? color().red : color().ink }}
+      focusStyle={{
+        borderColor: props.invalid === true ? color().red : color().ink,
+      }}
       style={{
         color: color().foreground,
-        placeholderColor: props.compact ? color().faint : color().muted,
-        // design-value: invalid input wash over motion.error until corrected
-        backgroundColor: props.invalid ? color().redFill : color().input,
+        placeholderColor:
+          props.compact === true ? color().faint : color().muted,
+        backgroundColor: color().input,
         fontFamily: fontFamily(fonts().interface),
         fontSmoothing: textSmoothing(),
-        ...textStyle(type(props.compact ? "small" : "body")),
-        height: props.compact ? control.md : space[32],
+        ...textStyle(type(props.compact === true ? "small" : "body")),
+        height: props.compact === true ? control.md : space[32],
         paddingHorizontal: space[8],
-        paddingVertical: props.compact ? 0 : space[4],
+        paddingVertical: props.compact === true ? 0 : space[4],
         borderWidth: 1,
-        borderColor: props.compact ? color().strong : color().border,
+        borderColor: props.compact === true ? color().strong : color().border,
         borderRadius: radius.md,
-        ...(props.multiline ? { overflow: "hidden" as const } : {}),
-        ...errorWash(),
+        ...(props.multiline === true ? { overflow: "hidden" as const } : {}),
         ...props.style,
         // Compact styles must not shrink phone input text or mask an error.
         ...(layout() === "phone"
@@ -183,7 +189,7 @@ export function Field(
               fontSize: phoneSize(),
             }
           : {}),
-        ...(props.invalid ? { borderColor: color().red } : {}),
+        ...(props.invalid === true ? { borderColor: color().red } : {}),
       }}
     />
   );
@@ -198,7 +204,7 @@ export function FormField(props: {
   error?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <View style={{ gap: space[4], ...props.style }}>
       <Label variant="small" weight={weight.medium}>
@@ -212,7 +218,9 @@ export function FormField(props: {
           </Label>
         </FieldLine>
       </If>
-      <If when={!props.error && props.hint}>
+      <If
+        when={(props.error === undefined || props.error === "") && props.hint}
+      >
         <Label variant="small" tone="muted">
           {props.hint}
         </Label>

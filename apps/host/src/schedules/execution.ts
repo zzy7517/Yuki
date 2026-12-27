@@ -2,7 +2,7 @@ import type { Runtime } from "@botiverse/oar";
 import type { ScheduledPromptOutcome } from "@yuki/runtimes";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type { RuntimeProfiles } from "../runtime-profiles";
-import type { SshHosts } from "../ssh/hosts";
+import type { ScheduleHosts } from "./transport";
 import type { ScheduleRecord } from "./store";
 
 export interface LocalScheduleRunRequest {
@@ -21,7 +21,7 @@ export type LocalScheduleRunner = (
 
 export interface ScheduleExecution {
   readonly bindings: RuntimeBindings;
-  readonly ssh: SshHosts;
+  readonly ssh: ScheduleHosts;
   readonly dataDir: string;
   readonly runtimeProfiles?: RuntimeProfiles | undefined;
   readonly runtimeOf: (runtimeId: string) => Runtime | undefined;

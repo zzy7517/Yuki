@@ -35,23 +35,23 @@ import {
   verifyArchive,
 } from "./mac-desktop-host.mjs";
 
-const MACH_O_64_LE = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]);
+const MACH_O_64_LE = Buffer.from("cffaedfe00000000", "hex");
 const MACH_O_FAT = Buffer.concat([
-  Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]),
+  Buffer.from("cafebabe00000002", "hex"),
   Buffer.alloc(40),
 ]);
 const JAVA_CLASS = Buffer.concat([
-  Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34]),
+  Buffer.from("cafebabe00000034", "hex"),
   Buffer.alloc(64),
 ]);
-const LINUX_ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
-const WINDOWS_PE = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 3, 0, 0, 0]);
-const WASM_MODULE = Buffer.from([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+const LINUX_ELF = Buffer.from("7f454c4602010100", "hex");
+const WINDOWS_PE = Buffer.from("4d5a900003000000", "hex");
+const WASM_MODULE = Buffer.from("0061736d01000000", "hex");
 
 test("pins the same Node the rest of the product runs", () => {
   assert.equal(NODE_VERSION, "24.22.3");
-  assert.match(DARWIN_NODE.arm64.sha256, /^[0-9a-f]{64}$/);
-  assert.match(DARWIN_NODE.x64.sha256, /^[0-9a-f]{64}$/);
+  assert.match(DARWIN_NODE.arm64.sha256, /^[0-9a-f]{64}$/u);
+  assert.match(DARWIN_NODE.x64.sha256, /^[0-9a-f]{64}$/u);
 });
 
 test("refuses a Node archive whose checksum does not match", () => {
@@ -61,7 +61,9 @@ test("refuses a Node archive whose checksum does not match", () => {
     writeFileSync(file, "not node");
     const digest = createHash("sha256").update("not node").digest("hex");
     verifyArchive(file, digest);
-    assert.throws(() => verifyArchive(file, "0".repeat(64)), /checksum/);
+    assert.throws(() => {
+      verifyArchive(file, "0".repeat(64));
+    }, /checksum/u);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -83,18 +85,18 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
 
 test("the launcher starts the packaged host with the matching Node", () => {
   const script = launcherScript();
-  assert.match(script, /yuki-bootstrap|desktop-launch\.mjs/);
-  assert.match(script, /--browser-agent/);
-  assert.match(script, /browser-agent\.mjs/);
-  assert.match(script, /node\/arm64\/bin\/node/);
-  assert.match(script, /node\/x64\/bin\/node/);
+  assert.match(script, /yuki-bootstrap|desktop-launch\.mjs/u);
+  assert.match(script, /--browser-agent/u);
+  assert.match(script, /browser-agent\.mjs/u);
+  assert.match(script, /node\/arm64\/bin\/node/u);
+  assert.match(script, /node\/x64\/bin\/node/u);
   const launch = readFileSync(
     resolve(import.meta.dirname, "../apps/host/desktop-launch.mjs"),
     "utf8",
   );
-  assert.match(launch, /YUKI_PACKAGED/);
-  assert.match(launch, /127\.0\.0\.1:8788/);
-  assert.match(launch, /supervisor\.mjs/);
+  assert.match(launch, /YUKI_PACKAGED/u);
+  assert.match(launch, /127\.0\.0\.1:8788/u);
+  assert.match(launch, /supervisor\.mjs/u);
 });
 
 test("deployHostArgs requests both Darwin arm64 and x64 dependencies without swallowing dest", () => {
@@ -116,13 +118,25 @@ test("deployHostArgs requests both Darwin arm64 and x64 dependencies without swa
 test("detects thin and universal Mach-O binaries while ignoring ELF, PE, WASM, Java class, scripts and symlinks", (t) => {
   assert.equal(isMachOHeader(MACH_O_64_LE), true);
   assert.equal(isMachOHeader(MACH_O_FAT), true);
+  for (const [hex, size] of [
+    ["cafebabe00000001", 28],
+    ["cafebabf00000001", 40],
+    ["bebafeca01000000", 28],
+    ["bfbafeca01000000", 40],
+  ]) {
+    const header = Buffer.from(hex, "hex");
+    assert.equal(isMachOHeader(header, size), true);
+    assert.equal(isMachOHeader(header, size - 1), false);
+  }
   assert.equal(isMachOHeader(JAVA_CLASS), false);
   assert.equal(isMachOHeader(LINUX_ELF), false);
   assert.equal(isMachOHeader(WINDOWS_PE), false);
   assert.equal(isMachOHeader(WASM_MODULE), false);
 
   const dir = mkdtempSync(join(tmpdir(), "yuki-macho-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const nodeBin = join(dir, "host/node/arm64/bin/node");
   const esbuild = join(
     dir,
@@ -164,20 +178,25 @@ test("detects thin and universal Mach-O binaries while ignoring ELF, PE, WASM, J
 
 test("assertUniversalRuntime rejects single-arch or empty native stores and accepts symmetric arm64 + x64", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-universal-runtime-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const pnpmDir = join(dir, "node_modules", ".pnpm");
   mkdirSync(pnpmDir, { recursive: true });
-  assert.throws(() => assertUniversalRuntime(dir), /missing Darwin native/u);
+  assert.throws(() => {
+    assertUniversalRuntime(dir);
+  }, /missing Darwin native/u);
 
   mkdirSync(join(pnpmDir, "@esbuild+darwin-arm64@0.28.2"));
   mkdirSync(join(pnpmDir, "@libsql+darwin-arm64@0.5.29"));
-  assert.throws(() => assertUniversalRuntime(dir), /missing Darwin native/u);
+  assert.throws(() => {
+    assertUniversalRuntime(dir);
+  }, /missing Darwin native/u);
 
   mkdirSync(join(pnpmDir, "@esbuild+darwin-x64@0.28.2"));
-  assert.throws(
-    () => assertUniversalRuntime(dir),
-    /asymmetric Darwin native.*@libsql\+darwin-<arch>@0\.5\.29/u,
-  );
+  assert.throws(() => {
+    assertUniversalRuntime(dir);
+  }, /asymmetric Darwin native.*@libsql\+darwin-<arch>@0\.5\.29/u);
 
   mkdirSync(join(pnpmDir, "@libsql+darwin-x64@0.5.29"));
   assertUniversalRuntime(dir);
@@ -209,9 +228,13 @@ function writeValidRemoteFixture(remoteDist) {
 
 function setReadOnlyRecursive(rootDir, readOnly) {
   const walk = (dir) => {
-    if (!readOnly) chmodSync(dir, 0o755);
+    if (!readOnly) {
+      chmodSync(dir, 0o755);
+    }
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
@@ -219,16 +242,20 @@ function setReadOnlyRecursive(rootDir, readOnly) {
         chmodSync(full, readOnly ? 0o444 : 0o644);
       }
     }
-    if (readOnly) chmodSync(dir, 0o555);
+    if (readOnly) {
+      chmodSync(dir, 0o555);
+    }
   };
   walk(rootDir);
 }
 
 test("a bundle without the host payload, universal native packages, or remote dist is not a packaged desktop host", (t) => {
-  assert.throws(() => assertEmbedded("/missing/Yuki.app"), /missing/);
+  assert.throws(() => assertEmbedded("/missing/Yuki.app"), /missing/u);
 
   const bundle = mkdtempSync(join(tmpdir(), "yuki-bundle-"));
-  t.after(() => rmSync(bundle, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(bundle, { recursive: true, force: true });
+  });
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   for (const file of [
     layout.launcher,
@@ -258,17 +285,20 @@ test("a bundle without the host payload, universal native packages, or remote di
 
 test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-mismatched remote artifacts", (t) => {
   const hostDir = mkdtempSync(join(tmpdir(), "yuki-remote-assert-"));
-  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(hostDir, { recursive: true, force: true });
+  });
   const remoteDist = join(hostDir, "apps", "remote", "dist");
 
-  assert.throws(
-    () => assertEmbeddedRemote(hostDir),
-    /missing.*yuki-remote\.meta\.json/u,
-  );
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /missing.*yuki-remote\.meta\.json/u);
 
   mkdirSync(remoteDist, { recursive: true });
   writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.meta), "{not-json");
-  assert.throws(() => assertEmbeddedRemote(hostDir), /not valid JSON/u);
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /not valid JSON/u);
 
   writeValidRemoteFixture(remoteDist);
   assertEmbeddedRemote(hostDir);
@@ -278,20 +308,23 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
     join(remoteDist, REMOTE_BUNDLE_FILES.relay),
     "module.exports = 'tampered';\n",
   );
-  assert.throws(() => assertEmbeddedRemote(hostDir), /relay checksum/u);
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /relay checksum/u);
 
   // Empty program file -> rejected
   writeValidRemoteFixture(remoteDist);
   writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.program), "");
-  assert.throws(() => assertEmbeddedRemote(hostDir), /program is empty/u);
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /program is empty/u);
 
   // Missing relay file -> rejected
   writeValidRemoteFixture(remoteDist);
   rmSync(join(remoteDist, REMOTE_BUNDLE_FILES.relay));
-  assert.throws(
-    () => assertEmbeddedRemote(hostDir),
-    /missing.*yuki-remote-relay\.cjs/u,
-  );
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /missing.*yuki-remote-relay\.cjs/u);
 
   // Absolute path in meta -> rejected
   writeValidRemoteFixture(remoteDist);
@@ -299,12 +332,16 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
   const badMeta = JSON.parse(readFileSync(metaPath, "utf8"));
   badMeta.file = join(remoteDist, REMOTE_BUNDLE_FILES.program);
   writeFileSync(metaPath, `${JSON.stringify(badMeta, null, 2)}\n`);
-  assert.throws(() => assertEmbeddedRemote(hostDir), /invalid program path/u);
+  assert.throws(() => {
+    assertEmbeddedRemote(hostDir);
+  }, /invalid program path/u);
 });
 
-test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
+function makeBundleFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
   const repo = resolve(import.meta.dirname, "..");
   const dist = join(root, "apps/remote/dist");
   writeValidRemoteFixture(dist);
@@ -332,6 +369,52 @@ test("an edit during a remote build preserves the previous program, relay and ma
   ]) {
     put(file, "");
   }
+  return { dist, put, repo, root };
+}
+
+test("a remote build resolves import.meta properties without changing strings", (t) => {
+  const { dist, put, repo, root } = makeBundleFixture(t);
+  const compiler = createRequire(
+    join(repo, "apps/remote/package.json"),
+  ).resolve("esbuild");
+  put("apps/remote/node_modules/esbuild/package.json", '{"main":"index.mjs"}');
+  put(
+    "apps/remote/node_modules/esbuild/index.mjs",
+    `export { build } from ${JSON.stringify(pathToFileURL(compiler).href)};`,
+  );
+  put(
+    "apps/remote/src/main.ts",
+    `
+    console.log(JSON.stringify([
+      import.meta.dir, import.meta.dirname, import.meta.url, "import.meta.dir"
+    ]));
+  `,
+  );
+  const options = {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, HOME: root, USERPROFILE: root },
+    timeout: 30_000,
+  };
+  const built = spawnSync(
+    process.execPath,
+    ["scripts/remote.mjs", "build"],
+    options,
+  );
+  assert.equal(built.status, 0, built.stderr);
+  const program = join(dist, REMOTE_BUNDLE_FILES.program);
+  const run = spawnSync(process.execPath, [program], options);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [
+    dist,
+    dist,
+    pathToFileURL(program).href,
+    "import.meta.dir",
+  ]);
+});
+
+test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
+  const { dist, put, repo, root } = makeBundleFixture(t);
   // Delay the edit until esbuild has consumed both entry graphs. Only the
   // scratch checkout changes, and the real compiler writes all three builds.
   const compiler = createRequire(
@@ -402,7 +485,9 @@ test("buildEmbeddedRemote builds fresh remote artifacts directly into Resources/
 function stageHost(root, runtime) {
   const staged = new Set();
   function stage(source, dest) {
-    if (staged.has(source)) return;
+    if (staged.has(source)) {
+      return;
+    }
     staged.add(source);
     const from = join(root, source);
     cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
@@ -460,7 +545,7 @@ test("relocated read-only Yuki.app host loads embedded remote bundle via bundleO
     "packages/mcp-bridge/src/jsonrpc-bridge.ts",
     "packages/machine-library/src/migrations/0025-mcp-catalog.sql",
     "apps/remote/src/relay-main.ts",
-  ])
+  ]) {
     assert.equal(
       built.inputs[name],
       createHash("sha256")
@@ -468,6 +553,7 @@ test("relocated read-only Yuki.app host loads embedded remote bundle via bundleO
         .digest("hex"),
       name,
     );
+  }
   assert.ok(
     !Object.keys(built.inputs).some((path) => path.startsWith("apps/host/")),
   );
@@ -521,7 +607,9 @@ test("relocated read-only Yuki.app host loads embedded remote bundle via bundleO
 
 test("the relocated host loads its real entry and local broker outside the workspace", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki isolated "));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const runtime = join(dir, "runtime");
   const root = resolve(import.meta.dirname, "..");
   stageHost(root, runtime);
@@ -533,7 +621,9 @@ test("the relocated host loads its real entry and local broker outside the works
 
 test("desktop launch keeps the first startup error before a long stack trace", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-launch-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   cpSync(
     resolve(import.meta.dirname, "../apps/host/desktop-launch.mjs"),
     join(dir, "desktop-launch.mjs"),
@@ -553,7 +643,7 @@ test("desktop launch keeps the first startup error before a long stack trace", (
       "data:text/javascript,globalThis.fetch=async()=>({ok:false})",
       "desktop-launch.mjs",
     ],
-    { cwd: dir, encoding: "utf8", env: { HOME: dir }, timeout: 10000 },
+    { cwd: dir, encoding: "utf8", env: { HOME: dir }, timeout: 10_000 },
   );
   assert.equal(result.status, 1, result.stderr);
   const frame = JSON.parse(result.stdout.trim().split("\n").at(-1));

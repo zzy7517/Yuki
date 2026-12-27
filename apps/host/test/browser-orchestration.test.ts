@@ -6,6 +6,7 @@
  * - Human-in-the-loop 4-state machine (`idle` / `agent` / `human` / `secretTaint`)
  * - Resource guardrails (5 tabs/workspace, 16 tabs/machine, 45m idle tab reaping, 10m 0-tab Chromium exit)
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   BrowserEngine,
   type CdpSocket,
@@ -19,30 +20,24 @@ import {
   browserEventTarget,
   browserHostCommandTarget,
   type BrowserCommandResult,
-  type BrowserHostCommandEvent,
   type BrowserTabState,
-  type WorkspaceBrowserEvent,
 } from "@yuki/client-contracts";
-import type { EventFrame } from "@yuki/client-wire-proto";
 import type {
   BrowserMethodName,
   DaemonNotificationName,
   ParamsOf,
   ReplyOf,
-} from "@yuki/remote/protocol";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+} from "@yuki/remote-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerBrowserOps } from "../src/pipe/browser-ops";
-import { createWire, type Wire } from "../src/pipe/wire-service";
+import { browserTestWire } from "./browser-test-wire";
 import {
   TaskBrowsers,
   type SshBrowserRpcClient,
   type TaskBrowsersDeps,
 } from "../src/tasks/browser";
 import type { BoundCheckout, Owner } from "../src/tasks/task-workspace";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
+import { FakeCdpSocket } from "./browser-fake-socket";
 
 /* ----------------------------------------------------- Minimal fake CDP */
 
@@ -83,11 +78,19 @@ class FakeCdpServer {
         };
       },
       close: async () => {
-        if (closed) return;
+        if (closed) {
+          return;
+        }
         closed = true;
         this.closedProcesses += 1;
-        for (const s of [...this.#sockets]) s.close();
-        for (const fn of [...exitListeners]) fn(0, null);
+        const sockets = [...this.#sockets];
+        for (const socket of sockets) {
+          socket.close();
+        }
+        const handlers = [...exitListeners];
+        for (const fn of handlers) {
+          fn(0, null);
+        }
       },
     };
   };
@@ -110,7 +113,9 @@ class FakeCdpServer {
         },
       },
     });
-    for (const sock of this.#sockets) sock.deliver(msg);
+    for (const sock of this.#sockets) {
+      sock.deliver(msg);
+    }
   }
 
   public sessionIds(): string[] {
@@ -127,7 +132,10 @@ class FakeCdpServer {
     const reply = (result: Record<string, unknown>) => {
       socket.deliver(JSON.stringify({ id: req.id, result }));
     };
-    const sess = req.sessionId ? this.#sessions.get(req.sessionId) : undefined;
+    const sess =
+      req.sessionId !== undefined && req.sessionId !== ""
+        ? this.#sessions.get(req.sessionId)
+        : undefined;
     switch (req.method) {
       case "Target.setDiscoverTargets":
       case "Browser.setDownloadBehavior":
@@ -167,7 +175,9 @@ class FakeCdpServer {
       case "Target.closeTarget": {
         const targetId = String(req.params?.targetId ?? "");
         for (const [sid, s] of this.#sessions) {
-          if (s.targetId === targetId) this.#sessions.delete(sid);
+          if (s.targetId === targetId) {
+            this.#sessions.delete(sid);
+          }
         }
         reply({ success: true });
         return;
@@ -208,11 +218,15 @@ class FakeCdpServer {
         return;
       }
       case "Page.startScreencast":
-        if (sess) sess.screencastActive = true;
+        if (sess) {
+          sess.screencastActive = true;
+        }
         reply({});
         return;
       case "Page.stopScreencast":
-        if (sess) sess.screencastActive = false;
+        if (sess) {
+          sess.screencastActive = false;
+        }
         reply({});
         return;
       case "Accessibility.getFullAXTree":
@@ -253,57 +267,6 @@ class FakeCdpServer {
   }
 }
 
-class FakeCdpSocket implements CdpSocket {
-  readonly #server: FakeCdpServer;
-  readonly #onMsg = new Set<(data: string) => void>();
-  readonly #onClose = new Set<(code: number, reason: string) => void>();
-  readonly #onErr = new Set<(error: Error) => void>();
-  #closed = false;
-
-  public constructor(server: FakeCdpServer) {
-    this.#server = server;
-  }
-
-  public send(data: string): void {
-    if (this.#closed) return;
-    queueMicrotask(() => {
-      if (!this.#closed) this.#server.handleCommand(this, data);
-    });
-  }
-
-  public deliver(data: string): void {
-    if (this.#closed) return;
-    for (const fn of [...this.#onMsg]) fn(data);
-  }
-
-  public close(code = 1000, reason = ""): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    for (const fn of [...this.#onClose]) fn(code, reason);
-  }
-
-  public onMessage(handler: (data: string) => void): () => void {
-    this.#onMsg.add(handler);
-    return () => {
-      this.#onMsg.delete(handler);
-    };
-  }
-
-  public onClose(handler: (code: number, reason: string) => void): () => void {
-    this.#onClose.add(handler);
-    return () => {
-      this.#onClose.delete(handler);
-    };
-  }
-
-  public onError(handler: (error: Error) => void): () => void {
-    this.#onErr.add(handler);
-    return () => {
-      this.#onErr.delete(handler);
-    };
-  }
-}
-
 function makeJpegBase64(bytes = 64): string {
   return Buffer.concat([
     Buffer.from([0xff, 0xd8, 0xff]),
@@ -330,13 +293,14 @@ function makeBoundCheckout(input: {
   };
 }
 
-interface Harness {
-  wire: Wire;
+interface Harness
+  extends Pick<
+    ReturnType<typeof browserTestWire>,
+    "wire" | "events" | "tempDir"
+  > {
   browsers: TaskBrowsers;
   cdp: FakeCdpServer;
-  events: { socketId: number | undefined; frame: EventFrame }[];
   clock: { now: number; advance: (ms: number) => void };
-  tempDir: string;
   cleanup: () => Promise<void>;
 }
 
@@ -344,14 +308,8 @@ function createHarness(options?: {
   limits?: TaskBrowsersDeps["limits"];
   workspaces?: Record<string, BoundCheckout>;
 }): Harness {
-  const tempDir = mkdtempSync(join(tmpdir(), "yuki-browser-unit-"));
-  const wire = createWire();
-  const events: { socketId: number | undefined; frame: EventFrame }[] = [];
-  wire.attachSink(({ frame, socketId }) => {
-    if (frame.type === "event") {
-      events.push({ socketId, frame });
-    }
-  });
+  const testWire = browserTestWire();
+  const { tempDir, wire, events } = testWire;
   const cdp = new FakeCdpServer();
   let now = 1_700_000_000_000;
   const clock = {
@@ -366,13 +324,13 @@ function createHarness(options?: {
   const defaultWorkspaces: Record<string, BoundCheckout> = {
     "task-a": makeBoundCheckout({
       scope: "scope:task-a",
-      path: join(tempDir, "ws-a"),
+      path: testWire.path("ws-a"),
       machineId: "primary-1",
       local: true,
     }),
     "task-b": makeBoundCheckout({
       scope: "scope:task-b",
-      path: join(tempDir, "ws-b"),
+      path: testWire.path("ws-b"),
       machineId: "primary-1",
       local: true,
     }),
@@ -428,10 +386,11 @@ function createHarness(options?: {
         socketFactory: cdp.connect,
         launchManaged: cdp.launchManaged,
         now: () => clock.now,
-        onEvent: (ev: EngineEvent) => onEvent(ev),
+        onEvent: (ev: EngineEvent) => {
+          onEvent(ev);
+        },
       }),
   });
-  const unreg = registerBrowserOps(wire, browsers);
 
   return {
     wire,
@@ -440,12 +399,7 @@ function createHarness(options?: {
     events,
     clock,
     tempDir,
-    cleanup: async () => {
-      unreg();
-      await browsers.dispose();
-      wire.dispose();
-      rmSync(tempDir, { recursive: true, force: true });
-    },
+    cleanup: testWire.register(browsers),
   };
 }
 
@@ -773,7 +727,7 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
     // Another socket cannot hijack or unregister this client node.
     expect(() =>
       h.browsers.unregisterClientHost("client-mac-home", otherSocket),
-    ).toThrow(/another connection/);
+    ).toThrow(/another connection/u);
     expect(() =>
       h.browsers.handleClientHostReply(
         {
@@ -785,7 +739,7 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
         },
         otherSocket,
       ),
-    ).toThrow(/another connection/);
+    ).toThrow(/another connection/u);
 
     // Subscribe client socket to its reverse command channel and respond to `open`.
     h.wire.subscribe(clientSocket, reg.commandTarget);
@@ -795,7 +749,9 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
       mode: "attach",
       attachPort: 9222,
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
 
     const cmdEvent = h.events.find(
       (ev) =>
@@ -803,9 +759,17 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
         ev.frame.target === reg.commandTarget &&
         ev.frame.name === BROWSER_HOST_COMMAND_EVENT_NAME,
     );
-    expect(cmdEvent).toBeDefined();
-    const cmdPayload = cmdEvent!.frame.data as BrowserHostCommandEvent;
-    expect(cmdPayload.command.kind).toBe("open");
+
+    const cmdPayload = expectPresent(cmdEvent).frame.data;
+    expect(cmdPayload).toMatchObject({ command: { kind: "open" } });
+    if (
+      cmdPayload === null ||
+      typeof cmdPayload !== "object" ||
+      !("commandId" in cmdPayload) ||
+      typeof cmdPayload.commandId !== "string"
+    ) {
+      throw new TypeError("Expected an open command identifier");
+    }
 
     const openState: BrowserTabState = {
       browserId: "client-tab-1",
@@ -863,7 +827,7 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
         },
         clientSocket,
       ),
-    ).toThrow(/JPEG|budget/);
+    ).toThrow(/JPEG|budget/u);
 
     // Upload from host workspace is rejected on reverse desktop client nodes.
     await expect(
@@ -924,7 +888,7 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
     expect(a2.browser.viewerCount).toBe(2);
 
     // Emit a screencast frame from fake CDP -> both viewers receive their own targeted frame.
-    const sessionId = h.cdp.sessionIds()[0]!;
+    const sessionId = expectPresent(h.cdp.sessionIds()[0]);
     h.cdp.emitScreencastFrame(sessionId, makeJpegBase64(128), 1);
 
     const framesFor1 = h.events.filter(
@@ -935,29 +899,32 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
     );
     expect(framesFor1.length).toBeGreaterThanOrEqual(1);
     expect(framesFor2.length).toBeGreaterThanOrEqual(1);
-    expect(
-      (framesFor1[0]!.frame.data as WorkspaceBrowserEvent & { kind: "frame" })
-        .viewerId,
-    ).toBe("v1");
-    expect(
-      (framesFor2[0]!.frame.data as WorkspaceBrowserEvent & { kind: "frame" })
-        .viewerId,
-    ).toBe("v2");
+    expect(expectPresent(framesFor1[0]).frame.data).toHaveProperty(
+      "viewerId",
+      "v1",
+    );
+    expect(expectPresent(framesFor2[0]).frame.data).toHaveProperty(
+      "viewerId",
+      "v2",
+    );
 
     // Client 1 disconnects -> viewerCount drops to 1, tab stays alive!
     h.wire.dropSocket(1);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(
-      (await h.browsers.list("task-a", undefined)).browsers[0]!.viewerCount,
-    ).toBe(1);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    const afterClose = await h.browsers.list("task-a", undefined);
+    expect(expectPresent(afterClose.browsers[0]).viewerCount).toBe(1);
 
     // Client 2 disconnects -> viewerCount drops to 0, tab STILL stays alive!
     h.wire.dropSocket(2);
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
     const listed = await h.browsers.list("task-a", undefined);
     expect(listed.browsers).toHaveLength(1);
-    expect(listed.browsers[0]!.open).toBe(true);
-    expect(listed.browsers[0]!.viewerCount).toBe(0);
+    expect(expectPresent(listed.browsers[0]).open).toBe(true);
+    expect(expectPresent(listed.browsers[0]).viewerCount).toBe(0);
 
     // Reconnecting client 3 re-attaches cleanly.
     h.wire.subscribe(3, target);
@@ -1143,12 +1110,14 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
     expect(reaped).toHaveLength(4);
     const afterReap = await h.browsers.list("task-a", undefined);
     expect(afterReap.browsers).toHaveLength(1);
-    expect(afterReap.browsers[0]!.browserId).toBe(remainingIds[0]);
+    expect(expectPresent(afterReap.browsers[0]).browserId).toBe(
+      remainingIds[0],
+    );
 
     // Close the last remaining tab -> 0 live tabs -> advance 10 minutes -> managed Chromium exits!
     expect(h.cdp.launchedProcesses).toBe(1);
     expect(h.cdp.closedProcesses).toBe(0);
-    await h.browsers.close("task-a", undefined, remainingIds[0]!);
+    await h.browsers.close("task-a", undefined, expectPresent(remainingIds[0]));
     await vi.advanceTimersByTimeAsync(10 * 60_000 + 50);
     expect(h.cdp.closedProcesses).toBe(1);
   });

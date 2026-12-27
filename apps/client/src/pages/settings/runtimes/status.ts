@@ -20,9 +20,13 @@ type RuntimeReason = "unauthenticated" | "missing" | "timeout" | "failed";
 export function runtimeReason(
   runtime: AgentRuntimeInfo,
 ): RuntimeReason | undefined {
-  if (runtime.status === "available") return undefined;
-  if (runtime.status !== "error") return runtime.status;
-  return /timed? ?out/i.test(runtime.detail ?? "") ? "timeout" : "failed";
+  if (runtime.status === "available") {
+    return undefined;
+  }
+  if (runtime.status !== "error") {
+    return runtime.status;
+  }
+  return /timed? ?out/iu.test(runtime.detail ?? "") ? "timeout" : "failed";
 }
 
 /** The short reason as the picker and the Runtimes section say it. */
@@ -34,7 +38,9 @@ export const reasonText = {
 } as const satisfies Record<RuntimeReason, string>;
 
 /** Amber for what the user can fix on the machine, red for a probe that went wrong. */
-export function reasonTone(reason: RuntimeReason | undefined) {
+export function reasonTone(
+  reason: RuntimeReason | undefined,
+): "red" | "green" | "warning" {
   return reason === undefined
     ? "green"
     : reason === "timeout" || reason === "failed"
@@ -66,13 +72,15 @@ export async function askRuntimes(
   host: ReturnType<typeof useHost>,
   machineId: string | null | undefined,
   fresh = false,
-) {
+): Promise<AgentRuntimeInfo[]> {
   const result = await host.call<AgentResults["runtimes"]>(
     "agents",
     "runtimes",
     {
       ...(fresh ? { fresh: true } : {}),
-      ...(machineId ? { machineId } : {}),
+      ...(machineId !== undefined && machineId !== null && machineId !== ""
+        ? { machineId }
+        : {}),
     },
     { timeoutMs: RUNTIMES_TIMEOUT_MS },
   );
@@ -95,12 +103,16 @@ export async function askRuntime(
     {
       runtime,
       ...(fresh ? { fresh: true } : {}),
-      ...(machineId ? { machineId } : {}),
+      ...(machineId !== undefined && machineId !== null && machineId !== ""
+        ? { machineId }
+        : {}),
     },
     { timeoutMs: RUNTIMES_TIMEOUT_MS },
   );
   const info = result.runtimes.find((item) => item.id === runtime);
-  if (info !== undefined) return info;
+  if (info !== undefined) {
+    return info;
+  }
   return {
     id: runtime as AgentRuntimeInfo["id"],
     label: runtimeName(runtime),
@@ -119,7 +131,9 @@ export async function askRuntimeIds(
     "runtimes",
     {
       ids: true,
-      ...(machineId ? { machineId } : {}),
+      ...(machineId !== undefined && machineId !== null && machineId !== ""
+        ? { machineId }
+        : {}),
     },
     { timeoutMs: RUNTIMES_TIMEOUT_MS },
   );

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   RemoteScheduleRun,
   RemoteScheduleSpec,
@@ -6,14 +7,16 @@ import type {
 import {
   errorMessage,
   SCHEDULE_BIND_METHOD,
+  SCHEDULE_GUARD_METHOD,
   SCHEDULE_RUN_DISCARDED,
   SCHEDULE_RUN_UPDATED,
 } from "@yuki/remote-protocol";
 import { isRemoteScheduleRun } from "@yuki/remote-protocol/schedule-run";
 import { effectiveDirectoriesOf } from "../projects";
-import type { RemoteProgram } from "../ssh/remote";
+import { isObject, type ScheduleProgram, pullSchedules } from "./transport";
 import type { ScheduleWork } from "../work-in-flight";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
+import { RemoteScheduleChanges, type ScheduleChange } from "./change";
 import { executionFor, type ScheduleContext } from "./context";
 import { isLocalOwner, LegacyScheduleSnapshot } from "./legacy-snapshot";
 import type { ScheduleResults } from "./results";
@@ -38,10 +41,12 @@ export class RemoteSchedules {
   readonly #results: ScheduleResults;
   readonly #running = new Map<
     string,
-    { program: RemoteProgram; runs: Map<string, ScheduleWork> }
+    { program: ScheduleProgram; runs: Map<string, ScheduleWork> }
   >();
   readonly #watches = new Map<string, () => void>();
-  readonly #bindings = new WeakMap<RemoteProgram, Promise<void>>();
+  readonly #bindings = new WeakMap<ScheduleProgram, Promise<void>>();
+  readonly #endpoints = new WeakMap<ScheduleProgram, string>();
+  readonly #changes: RemoteScheduleChanges;
   readonly #syncInFlight = new Map<
     string,
     { requested: boolean; done: Promise<void>; discarded: Set<string> }
@@ -52,6 +57,14 @@ export class RemoteSchedules {
   constructor(deps: RemoteScheduleDeps, results: ScheduleResults) {
     this.#deps = deps;
     this.#results = results;
+    this.#changes = new RemoteScheduleChanges({
+      primaryMachineId: deps.primaryMachineId,
+      warn: deps.warn,
+      program: (machineId): ScheduleProgram | null =>
+        this.#stopped ? null : deps.ssh.program(machineId),
+      bind: this.#bind.bind(this),
+      sync: this.syncMachine.bind(this),
+    });
   }
 
   register(): void {
@@ -59,7 +72,13 @@ export class RemoteSchedules {
       return;
     }
     const { ssh } = this.#deps;
-    this.#offChange = ssh.onChange((machineId) => {
+    this.#offChange = ssh.onChange((machineId, removed) => {
+      if (removed === true) {
+        this.#watches.get(machineId)?.();
+        this.#watches.delete(machineId);
+        this.#running.delete(machineId);
+        return;
+      }
       this.#refresh(machineId);
     });
     for (const { machineId } of ssh.list()) {
@@ -99,7 +118,7 @@ export class RemoteSchedules {
 
   #observe(
     machineId: string,
-    program: RemoteProgram,
+    program: ScheduleProgram,
     run: RemoteScheduleRun,
   ): void {
     const current = this.#running.get(machineId);
@@ -172,17 +191,20 @@ export class RemoteSchedules {
     }
     try {
       const off = this.#deps.ssh.watch(machineId, (method, params) => {
-        if (this.#stopped) {
+        const program = this.#deps.ssh.program(machineId);
+        // A notification can arrive while the daemon is checking the stored
+        // endpoint. Its pull after binding will include any pending receipts.
+        if (
+          this.#stopped ||
+          !program ||
+          (program.hello.capabilities.includes(SCHEDULE_GUARD_METHOD) &&
+            !this.#endpoints.has(program))
+        ) {
           return;
         }
         if (method === SCHEDULE_RUN_DISCARDED) {
           const { runId, scope } = params;
-          const program = this.#deps.ssh.program(machineId);
-          if (
-            !program ||
-            scope !== this.#scope(machineId) ||
-            typeof runId !== "string"
-          ) {
+          if (scope !== this.#scope(machineId) || typeof runId !== "string") {
             return;
           }
           // A pull in transit can still contain the withdrawn claim.
@@ -200,9 +222,8 @@ export class RemoteSchedules {
         if (!isRemoteScheduleRun(run)) {
           return;
         }
-        const program = this.#deps.ssh.program(machineId);
         const scoped =
-          program?.hello.capabilities.includes(SCHEDULE_BIND_METHOD) ?? false;
+          program.hello.capabilities.includes(SCHEDULE_BIND_METHOD);
         if (
           (scoped || params.scope !== undefined) &&
           params.scope !== this.#scope(machineId)
@@ -216,9 +237,7 @@ export class RemoteSchedules {
           return;
         }
 
-        if (program) {
-          this.#observe(machineId, program, run);
-        }
+        this.#observe(machineId, program, run);
         if (run.status === "running") {
           return;
         }
@@ -226,10 +245,7 @@ export class RemoteSchedules {
         if (ingested === null && !scoped) {
           return;
         }
-        if (
-          program &&
-          program.hello.capabilities.includes("schedules.pullRuns")
-        ) {
+        if (program.hello.capabilities.includes("schedules.pullRuns")) {
           void this.#ackReceipt(program, run.id);
         }
       });
@@ -254,18 +270,26 @@ export class RemoteSchedules {
         "Remote daemon needs reconnect/upgrade before running schedules.",
       );
     }
-    if (!(await this.#write(record, program))) {
+    if (
+      !(await this.#write(record, program)) ||
+      !this.#writable(machineId, program)
+    ) {
       throw new Refusal(
         "bad_state",
         "Could not verify the remote schedule before running it.",
       );
     }
-    const { run } = await program.request(
+    const reply = await program.request(
       "schedules.runNow",
       { id },
       10 * 60_000,
     );
-    if (!isRemoteScheduleRun(run) || run.status === "running") {
+    const run = isObject(reply) ? reply.run : undefined;
+    if (
+      !this.#current(machineId, program) ||
+      !isRemoteScheduleRun(run) ||
+      run.status === "running"
+    ) {
       throw new Refusal(
         "bad_state",
         "Expected a finished remote schedule receipt.",
@@ -287,7 +311,7 @@ export class RemoteSchedules {
     return ingested;
   }
 
-  async #ackReceipt(program: RemoteProgram, runId: string): Promise<void> {
+  async #ackReceipt(program: ScheduleProgram, runId: string): Promise<void> {
     try {
       await program.request("schedules.pullRuns", { ackRunIds: [runId] });
     } catch {
@@ -300,30 +324,35 @@ export class RemoteSchedules {
     if (!program) {
       return false;
     }
-    const synced = await this.#write(record, program);
-    return synced;
+    return this.#write(record, program);
   }
 
-  async remove(machineId: string, id: string): Promise<void> {
-    const program = this.#deps.ssh.program(machineId);
-    if (!program || !program.hello.capabilities.includes("schedules.delete")) {
-      return;
-    }
-    try {
-      await this.#checkWrite(program, machineId, id);
-      if (this.#deps.store.get(id)?.machineId === machineId) {
-        return;
-      }
-      await program.request("schedules.delete", { id });
-    } catch (error) {
-      this.#deps.warn(
-        `[schedules] remote delete failed for ${id}: ${errorMessage(error)}`,
-      );
+  async protect<T>(change: ScheduleChange, commit: () => T): Promise<T> {
+    const result = await this.#changes.protect(change, commit);
+    return result;
+  }
+
+  #current(machineId: string, program: ScheduleProgram): boolean {
+    return !this.#stopped && this.#deps.ssh.program(machineId) === program;
+  }
+
+  #writable(machineId: string, program: ScheduleProgram): boolean {
+    return this.#current(machineId, program) && !this.#changes.defer(machineId);
+  }
+
+  #pinEndpoint(machineId: string, program: ScheduleProgram): void {
+    const endpoint = this.#endpoints.get(program);
+    if (endpoint !== undefined) {
+      this.#deps.store.pinEndpoint(machineId, endpoint);
     }
   }
 
   async syncMachine(machineId: string): Promise<void> {
-    if (machineId === this.#deps.primaryMachineId) {
+    if (
+      this.#stopped ||
+      machineId === this.#deps.primaryMachineId ||
+      this.#changes.defer(machineId)
+    ) {
       return;
     }
     const active = this.#syncInFlight.get(machineId);
@@ -368,12 +397,15 @@ export class RemoteSchedules {
       const scoped = program.hello.capabilities.includes(SCHEDULE_BIND_METHOD);
       if (scoped) {
         await this.#bind(program, machineId);
+        if (!this.#writable(machineId, program)) {
+          return;
+        }
       }
       // Ingest offline runs first so the snapshot includes the latest progress.
       // Only retire observations that predate this pull. A start notification
       // can arrive while an older snapshot is in transit.
       const previous = new Map(this.#running.get(machineId)?.runs);
-      const pulled = await program.request("schedules.pullRuns", {});
+      const pulled = await pullSchedules(program);
       if (this.#stopped || this.#deps.ssh.program(machineId) !== program) {
         return;
       }
@@ -410,6 +442,9 @@ export class RemoteSchedules {
         await program.request("schedules.pullRuns", { ackRunIds: ackIds });
       }
 
+      if (!this.#writable(machineId, program)) {
+        return;
+      }
       const records = this.#deps.store.listByMachine(machineId);
       if (legacy) {
         for (const record of records) {
@@ -424,10 +459,21 @@ export class RemoteSchedules {
           specs.push(spec);
         }
       }
-      await program.request("schedules.sync", { schedules: specs });
+      if (specs.length > 0) {
+        this.#pinEndpoint(machineId, program);
+      }
+      const result = await program.request("schedules.sync", {
+        schedules: specs,
+      });
+      if (!this.#writable(machineId, program)) {
+        return;
+      }
+      if (!isObject(result) || result.synced !== specs.length) {
+        throw new Error("Incomplete schedule snapshot acknowledgment");
+      }
       const syncedAt = this.#deps.now();
       for (const spec of specs) {
-        this.#markSynced(machineId, spec, syncedAt);
+        this.#markSynced(machineId, program, spec, syncedAt);
       }
       this.#deps.push();
     } catch (error) {
@@ -439,7 +485,7 @@ export class RemoteSchedules {
 
   async #write(
     { id, machineId }: ScheduleRecord,
-    program: RemoteProgram,
+    program: ScheduleProgram,
     legacy?: LegacyScheduleSnapshot,
   ): Promise<boolean> {
     const canUpsert = program.hello.capabilities.includes("schedules.upsert");
@@ -452,7 +498,10 @@ export class RemoteSchedules {
       }
       // Binding or an earlier write may have yielded to a move or deletion.
       const current = this.#deps.store.get(id);
-      if (current?.machineId !== machineId) {
+      if (
+        !this.#writable(machineId, program) ||
+        current?.machineId !== machineId
+      ) {
         return false;
       }
       const spec = this.#toSpec(current, program);
@@ -469,8 +518,19 @@ export class RemoteSchedules {
       if (!canUpsert || (legacy && !legacy.canUpdate(id))) {
         return false;
       }
-      await program.request("schedules.upsert", { schedule: spec });
-      this.#markSynced(machineId, spec, this.#deps.now());
+      this.#pinEndpoint(machineId, program);
+      const result = await program.request("schedules.upsert", {
+        schedule: spec,
+      });
+      if (!this.#writable(machineId, program)) {
+        return false;
+      }
+      if (!isObject(result) || result.synced !== true) {
+        throw new Error("Missing schedule acknowledgment");
+      }
+      if (!this.#markSynced(machineId, program, spec, this.#deps.now())) {
+        return false;
+      }
       this.#deps.push();
       return true;
     } catch (error) {
@@ -487,12 +547,12 @@ export class RemoteSchedules {
   }
 
   async #checkWrite(
-    program: RemoteProgram,
+    program: ScheduleProgram,
     machineId: string,
     id: string,
   ): Promise<void> {
     if (program.hello.capabilities.includes(SCHEDULE_BIND_METHOD)) {
-      return this.#bind(program, machineId, id);
+      return this.#bind(program, machineId);
     }
     if (!program.hello.capabilities.includes("schedules.pullRuns")) {
       throw new Error("Remote daemon cannot verify schedule ownership");
@@ -500,18 +560,14 @@ export class RemoteSchedules {
     const legacy = new LegacyScheduleSnapshot(
       this.#deps.projects,
       machineId,
-      await program.request("schedules.pullRuns", {}),
+      await pullSchedules(program),
     );
     if (!legacy.canUpdate(id)) {
       throw new Error("Cannot verify legacy schedule ownership");
     }
   }
 
-  async #bind(
-    program: RemoteProgram,
-    machineId: string,
-    deletedId?: string,
-  ): Promise<void> {
+  async #bind(program: ScheduleProgram, machineId: string): Promise<void> {
     const binding = this.#bindings.get(program);
     if (binding) {
       return binding;
@@ -519,9 +575,6 @@ export class RemoteSchedules {
     const localIds = this.#deps.store
       .listByMachine(machineId)
       .map((record) => record.id);
-    if (deletedId !== undefined && !localIds.includes(deletedId)) {
-      localIds.push(deletedId);
-    }
     const request = this.#bindConnection(program, machineId, localIds);
     this.#bindings.set(program, request);
     try {
@@ -533,13 +586,18 @@ export class RemoteSchedules {
   }
 
   async #bindConnection(
-    program: RemoteProgram,
+    program: ScheduleProgram,
     machineId: string,
     localIds: string[],
   ): Promise<void> {
+    const guarded = program.hello.capabilities.includes(SCHEDULE_GUARD_METHOD);
+    const expectedEndpoint = guarded
+      ? this.#deps.store.endpoint(machineId)
+      : undefined;
     const reply: unknown = await program.request(SCHEDULE_BIND_METHOD, {
       scope: this.#scope(machineId),
       localIds,
+      ...(expectedEndpoint === undefined ? {} : { expectedEndpoint }),
     });
     if (
       reply === null ||
@@ -549,14 +607,40 @@ export class RemoteSchedules {
     ) {
       throw new Error("Remote schedule binding failed");
     }
+    if (!this.#current(machineId, program)) {
+      throw new Error("SSH connection replaced");
+    }
+    if (guarded) {
+      if (
+        !("endpoint" in reply) ||
+        typeof reply.endpoint !== "string" ||
+        reply.endpoint.trim() === ""
+      ) {
+        throw new Error("Missing SSH schedule endpoint");
+      }
+      if (
+        expectedEndpoint !== undefined &&
+        expectedEndpoint !== reply.endpoint
+      ) {
+        throw new Refusal(
+          "machine_offline",
+          "Reconnect the original SSH machine to verify its scheduled work.",
+          { machineId },
+        );
+      }
+      this.#endpoints.set(program, reply.endpoint);
+    }
   }
 
   #toSpec(
     schedule: ScheduleRecord,
-    program: RemoteProgram,
+    program: ScheduleProgram,
   ): RemoteScheduleSpec | null {
     const project = this.#deps.projects.get(schedule.projectId);
     if (!project || project.archived) {
+      return null;
+    }
+    if (schedule.agentId !== null && !this.#deps.agents.get(schedule.agentId)) {
       return null;
     }
     const directory = effectiveDirectoriesOf(project).find(
@@ -618,15 +702,18 @@ export class RemoteSchedules {
 
   #markSynced(
     machineId: string,
+    program: ScheduleProgram,
     spec: RemoteScheduleSpec,
     syncedAt: number,
-  ): void {
+  ): boolean {
     const latest = this.#deps.store.get(spec.id);
     if (
-      latest?.machineId === machineId &&
-      latest.updatedAt === spec.updatedAt
+      latest?.machineId !== machineId ||
+      !isDeepStrictEqual(this.#toSpec(latest, program), spec)
     ) {
-      this.#deps.store.update(spec.id, { remoteSyncedAt: syncedAt });
+      return false;
     }
+    this.#deps.store.update(spec.id, { remoteSyncedAt: syncedAt });
+    return true;
   }
 }

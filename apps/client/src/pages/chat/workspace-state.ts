@@ -137,14 +137,16 @@ export function hasWorkspaceDrafts(host: object): boolean {
 
 function anyDrafts(host: object): boolean {
   for (const files of sessions.get(host)?.values() ?? []) {
-    if (files.size > 0) return true;
+    if (files.size > 0) {
+      return true;
+    }
   }
   const store = annotations.get(host);
   return store !== undefined && store.drafts.size > store.empty.size;
 }
 
-export function content(file: WorkspaceFileView) {
-  return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
+export function content(file: WorkspaceFileView): string {
+  return file.lines.join("\n") + (file.edit?.finalNewline === true ? "\n" : "");
 }
 
 export type WorkspacePlaceKind = "diff" | "diff-split" | "file";
@@ -177,12 +179,22 @@ const FETCH_REMOTE_TIMEOUT_MS = 90_000;
  * Whether an answer is the one already drawn, row for row: the host sends a fresh value each
  * time, and drawing it again would rebuild every row on screen to say what was said before.
  */
-function sameDiff(a: WorkspaceDiffView | undefined, b: WorkspaceDiffView) {
-  if (!a || a.path !== b.path || a.from !== b.from || a.change !== b.change)
+function sameDiff(
+  a: WorkspaceDiffView | undefined,
+  b: WorkspaceDiffView,
+): boolean {
+  if (!a || a.path !== b.path || a.from !== b.from || a.change !== b.change) {
     return false;
-  if (a.binary !== b.binary || a.truncated !== b.truncated) return false;
-  if (a.plus !== b.plus || a.minus !== b.minus) return false;
-  if (a.hunks.length !== b.hunks.length) return false;
+  }
+  if (a.binary !== b.binary || a.truncated !== b.truncated) {
+    return false;
+  }
+  if (a.plus !== b.plus || a.minus !== b.minus) {
+    return false;
+  }
+  if (a.hunks.length !== b.hunks.length) {
+    return false;
+  }
   for (let h = 0; h < a.hunks.length; h++) {
     const one = a.hunks[h];
     const other = b.hunks[h];
@@ -195,35 +207,54 @@ function sameDiff(a: WorkspaceDiffView | undefined, b: WorkspaceDiffView) {
       one.newLines !== other.newLines ||
       one.heading !== other.heading ||
       one.lines.length !== other.lines.length
-    )
+    ) {
       return false;
+    }
     for (let i = 0; i < one.lines.length; i++) {
-      const line = one.lines[i];
-      const pair = other.lines[i];
-      if (!line || !pair || line.kind !== pair.kind || line.text !== pair.text)
+      const line = one.lines.at(i);
+      const pair = other.lines.at(i);
+      if (
+        !line ||
+        !pair ||
+        line.kind !== pair.kind ||
+        line.text !== pair.text
+      ) {
         return false;
+      }
     }
   }
   return true;
 }
 
 /** The same, of a file's words. */
-function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
+function sameFile(
+  a: WorkspaceFileView | undefined,
+  b: WorkspaceFileView,
+): boolean {
   if (
     !a ||
     a.path !== b.path ||
     a.kind !== b.kind ||
     a.image !== b.image ||
     a.truncated !== b.truncated
-  )
+  ) {
     return false;
-  if ((a.edit?.version ?? "") !== (b.edit?.version ?? "")) return false;
-  if ((a.edit?.finalNewline ?? false) !== (b.edit?.finalNewline ?? false))
+  }
+  if ((a.edit?.version ?? "") !== (b.edit?.version ?? "")) {
     return false;
-  if (Boolean(a.edit) !== Boolean(b.edit)) return false;
-  if (a.lines.length !== b.lines.length) return false;
-  for (let i = 0; i < a.lines.length; i++)
+  }
+  if ((a.edit?.finalNewline ?? false) !== (b.edit?.finalNewline ?? false)) {
+    return false;
+  }
+  if (Boolean(a.edit) !== Boolean(b.edit)) {
+    return false;
+  }
+  if (a.lines.length !== b.lines.length) {
+    return false;
+  }
+  for (let i = 0; i < a.lines.length; i++) {
     if (a.lines[i] !== b.lines[i]) return false;
+  }
   return true;
 }
 
@@ -231,8 +262,14 @@ function sameStringList(
   a: readonly string[] | undefined,
   b: readonly string[],
 ): boolean {
-  if (!a || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  if (!a || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -378,12 +415,12 @@ function setSharedPullRequestEntry(
 async function readSharedPullRequest(
   host: ReturnType<typeof useHost>,
   address: string | undefined,
-  target: WorkspaceTarget,
-  branch: string | null | undefined,
+  checkout: { target: WorkspaceTarget; branch: string | null | undefined },
   currentBranch: () => string | undefined,
   isAlive: () => boolean,
   prOptions?: { refresh?: boolean },
 ): Promise<void> {
+  const { target, branch } = checkout;
   const scopeKey = prTargetScopeKey(address, target);
   const cleanBranch = branch?.trim() ?? "";
   if (
@@ -497,8 +534,7 @@ export function useWorkspacePullRequest(
         void readSharedPullRequest(
           host,
           address,
-          current,
-          branch,
+          { target: current, branch },
           (): string | undefined => {
             const latestTarget = target();
             return latestTarget !== undefined &&
@@ -567,12 +603,16 @@ export function notifyWorkspaceMutated(
 function timelineActivitySignature(
   messages: readonly MessageView[] | undefined,
 ): string {
-  if (!messages || messages.length === 0) return "";
+  if (!messages || messages.length === 0) {
+    return "";
+  }
   let completedReplies = 0;
   let completedTools = 0;
   let lastAgent = "";
   for (const row of messages) {
-    if (row.author !== "agent") continue;
+    if (row.author !== "agent") {
+      continue;
+    }
     lastAgent = `${row.id}:${row.status}`;
     if (
       row.status === "done" ||
@@ -588,7 +628,9 @@ function timelineActivitySignature(
           item && typeof item === "object"
             ? (item as { status?: unknown }).status
             : undefined;
-        if (st === "completed" || st === "failed") completedTools += 1;
+        if (st === "completed" || st === "failed") {
+          completedTools += 1;
+        }
       }
     }
   }
@@ -599,21 +641,29 @@ function liveSessionToolSignature(
   host: ReturnType<typeof useHost>,
   conversationId: string | undefined,
 ): string {
-  if (!conversationId) return "";
+  if (conversationId === undefined || conversationId === "") {
+    return "";
+  }
   const members = host.section<MemberView[]>(
     `conversations.${conversationId}`,
     "members",
   );
-  if (!members || members.length === 0) return "";
+  if (!members || members.length === 0) {
+    return "";
+  }
   let toolResults = 0;
   let lastToolId = "";
   for (const member of members) {
-    if (!member.sessionId) continue;
+    if (member.sessionId === null || member.sessionId === "") {
+      continue;
+    }
     const rows = host.section<TranscriptSection>(
       `sessions.${member.sessionId}`,
       "transcript",
     )?.messages;
-    if (!rows) continue;
+    if (!rows) {
+      continue;
+    }
     for (const row of rows) {
       if (row.message.role === "toolResult") {
         toolResults += 1;
@@ -633,7 +683,7 @@ export function workspaceActivitySignature(
   host: ReturnType<typeof useHost>,
   target: WorkspaceTarget,
 ): string {
-  if (target.taskId) {
+  if (target.taskId !== undefined && target.taskId !== "") {
     const detail = host.section<BoardTaskDetail>(
       `tasks.${target.taskId}`,
       "task",
@@ -643,15 +693,16 @@ export function workspaceActivitySignature(
     const lastRun = runs?.at(-1);
     const runPart = `${runs?.length ?? 0}:${lastRun?.id ?? ""}:${lastRun?.status ?? ""}:${summary?.runId ?? ""}:${summary?.runStatus ?? ""}`;
     const execChatId = detail?.executionConversationId;
-    const timeline = execChatId
-      ? host.section<{ messages?: readonly MessageView[] }>(
-          `conversations.${execChatId}`,
-          "timeline",
-        )
-      : undefined;
+    const timeline =
+      execChatId !== undefined && execChatId !== ""
+        ? host.section<{ messages?: readonly MessageView[] }>(
+            `conversations.${execChatId}`,
+            "timeline",
+          )
+        : undefined;
     return `${runPart}|${timelineActivitySignature(timeline?.messages)}|${liveSessionToolSignature(host, execChatId)}`;
   }
-  if (target.conversationId) {
+  if (target.conversationId !== undefined && target.conversationId !== "") {
     const timeline = host.section<{ messages?: readonly MessageView[] }>(
       `conversations.${target.conversationId}`,
       "timeline",
@@ -772,7 +823,9 @@ export function getCachedWorkspaceDiff(
   from: string | null,
 ): WorkspaceDiffView | undefined {
   const map = readings.get(host);
-  if (!map) return undefined;
+  if (!map) {
+    return undefined;
+  }
   const checkout = readingCheckoutKey(address, target, rootPath ?? "");
   return getLru(map, readingEntryKey(checkout, path, committed, from))?.diff;
 }
@@ -799,6 +852,9 @@ export function rememberWorkspaceDiff(
   );
 }
 
+const sameTarget = (a: WorkspaceTarget, b: WorkspaceTarget): boolean =>
+  workspaceTargetKey(a) === workspaceTargetKey(b);
+
 export function createWorkspaceState(
   defaultTarget: WorkspaceTarget,
   repos: readonly WorkspaceRepo[] = [],
@@ -816,8 +872,6 @@ export function createWorkspaceState(
   const openedTarget = signal(defaultTarget);
   const scopeRepos =
     repos.length > 1 ? repos : [{ target: defaultTarget, label: "" }];
-  const sameTarget = (a: WorkspaceTarget, b: WorkspaceTarget) =>
-    workspaceTargetKey(a) === workspaceTargetKey(b);
   const seededAnswers = scopeRepos.map((repo) => ({
     repo,
     answer: getWorkspaceStatusSnapshot(host, address, repo.target),
@@ -845,7 +899,9 @@ export function createWorkspaceState(
           ...change,
           repo: repo.label,
           target: repo.target,
-          ...(snapshot ? { committed: snapshot } : {}),
+          ...(snapshot !== undefined && snapshot !== ""
+            ? { committed: snapshot }
+            : {}),
         }));
       return {
         repo,
@@ -855,15 +911,15 @@ export function createWorkspaceState(
       };
     }),
   );
-  const activeStatus = () =>
+  const activeStatus = (): WorkspaceStatusView | undefined =>
     checkouts().find((one) => sameTarget(one.repo.target, openedTarget()))
       ?.answer;
-  const review = signal<Review | undefined>(undefined);
+  const review = signal<Review | undefined>();
   const gitless = signal(
     hasSeededStatus &&
       seededAnswers.every((one) => one.answer?.isGit === false),
   );
-  const many = () => repos.length > 1;
+  const many = (): boolean => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
   const tab = signal<WorkspacePanelTab>("files");
@@ -871,19 +927,19 @@ export function createWorkspaceState(
     | { mode: "diff"; committed?: string; line?: never }
     | { mode: "preview" | "edit"; line?: number; committed?: never }
   );
-  const opened = signal<Opened | undefined>(undefined);
+  const opened = signal<Opened | undefined>();
   /** Counts what was opened, a file or a diff. A file's view is made anew for each, and kept
    * from its preview into its editor: starting to edit opens nothing. */
   const visit = signal(0);
-  const diff = signal<WorkspaceDiffView | undefined>(undefined);
-  const file = signal<WorkspaceFileView | undefined>(undefined);
+  const diff = signal<WorkspaceDiffView | undefined>();
+  const file = signal<WorkspaceFileView | undefined>();
   const status = signal<WorkspaceStatusView | undefined>(seededDefault);
-  const failure = signal<unknown>(undefined);
-  const filesFailure = signal<unknown>(undefined);
-  const openedFailure = signal<unknown>(undefined);
+  const failure = signal<unknown>();
+  const filesFailure = signal<unknown>();
+  const openedFailure = signal<unknown>();
   const reading = signal(false);
-  const fetchingTarget = signal<WorkspaceTarget | undefined>(undefined);
-  const fetching = (target: WorkspaceTarget) => {
+  const fetchingTarget = signal<WorkspaceTarget | undefined>();
+  const fetching = (target: WorkspaceTarget): boolean => {
     const active = fetchingTarget();
     return active !== undefined && sameTarget(active, target);
   };
@@ -893,19 +949,23 @@ export function createWorkspaceState(
   const rawSeededTree = getWorkspaceTreeSnapshot(host, address, defaultTarget);
   const seededTree =
     rawSeededTree &&
-    (!expectedTreePath ||
-      !rawSeededTree.path ||
+    (expectedTreePath === undefined ||
+      expectedTreePath === "" ||
+      rawSeededTree.path === undefined ||
+      rawSeededTree.path === "" ||
       rawSeededTree.path === expectedTreePath)
       ? rawSeededTree
       : undefined;
-  const rawSavedTreeView = (() => {
+  const rawSavedTreeView = ((): WorkspaceTreeViewState | undefined => {
     const map = treeViewCache.get(host);
     return map ? getLru(map, defaultSnapshotKey) : undefined;
   })();
   const savedTreeView =
     rawSavedTreeView &&
-    (!expectedTreePath ||
-      !rawSavedTreeView.path ||
+    (expectedTreePath === undefined ||
+      expectedTreePath === "" ||
+      rawSavedTreeView.path === undefined ||
+      rawSavedTreeView.path === "" ||
       rawSavedTreeView.path === expectedTreePath)
       ? rawSavedTreeView
       : undefined;
@@ -916,15 +976,17 @@ export function createWorkspaceState(
   const folders = signal(new Map<string, boolean>(savedTreeView?.folders));
   const searching = signal(new Map<string, boolean>());
   const query = signal("");
-  function persistTreeFolders() {
-    if (options.skipInitialRead) return;
+  function persistTreeFolders(): void {
+    if (options.skipInitialRead === true) {
+      return;
+    }
     const path = untracked(status)?.path ?? options.initialRootPath;
     setLru(
       mapOf(treeViewCache, host),
       defaultSnapshotKey,
       {
         folders: new Map(untracked(folders)),
-        ...(path ? { path } : {}),
+        ...(path !== undefined && path !== "" ? { path } : {}),
       },
       SNAPSHOT_CACHE_MAX,
     );
@@ -933,22 +995,24 @@ export function createWorkspaceState(
   const setOffset = (kind: WorkspaceTab, y: number): void => {
     offsets[kind] = y;
   };
-  const expansion = () =>
+  const expansion = (): Signal<Map<string, boolean>> =>
     tab() === "changes" ? changeFolders : query().trim() ? searching : folders;
-  const expanded = (path: string) =>
+  const expanded = (path: string): boolean =>
     expansion()().get(path) ??
     (tab() === "changes" ||
       query().trim() !== "" ||
       (files()?.length ?? 0) < 100);
-  function toggle(path: string, open: boolean) {
+  function toggle(path: string, isOpen: boolean): void {
     const targetMap = expansion();
-    targetMap.update((map) => new Map(map).set(path, open));
-    if (targetMap === folders) persistTreeFolders();
+    targetMap.update((map) => new Map(map).set(path, isOpen));
+    if (targetMap === folders) {
+      persistTreeFolders();
+    }
   }
   let seenQuery = "";
   const changesFilter = signal(allChanges);
   const pullRequests = prSignalOf(host);
-  const branchOf = (target: WorkspaceTarget) =>
+  const branchOf = (target: WorkspaceTarget): string | undefined =>
     checkouts()
       .find((one) => sameTarget(one.repo.target, target))
       ?.answer?.branch?.trim();
@@ -956,7 +1020,13 @@ export function createWorkspaceState(
     target: WorkspaceTarget = defaultTarget,
   ): WorkspacePullRequestView | null => {
     const branch = branchOf(target);
-    if (!branch || !host.can("taskWorkspace.pullRequest")) return null;
+    if (
+      branch === undefined ||
+      branch === "" ||
+      !host.can("taskWorkspace.pullRequest")
+    ) {
+      return null;
+    }
     return (
       pullRequests().get(prCacheKey(address, target, branch))?.pullRequest ??
       null
@@ -965,7 +1035,9 @@ export function createWorkspaceState(
   const prAsked = prAskedOf(host);
   effect(() => {
     const nextQuery = query();
-    if (nextQuery === seenQuery) return;
+    if (nextQuery === seenQuery) {
+      return;
+    }
     seenQuery = nextQuery;
     offsets.files = 0;
     searching.set(new Map());
@@ -975,8 +1047,8 @@ export function createWorkspaceState(
   const notice = signal("");
   const saving = signal(false);
   const text = signal("");
-  const issue = signal<unknown>(undefined);
-  const disk = signal<WorkspaceFileView | undefined>(undefined);
+  const issue = signal<unknown>();
+  const disk = signal<WorkspaceFileView | undefined>();
   const draftVersion = draftVersionOf(host);
   const change = signal(0);
   const wrap = signal(false);
@@ -984,30 +1056,34 @@ export function createWorkspaceState(
   const original = computed(() =>
     file()?.edit ? content(file()!) : undefined,
   );
-  const dirty = () => original() !== undefined && original() !== text();
+  const dirty = (): boolean =>
+    original() !== undefined && original() !== text();
   const requests = workspaceRequests();
   let filesAsked = false;
   let alive = true;
+  const isAlive = (): boolean => alive;
   cleanup(() => {
     alive = false;
     requests.invalidateAll();
   });
   const changes = computed(() => sections().flatMap((one) => one.working));
-  const working = (path: string) =>
+  const working = (path: string): WorkspaceChangeView | undefined =>
     activeStatus()?.changes.find((c) => c.path === path);
-  const plain = () => notGit(activeStatus() ?? status());
+  const plain = (): boolean => notGit(activeStatus() ?? status());
   const shown = computed(() => filterFiles(files() ?? [], query()));
-  const listShown = () => opened() === undefined;
-  const resolvedPath = () =>
+  const listShown = (): boolean => opened() === undefined;
+  const resolvedPath = (): string | undefined =>
     activeStatus()?.path ??
     (sameTarget(openedTarget(), defaultTarget)
       ? options.initialRootPath
       : undefined);
   /** The checkout on disk: host, requested target, and resolved checkout path. */
-  const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
+  const checkoutOf = (checkout: WorkspaceTarget, dir: string): string =>
     readingCheckoutKey(address, checkout, dir);
-  const checkoutKey = () => checkoutOf(openedTarget(), resolvedPath() ?? "");
-  const cache = () => session.get(checkoutKey());
+  const checkoutKey = (): string =>
+    checkoutOf(openedTarget(), resolvedPath() ?? "");
+  const cache = (): Map<string, Draft> | undefined =>
+    session.get(checkoutKey());
   const canSearch = (): boolean =>
     host.can("taskWorkspace.search") && host.can("taskWorkspace.file");
   const searchScope = computed((): string =>
@@ -1121,9 +1197,11 @@ export function createWorkspaceState(
   const readPlaces = mapOf(places, host);
   /** The file exactly: from which checkout, which path, and against which snapshot. */
   const keyOf = readingEntryKey;
-  const openedKey = (kind: WorkspacePlaceKind = "file") => {
+  const openedKey = (kind: WorkspacePlaceKind = "file"): string => {
     const at = opened();
-    if (!at) return "";
+    if (!at) {
+      return "";
+    }
     const base =
       kind === "file"
         ? keyOf(checkoutKey(), at.path, null, null)
@@ -1131,34 +1209,46 @@ export function createWorkspaceState(
     return JSON.stringify([base, kind]);
   };
   /** The file an answer was read for: what the panel draws before it asks again. */
-  function remember(key: string, reading: Reading) {
-    setLru(readCache, key, reading, READINGS_MAX);
+  function remember(key: string, currentReading: Reading): void {
+    setLru(readCache, key, currentReading, READINGS_MAX);
   }
   /** A file whose bytes changed under its reading: only entries in this checkout are dropped. */
-  function forget(path: string, checkout = checkoutKey()) {
-    for (const [key, entry] of [...readCache.entries()])
-      if (entry.checkout === checkout && entry.path === path)
+  function forget(path: string, checkout = checkoutKey()): void {
+    for (const [key, entry] of readCache) {
+      if (entry.checkout === checkout && entry.path === path) {
         readCache.delete(key);
+      }
+    }
   }
   /** Drop cached readings and positions for one checkout (after a commit or directory switch). */
-  function forgetCheckout(checkout: string) {
-    for (const [key, entry] of [...readCache.entries()])
-      if (entry.checkout === checkout) readCache.delete(key);
-    for (const [key, entry] of [...readPlaces.entries()])
-      if (entry.checkout === checkout) readPlaces.delete(key);
+  function forgetCheckout(checkout: string): void {
+    for (const [key, entry] of readCache) {
+      if (entry.checkout === checkout) {
+        readCache.delete(key);
+      }
+    }
+    for (const [key, entry] of readPlaces) {
+      if (entry.checkout === checkout) {
+        readPlaces.delete(key);
+      }
+    }
   }
   /** Drop only one cached field (`diff` or `file`) when a fresh read fails. */
-  function dropReading(key: string, field: "diff" | "file") {
+  function dropReading(key: string, field: "diff" | "file"): void {
     const existing = readCache.get(key);
-    if (!existing) return;
+    if (!existing) {
+      return;
+    }
     if (field === "diff") {
-      if (existing.file)
+      if (existing.file) {
         readCache.set(key, {
           checkout: existing.checkout,
           path: existing.path,
           file: existing.file,
         });
-      else readCache.delete(key);
+      } else {
+        readCache.delete(key);
+      }
     } else if (existing.diff) {
       readCache.set(key, {
         checkout: existing.checkout,
@@ -1170,12 +1260,14 @@ export function createWorkspaceState(
     }
   }
   /** The row at the top of the file or diff that is open: where its reader's eyes are. */
-  const place = (kind: WorkspacePlaceKind = "file") =>
+  const place = (kind: WorkspacePlaceKind = "file"): number | undefined =>
     getLru(readPlaces, openedKey(kind))?.row;
-  function rememberPlace(row: number, kind: WorkspacePlaceKind = "file") {
+  function rememberPlace(row: number, kind: WorkspacePlaceKind = "file"): void {
     const at = opened();
     const key = openedKey(kind);
-    if (!at || !key || readPlaces.get(key)?.row === row) return;
+    if (!at || !key || readPlaces.get(key)?.row === row) {
+      return;
+    }
     setLru(
       readPlaces,
       key,
@@ -1183,15 +1275,23 @@ export function createWorkspaceState(
       READINGS_MAX,
     );
   }
-  function update(value: string) {
+  function update(value: string): void {
     text.set(value);
     const base = file();
-    if (!base?.edit) return;
+    if (!base?.edit) {
+      return;
+    }
     const entries = cache() ?? new Map<string, Draft>();
-    if (dirty()) entries.set(base.path, { base, text: value });
-    else entries.delete(base.path);
-    if (entries.size) session.set(checkoutKey(), entries);
-    else session.delete(checkoutKey());
+    if (dirty()) {
+      entries.set(base.path, { base, text: value });
+    } else {
+      entries.delete(base.path);
+    }
+    if (entries.size > 0) {
+      session.set(checkoutKey(), entries);
+    } else {
+      session.delete(checkoutKey());
+    }
     touchDrafts(host);
   }
 
@@ -1204,7 +1304,9 @@ export function createWorkspaceState(
     const requestId = requests.status.begin();
     const isFetch = Boolean(request && "fetch" in request && request.fetch);
     reading.set(true);
-    if (isFetch && request) fetchingTarget.set(request.target);
+    if (isFetch && request) {
+      fetchingTarget.set(request.target);
+    }
     try {
       type CheckoutRow = {
         repo: WorkspaceRepo;
@@ -1218,9 +1320,10 @@ export function createWorkspaceState(
         scopeRepos.map(async (repo, index): Promise<ReadStep> => {
           // A selection or fetch belongs to one checkout. Preserve the other
           // snapshots, including their individual network failures.
-          const previous = checkouts()[index];
-          if (request && previous && !sameTarget(request.target, repo.target))
+          const previous = checkouts().at(index);
+          if (request && previous && !sameTarget(request.target, repo.target)) {
             return { skipped: true, fallback: previous };
+          }
           try {
             const answer =
               request && "branch" in request
@@ -1239,8 +1342,9 @@ export function createWorkspaceState(
                       ? { timeoutMs: FETCH_REMOTE_TIMEOUT_MS }
                       : undefined,
                   );
-            if (!Array.isArray(answer?.changes))
+            if (!Array.isArray(answer.changes)) {
               throw new Error(uiText("workspaceFailed"));
+            }
             return {
               skipped: false,
               entry: { repo, answer, problem: undefined as unknown },
@@ -1274,7 +1378,9 @@ export function createWorkspaceState(
           }
         }),
       );
-      if (!requests.status.isCurrent(requestId)) return undefined;
+      if (!requests.status.isCurrent(requestId)) {
+        return undefined;
+      }
       const latest = checkouts();
       const answers = steps.map((step, index) =>
         step.skipped ? (latest[index] ?? step.fallback) : step.entry,
@@ -1296,9 +1402,11 @@ export function createWorkspaceState(
       checkouts.set(answers);
       const selected =
         answers.find((row) => sameTarget(row.repo.target, defaultTarget)) ??
-        answers[0];
+        answers.at(0);
       if (!selected?.answer) {
-        if (selected?.problem) failure.set(selected.problem);
+        if (selected?.problem !== undefined) {
+          failure.set(selected.problem);
+        }
         if (codeOf(selected?.problem) === "no_workspace") {
           files.set(undefined);
           partial.set(false);
@@ -1360,7 +1468,9 @@ export function createWorkspaceState(
         answers.some((row) => row.answer) &&
           answers.every((row) => row.answer?.isGit === false),
       );
-      if ((pathChanged || staleCachedTreePath) && filesAsked) void readFiles();
+      if ((pathChanged || staleCachedTreePath) && filesAsked) {
+        void readFiles();
+      }
       if (request && "branch" in request) {
         notifyWorkspaceMutated(host, request.target, instanceId);
       }
@@ -1373,13 +1483,23 @@ export function createWorkspaceState(
     }
   }
 
-  async function fetchRemote(target: WorkspaceTarget) {
+  async function fetchRemote(target: WorkspaceTarget): Promise<void> {
     const done = await read({ target, fetch: true });
-    if (done === undefined) return;
-    if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
+    if (done === undefined) {
+      return;
+    }
+    if (filesAsked && sameTarget(target, defaultTarget)) {
+      void readFiles();
+    }
     const row = checkouts().find((one) => sameTarget(one.repo.target, target));
-    if (row?.answer?.isGit !== false && row?.answer?.branch) {
-      void readPullRequest(target, row.answer.branch, { refresh: true });
+    const answer = row?.answer;
+    const branch = answer?.branch;
+    if (
+      answer?.isGit !== false &&
+      typeof branch === "string" &&
+      branch !== ""
+    ) {
+      void readPullRequest(target, branch, { refresh: true });
     }
     notifyWorkspaceMutated(host, target, instanceId);
   }
@@ -1389,22 +1509,28 @@ export function createWorkspaceState(
     target: WorkspaceTarget,
     branch: string | null | undefined,
     prOptions?: { refresh?: boolean },
-  ) {
+  ): Promise<void> {
     await readSharedPullRequest(
       host,
       address,
-      target,
-      branch,
-      () => branchOf(target),
-      () => alive,
+      { target, branch },
+      (): string | undefined => branchOf(target),
+      isAlive,
       prOptions,
     );
   }
 
-  function refreshPullRequests(force = false) {
-    if (!alive || !host.can("taskWorkspace.pullRequest")) return;
+  function refreshPullRequests(force = false): void {
+    if (!alive || !host.can("taskWorkspace.pullRequest")) {
+      return;
+    }
     for (const row of checkouts()) {
-      if (row.answer?.isGit === false || !row.answer?.branch) {
+      if (
+        row.answer?.isGit === false ||
+        row.answer?.branch === undefined ||
+        row.answer.branch === null ||
+        row.answer.branch === ""
+      ) {
         prAsked.delete(prTargetScopeKey(address, row.repo.target));
         continue;
       }
@@ -1414,25 +1540,31 @@ export function createWorkspaceState(
     }
   }
 
-  async function readFiles() {
+  async function readFiles(): Promise<void> {
     filesAsked = true;
     const requestId = requests.tree.begin();
     try {
       const answer = await host.call("taskWorkspace", "tree", defaultTarget);
-      if (!requests.tree.isCurrent(requestId)) return;
+      if (!requests.tree.isCurrent(requestId)) {
+        return;
+      }
       const path = status()?.path ?? options.initialRootPath;
       setWorkspaceTreeSnapshot(host, address, defaultTarget, {
         files: answer.files,
         truncated: answer.truncated,
-        ...(path ? { path } : {}),
+        ...(path !== undefined && path !== "" ? { path } : {}),
       });
-      if (!sameStringList(untracked(files), answer.files))
+      if (!sameStringList(untracked(files), answer.files)) {
         files.set(answer.files);
-      if (untracked(partial) !== answer.truncated)
+      }
+      if (untracked(partial) !== answer.truncated) {
         partial.set(answer.truncated);
+      }
       filesFailure.set(undefined);
     } catch (problem) {
-      if (!requests.tree.isCurrent(requestId)) return;
+      if (!requests.tree.isCurrent(requestId)) {
+        return;
+      }
       if (codeOf(problem) === "no_workspace") {
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         clearWorkspaceTreeView(host, address, defaultTarget);
@@ -1443,12 +1575,12 @@ export function createWorkspaceState(
     }
   }
 
-  function back() {
+  function back(): void {
     clearOpened();
     openedTarget.set(defaultTarget);
   }
 
-  function clearOpened() {
+  function clearOpened(): number {
     caret = null;
     position.set(undefined);
     const requestId = requests.opened.begin();
@@ -1475,28 +1607,36 @@ export function createWorkspaceState(
       mode: "diff",
       path,
       from,
-      ...(committed ? { committed } : {}),
+      ...(committed !== undefined && committed !== "" ? { committed } : {}),
     });
     const checkout = checkoutKey();
     const key = keyOf(checkout, path, committed ?? null, from);
     // What this file's diff was when it was last read is on screen in this frame; the answer
     // still comes, and replaces it if the file changed under it.
     const known = getLru(readCache, key)?.diff;
-    if (known) diff.set(known);
+    if (known) {
+      diff.set(known);
+    }
     try {
       const answer = await host.call("taskWorkspace", "diff", {
         ...openedTarget(),
         path,
-        ...(committed ? { committed } : {}),
-        ...(from ? { from } : {}),
+        ...(committed !== undefined && committed !== "" ? { committed } : {}),
+        ...(from !== null && from !== "" ? { from } : {}),
       });
-      if (!requests.opened.isCurrent(requestId)) return undefined;
+      if (!requests.opened.isCurrent(requestId)) {
+        return undefined;
+      }
       remember(key, { ...readCache.get(key), checkout, path, diff: answer });
       // The rows on screen are this answer already: keep the ones drawn, and their place.
-      if (!sameDiff(known, answer)) diff.set(answer);
+      if (!sameDiff(known, answer)) {
+        diff.set(answer);
+      }
       return requestId;
     } catch (problem) {
-      if (!requests.opened.isCurrent(requestId)) return undefined;
+      if (!requests.opened.isCurrent(requestId)) {
+        return undefined;
+      }
       if (known) {
         dropReading(key, "diff");
         diff.set(undefined);
@@ -1506,25 +1646,35 @@ export function createWorkspaceState(
     }
   }
 
-  function open(path: string, from: string | null) {
+  async function open(
+    path: string,
+    from: string | null,
+  ): Promise<number | undefined> {
     openedTarget.set(defaultTarget);
     change.set(0);
-    if (workspaceImageMime(path)) return edit(path, undefined, true);
-    return opensOnDiff(status(), path)
-      ? showDiff(path, from ?? working(path)?.from ?? null)
-      : edit(path);
+    const preview = Boolean(workspaceImageMime(path));
+    if (preview || !opensOnDiff(status(), path)) {
+      await edit(path, undefined, preview);
+      return undefined;
+    }
+    const request = await showDiff(path, from ?? working(path)?.from ?? null);
+    return request;
   }
 
-  function openReference(path: string, at?: number) {
+  function openReference(path: string, at?: number): void {
     openedTarget.set(defaultTarget);
     change.set(0);
     void edit(path, at, true);
   }
 
-  function openChange(item: ListedChange, group?: Review) {
+  async function openChange(
+    item: ListedChange,
+    group?: Review,
+  ): Promise<number | undefined> {
     openedTarget.set(item.target);
     change.set(0);
-    return showDiff(item.path, item.from, item.committed, group);
+    const request = await showDiff(item.path, item.from, item.committed, group);
+    return request;
   }
 
   async function edit(
@@ -1573,12 +1723,18 @@ export function createWorkspaceState(
         path,
         ...(workspaceImageMime(path) && !initialDraft ? { image: true } : {}),
       });
-      if (!requests.opened.isCurrent(requestId)) return;
-      if (answer.path !== path) throw new Error("Unexpected workspace file");
+      if (!requests.opened.isCurrent(requestId)) {
+        return;
+      }
+      if (answer.path !== path) {
+        throw new Error("Unexpected workspace file");
+      }
       // Keep large image payloads only for the lifetime of this open file.
-      if (answer.image) dropReading(key, "file");
-      else
+      if (answer.image) {
+        dropReading(key, "file");
+      } else {
         remember(key, { ...readCache.get(key), checkout, path, file: answer });
+      }
       const liveDraft = initialDraft ?? cache()?.get(path);
       const userEdited =
         liveDraft !== undefined ||
@@ -1591,11 +1747,15 @@ export function createWorkspaceState(
         }
         return;
       }
-      if (sameFile(known, answer)) return;
+      if (sameFile(known, answer)) {
+        return;
+      }
       text.set(content(answer));
       file.set(answer);
     } catch (problem) {
-      if (!requests.opened.isCurrent(requestId)) return;
+      if (!requests.opened.isCurrent(requestId)) {
+        return;
+      }
       const hasDraft =
         initialDraft !== undefined || cache()?.has(path) === true;
       if (hasDraft) {
@@ -1610,14 +1770,18 @@ export function createWorkspaceState(
     }
   }
 
-  function startEditing() {
+  function startEditing(): void {
     const at = opened();
-    if (at?.mode === "preview") opened.set({ ...at, mode: "edit" });
+    if (at?.mode === "preview") {
+      opened.set({ ...at, mode: "edit" });
+    }
   }
 
-  async function reload() {
+  async function reload(): Promise<void> {
     const current = file();
-    if (!current || saving()) return;
+    if (!current || saving()) {
+      return;
+    }
     const requestId = requests.opened.begin();
     const before = text();
     try {
@@ -1625,7 +1789,9 @@ export function createWorkspaceState(
         ...openedTarget(),
         path: current.path,
       });
-      if (!requests.opened.isCurrent(requestId) || before !== text()) return;
+      if (!requests.opened.isCurrent(requestId) || before !== text()) {
+        return;
+      }
       if (!latest.edit) {
         disk.set(latest);
         issue.set(uiText("workspaceCannotReload"));
@@ -1643,13 +1809,17 @@ export function createWorkspaceState(
       disk.set(undefined);
       issue.set(undefined);
     } catch (problem) {
-      if (requests.opened.isCurrent(requestId)) issue.set(problem);
+      if (requests.opened.isCurrent(requestId)) {
+        issue.set(problem);
+      }
     }
   }
 
-  async function save() {
+  async function save(): Promise<void> {
     const current = file();
-    if (!current?.edit || saving() || !dirty() || !alive) return;
+    if (!current?.edit || saving() || !dirty() || !alive) {
+      return;
+    }
     const { path } = current;
     const requestId = requests.opened.begin();
     const sent = text();
@@ -1666,44 +1836,60 @@ export function createWorkspaceState(
         version: current.edit.version,
         text: sent,
       });
-      if (!answer.edit) throw new Error(uiText("workspaceReadOnly"));
+      if (!answer.edit) {
+        throw new Error(uiText("workspaceReadOnly"));
+      }
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
       clearWorkspaceTreeSnapshot(host, address, savedTarget);
-      if (sameTarget(savedTarget, defaultTarget)) requests.tree.invalidate();
+      if (sameTarget(savedTarget, defaultTarget)) {
+        requests.tree.invalidate();
+      }
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) {
         entries.delete(path);
-        if (!entries.size) session.delete(savedScope);
+        if (entries.size === 0) {
+          session.delete(savedScope);
+        }
         touchDrafts(host);
       }
-      if (!alive) return;
+      if (!isAlive()) {
+        return;
+      }
       if (requests.opened.isCurrent(requestId)) {
         file.set(answer);
         update(text());
         disk.set(undefined);
       }
       await read();
-      if (!alive) return;
-      if (filesAsked && sameTarget(savedTarget, defaultTarget))
+      if (!isAlive()) {
+        return;
+      }
+      if (filesAsked && sameTarget(savedTarget, defaultTarget)) {
         void readFiles();
+      }
       notifyWorkspaceMutated(host, savedTarget, instanceId);
       if (
-        !options.stayInEditorOnSave &&
+        options.stayInEditorOnSave !== true &&
         requests.opened.isCurrent(requestId) &&
         !dirty() &&
         working(path)
-      )
+      ) {
         await showDiff(path, working(path)?.from ?? null);
+      }
     } catch (problem) {
-      if (!requests.opened.isCurrent(requestId)) return;
+      if (!requests.opened.isCurrent(requestId)) {
+        return;
+      }
       issue.set(problem);
       try {
         const latest = await host.call("taskWorkspace", "file", {
           ...openedTarget(),
           path,
         });
-        if (requests.opened.isCurrent(requestId)) disk.set(latest);
+        if (requests.opened.isCurrent(requestId)) {
+          disk.set(latest);
+        }
       } catch {
         /* the draft and the original failure stay visible while disconnected */
       }
@@ -1715,7 +1901,7 @@ export function createWorkspaceState(
   async function refresh(refreshOptions?: {
     includeFiles?: boolean;
     refreshPr?: boolean;
-  }) {
+  }): Promise<void> {
     const requestId = requests.opened.current();
     if (refreshOptions?.refreshPr === true) {
       for (const row of checkouts()) {
@@ -1725,10 +1911,12 @@ export function createWorkspaceState(
     const readingStatus = read();
     const shouldRefreshFiles =
       refreshOptions?.includeFiles === true ||
-      (!options.skipInitialRead && refreshOptions?.includeFiles !== false);
+      (options.skipInitialRead !== true &&
+        refreshOptions?.includeFiles !== false);
     if (shouldRefreshFiles) {
-      if (filesAsked) void readFiles();
-      else {
+      if (filesAsked) {
+        void readFiles();
+      } else {
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         files.set(undefined);
         partial.set(false);
@@ -1759,27 +1947,37 @@ export function createWorkspaceState(
           );
         }
       } else {
-        const committed = at.committed
-          ? (activeStatus()?.comparison?.committed?.snapshot ?? at.committed)
-          : undefined;
+        const committed =
+          at.committed !== undefined && at.committed !== ""
+            ? (activeStatus()?.comparison?.committed?.snapshot ?? at.committed)
+            : undefined;
         void showDiff(at.path, at.from, committed);
       }
     }
   }
 
-  async function commit() {
+  async function commit(): Promise<void> {
     const message = words().trim();
-    if (!defaultTarget.taskId || !message || committing()) return;
+    if (
+      defaultTarget.taskId === undefined ||
+      defaultTarget.taskId === "" ||
+      !message ||
+      committing()
+    ) {
+      return;
+    }
     committing.set(true);
     notice.set("");
     try {
       const made = await host.call("taskWorkspace", "commit", {
         taskId: defaultTarget.taskId,
         message,
-        ...(defaultTarget.directoryId
+        ...(defaultTarget.directoryId !== undefined &&
+        defaultTarget.directoryId !== ""
           ? { directoryId: defaultTarget.directoryId }
           : {}),
-        ...(defaultTarget.projectId
+        ...(defaultTarget.projectId !== undefined &&
+        defaultTarget.projectId !== ""
           ? { projectId: defaultTarget.projectId }
           : {}),
       });
@@ -1801,8 +1999,12 @@ export function createWorkspaceState(
       forgetCheckout(checkoutOf(defaultTarget, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
-      if (!alive) return;
-      if (filesAsked) void readFiles();
+      if (!isAlive()) {
+        return;
+      }
+      if (filesAsked) {
+        void readFiles();
+      }
       notifyWorkspaceMutated(host, defaultTarget, instanceId);
     } catch (problem) {
       notice.set(commitFailure(problem));
@@ -1812,7 +2014,7 @@ export function createWorkspaceState(
   }
 
   const taskId = defaultTarget.taskId;
-  const canAnnotateDiff = () => Boolean(taskId);
+  const canAnnotateDiff = (): boolean => Boolean(taskId);
   const store = annotations.get(host) ?? {
     drafts: new Map<string, WorkspaceAnnotationDraft>(),
     empty: new Set<string>(),
@@ -1827,7 +2029,9 @@ export function createWorkspaceState(
   const annotationDelivery = signal<"steer" | "queue">("steer");
 
   const activeRepo = (): string => {
-    if (!many()) return "";
+    if (!many()) {
+      return "";
+    }
     return (
       checkouts().find((one) => sameTarget(one.repo.target, openedTarget()))
         ?.repo.label ??
@@ -1838,7 +2042,9 @@ export function createWorkspaceState(
 
   const annotationKey = (): string => {
     const at = opened();
-    if (!taskId || at?.mode !== "diff") return "";
+    if (taskId === undefined || taskId === "" || at?.mode !== "diff") {
+      return "";
+    }
     return JSON.stringify([
       address,
       taskId,
@@ -1854,12 +2060,17 @@ export function createWorkspaceState(
     annotationError.set("");
   });
 
-  function changeAnnotation(key: string, entry?: WorkspaceAnnotationDraft) {
+  function changeAnnotation(
+    key: string,
+    entry?: WorkspaceAnnotationDraft,
+  ): void {
     empty.delete(key);
     if (entry) {
       annotationStore.set(key, entry);
       // Only empty selections compete for space. Never discard unsent text.
-      if (!hasAnnotationContent(entry)) empty.add(key);
+      if (!hasAnnotationContent(entry)) {
+        empty.add(key);
+      }
       if (empty.size > EMPTY_SELECTIONS_MAX) {
         const oldest = empty.values().next().value;
         if (oldest !== undefined) {
@@ -1881,7 +2092,9 @@ export function createWorkspaceState(
   });
 
   const annotationAccess = computed((): TaskAnnotationAccess => {
-    if (!taskId) return { writable: false, reason: "no_worker" };
+    if (taskId === undefined || taskId === "") {
+      return { writable: false, reason: "no_worker" };
+    }
     const detail = host.section<BoardTaskDetail>(`tasks.${taskId}`, "task");
     const fallback = host.tasks().find((one) => one.id === taskId);
     const currentTask = detail ?? fallback;
@@ -1891,17 +2104,24 @@ export function createWorkspaceState(
         : { writable: false, reason: "loading" };
     }
     const agentId = executorOf(currentTask);
-    const agent = agentId ? host.agent(agentId) : undefined;
+    const agent =
+      agentId !== null && agentId !== "" ? host.agent(agentId) : undefined;
     const execChatId =
       detail?.executionConversationId ??
       (fallback && "executionConversationId" in fallback
         ? (fallback as BoardTaskDetail).executionConversationId
         : undefined);
-    const convTarget = execChatId ? `conversations.${execChatId}` : "";
+    const convTarget =
+      execChatId !== undefined && execChatId !== ""
+        ? `conversations.${execChatId}`
+        : "";
     const convInfo = convTarget
       ? host.section<ConversationInfo>(convTarget, "info")
       : undefined;
-    const convSummary = execChatId ? host.conversation(execChatId) : undefined;
+    const convSummary =
+      execChatId !== undefined && execChatId !== ""
+        ? host.conversation(execChatId)
+        : undefined;
     const convMembers = convTarget
       ? (host.section<MemberView[]>(convTarget, "members") ??
         convSummary?.participants)
@@ -1928,7 +2148,9 @@ export function createWorkspaceState(
 
   const annotationStale = computed((): boolean => {
     const current = annotation();
-    if (!current) return false;
+    if (!current) {
+      return false;
+    }
     return isSelectionStale(
       current.selection,
       diff(),
@@ -1940,7 +2162,9 @@ export function createWorkspaceState(
 
   const annotationFormatted = computed(() => {
     const current = annotation();
-    if (!current) return undefined;
+    if (!current) {
+      return;
+    }
     return formatDiffAnnotation({
       view: current.originView,
       repo: current.originRepo,
@@ -1951,7 +2175,9 @@ export function createWorkspaceState(
 
   const annotationPreview = computed((): string => {
     const current = annotation();
-    if (!current) return "";
+    if (!current) {
+      return "";
+    }
     return current.customPreview ?? annotationFormatted()?.message ?? "";
   });
 
@@ -1965,16 +2191,25 @@ export function createWorkspaceState(
   const canSendAnnotation = computed((): boolean => {
     const current = annotation();
     const access = annotationAccess();
-    if (!current || !access.writable || sendingAnnotation()) return false;
-    if (annotationStale() || current.previewNeedsUpdate || annotationTooLong())
+    if (!current || !access.writable || sendingAnnotation()) {
       return false;
+    }
+    if (
+      annotationStale() ||
+      current.previewNeedsUpdate ||
+      annotationTooLong()
+    ) {
+      return false;
+    }
     return hasAnnotationContent(current) && annotationPreview().trim() !== "";
   });
 
-  function pickDiffLine(pointer: DiffLinePointer) {
+  function pickDiffLine(pointer: DiffLinePointer): void {
     const currentView = diff();
     const key = annotationKey();
-    if (!currentView || !key || sendingAnnotation()) return;
+    if (!currentView || !key || sendingAnnotation()) {
+      return;
+    }
     const existing = annotationStore.get(key);
     const canExtend =
       extendingRange() &&
@@ -1991,7 +2226,9 @@ export function createWorkspaceState(
       activeStatus(),
       opened()?.committed,
     );
-    if (!nextSelection) return;
+    if (!nextSelection) {
+      return;
+    }
     const hadCustom = existing !== undefined && existing.customPreview !== null;
     changeAnnotation(key, {
       originView: currentView,
@@ -2005,17 +2242,23 @@ export function createWorkspaceState(
       attempt: existing?.attempt,
     });
     annotationError.set("");
-    if (!existing) annotationFocus.update((n) => n + 1);
+    if (!existing) {
+      annotationFocus.update((n) => n + 1);
+    }
   }
 
-  function annotateCurrent(stopIndex: number, isSplit: boolean) {
-    if (sendingAnnotation()) return;
+  function annotateCurrent(stopIndex: number, isSplit: boolean): void {
+    if (sendingAnnotation()) {
+      return;
+    }
     if (annotation() && !annotationStale()) {
       annotationFocus.update((n) => n + 1);
       return;
     }
     const currentView = diff();
-    if (!currentView) return;
+    if (!currentView) {
+      return;
+    }
     const pointer = defaultAnchorInDiff(currentView, stopIndex, isSplit);
     if (pointer) {
       pickDiffLine(pointer);
@@ -2023,10 +2266,12 @@ export function createWorkspaceState(
     }
   }
 
-  function setAnnotationFeedback(value: string) {
+  function setAnnotationFeedback(value: string): void {
     const key = annotationKey();
     const existing = key ? annotationStore.get(key) : undefined;
-    if (!key || !existing || sendingAnnotation()) return;
+    if (!key || !existing || sendingAnnotation()) {
+      return;
+    }
     changeAnnotation(key, {
       ...existing,
       feedback: value,
@@ -2034,10 +2279,12 @@ export function createWorkspaceState(
     annotationError.set("");
   }
 
-  function setAnnotationPreview(value: string) {
+  function setAnnotationPreview(value: string): void {
     const key = annotationKey();
     const existing = key ? annotationStore.get(key) : undefined;
-    if (!key || !existing || sendingAnnotation()) return;
+    if (!key || !existing || sendingAnnotation()) {
+      return;
+    }
     changeAnnotation(key, {
       ...existing,
       customPreview: value,
@@ -2046,10 +2293,12 @@ export function createWorkspaceState(
     annotationError.set("");
   }
 
-  function resetAnnotationPreview() {
+  function resetAnnotationPreview(): void {
     const key = annotationKey();
     const existing = key ? annotationStore.get(key) : undefined;
-    if (!key || !existing || sendingAnnotation()) return;
+    if (!key || !existing || sendingAnnotation()) {
+      return;
+    }
     changeAnnotation(key, {
       ...existing,
       customPreview: null,
@@ -2058,10 +2307,14 @@ export function createWorkspaceState(
     annotationError.set("");
   }
 
-  function cancelAnnotation() {
-    if (sendingAnnotation()) return;
+  function cancelAnnotation(): void {
+    if (sendingAnnotation()) {
+      return;
+    }
     const key = annotationKey();
-    if (key) changeAnnotation(key);
+    if (key) {
+      changeAnnotation(key);
+    }
     extendingRange.set(false);
     annotationError.set("");
   }
@@ -2069,7 +2322,7 @@ export function createWorkspaceState(
   function currentAnnotationRead(read: {
     status: number | undefined;
     opened: number | undefined;
-  }) {
+  }): boolean {
     return (
       alive &&
       requests.opened.isCurrent(read.opened) &&
@@ -2086,29 +2339,43 @@ export function createWorkspaceState(
       annotationKey() !== key ||
       annotationStore.get(key) !== current ||
       annotationStale()
-    )
+    ) {
       return;
+    }
     const recipient = annotationAccess();
     if (
       !recipient.writable ||
       recipient.conversationId !== access.conversationId ||
       recipient.executorId !== access.executorId
-    )
+    ) {
       return;
+    }
     return recipient;
   }
 
-  async function sendAnnotation() {
-    if (!canSendAnnotation() || !alive || !taskId) return;
+  async function sendAnnotation(): Promise<void> {
+    if (
+      !canSendAnnotation() ||
+      !alive ||
+      taskId === undefined ||
+      taskId === ""
+    ) {
+      return;
+    }
     const key = annotationKey();
     const current = key ? annotationStore.get(key) : undefined;
     const access = annotationAccess();
-    if (!key || !current || !access.writable || access.taskId !== taskId)
+    if (!key || !current || !access.writable || access.taskId !== taskId) {
       return;
+    }
     const sentText = annotationPreview();
-    if (sentText.trim() === "") return;
+    if (sentText.trim() === "") {
+      return;
+    }
     const at = opened();
-    if (!at) return;
+    if (!at) {
+      return;
+    }
     const attempt =
       current.attempt?.text === sentText &&
       current.attempt.conversationId === access.conversationId
@@ -2124,23 +2391,28 @@ export function createWorkspaceState(
       // Another client can change the checkout or reassign the task while either request is in flight.
       const openedAt = requests.opened.current();
       const statusRequest = await read({ target: openedTarget() });
-      if (!currentAnnotationRead({ status: statusRequest, opened: openedAt }))
+      if (!currentAnnotationRead({ status: statusRequest, opened: openedAt })) {
         return;
+      }
       const fresh = activeStatus();
       if (!fresh) {
         annotationError.set(uiText("workspaceFailed"));
         return;
       }
-      const committed = at.committed
-        ? (fresh.comparison?.committed?.snapshot ?? at.committed)
-        : undefined;
+      const committed =
+        at.committed !== undefined && at.committed !== ""
+          ? (fresh.comparison?.committed?.snapshot ?? at.committed)
+          : undefined;
       const diffRequest = await showDiff(at.path, at.from, committed, review());
       if (
         !currentAnnotationRead({ status: statusRequest, opened: diffRequest })
-      )
+      ) {
         return;
+      }
       const recipient = currentAnnotationRecipient(key, current, access);
-      if (!recipient) return;
+      if (!recipient) {
+        return;
+      }
       const sent = { ...current, attempt };
       changeAnnotation(key, sent);
       await host.call<ConversationResults["send"]>("conversations", "send", {
@@ -2153,9 +2425,13 @@ export function createWorkspaceState(
             ? "queue"
             : "steer",
       });
-      if (annotationStore.get(key) !== sent) return;
+      if (annotationStore.get(key) !== sent) {
+        return;
+      }
       changeAnnotation(key);
-      if (!alive) return;
+      if (!isAlive()) {
+        return;
+      }
       extendingRange.set(false);
       annotationError.set("");
       showToast({
@@ -2172,16 +2448,22 @@ export function createWorkspaceState(
     }
   }
 
-  function discardDraft(path = file()?.path) {
-    if (!path) return;
+  function discardDraft(path = file()?.path): void {
+    if (path === undefined || path === "") {
+      return;
+    }
     const entries = cache();
     if (entries) {
       entries.delete(path);
-      if (!entries.size) session.delete(checkoutKey());
+      if (entries.size === 0) {
+        session.delete(checkoutKey());
+      }
       touchDrafts(host);
     }
     const base = file();
-    if (base?.path === path && base.edit) text.set(content(base));
+    if (base?.path === path && base.edit) {
+      text.set(content(base));
+    }
     issue.set(undefined);
     disk.set(undefined);
   }
@@ -2190,8 +2472,10 @@ export function createWorkspaceState(
   const prefetching = new Set<string>();
 
   /** Best-effort warm-up of one diff into `readCache` on hover or keyboard focus. */
-  function prefetchDiff(item: ListedChange) {
-    if (!alive || prefetchInFlight >= PREFETCH_CONCURRENCY) return;
+  function prefetchDiff(item: ListedChange): void {
+    if (!alive || prefetchInFlight >= PREFETCH_CONCURRENCY) {
+      return;
+    }
     const repoPath =
       checkouts().find((one) => sameTarget(one.repo.target, item.target))
         ?.answer?.path ??
@@ -2200,18 +2484,24 @@ export function createWorkspaceState(
       "";
     const checkout = checkoutOf(item.target, repoPath);
     const key = keyOf(checkout, item.path, item.committed ?? null, item.from);
-    if (readCache.get(key)?.diff || prefetching.has(key)) return;
+    if (readCache.get(key)?.diff || prefetching.has(key)) {
+      return;
+    }
     prefetching.add(key);
     prefetchInFlight += 1;
     void host
       .call("taskWorkspace", "diff", {
         ...item.target,
         path: item.path,
-        ...(item.committed ? { committed: item.committed } : {}),
-        ...(item.from ? { from: item.from } : {}),
+        ...(item.committed !== undefined && item.committed !== ""
+          ? { committed: item.committed }
+          : {}),
+        ...(item.from !== null && item.from !== "" ? { from: item.from } : {}),
       })
       .then((answer) => {
-        if (!alive) return;
+        if (!alive) {
+          return;
+        }
         remember(key, {
           ...readCache.get(key),
           checkout,
@@ -2227,19 +2517,22 @@ export function createWorkspaceState(
   }
 
   /** Best-effort warm-up of one text file into `readCache` on hover or keyboard focus. */
-  function prefetchFile(path: string) {
+  function prefetchFile(path: string): void {
     if (
       !alive ||
       prefetchInFlight >= PREFETCH_CONCURRENCY ||
       workspaceImageMime(path)
-    )
+    ) {
       return;
+    }
     const checkout = checkoutOf(
       defaultTarget,
       status()?.path ?? options.initialRootPath ?? "",
     );
     const key = keyOf(checkout, path, null, null);
-    if (readCache.get(key)?.file || prefetching.has(key)) return;
+    if (readCache.get(key)?.file || prefetching.has(key)) {
+      return;
+    }
     prefetching.add(key);
     prefetchInFlight += 1;
     void host
@@ -2248,7 +2541,9 @@ export function createWorkspaceState(
         path,
       })
       .then((answer) => {
-        if (!alive || answer.path !== path || answer.image) return;
+        if (!alive || answer.path !== path || answer.image) {
+          return;
+        }
         remember(key, {
           ...readCache.get(key),
           checkout,
@@ -2264,7 +2559,7 @@ export function createWorkspaceState(
   }
 
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
-  const cancelAutoRefresh = () => {
+  const cancelAutoRefresh = (): void => {
     if (autoTimer !== undefined) {
       clearTimeout(autoTimer);
       autoTimer = undefined;
@@ -2272,43 +2567,59 @@ export function createWorkspaceState(
   };
   cleanup(cancelAutoRefresh);
 
-  function scheduleAutoRefresh(autoOptions?: { immediate?: boolean }) {
-    if (!alive || host.state().status !== "open") return;
+  function scheduleAutoRefresh(autoOptions?: { immediate?: boolean }): void {
+    if (!alive || host.state().status !== "open") {
+      return;
+    }
     if (fetchingTarget() !== undefined || committing() || saving()) {
       return;
     }
     cancelAutoRefresh();
-    const run = () => {
+    const run = (): void => {
       autoTimer = undefined;
-      if (!alive || host.state().status !== "open") return;
+      if (!alive || host.state().status !== "open") {
+        return;
+      }
       if (fetchingTarget() !== undefined || committing() || saving()) {
         return;
       }
       void refresh();
     };
-    if (autoOptions?.immediate) run();
-    else autoTimer = setTimeout(run, AUTO_REFRESH_DEBOUNCE_MS);
+    if (autoOptions?.immediate === true) {
+      run();
+    } else {
+      autoTimer = setTimeout(run, AUTO_REFRESH_DEBOUNCE_MS);
+    }
   }
 
-  if (!options.skipInitialRead) {
+  if (options.skipInitialRead !== true) {
     effect(() => void untracked(read));
     effect(() => {
-      if (tab() === "files" && status() !== undefined && !filesAsked)
+      if (tab() === "files" && status() !== undefined && !filesAsked) {
         void untracked(readFiles);
+      }
     });
     // Lazily query PR status in the background when the Changes tab is open, without blocking status/tree.
     effect(() => {
-      if (tab() !== "changes") return;
+      if (tab() !== "changes") {
+        return;
+      }
       const rows = checkouts();
-      if (rows.length === 0) return;
-      untracked(() => refreshPullRequests(false));
+      if (rows.length === 0) {
+        return;
+      }
+      untracked(() => {
+        refreshPullRequests(false);
+      });
     });
     // Auto-refresh when the app returns to foreground.
     let wasActive = untracked(lifecycle) === "active";
     effect(() => {
       const now = lifecycle() === "active";
       if (now && !wasActive) {
-        untracked(() => scheduleAutoRefresh());
+        untracked(() => {
+          scheduleAutoRefresh();
+        });
       }
       wasActive = now;
     });
@@ -2317,7 +2628,9 @@ export function createWorkspaceState(
     effect(() => {
       const nowOpen = host.state().status === "open";
       if (nowOpen && !wasOpen) {
-        untracked(() => scheduleAutoRefresh());
+        untracked(() => {
+          scheduleAutoRefresh();
+        });
       }
       wasOpen = nowOpen;
     });
@@ -2329,9 +2642,13 @@ export function createWorkspaceState(
         lastActivity = sig;
         return;
       }
-      if (sig === lastActivity) return;
+      if (sig === lastActivity) {
+        return;
+      }
       lastActivity = sig;
-      untracked(() => scheduleAutoRefresh());
+      untracked(() => {
+        scheduleAutoRefresh();
+      });
     });
     // Auto-refresh when another workspace view (e.g. central file tab) saves or mutates this repo.
     const mutationSig = workspaceMutationSignal(host);
@@ -2341,11 +2658,19 @@ export function createWorkspaceState(
     let lastMutationSeq = untracked(mutationSig).seq;
     effect(() => {
       const event = mutationSig();
-      if (event.seq === lastMutationSeq) return;
+      if (event.seq === lastMutationSeq) {
+        return;
+      }
       lastMutationSeq = event.seq;
-      if (event.source === instanceId) return;
-      if (!scopeKeys.has(event.targetKey)) return;
-      untracked(() => scheduleAutoRefresh({ immediate: true }));
+      if (event.source === instanceId) {
+        return;
+      }
+      if (!scopeKeys.has(event.targetKey)) {
+        return;
+      }
+      untracked(() => {
+        scheduleAutoRefresh({ immediate: true });
+      });
     });
   }
   return {

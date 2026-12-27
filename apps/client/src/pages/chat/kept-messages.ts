@@ -4,34 +4,51 @@ const hasOwn = Object.prototype.hasOwnProperty;
 
 /** Exact zero-allocation recursive structural equality for plain JSON-like `MessageView.data`. */
 function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
+  if (Object.is(a, b)) {
+    return true;
+  }
   if (
     typeof a !== "object" ||
     a === null ||
     typeof b !== "object" ||
     b === null
-  )
+  ) {
     return false;
+  }
   if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
+    if (!Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
     for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i])) return false;
+      if (!deepEqual(a[i], b[i])) {
+        return false;
+      }
     }
     return true;
   }
-  if (Array.isArray(b)) return false;
+  if (Array.isArray(b)) {
+    return false;
+  }
   const recA = a as Record<string, unknown>;
   const recB = b as Record<string, unknown>;
   let countA = 0;
   for (const key in recA) {
-    if (!hasOwn.call(recA, key)) continue;
+    if (!hasOwn.call(recA, key)) {
+      continue;
+    }
     countA++;
-    if (!hasOwn.call(recB, key)) return false;
-    if (!deepEqual(recA[key], recB[key])) return false;
+    if (!hasOwn.call(recB, key)) {
+      return false;
+    }
+    if (!deepEqual(recA[key], recB[key])) {
+      return false;
+    }
   }
   let countB = 0;
   for (const key in recB) {
-    if (hasOwn.call(recB, key)) countB++;
+    if (hasOwn.call(recB, key)) {
+      countB++;
+    }
   }
   return countA === countB;
 }
@@ -42,7 +59,9 @@ function deepEqual(a: unknown, b: unknown): boolean {
  * mutation in `data` can silently freeze stale UI.
  */
 export function sameMessage(a: MessageView, b: MessageView): boolean {
-  if (a === b) return true;
+  if (a === b) {
+    return true;
+  }
   if (
     a.id !== b.id ||
     a.conversationId !== b.conversationId ||
@@ -59,11 +78,16 @@ export function sameMessage(a: MessageView, b: MessageView): boolean {
     a.text.length !== b.text.length ||
     a.thinking.length !== b.thinking.length ||
     a.mentions.length !== b.mentions.length
-  )
+  ) {
     return false;
-  if (a.text !== b.text || a.thinking !== b.thinking) return false;
+  }
+  if (a.text !== b.text || a.thinking !== b.thinking) {
+    return false;
+  }
   for (let i = 0; i < a.mentions.length; i++) {
-    if (a.mentions[i] !== b.mentions[i]) return false;
+    if (a.mentions[i] !== b.mentions[i]) {
+      return false;
+    }
   }
   return deepEqual(a.data, b.data);
 }
@@ -82,7 +106,7 @@ export function sameMessage(a: MessageView, b: MessageView): boolean {
  */
 export function keptMessages() {
   let kept = new Map<string, MessageView>();
-  return (messages: MessageView[]) => {
+  return (messages: MessageView[]): MessageView[] => {
     const next = new Map<string, MessageView>();
     const result = messages.map((message) => {
       const before = kept.get(message.id);

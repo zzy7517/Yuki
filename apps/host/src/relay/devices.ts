@@ -2,8 +2,8 @@
  * SQLite stores for paired relay devices and mutating RPC idempotency (`mutation_dedup`).
  */
 import { createHash } from "node:crypto";
-import type { Row, Store } from "../store";
-import { Refusal } from "../wire";
+import type { Row, Store } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 
 export interface PairedDeviceRecord {
   readonly id: string;
@@ -39,7 +39,7 @@ export class PairedDevices {
 
   list(): PairedDeviceRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${DEVICE_COLUMNS} FROM paired_device ORDER BY created_at DESC`,
       )
       .map(deviceOf);
@@ -47,14 +47,14 @@ export class PairedDevices {
 
   active(): PairedDeviceRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${DEVICE_COLUMNS} FROM paired_device WHERE revoked_at IS NULL ORDER BY created_at DESC`,
       )
       .map(deviceOf);
   }
 
   get(id: string): PairedDeviceRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${DEVICE_COLUMNS} FROM paired_device WHERE id = ?`,
       id,
     );
@@ -117,7 +117,7 @@ export class PairedDevices {
 }
 
 /** Default 24-hour retention for mutating RPC idempotency records. */
-const DEFAULT_DEDUP_TTL_MS = 24 * 60 * 60 * 1_000;
+const DEFAULT_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Deduplicates mutating Wire calls (`tasks.create`, `tasks.rerun`, etc.) keyed by an optional
@@ -163,11 +163,15 @@ export class MutationDedup {
     payload: unknown,
     work: () => T,
   ): T {
-    if (id === undefined) return work();
+    if (id === undefined) {
+      return work();
+    }
     this.#validateId(id);
     const hash = this.#hash(payload);
     const cached = this.#lookup<T>(id, op, hash);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
     const result = work();
     this.#save(id, op, hash, result);
     return result;
@@ -179,11 +183,15 @@ export class MutationDedup {
     payload: unknown,
     work: () => Promise<T>,
   ): Promise<T> {
-    if (id === undefined) return await work();
+    if (id === undefined) {
+      return work();
+    }
     this.#validateId(id);
     const hash = this.#hash(payload);
     const cached = this.#lookup<T>(id, op, hash);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
 
     const existing = this.#inFlight.get(id);
     if (existing !== undefined) {
@@ -227,11 +235,13 @@ export class MutationDedup {
   }
 
   #lookup<T>(id: string, op: string, payloadHash: string): T | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       "SELECT op, payload_hash, response_json, expires_at FROM mutation_dedup WHERE id = ?",
       id,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     if (Number(row.expires_at) <= this.#now()) {
       this.#store.run("DELETE FROM mutation_dedup WHERE id = ?", id);
       return undefined;

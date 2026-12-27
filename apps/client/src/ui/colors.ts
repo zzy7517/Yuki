@@ -1,7 +1,7 @@
+const channel = (hex: string, at: number): number =>
+  Number.parseInt(hex.slice(at, at + 2), 16);
 /** `color` over `base` at `amount` (0..1), as #rrggbb. */
-export function mix(color: string, base: string, amount: number) {
-  const channel = (hex: string, at: number) =>
-    Number.parseInt(hex.slice(at, at + 2), 16);
+export function mix(color: string, base: string, amount: number): string {
   return `#${[1, 3, 5]
     .map((at) =>
       Math.round(channel(color, at) * amount + channel(base, at) * (1 - amount))
@@ -12,7 +12,7 @@ export function mix(color: string, base: string, amount: number) {
 }
 
 /** A little less chroma on routine activity, without making it translucent. */
-function quietStatus(hex: string) {
+function quietStatus(hex: string): string {
   const [r, g, b] = [1, 3, 5].map((i) =>
     Number.parseInt(hex.slice(i, i + 2), 16),
   );
@@ -30,14 +30,14 @@ export function readingColors(
   local = false,
 ) {
   return {
-    inlineCode: ink + "12",
-    tableLine: ink + "14",
-    tableEdge: ink + "24",
-    tableOutline: ink + "0f",
-    tableHeader: ink + "08",
-    navHover: ink + "0f",
-    navCurrent: ink + "1a",
-    referenceFill: blue + "1a",
+    inlineCode: `${ink}12`,
+    tableLine: `${ink}14`,
+    tableEdge: `${ink}24`,
+    tableOutline: `${ink}0f`,
+    tableHeader: `${ink}08`,
+    navHover: `${ink}0f`,
+    navCurrent: `${ink}1a`,
+    referenceFill: `${blue}1a`,
     activityBlue: local ? blue : quietStatus(blue),
     activityGreen: local ? green : quietStatus(green),
   };

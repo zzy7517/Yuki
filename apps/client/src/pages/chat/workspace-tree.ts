@@ -22,12 +22,26 @@ export function workspaceTargetKey(target: WorkspaceTarget): string {
 export function changeStageKey(
   item: Pick<WorkspaceChangeView, "change" | "staged" | "unstaged">,
   committed: boolean,
-) {
-  if (committed) return "workspaceBranchChanges";
-  if (item.change === "untracked") return "workspaceNew";
-  if (item.change === "conflicted") return "workspaceConflict";
-  if (!item.staged) return "workspaceUnstaged";
-  return item.unstaged ? "workspaceBoth" : "workspaceStaged";
+):
+  | "workspaceBranchChanges"
+  | "workspaceNew"
+  | "workspaceConflict"
+  | "workspaceUnstaged"
+  | "workspaceBoth"
+  | "workspaceStaged" {
+  if (committed) {
+    return "workspaceBranchChanges";
+  }
+  if (item.change === "untracked") {
+    return "workspaceNew";
+  }
+  if (item.change === "conflicted") {
+    return "workspaceConflict";
+  }
+  if (!item.staged) {
+    return "workspaceUnstaged";
+  }
+  return item.unstaged === true ? "workspaceBoth" : "workspaceStaged";
 }
 
 /** The letter of a change, as git's own short status writes it: drawn at the file's left. */
@@ -120,7 +134,9 @@ export function treeOf<T extends { path: string }>(
   const folders = new Map<string, FolderNode<T>>([["", root]]);
   for (const change of changes) {
     const parts = partsOf(change.path);
-    if (parts.length === 0) continue;
+    if (parts.length === 0) {
+      continue;
+    }
     let at = root;
     for (let depth = 0; depth < parts.length - 1; depth += 1) {
       const path = parts.slice(0, depth + 1).join("/");
@@ -148,8 +164,9 @@ export function treeOf<T extends { path: string }>(
         pathCollator.compare(a.path, b.path),
     );
     let count = 0;
-    for (const child of node.children)
+    for (const child of node.children) {
       count += isFolder(child) ? finish(child) : 1;
+    }
     node.count = count;
     return count;
   };
@@ -184,7 +201,7 @@ export function flattenVisibleTree<T extends { path: string }>(
   isExpanded: (path: string) => boolean,
 ): VisibleTreeRow<T>[] {
   const rows: VisibleTreeRow<T>[] = [];
-  const walk = (branch: readonly TreeNode<T>[], depth: number) => {
+  const walk = (branch: readonly TreeNode<T>[], depth: number): void => {
     for (const node of branch) {
       if (isFolder(node)) {
         const open = isExpanded(node.path);
@@ -197,7 +214,9 @@ export function flattenVisibleTree<T extends { path: string }>(
           depth,
           open,
         });
-        if (open) walk(node.children, depth + 1);
+        if (open) {
+          walk(node.children, depth + 1);
+        }
       } else {
         rows.push({
           kind: "file",
@@ -221,7 +240,9 @@ export function baseName(path: string): string {
 export function changeCaption(path: string, repo = ""): string {
   const slash = path.lastIndexOf("/");
   const dir = slash > 0 ? path.slice(0, slash) : "";
-  if (!repo) return dir;
+  if (!repo) {
+    return dir;
+  }
   return dir ? `${repo}/${dir}` : repo;
 }
 
@@ -252,20 +273,23 @@ export function changeCategory(path: string): Exclude<ChangeCategory, "all"> {
     /(?:^|\/)(?:tests?|specs?|__tests__|__snapshots__|__mocks__|testdata|e2e|cypress)\//iu.test(
       normalized,
     )
-  )
+  ) {
     return "tests";
+  }
   if (
     /\.(?:md|mdx|markdown|rst|adoc|asciidoc|txt|pdf|docx?)$/iu.test(name) ||
     /^(?:readme|changelog|contributing|license|authors|notice|copying)$/iu.test(
       name,
     )
-  )
+  ) {
     return "docs";
+  }
   if (
     /(?:^|[._-])(?:tests?|spec|e2e)\.|^test_|\.snap$/iu.test(name) ||
     /(?:Tests?|Spec)\.(?:java|kt|scala|swift|cs)$/u.test(name)
-  )
+  ) {
     return "tests";
+  }
   return /(?:^|\/)(?:docs?|documentation)\//iu.test(normalized)
     ? "docs"
     : "code";
@@ -283,8 +307,9 @@ export function groupChanges<T extends { path: string }>(
     if (
       words &&
       !changeFullPath(change.path, repo).toLowerCase().includes(words)
-    )
+    ) {
       continue;
+    }
     groups.all.push(change);
     groups[changeCategory(change.path)].push(change);
   }
@@ -305,6 +330,8 @@ export function countsOf(change: { plus: number; minus: number }): {
 /** The files of a tree walk (shallow ones first) that match `query`, in the walk's own order. */
 export function filterFiles(files: readonly string[], query: string): string[] {
   const words = query.trim().toLowerCase();
-  if (words === "") return [...files];
+  if (words === "") {
+    return [...files];
+  }
   return files.filter((one) => one.toLowerCase().includes(words));
 }

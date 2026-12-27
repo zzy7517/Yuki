@@ -1,4 +1,4 @@
-import type { Store } from "../store";
+import type { Store } from "@yuki/host-core/store";
 
 /** Use the stored mark on attachment, zero for a fresh session, or the restored
  * instance's mark on a project context switch. Update both fields atomically. */

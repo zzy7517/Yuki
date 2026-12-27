@@ -51,9 +51,13 @@ export function aggregateProcessTreeUsage(
 
   for (const entry of entries) {
     const owner = resolveOwner(entry, entryByPid, ownerByRootPid);
-    if (owner === null) continue;
+    if (owner === null) {
+      continue;
+    }
     const aggregate = aggregates.get(owner);
-    if (aggregate === undefined) continue;
+    if (aggregate === undefined) {
+      continue;
+    }
     aggregate.memoryBytes += entry.memoryBytes;
     aggregate.cpuTimeMicros += entry.cpuTimeMicros;
     aggregate.processCount += 1;
@@ -68,10 +72,14 @@ function resolveOwner(
   ownerByRootPid: ReadonlyMap<number, string>,
 ): string | null {
   const direct = ownerByRootPid.get(entry.pid);
-  if (direct !== undefined) return direct;
+  if (direct !== undefined) {
+    return direct;
+  }
   if (entry.processGroupId !== null) {
     const groupOwner = ownerByRootPid.get(entry.processGroupId);
-    if (groupOwner !== undefined) return groupOwner;
+    if (groupOwner !== undefined) {
+      return groupOwner;
+    }
   }
 
   const seen = new Set<number>([entry.pid]);
@@ -83,7 +91,9 @@ function resolveOwner(
       return null;
     }
     const parentOwner = ownerByRootPid.get(parent.pid);
-    if (parentOwner !== undefined) return parentOwner;
+    if (parentOwner !== undefined) {
+      return parentOwner;
+    }
     child = parent;
   }
   return null;
@@ -120,7 +130,9 @@ export function resolveSessionRootPid(
 
   const seen = new Set<number>([current.pid]);
   while (current.parentPid > 1 && current.parentPid !== daemonPid) {
-    if (seen.has(current.parentPid)) break;
+    if (seen.has(current.parentPid)) {
+      break;
+    }
     seen.add(current.parentPid);
     const parent = entryByPid.get(current.parentPid);
     if (parent === undefined || parent.startedAtMs > current.startedAtMs) {
@@ -129,13 +141,17 @@ export function resolveSessionRootPid(
     current = parent;
   }
 
-  if (current.pid <= 1 || current.pid === daemonPid) return null;
+  if (current.pid <= 1 || current.pid === daemonPid) {
+    return null;
+  }
   return current.pid;
 }
 
 export function parseCgroupCpuUsageUsec(raw: string): number | null {
   const match = /^usage_usec\s+(\d+)$/mu.exec(raw);
-  if (match?.[1] === undefined) return null;
+  if (match?.[1] === undefined) {
+    return null;
+  }
   const value = Number.parseInt(match[1], 10);
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -155,13 +171,17 @@ export async function readCgroupSessionUsage(
     readonly cgroupRoot?: string;
   },
 ): Promise<CgroupSessionReading | null> {
-  if (rootPid <= 1) return null;
+  if (rootPid <= 1) {
+    return null;
+  }
   const readText = options?.readText ?? readFileSafe;
   const procRoot = options?.procRoot ?? "/proc";
   const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
 
   const rawCgroup = await readText(`${procRoot}/${String(rootPid)}/cgroup`);
-  if (rawCgroup === null) return null;
+  if (rawCgroup === null) {
+    return null;
+  }
   const sessionCgroupPath = parseSelfCgroupV2Path(rawCgroup);
   if (
     sessionCgroupPath === null ||
@@ -177,9 +197,13 @@ export async function readCgroupSessionUsage(
     readText(`${prefix}/cpu.stat`),
     readText(`${prefix}/pids.current`),
   ]);
-  if (memRaw === null) return null;
+  if (memRaw === null) {
+    return null;
+  }
   const memoryBytes = Number.parseInt(memRaw.trim(), 10);
-  if (!Number.isFinite(memoryBytes) || memoryBytes < 0) return null;
+  if (!Number.isFinite(memoryBytes) || memoryBytes < 0) {
+    return null;
+  }
 
   const cpuTimeMicros =
     cpuRaw === null ? null : parseCgroupCpuUsageUsec(cpuRaw);

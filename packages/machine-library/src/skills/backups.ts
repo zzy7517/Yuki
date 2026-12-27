@@ -22,11 +22,11 @@ import { said } from "./place";
 const KEPT = 30;
 
 /** A backup's name: when (`<time>-`), then where it came from. */
-const NAMED = /^\d{8}T\d{9}Z-/;
+const NAMED = /^\d{8}T\d{9}Z-/u;
 
 /** The time as a folder's name can be sorted by: UTC, to the millisecond. */
 export const stampOf = (now: number): string =>
-  new Date(now).toISOString().replace(/[-:.]/g, "");
+  new Date(now).toISOString().replaceAll(/[-:.]/gu, "");
 
 export class Backups {
   constructor(
@@ -61,8 +61,10 @@ export class Backups {
    */
   async move(path: string, label: string): Promise<string> {
     const to = await this.folder(label);
-    if ((await lstat(path)).isDirectory()) await move(path, to);
-    else {
+    const info = await lstat(path);
+    if (info.isDirectory()) {
+      await move(path, to);
+    } else {
       // The backup is a folder of its own here, made first: there is nothing to rename into yet.
       await mkdir(to, { recursive: true });
       await move(path, join(to, basename(path)));
@@ -102,8 +104,9 @@ export class Backups {
       const names = (await readdir(this.dir)).filter((name) =>
         NAMED.test(name),
       );
-      for (const name of names.sort().reverse().slice(KEPT))
+      for (const name of names.toSorted().toReversed().slice(KEPT)) {
         await rm(join(this.dir, name), { recursive: true, force: true });
+      }
     } catch (error) {
       this.warn(`[skills] could not take the old backups away: ${said(error)}`);
     }

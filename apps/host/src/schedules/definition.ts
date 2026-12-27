@@ -12,7 +12,7 @@ import {
   type DirectoryRecord,
   type Projects,
 } from "../projects";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type { ScheduleContext } from "./context";
 import type { ScheduleRecord } from "./store";
 

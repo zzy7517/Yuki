@@ -23,12 +23,12 @@ import { type Settings } from "./settings";
 import { type LeaderMemory } from "./memory";
 import { type LocalDaemon } from "./local-daemon";
 import { type SshHosts } from "./ssh/hosts";
-import { type Store } from "./store";
+import { type Store } from "@yuki/host-core/store";
 import { type Tasks } from "./tasks";
 import { type UsageLedger } from "./usage";
 import { type SubscriptionUsage } from "./subscription";
-import { op, publish, Refusal } from "./wire";
-import { type Wire } from "./pipe/wire-service";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 
 interface ProductTargetsDeps {
   offs: (() => void)[];
@@ -92,7 +92,19 @@ export function registerProductTargets({
   tasks,
 }: ProductTargetsDeps) {
   const admin = new RuntimeAdmin();
-  offs.push(() => admin.dispose());
+  offs.push(() => {
+    admin.dispose();
+  });
+  async function refreshSubscription(
+    target: Parameters<SubscriptionUsage["refresh"]>[0],
+  ): Promise<void> {
+    try {
+      await subscription.refresh(target);
+      wire.pushNow("subscription");
+    } catch {
+      // The login result remains valid even if the usage source is temporarily unavailable.
+    }
+  }
   const manage = async (
     runtimeId: string,
     machineId: string | undefined,
@@ -119,15 +131,12 @@ export function registerProductTargets({
           subscription.invalidate(targetMachineId, runtimeId, profile?.id);
           wire.pushNow("subscription");
           if (result.status === "logged_in") {
-            void subscription
-              .refresh({
-                machineId: targetMachineId,
-                source: runtimeId,
-                ...(profile === undefined ? {} : { profileId: profile.id }),
-                force: true,
-              })
-              .then(() => wire.pushNow("subscription"))
-              .catch(() => undefined);
+            void refreshSubscription({
+              machineId: targetMachineId,
+              source: runtimeId,
+              ...(profile === undefined ? {} : { profileId: profile.id }),
+              force: true,
+            });
           }
         }
       }
@@ -135,8 +144,9 @@ export function registerProductTargets({
     };
     if (machineId !== undefined && machineId !== primary.id) {
       const remote = ssh.requireRuntimes(machineId);
-      if (!remote.get(runtimeId))
+      if (!remote.get(runtimeId)) {
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
+      }
       if (
         profile !== undefined &&
         !remote.hasCapability("runtime.profilePrepare")
@@ -167,8 +177,9 @@ export function registerProductTargets({
       );
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
-    if (!runtime)
+    if (!runtime) {
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
+    }
     if (profile !== undefined) {
       if (
         request.action === "poll" ||
@@ -202,9 +213,13 @@ export function registerProductTargets({
     diskPath: deps.dataDir,
     timer: deps.timer,
     now: deps.now,
-    onPrimaryChanged: () => wire.push("machines"),
+    onPrimaryChanged: (): void => {
+      wire.push("machines");
+    },
   });
-  offs.push(() => machineResources.stop());
+  offs.push(() => {
+    machineResources.stop();
+  });
   offs.push(usage.register(wire, { timer: deps.timer }));
   offs.push(subscription.register(wire));
   offs.push(
@@ -291,15 +306,20 @@ export function registerProductTargets({
                 return "This account is used by the global Leader. Switch the global Leader configuration first.";
               }
               const defAgent = defaultAgent();
+              const namingAgent = namingSettings(settings).agentId;
+              const memoryAgent = memory.view().agentId;
               const usedIn = [
                 typeof defAgent === "string" && idSet.has(defAgent)
                   ? "default agent"
                   : undefined,
-                namingSettings(settings).agentId &&
-                idSet.has(namingSettings(settings).agentId!)
+                typeof namingAgent === "string" &&
+                namingAgent !== "" &&
+                idSet.has(namingAgent)
                   ? "chat naming"
                   : undefined,
-                memory.view().agentId && idSet.has(memory.view().agentId!)
+                typeof memoryAgent === "string" &&
+                memoryAgent !== "" &&
+                idSet.has(memoryAgent)
                   ? "memory"
                   : undefined,
                 projects
@@ -415,8 +435,12 @@ export function registerProductTargets({
       wire,
       "machines",
       "resources",
-      async (args) =>
-        await machineResources.sampleMachine(args.string("machineId")),
+      async (args) => {
+        const sample = await machineResources.sampleMachine(
+          args.string("machineId"),
+        );
+        return sample;
+      },
       { unordered: true },
     ),
   );

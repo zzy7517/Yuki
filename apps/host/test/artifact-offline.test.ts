@@ -27,12 +27,12 @@ describe("offline artifact libraries", () => {
       const file = await artifactLibrary(name);
       expect(file?.bytes.length, name).toBeGreaterThan(500);
       if (name.endsWith(".js")) {
-        expect(file?.contentType).toMatch(/^text\/javascript/);
+        expect(file?.contentType).toMatch(/^text\/javascript/u);
         expect(() => new Script(file?.bytes.toString() ?? "")).not.toThrow();
       } else if (name.endsWith(".css")) {
-        expect(file?.contentType).toMatch(/^text\/css/);
+        expect(file?.contentType).toMatch(/^text\/css/u);
         expect(file?.bytes.toString()).not.toMatch(
-          /(?:url\(\s*["']?https?:|@import)/i,
+          /(?:url\(\s*["']?https?:|@import)/iu,
         );
       } else {
         expect(file?.contentType).toBe("font/woff2");
@@ -40,7 +40,7 @@ describe("offline artifact libraries", () => {
       }
     }
     const fonts = (await artifactLibrary("fonts.css"))?.bytes.toString();
-    expect(fonts?.match(/data:font\/woff2;base64,/g)).toHaveLength(3);
+    expect(fonts?.match(/data:font\/woff2;base64,/gu)).toHaveLength(3);
     for (const name of [
       "../tools.ts",
       "",
@@ -48,7 +48,7 @@ describe("offline artifact libraries", () => {
       "chart.js.gz",
       "marked_safe.js",
       "constructor",
-      "..\\templates\\data.html",
+      String.raw`..\templates\data.html`,
     ]) {
       expect(await artifactLibrary(name)).toBeUndefined();
     }
@@ -57,12 +57,13 @@ describe("offline artifact libraries", () => {
   it("escapes raw HTML and drops JavaScript links in Marked", async () => {
     const marked = await artifactLibrary("marked.js");
     const html = evaluateFixture(
-      (marked?.bytes.toString() ?? "") +
-        "\nmarked.parse('<img src=x onerror=bad()> [action](javascript:alert(1))')",
+      `${
+        marked?.bytes.toString() ?? ""
+      }\nmarked.parse('<img src=x onerror=bad()> [action](javascript:alert(1))')`,
       {},
     );
     expect(html).toContain("action");
-    expect(html).not.toMatch(/<img|javascript:/i);
+    expect(html).not.toMatch(/<img|javascript:/iu);
   });
 });
 
@@ -115,9 +116,9 @@ describe("offline artifact compilation", () => {
     "runs .%s with offline React, Lucide and a separate escaped source URL",
     async (ext) => {
       const source = `import { Sparkles } from "lucide-react"; import React from "react"; export default function App(){return <Sparkles size={18}/>;}`;
-      const script = await compileArtifactScript("app." + ext, source);
+      const script = await compileArtifactScript(`app.${ext}`, source);
       const node = evaluateFixture(
-        script + "\n__yukiArtifactModule.default()",
+        `${script}\n__yukiArtifactModule.default()`,
         {
           React: {
             createElement: (tag: string, props: { size: number }) => [
@@ -135,10 +136,10 @@ describe("offline artifact compilation", () => {
       );
       expect(node).toEqual(["svg", 18]);
       const html = wrapArtifactComponent(
-        'a "name".' + ext,
-        source + "\n// </script><x>",
+        `a "name".${ext}`,
+        `${source}\n// </script><x>`,
       );
-      expect(html).toContain('src="a%20%22name%22.' + ext + '"');
+      expect(html).toContain(`src="a%20%22name%22.${ext}"`);
       expect(html).not.toContain("<x>");
       for (const name of [
         "react.js",
@@ -147,7 +148,7 @@ describe("offline artifact compilation", () => {
         "lucide.js",
         "jsx.js",
       ]) {
-        expect(html).toContain("/artifacts/_libs/" + name);
+        expect(html).toContain(`/artifacts/_libs/${name}`);
       }
       expect(html).toContain("ErrorBoundary");
     },
@@ -174,22 +175,22 @@ describe("offline artifact templates", () => {
     "renders a self-contained interactive %s page",
     async (type) => {
       const { html, capabilities } = await artifactTemplate(type);
-      expect(html).toMatch(/^<!doctype html>/i);
-      expect(html).toMatch(/onclick|onpointer/);
+      expect(html).toMatch(/^<!doctype html>/iu);
+      expect(html).toMatch(/onclick|onpointer/u);
       expect(html).not.toMatch(
-        /\{\{(?:TITLE|DESC)|\b(?:downloads|room|eval|Function)\b/,
+        /\{\{(?:TITLE|DESC)|\b(?:downloads|room|eval|Function)\b/u,
       );
       expect(capabilities).toEqual(html.includes('.use("db")') ? ["db"] : []);
       for (const match of html.matchAll(
-        /<(?:link|script) [^>]*(?:href|src)="([^"]+)"/g,
+        /<(?:link|script) [^>]*(?:href|src)="([^"]+)"/gu,
       )) {
         const path = match[1] ?? "";
-        expect(path).toMatch(/^\/artifacts\/_libs\//);
+        expect(path).toMatch(/^\/artifacts\/_libs\//u);
         expect(
           await artifactLibrary(path.slice("/artifacts/_libs/".length)),
         ).toBeDefined();
       }
-      for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+      for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/gu)) {
         expect(() => new Script(match[1] ?? "")).not.toThrow();
       }
     },
@@ -200,7 +201,7 @@ describe("offline artifact templates", () => {
     const { html } = await artifactTemplate("slides", title);
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;/script&gt;");
-    expect(html).toContain("\\u003c/script>");
+    expect(html).toContain(String.raw`\u003c/script>`);
     expect(html).toContain("{{DESC_JS}}");
   });
 
@@ -211,7 +212,7 @@ describe("offline artifact templates", () => {
       html.indexOf("function save()"),
     );
     expect(
-      evaluateFixture(functions + '\nevalCell("B1")', {
+      evaluateFixture(`${functions}\nevalCell("B1")`, {
         rows: 2,
         cols: 2,
         cells: { A1: 3, A2: 5, B1: "=(SUM(A1:A2)+2)*2" },

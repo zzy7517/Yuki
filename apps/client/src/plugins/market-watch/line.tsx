@@ -1,15 +1,17 @@
-import { View } from "nsh";
-import { Label, row } from "../../components";
-import { space } from "../../components/tokens";
+import { Label, row, space } from "../../ui";
+import type { MarketSnapshotQuote } from "@yuki/client-contracts";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useMarketWatch } from "./feed";
 import { marketChange, marketPrice } from "./format";
 
 /** A quiet readout in the Leader panel, without motion or flashing prices. */
-export function MarketLine() {
+export function MarketLine(): JSX.Element {
   const market = useMarketWatch();
-  const symbol = () => market.prefs().selected;
-  const quote = () => market.reading(symbol());
+  const symbol = (): string => market.prefs().selected;
+  const quote = (): (MarketSnapshotQuote & { streamed: boolean }) | undefined =>
+    market.reading(symbol());
   return (
     <If when={market.ready() && market.prefs().sidebar && symbol()}>
       <View

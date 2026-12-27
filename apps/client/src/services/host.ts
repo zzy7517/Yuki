@@ -1,3 +1,5 @@
+import { isRecord } from "@yuki/json";
+import { reflow } from "../ui/motion";
 import type {
   AgentView,
   ArrayStateSectionNameOf,
@@ -13,20 +15,18 @@ import type {
   StateSectionNameOf,
   StateSectionPayloadOf,
   UpgradeCheckView,
-  UpgradeStatusView,
 } from "@yuki/client-contracts";
-import type {
-  WireEvent,
-  WireSocket,
-  WireSocketEvents,
-  WireState,
-} from "@yuki/client-contracts/wire";
-import type { WebSocketConnection } from "websocket";
 import {
+  type WireEvent,
+  type WireSocket,
+  type WireSocketEvents,
+  type WireState,
   fromWebSocket,
   initialWireState,
   Wire,
-} from "@yuki/client-contracts/wire";
+} from "@yuki/client-transport";
+import { type WebSocketConnection, connect } from "websocket";
+
 import {
   appInfo,
   batch,
@@ -42,9 +42,9 @@ import {
   UrlScheme,
   type Signal,
 } from "nsh";
-import { connect } from "websocket";
+
 import { RELAY_LIMITS } from "@yuki/relay-contract";
-import { reflow } from "../components/motion";
+
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
 import { setLru } from "./bounded-lru";
 import { createChatCache } from "./chat-cache";
@@ -67,7 +67,11 @@ import {
 import { createMacUpdate, type MacInstaller } from "./mac-update";
 import { openRelaySocket, type RelayHostProfile } from "./relay-transport";
 import { createTaskOutput } from "./task-output";
-import { createUpgradeWatch, isUpgradeFailure } from "./upgrade-watch";
+import {
+  createUpgradeWatch,
+  isUpgradeFailure,
+  verifyRestart,
+} from "./upgrade-watch";
 
 export type { HostAddress } from "./host-storage-key";
 
@@ -108,16 +112,20 @@ export function addressFrom(value: string): string {
   if (url.pathname !== "/" && url.pathname !== "/ws") {
     throw new Error(uiText("connectNoPagePath"));
   }
-  return url.origin.replace(/^ws/, "http");
+  return url.origin.replace(/^ws/u, "http");
 }
 
 export function defaultAddress(): HostAddress | null {
   if (platform.os !== "web") {
-    if (!appInfo().development) return null;
+    if (!appInfo().development) {
+      return null;
+    }
     // NSH exposes environment metadata on the VM global.
     // eslint-disable-next-line node/prefer-global/process
     const devHost = globalThis.process?.env?.YUKI_HOST_ORIGIN;
-    if (!devHost) return null;
+    if (!devHost) {
+      return null;
+    }
     try {
       return { origin: addressFrom(devHost) };
     } catch {
@@ -125,11 +133,15 @@ export function defaultAddress(): HostAddress | null {
     }
   }
   const address = UrlScheme.url();
-  if (!address) return null;
+  if (address === null || address === "") {
+    return null;
+  }
   const url = new URL(address);
   const host = url.searchParams.get("host");
   try {
-    return { origin: host ? addressFrom(host) : url.origin };
+    return {
+      origin: host !== null && host !== "" ? addressFrom(host) : url.origin,
+    };
   } catch {
     return { origin: url.origin };
   }
@@ -152,7 +164,7 @@ export function openAutoRelaySocket(
     profile: RelayHostProfile,
     relayEvents: WireSocketEvents,
   ) => WireSocket,
-  fallbackMs = 2_000,
+  fallbackMs = 2000,
 ): WireSocket {
   const directOrigin = relayProfile.directOrigins[0];
   if (!directOrigin) {
@@ -165,10 +177,14 @@ export function openAutoRelaySocket(
   let closed = false;
   const directAddress: HostAddress = {
     origin: directOrigin,
-    ...(address.token ? { token: address.token } : {}),
+    ...(address.token !== undefined && address.token !== ""
+      ? { token: address.token }
+      : {}),
   };
-  const startRelay = () => {
-    if (closed || settled) return;
+  const startRelay = (): void => {
+    if (closed || settled) {
+      return;
+    }
     settled = true;
     usingRelay = true;
     clearTimeout(fallbackTimer);
@@ -179,22 +195,30 @@ export function openAutoRelaySocket(
   const fallbackTimer = setTimeout(startRelay, fallbackMs);
   directSocket = openDirect(directAddress, {
     open: () => {
-      if (closed || settled || usingRelay) return;
+      if (closed || settled || usingRelay) {
+        return;
+      }
       settled = true;
       clearTimeout(fallbackTimer);
       events.open();
     },
     message: (text) => {
-      if (!closed && !usingRelay) events.message(text);
+      if (!closed && !usingRelay) {
+        events.message(text);
+      }
     },
     close: () => {
       clearTimeout(fallbackTimer);
-      if (closed || usingRelay) return;
+      if (closed || usingRelay) {
+        return;
+      }
       if (!settled) {
         startRelay();
         return;
       }
-      if (active !== directSocket) return;
+      if (active !== directSocket) {
+        return;
+      }
       events.close();
     },
   });
@@ -205,7 +229,9 @@ export function openAutoRelaySocket(
   }
   return {
     send: (text) => {
-      if (!active || closed) throw new Error("Not connected.");
+      if (!active || closed) {
+        throw new Error("Not connected.");
+      }
       active.send(text);
     },
     close: () => {
@@ -249,19 +275,28 @@ function openSocket(
     );
   }
 
-  const url =
-    `${address.origin.replace(/^http/, "ws")}/ws` +
-    (deferList ? "?defer=conversations" : "");
-  if (platform.os === "web" || !address.token) {
+  const url = `${address.origin.replace(/^http/u, "ws")}/ws${
+    deferList ? "?defer=conversations" : ""
+  }`;
+  if (
+    platform.os === "web" ||
+    address.token === undefined ||
+    address.token === ""
+  ) {
     const socket = new WebSocket(url);
     return fromWebSocket(
       {
-        addEventListener: (type, listener) =>
+        addEventListener: (type, listener) => {
           socket.addEventListener(type, (event) =>
             listener(event as typeof event & { data?: unknown }),
-          ),
-        send: (text) => socket.send(text),
-        close: () => socket.close(),
+          );
+        },
+        send: (text) => {
+          socket.send(text);
+        },
+        close: () => {
+          socket.close();
+        },
       },
       events,
     );
@@ -269,9 +304,12 @@ function openSocket(
 
   let socket: WebSocketConnection | undefined;
   let closed = false;
+  const isClosed = (): boolean => closed;
   let writes: Promise<void> = Promise.resolve();
-  function lost() {
-    if (closed) return;
+  function lost(): void {
+    if (closed) {
+      return;
+    }
     closed = true;
     void socket?.close().catch(() => {});
     events.close();
@@ -286,8 +324,12 @@ function openSocket(
       events.open();
       for (;;) {
         const frame = await started.read();
-        if (closed || frame === null) break;
-        if (typeof frame === "string") events.message(frame);
+        if (isClosed() || frame === null) {
+          break;
+        }
+        if (typeof frame === "string") {
+          events.message(frame);
+        }
       }
       lost();
     })
@@ -295,12 +337,16 @@ function openSocket(
   return {
     send(text) {
       const current = socket;
-      if (!current || closed) throw new Error("Not connected.");
+      if (!current || closed) {
+        throw new Error("Not connected.");
+      }
       // The native connection bounds outstanding commands. Keep the bursts of
       // initial subscriptions in order with only one native write in flight.
       writes = writes
         .then(() => {
-          if (!closed) return current.write(text);
+          if (!closed) {
+            return current.write(text);
+          }
         })
         .catch(lost);
     },
@@ -312,7 +358,7 @@ function openSocket(
  * How long the connection may be away before the app says so. Most drops (a phone switching
  * networks, a host restarting) are over sooner, and a notice that flashes for them is noise.
  */
-const RECONNECT_GRACE_MS = 2_000;
+const RECONNECT_GRACE_MS = 2000;
 
 /**
  * How long the app stays given up after five attempts in a row never reached the host. A phone
@@ -342,9 +388,29 @@ export interface HostOptions {
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
 }
 
+/** Give the local preview a short head start. Connecting is independent of storage. */
+async function connectAfterPreview(
+  connection: Wire,
+  preview: ReturnType<typeof createChatCache>,
+): Promise<void> {
+  await Promise.race([
+    preview.load(),
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 60);
+    }),
+  ]);
+  connection.connect();
+}
+
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -397,10 +463,14 @@ export function createHost(options: HostOptions = {}) {
 
   function commitState(next: WireState): void {
     const previous = untracked(rawState);
-    if (previous === next) return;
+    if (previous === next) {
+      return;
+    }
     batch(() => {
       rawState.set(next);
-      if (previous.status !== next.status) statusSignal.set(next.status);
+      if (previous.status !== next.status) {
+        statusSignal.set(next.status);
+      }
       if (
         previous.ops !== next.ops &&
         !sameStringArray(previous.ops, next.ops)
@@ -411,19 +481,25 @@ export function createHost(options: HostOptions = {}) {
         for (const [target, sig] of missingSignals) {
           const was = Boolean(previous.missing[target]);
           const now = Boolean(next.missing[target]);
-          if (was !== now) sig.set(now);
+          if (was !== now) {
+            sig.set(now);
+          }
         }
       }
       if (previous.targets !== next.targets) {
         for (const [target, sig] of presenceSignals) {
           const was = target in previous.targets;
           const now = target in next.targets;
-          if (was !== now) sig.set(now);
+          if (was !== now) {
+            sig.set(now);
+          }
         }
         for (const [target, sections] of sectionSignals) {
           const prevTarget = previous.targets[target];
           const nextTarget = next.targets[target];
-          if (prevTarget === nextTarget) continue;
+          if (prevTarget === nextTarget) {
+            continue;
+          }
           for (const [key, sig] of sections) {
             const nextValue = nextTarget?.sections[key];
             if (!Object.is(untracked(sig), nextValue)) {
@@ -437,9 +513,12 @@ export function createHost(options: HostOptions = {}) {
   }
 
   const state: Signal<WireState> = Object.assign(() => rawState(), {
-    set: (next: WireState) => commitState(next),
-    update: (update: (current: WireState) => WireState) =>
-      commitState(update(untracked(rawState))),
+    set: (next: WireState) => {
+      commitState(next);
+    },
+    update: (update: (current: WireState) => WireState) => {
+      commitState(update(untracked(rawState)));
+    },
   });
 
   const error = signal("");
@@ -454,19 +533,30 @@ export function createHost(options: HostOptions = {}) {
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
   const upgrades = createUpgradeWatch(recheckUpgrade, async (abortSignal) => {
+    const isAborted = (): boolean => abortSignal.aborted;
     const current = untracked(state);
-    if (!wire || current.status !== "open") return "unavailable";
-    if (!current.ops.includes("upgrade.status")) return "unknown";
-    if (abortSignal.aborted) return "unavailable";
+    if (!wire || current.status !== "open") {
+      return "unavailable";
+    }
+    if (!current.ops.includes("upgrade.status")) {
+      return "unknown";
+    }
+    if (abortSignal.aborted) {
+      return "unavailable";
+    }
     try {
-      const reply = await call<{ status: UpgradeStatusView | null }>(
+      const reply = await call<unknown>(
         "upgrade",
         "status",
         {},
         { timeoutMs: AUTHED_GET_TIMEOUTS.probe },
       );
-      if (abortSignal.aborted) return "unavailable";
-      if (!reply || typeof reply !== "object") return "unknown";
+      if (isAborted()) {
+        return "unavailable";
+      }
+      if (!isRecord(reply)) {
+        return "unknown";
+      }
       return { status: reply.status };
     } catch {
       return "unavailable";
@@ -482,6 +572,22 @@ export function createHost(options: HostOptions = {}) {
     {
       origin: () => hostIdentity(untracked(address)),
       online: () => untracked(state).status === "open",
+      verifyRestart: async (id, commit) => {
+        const at = untracked(address);
+        if (!at || untracked(statusSignal) !== "incompatible") {
+          return false;
+        }
+        const valid = await verifyRestart(at, id, commit);
+        const result = untracked(upgrades.status);
+        return (
+          valid &&
+          at === untracked(address) &&
+          untracked(statusSignal) === "incompatible" &&
+          result?.id === id &&
+          result.state === "done" &&
+          result.to === commit
+        );
+      },
       status: () => untracked(upgrades.status),
       check: () =>
         call<UpgradeCheckView>("upgrade", "check", {}, upgradeTimeout),
@@ -495,20 +601,24 @@ export function createHost(options: HostOptions = {}) {
       follow: (id) => {
         upgrades.follow(id);
         const status = untracked(upgrades.status);
-        if (status?.id === id && status.state !== "running") recheckUpgrade();
+        if (status?.id === id && status.state !== "running") {
+          recheckUpgrade();
+        }
       },
     },
     options.macInstaller,
   );
   cleanup(mac.reset);
   let wire: Wire | undefined;
-  const subscriptionWire = signal<Wire | undefined>(undefined);
+  const subscriptionWire = signal<Wire | undefined>();
 
   // Drop stale live-output indicators whenever a connected host leaves `"open"`.
   let wasOpen = false;
   effect(() => {
     const openNow = statusSignal() === "open";
-    if (!openNow && wasOpen) taskOutput.reset();
+    if (!openNow && wasOpen) {
+      taskOutput.reset();
+    }
     wasOpen = openNow;
   });
 
@@ -523,13 +633,17 @@ export function createHost(options: HostOptions = {}) {
       return;
     }
     // Every failed attempt sets the status again: the period runs from the first.
-    if (grace !== undefined || untracked(disconnected)) return;
+    if (grace !== undefined || untracked(disconnected)) {
+      return;
+    }
     grace = setTimeout(() => {
       grace = undefined;
       disconnected.set(true);
     }, RECONNECT_GRACE_MS);
   });
-  cleanup(() => clearTimeout(grace));
+  cleanup(() => {
+    clearTimeout(grace);
+  });
 
   let active = untracked(lifecycle) === "active";
   let route = untracked(network);
@@ -603,18 +717,23 @@ export function createHost(options: HostOptions = {}) {
   effect(() => {
     clearTimeout(revive);
     revive = undefined;
-    if (!paused()) return;
+    if (!paused()) {
+      return;
+    }
     const at = untracked(address);
     if (!at || nativeRelay(at)) {
       return;
     }
     revive = setTimeout(() => {
       revive = undefined;
-      if (untracked(paused) && untracked(address) === at)
+      if (untracked(paused) && untracked(address) === at) {
         start(at, { keepWorkspace: true });
+      }
     }, GIVEN_UP_RETRY_MS);
   });
-  cleanup(() => clearTimeout(revive));
+  cleanup(() => {
+    clearTimeout(revive);
+  });
 
   /**
    * Opens the wire to `next`, or closes it. `keepWorkspace` is for the app waking up and
@@ -624,7 +743,7 @@ export function createHost(options: HostOptions = {}) {
   function start(
     next: HostAddress | null,
     options: { keepWorkspace?: boolean } = {},
-  ) {
+  ): void {
     const previousWire = wire;
     wire = undefined;
     previousWire?.close();
@@ -633,7 +752,9 @@ export function createHost(options: HostOptions = {}) {
     taskOutput.reset();
     void cache?.flush();
     cache = undefined;
-    if (!options.keepWorkspace) everConnected.set(false);
+    if (options.keepWorkspace !== true) {
+      everConnected.set(false);
+    }
     const previous = untracked(address);
     if (!next || !sameHostIdentity(previous, next)) {
       recheckPending = false;
@@ -642,17 +763,23 @@ export function createHost(options: HostOptions = {}) {
     address.set(next);
     state.set(initialWireState());
     if (
-      !options.keepWorkspace &&
+      options.keepWorkspace !== true &&
       (!next || !sameHostIdentity(previous, next))
     ) {
       for (const target of [...sectionSignals.keys()]) {
-        if (target.includes(".")) sectionSignals.delete(target);
+        if (target.includes(".")) {
+          sectionSignals.delete(target);
+        }
       }
       for (const target of [...missingSignals.keys()]) {
-        if (target.includes(".")) missingSignals.delete(target);
+        if (target.includes(".")) {
+          missingSignals.delete(target);
+        }
       }
       for (const target of [...presenceSignals.keys()]) {
-        if (target.includes(".")) presenceSignals.delete(target);
+        if (target.includes(".")) {
+          presenceSignals.delete(target);
+        }
       }
     }
     error.set("");
@@ -665,7 +792,9 @@ export function createHost(options: HostOptions = {}) {
     upgrades.start(next);
     if (!next) {
       subscriptionWire.set(undefined);
-      if (previousWire) dropKept(previousWire);
+      if (previousWire) {
+        dropKept(previousWire);
+      }
       return;
     }
     const preview = createChatCache(next);
@@ -696,7 +825,9 @@ export function createHost(options: HostOptions = {}) {
       store: {
         getState: () => untracked(state),
         setState: (update) => {
-          if (wire !== connection) return;
+          if (wire !== connection) {
+            return;
+          }
           const previous = untracked(state);
           const next = {
             ...previous,
@@ -712,16 +843,25 @@ export function createHost(options: HostOptions = {}) {
             const rows = next.targets.conversations?.sections.list as
               | ConversationSummary[]
               | undefined;
-            if (rows) preview.rememberList(rows);
+            if (rows) {
+              preview.rememberList(rows);
+            }
           }
           // What the host says decides which rows a list has, so rows come and go as its
           // answer lands: they do it as a list does in this app (`reflow`), not with a jump.
-          if (rowsMoved(previous, next)) reflow();
+          if (rowsMoved(previous, next)) {
+            reflow();
+          }
           noteDone(previous, next, completed);
           state.set(next);
         },
       },
       observer: {
+        incompatible: (): void => {
+          failures.set(1);
+          upgrades.refresh();
+          recheckUpgrade();
+        },
         hello: () => {
           taskOutput.reset();
           lastOnline.set(Date.now());
@@ -731,10 +871,13 @@ export function createHost(options: HostOptions = {}) {
           failures.set(0);
           const ops = untracked(state).ops;
           if (ops.includes("upgrade.check") || ops.includes("upgrade.status")) {
-            if (ops.includes("upgrade.check")) void mac.restore();
+            if (ops.includes("upgrade.check")) {
+              void mac.restore();
+            }
             upgrades.refresh();
-            if (recheckPending && ops.includes("upgrade.check"))
+            if (recheckPending && ops.includes("upgrade.check")) {
               recheckUpgrade();
+            }
           }
         },
         dropped: () => {
@@ -748,8 +891,9 @@ export function createHost(options: HostOptions = {}) {
         },
         attemptFailed: () => {
           const count = untracked(failures) + 1;
-          if (count === 1 && untracked(hasConnected))
+          if (count === 1 && untracked(hasConnected)) {
             lastOnline.set(Date.now());
+          }
           failures.set(count);
           if (mobile) {
             pauseRelayIfNeeded();
@@ -769,14 +913,13 @@ export function createHost(options: HostOptions = {}) {
     wire = connection;
     connection.onEvent("tasks", taskOutput.receiveWireEvent);
     subscriptionWire.set(connection);
-    if (previousWire) dropKept(previousWire);
-    if (open) connection.connect();
-    else {
-      // A slow or unavailable storage backend must never stall the connection.
-      void Promise.race([
-        preview.load(),
-        new Promise<void>((resolve) => setTimeout(resolve, 60)),
-      ]).then(() => connection.connect());
+    if (previousWire) {
+      dropKept(previousWire);
+    }
+    if (open) {
+      connection.connect();
+    } else {
+      void connectAfterPreview(connection, preview);
     }
   }
 
@@ -823,7 +966,7 @@ export function createHost(options: HostOptions = {}) {
     if (rows.size === 0 || value === null || typeof value !== "object") {
       return value;
     }
-    const patch = (item: unknown) => {
+    const patch = (item: unknown): unknown => {
       if (!hasRowId(item)) {
         return item;
       }
@@ -841,7 +984,9 @@ export function createHost(options: HostOptions = {}) {
       }
       return result ?? item;
     };
-    if (!Array.isArray(value)) return patch(value);
+    if (!Array.isArray(value)) {
+      return patch(value);
+    }
     const items: unknown[] = value;
     let result: unknown[] | null = null;
     for (const [index, item] of items.entries()) {
@@ -864,20 +1009,26 @@ export function createHost(options: HostOptions = {}) {
     return withAhead(sectionSignal(target, key));
   }
 
-  function clearAhead() {
+  function clearAhead(): void {
     const rows = untracked(ahead);
     if (rows.size === 0) {
       return;
     }
     for (const fields of rows.values()) {
       for (const entry of fields.values()) {
-        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+        }
       }
     }
     ahead.set(new Map());
   }
   cleanup(clearAhead);
-  function dropAhead(id: string, fieldNames: readonly string[], turn: number) {
+  function dropAhead(
+    id: string,
+    fieldNames: readonly string[],
+    turn: number,
+  ): void {
     const rows = untracked(ahead);
     const fields = rows.get(id);
     if (!fields) {
@@ -889,7 +1040,9 @@ export function createHost(options: HostOptions = {}) {
       if (entry?.turn !== turn) {
         continue;
       }
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
       remaining.delete(field);
     }
     if (remaining.size === fields.size) {
@@ -920,7 +1073,9 @@ export function createHost(options: HostOptions = {}) {
     const rowFields = new Map(untracked(ahead).get(id));
     for (const field of fieldNames) {
       const previous = rowFields.get(field);
-      if (previous?.timer !== undefined) clearTimeout(previous.timer);
+      if (previous?.timer !== undefined) {
+        clearTimeout(previous.timer);
+      }
       rowFields.set(field, {
         turn,
         value: fields[field],
@@ -929,8 +1084,9 @@ export function createHost(options: HostOptions = {}) {
     }
     // The fields that decide which list a row is in, rather than what it says: the list it
     // leaves and the one it joins make way for it before it moves.
-    if ("archived" in fields || "status" in fields || "snoozeUntil" in fields)
+    if ("archived" in fields || "status" in fields || "snoozeUntil" in fields) {
       reflow();
+    }
     ahead.update((rows) => new Map(rows).set(id, rowFields));
     try {
       const result = await work();
@@ -939,7 +1095,9 @@ export function createHost(options: HostOptions = {}) {
       if (activeFields !== undefined) {
         for (const field of fieldNames) {
           const entry = activeFields.get(field);
-          if (entry === undefined || entry.turn !== turn) continue;
+          if (entry === undefined || entry.turn !== turn) {
+            continue;
+          }
           entry.timer = setTimeout(
             dropAhead,
             optimisticHold,
@@ -978,7 +1136,7 @@ export function createHost(options: HostOptions = {}) {
    * (`@yuki/client-contracts`), so a call need not say it; one that does say it keeps what it
    * said, for a plugin's target or a host whose answer the catalog does not write down yet.
    */
-  async function call<
+  function call<
     Given = never,
     Target extends string = string,
     Action extends string = string,
@@ -987,18 +1145,22 @@ export function createHost(options: HostOptions = {}) {
     action: Action,
     args?: OperationArgsOf<Target, Action>,
     options?: { timeoutMs?: number },
-  ): Promise<CallResult<Given, Target, Action>> {
-    if (!wire) throw new Error(uiText("connectHostFirst"));
-    return wire.call<CallResult<Given, Target, Action>>(
-      target,
-      action,
-      args,
-      options,
-    );
+  ): Promise<CallResult<Given, Target, Action>>;
+  async function call(
+    target: string,
+    chosenAction: string,
+    args?: unknown,
+    settings?: { timeoutMs?: number },
+  ): Promise<unknown> {
+    if (!wire) {
+      throw new Error(uiText("connectHostFirst"));
+    }
+    const result = await wire.call(target, chosenAction, args, settings);
+    return result;
   }
 
   /** This computer, as the machines list names it by id. */
-  const primaryId = () =>
+  const primaryId = (): string | undefined =>
     list("machines").find((one) => one.kind === "primary")?.id;
   /**
    * The names the third phase's refusals are said with, from the client's own lists, read as one
@@ -1015,7 +1177,9 @@ export function createHost(options: HostOptions = {}) {
       }),
     machine: (id) =>
       untracked(() => {
-        if (id === primaryId()) return uiText("sshHostThisComputer");
+        if (id === primaryId()) {
+          return uiText("sshHostThisComputer");
+        }
         return (
           list("machines").find((one) => one.id === id)?.name ??
           list("sshHosts").find((one) => one.machineId === id)?.name
@@ -1046,7 +1210,7 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
-  function resetUpgradeCheck() {
+  function resetUpgradeCheck(): void {
     checkGeneration++;
     upgradeChecking.set(false);
     upgradeCheck.set(undefined);
@@ -1054,25 +1218,29 @@ export function createHost(options: HostOptions = {}) {
 
   // HTTP can report the result on either side of hello. Wait for both, even
   // if the user has already dismissed the result. Never replay upgrade.start.
-  function recheckUpgrade() {
+  function recheckUpgrade(): void {
     resetUpgradeCheck();
     const connection = untracked(state);
     const status = untracked(upgrades.status);
     // A failed rollback may prevent any future hello. Show its recovery
     // instructions as soon as the supervisor reports the failure.
-    if (isUpgradeFailure(status)) mac.checked(undefined);
+    if (isUpgradeFailure(status) || connection.status === "incompatible") {
+      mac.checked();
+    }
     recheckPending =
       connection.status !== "open" || status?.state === "running";
-    if (wire && !recheckPending && connection.ops.includes("upgrade.check"))
+    if (wire && !recheckPending && connection.ops.includes("upgrade.check")) {
       void action(checkUpgrade);
+    }
   }
 
-  async function checkUpgrade() {
+  async function checkUpgrade(): Promise<void> {
     if (
       untracked(upgradeChecking) ||
       untracked(upgrades.status)?.state === "running"
-    )
+    ) {
       return;
+    }
     const generation = checkGeneration;
     upgradeChecking.set(true);
     try {
@@ -1088,19 +1256,24 @@ export function createHost(options: HostOptions = {}) {
       }
     } catch (problem) {
       if (generation === checkGeneration) {
-        mac.checked(undefined);
+        mac.checked();
         throw problem;
       }
     } finally {
-      if (generation === checkGeneration) upgradeChecking.set(false);
+      if (generation === checkGeneration) {
+        upgradeChecking.set(false);
+      }
     }
   }
 
-  const archiveCounts = () => section("conversations", "archiveCounts");
-  const conversations = () => {
+  const archiveCounts = (): { chat: number; group: number } | undefined =>
+    section("conversations", "archiveCounts");
+  const conversations = (): ConversationSummary[] => {
     const live = section("conversations", "list") ?? cache?.list() ?? [];
     const archived = list("archivedConversations");
-    if (!archived.length) return live;
+    if (archived.length === 0) {
+      return live;
+    }
     // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
     const ids = new Set(live.map((item) => item.id));
     return live.concat(archived.filter((item) => !ids.has(item.id)));
@@ -1109,7 +1282,7 @@ export function createHost(options: HostOptions = {}) {
    * Captain's conversation as a list row would show it. It is not a row of `conversations.list`
    * (the sidebar keeps Captain apart), so it comes with Captain's identity.
    */
-  const captainConversation = () =>
+  const captainConversation = (): ConversationSummary | undefined =>
     section<CaptainIdentitySection>("captain", "identity")?.conversation ??
     undefined;
   const api = {
@@ -1134,15 +1307,16 @@ export function createHost(options: HostOptions = {}) {
     list,
     call,
     onEvent: (target: string, listener: (event: WireEvent) => void) =>
-      subscriptionWire()?.onEvent(target, listener) ?? (() => {}),
+      subscriptionWire()?.onEvent(target, listener) ?? ((): void => {}),
     taskStreaming: (
       task: Pick<
         BoardTaskView,
         "id" | "status" | "runStatus" | "runId" | "usage"
       >,
     ) => {
-      if (statusSignal() !== "open" || !taskOutput.streaming(task))
+      if (statusSignal() !== "open" || !taskOutput.streaming(task)) {
         return false;
+      }
       const liveSession = task.usage?.liveSessionId ?? "";
       return !api
         .pending()
@@ -1176,7 +1350,10 @@ export function createHost(options: HostOptions = {}) {
       }
     },
     reconnect: (): void => {
-      if (nativeRelay(untracked(address))) {
+      const at = untracked(address);
+      if (at && untracked(statusSignal) === "incompatible") {
+        start(at, { keepWorkspace: true });
+      } else if (nativeRelay(at)) {
         wake();
       } else {
         wire?.retryNow();
@@ -1194,23 +1371,27 @@ export function createHost(options: HostOptions = {}) {
     agent: (id: string | null | undefined) =>
       list("agents").find((agent) => agent.id === id),
     deletedAgent: (id: string | null | undefined) =>
-      id
+      id !== undefined && id !== null && id !== ""
         ? section("agents", "deleted")?.find((agent) => agent.id === id)
         : undefined,
     /** Display info for active or soft-deleted agents, for historical timelines, tasks, and usage. */
     agentDisplay: (id: string | null | undefined) => {
-      if (!id) return undefined;
+      if (id === undefined || id === null || id === "") {
+        return;
+      }
       return api.agent(id) ?? api.deletedAgent(id);
     },
     projects: () => list("projects"),
     deletedProjects: () => section("projects", "deleted") ?? [],
     deletedProject: (id: string | null | undefined) =>
-      id
+      id !== undefined && id !== null && id !== ""
         ? section("projects", "deleted")?.find((project) => project.id === id)
         : undefined,
     /** Display info for active or soft-deleted projects, for historical tasks, chats, and messages. */
     projectDisplay: (id: string | null | undefined) => {
-      if (!id) return undefined;
+      if (id === undefined || id === null || id === "") {
+        return;
+      }
       return (
         api.projects().find((project) => project.id === id) ??
         api.deletedProject(id)
@@ -1222,7 +1403,7 @@ export function createHost(options: HostOptions = {}) {
     captainConversation,
     /** A conversation's row by id: a group from the list, or Captain's own. */
     conversation: (id: string | null | undefined) =>
-      id
+      id !== undefined && id !== null && id !== ""
         ? (conversations().find((item) => item.id === id) ??
           (captainConversation()?.id === id
             ? captainConversation()
@@ -1247,7 +1428,9 @@ export const Host = context<ReturnType<typeof createHost> | undefined>(
 );
 export function useHost() {
   const host = Host();
-  if (!host) throw new Error("The host context is missing.");
+  if (!host) {
+    throw new Error("The host context is missing.");
+  }
   return host;
 }
 
@@ -1263,13 +1446,19 @@ type KeptKind = keyof typeof keptLimits;
 type KeptPools = Record<KeptKind, Map<string, () => void>>;
 /** Per connection, the dynamic targets left lately: the release of each, oldest first per kind. */
 const keptReleases = new WeakMap<Wire, KeptPools>();
-const conversationTarget = /^conversations\.[^.]+$/;
-const taskTarget = /^tasks\.[^.]+$/;
+const conversationTarget = /^conversations\.[^.]+$/u;
+const taskTarget = /^tasks\.[^.]+$/u;
 
 function keptKindOf(name: string | undefined): KeptKind | undefined {
-  if (!name) return undefined;
-  if (conversationTarget.test(name)) return "conversations";
-  if (taskTarget.test(name)) return "tasks";
+  if (name === undefined || name === "") {
+    return undefined;
+  }
+  if (conversationTarget.test(name)) {
+    return "conversations";
+  }
+  if (taskTarget.test(name)) {
+    return "tasks";
+  }
   return undefined;
 }
 
@@ -1287,11 +1476,15 @@ function keptPoolOf(wire: Wire, kind: KeptKind): Map<string, () => void> {
 
 function dropKept(wire: Wire): void {
   const pools = keptReleases.get(wire);
-  if (!pools) return;
+  if (!pools) {
+    return;
+  }
   keptReleases.delete(wire);
   batch(() => {
     for (const pool of Object.values(pools)) {
-      for (const drop of pool.values()) drop();
+      for (const drop of pool.values()) {
+        drop();
+      }
       pool.clear();
     }
   });
@@ -1306,22 +1499,30 @@ function release(
   wire: Wire | undefined,
   name: string | undefined,
   unsubscribe: () => void,
-) {
+): void {
   const kind = keptKindOf(name);
-  if (!wire || !name || !kind) {
+  if (!wire || name === undefined || name === "" || !kind) {
     unsubscribe();
     return;
   }
-  setLru(keptPoolOf(wire, kind), name, unsubscribe, keptLimits[kind], (drop) =>
-    drop(),
+  setLru(
+    keptPoolOf(wire, kind),
+    name,
+    unsubscribe,
+    keptLimits[kind],
+    (drop) => {
+      drop();
+    },
   );
 }
 
 /** Follows `name` again, taking back a kept hold on it (`release`) once the new one is in place. */
-function resubscribe(wire: Wire, name: string) {
+function resubscribe(wire: Wire, name: string): () => void {
   const unsubscribe = wire.subscribe(name);
   const kind = keptKindOf(name);
-  if (!kind) return unsubscribe;
+  if (!kind) {
+    return unsubscribe;
+  }
   const pool = keptReleases.get(wire)?.[kind];
   const held = pool?.get(name);
   if (held && pool) {
@@ -1343,30 +1544,44 @@ export function follow(target: () => string | undefined) {
     unsubscribe = undefined;
     currentWire = undefined;
     currentName = undefined;
-    if (!drop) return;
-    if (dropWire && dropWire === untracked(host.subscriptionWire))
+    if (!drop) {
+      return;
+    }
+    if (dropWire && dropWire === untracked(host.subscriptionWire)) {
       release(dropWire, dropName, drop);
-    else drop();
+    } else {
+      drop();
+    }
   });
   effect(() => {
     const name = target();
     const wire = host.subscriptionWire();
     // A selector can read the whole host snapshot. Patches for the same target
     // must keep its subscription and its in-flight data intact.
-    if (name === currentName && wire === currentWire) return;
+    if (name === currentName && wire === currentWire) {
+      return;
+    }
     if (unsubscribe) {
-      if (currentWire === wire) release(currentWire, currentName, unsubscribe);
-      else unsubscribe();
+      if (currentWire === wire) {
+        release(currentWire, currentName, unsubscribe);
+      } else {
+        unsubscribe();
+      }
     }
     currentName = name;
     currentWire = wire;
-    unsubscribe = name && wire ? resubscribe(wire, name) : undefined;
+    unsubscribe =
+      name !== undefined && name !== "" && wire
+        ? resubscribe(wire, name)
+        : undefined;
   });
-  return () => {
-    if (!unsubscribe || !currentWire) return;
+  return (): void => {
+    if (!unsubscribe || !currentWire) {
+      return;
+    }
     const wire = currentWire;
     const name = currentName;
-    if (name) {
+    if (name !== undefined && name !== "") {
       const kind = keptKindOf(name);
       const pool = kind ? keptReleases.get(wire)?.[kind] : undefined;
       const held = pool?.get(name);
@@ -1376,7 +1591,8 @@ export function follow(target: () => string | undefined) {
       }
     }
     unsubscribe();
-    unsubscribe = name ? wire.subscribe(name) : undefined;
+    unsubscribe =
+      name !== undefined && name !== "" ? wire.subscribe(name) : undefined;
   };
 }
 
@@ -1389,9 +1605,9 @@ const openedSessions = new WeakMap<object, SessionOpens>();
  * (a member not woken since a restart) is not a target yet and answers `target:missing`, so it is
  * opened first with `sessions.resync`, which is cheap for one already open, as the web app does.
  */
-export function followSession(session: () => string | undefined) {
+export function followSession(session: () => string | undefined): void {
   const host = useHost();
-  const ready = signal<string | undefined>(undefined);
+  const ready = signal<string | undefined>();
   async function openSession(): Promise<void> {
     const id = session();
     const wire = host.subscriptionWire();
@@ -1435,7 +1651,7 @@ export function followSession(session: () => string | undefined) {
   });
   follow(() => {
     const id = ready();
-    return id ? `sessions.${id}` : undefined;
+    return id !== undefined && id !== "" ? `sessions.${id}` : undefined;
   });
 }
 

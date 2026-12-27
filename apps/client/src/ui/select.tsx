@@ -1,7 +1,15 @@
-import type { TextStyle, ViewRef, ViewStyle } from "nsh";
-import type { SelectProps } from "nsh/base";
-import { computed, effect, signal, View } from "nsh";
-import { Select } from "nsh/base";
+import {
+  type TextStyle,
+  type ViewRef,
+  type StyleProp,
+  computed,
+  effect,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+import { type SelectProps, Select } from "nsh/base";
+
 import {
   inSheet,
   menuEngine,
@@ -35,6 +43,21 @@ const sheetRowHeight = 52;
 const popupHeight = 312;
 const searchHeight = 36;
 
+/** Read a style the way NSH applies it, including conditional and nested overrides. */
+function selectStyle(value: StyleProp<TextStyle>): TextStyle {
+  if (value === false || value === null || value === undefined) {
+    return {};
+  }
+  if (!(Symbol.iterator in value)) {
+    return value;
+  }
+  const result: TextStyle = {};
+  for (const entry of value) {
+    Object.assign(result, selectStyle(entry));
+  }
+  return result;
+}
+
 /**
  * NSH's `Select`, shown as the layout says (`menuPresentation`): a sheet at
  * the bottom in the phone layout, a popup at the trigger in the tablet and
@@ -53,38 +76,42 @@ export function LayoutSelect(
     /** Message shown when search filtering yields no matching items. */
     emptyText?: string;
   },
-) {
+): JSX.Element {
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
-  const presentation = () => menuPresentation(layout());
-  const sheet = () => presentation() === "sheet";
-  const native = () =>
-    !props.searchable &&
+  const presentation = (): "sheet" | "popup" => menuPresentation(layout());
+  const sheet = (): boolean => presentation() === "sheet";
+  const native = (): boolean =>
+    props.searchable !== true &&
     presentation() === "popup" &&
     menuEngine("popup") === "menu";
   const text = useText();
   const open = signal(false);
-  const isOpen = () => props.open ?? open();
+  const isOpen = (): boolean => props.open ?? open();
   const query = signal("");
   const composing = signal(false);
-  const highlighted = signal<string | undefined>(undefined);
+  const highlighted = signal<string | undefined>();
   const items = () => props.items ?? [];
   const filtered = computed(() => {
     const all = items();
-    if (!props.searchable) return all;
+    if (props.searchable !== true) {
+      return all;
+    }
     const needle = query().trim().toLowerCase();
-    if (!needle) return all;
+    if (!needle) {
+      return all;
+    }
     return all.filter(
       (item) =>
         item.title.toLowerCase().includes(needle) ||
         (item.group?.toLowerCase().includes(needle) ?? false),
     );
   });
-  const itemStyle = () => (props.itemStyle ?? {}) as TextStyle;
-  const choose = (value: string) => props.onChange?.({ value });
-  const setOpen = (next: boolean) => {
+  const itemStyle = computed((): TextStyle => selectStyle(props.itemStyle));
+  const choose = (value: string): void => props.onChange?.({ value });
+  const setOpen = (next: boolean): void => {
     open.set(next);
     props.onOpenChange?.({
       open: next,
@@ -100,19 +127,21 @@ export function LayoutSelect(
   });
 
   effect(() => {
-    if (!props.searchable || !isOpen()) return;
+    if (props.searchable !== true || !isOpen()) {
+      return;
+    }
     const list = filtered();
     const current = highlighted();
     if (
       current !== undefined &&
-      list.some((item) => item.value === current && !item.disabled)
+      list.some((item) => item.value === current && item.disabled !== true)
     ) {
       return;
     }
     const chosenMatch = list.find(
-      (item) => item.value === props.value && !item.disabled,
+      (item) => item.value === props.value && item.disabled !== true,
     );
-    const first = chosenMatch ?? list.find((item) => !item.disabled);
+    const first = chosenMatch ?? list.find((item) => item.disabled !== true);
     highlighted.set(first?.value);
   });
 
@@ -127,14 +156,19 @@ export function LayoutSelect(
         id: item.value,
         disabled: item.disabled,
       })),
-    onFocusChange: (id) => highlighted.set(id),
+    onFocusChange: (id) => {
+      highlighted.set(id);
+    },
   });
-  const attachRow = (value: string, node: ViewRef | null) => {
+  const attachRow = (value: string, node: ViewRef | null): void => {
     roving.register(value, node);
-    if (node) rows.set(value, node);
-    else rows.delete(value);
+    if (node) {
+      rows.set(value, node);
+    } else {
+      rows.delete(value);
+    }
   };
-  const activeRow = () => {
+  const activeRow = (): ViewRef | null => {
     const id = highlighted();
     return id !== undefined ? (rows.get(id) ?? null) : null;
   };
@@ -156,7 +190,7 @@ export function LayoutSelect(
     onMatch: choose,
   });
 
-  const searchHeader = () => (
+  const searchHeader = (): JSX.Element => (
     <If when={props.searchable}>
       <View
         testID="select-search-header"
@@ -179,21 +213,32 @@ export function LayoutSelect(
           autoFocus={!touchScreen}
           clearLabel={uiText("clearSearch")}
           accessibilityActiveDescendant={activeRow()}
-          onCompositionChange={(event) => composing.set(event.composing)}
-          onBlur={() => composing.set(false)}
+          onCompositionChange={(event) => {
+            composing.set(event.composing);
+          }}
+          onBlur={() => {
+            composing.set(false);
+          }}
           onChange={(next) => {
             query.set(next);
-            const first = filtered().find((item) => !item.disabled);
+            const first = filtered().find((item) => item.disabled !== true);
             highlighted.set(first?.value);
           }}
           onSubmit={() => {
-            if (composing()) return;
+            if (composing()) {
+              return;
+            }
             const id = highlighted();
             const match =
               (id !== undefined
-                ? filtered().find((item) => item.value === id && !item.disabled)
-                : undefined) ?? filtered().find((item) => !item.disabled);
-            if (!match) return;
+                ? filtered().find(
+                    (item) => item.value === id && item.disabled !== true,
+                  )
+                : undefined) ??
+              filtered().find((item) => item.disabled !== true);
+            if (!match) {
+              return;
+            }
             setOpen(false);
             choose(match.value);
           }}
@@ -214,11 +259,11 @@ export function LayoutSelect(
           offset={props.offset ?? space[4]}
           open={isOpen()}
           onOpenChange={setOpen}
-          header={props.searchable ? searchHeader() : undefined}
+          header={props.searchable === true ? searchHeader() : undefined}
           popupStyle={{
             width: props.menuWidth ?? menuWidth,
-            maxHeight: props.searchable ? popupHeight : undefined,
-            ...(props.popupStyle as ViewStyle | undefined),
+            maxHeight: props.searchable === true ? popupHeight : undefined,
+            ...selectStyle(props.popupStyle),
           }}
           sheetHeader={
             <If when={props.accessibilityLabel}>
@@ -241,7 +286,9 @@ export function LayoutSelect(
                   iconSize={icon.md}
                   tone="ghost"
                   size={control.lg}
-                  onPress={() => setOpen(false)}
+                  onPress={() => {
+                    setOpen(false);
+                  }}
                 />
               </View>
             </If>
@@ -257,7 +304,9 @@ export function LayoutSelect(
               }}
               focusVisibleStyle={focusRing(c())}
               onKeyDown={(event) => {
-                if (!props.searchable) typeahead.onKeyDown(event);
+                if (props.searchable !== true) {
+                  typeahead.onKeyDown(event);
+                }
               }}
             >
               {props.trigger}
@@ -269,7 +318,9 @@ export function LayoutSelect(
               paddingVertical: sheet() ? 0 : space[4],
             }}
             onKeyDown={(event) => {
-              if (!props.searchable) typeahead.onKeyDown(event);
+              if (props.searchable !== true) {
+                typeahead.onKeyDown(event);
+              }
             }}
           >
             <If when={props.searchable && filtered().length === 0}>
@@ -294,12 +345,25 @@ export function LayoutSelect(
             </If>
             <Each of={filtered()} key={(item) => item.value}>
               {(item) => {
-                const chosen = () => item().value === props.value;
-                const active = () =>
+                const chosen = (): boolean => item().value === props.value;
+                const active = (): boolean =>
                   Boolean(props.searchable) && highlighted() === item().value;
+                const resolveBackgroundColor = (): string | undefined => {
+                  if (active()) {
+                    return c().selected;
+                  }
+                  if (chosen()) {
+                    return props.searchable === true
+                      ? c().selectedSoft
+                      : c().selected;
+                  }
+                  return undefined;
+                };
                 return (
                   <MenuRow
-                    ref={(node) => attachRow(item().value, node)}
+                    ref={(node) => {
+                      attachRow(item().value, node);
+                    }}
                     role="menuitemradio"
                     label={item().title}
                     checked={chosen()}
@@ -318,13 +382,7 @@ export function LayoutSelect(
                       ...(inSheet()
                         ? { borderTopWidth: 1, borderColor: c().border }
                         : {}),
-                      backgroundColor: active()
-                        ? c().selected
-                        : chosen()
-                          ? props.searchable
-                            ? c().selectedSoft
-                            : c().selected
-                          : undefined,
+                      backgroundColor: resolveBackgroundColor(),
                     }}
                     onSelect={() => choose(item().value)}
                   >
@@ -336,7 +394,9 @@ export function LayoutSelect(
                             variant="small"
                             mono={props.mono}
                             weight={chosen() ? weight.medium : undefined}
-                            tone={item().disabled ? "muted" : undefined}
+                            tone={
+                              item().disabled === true ? "muted" : undefined
+                            }
                             lines={1}
                             style={{ flex: 1, minWidth: 0 }}
                           >
@@ -362,7 +422,7 @@ export function LayoutSelect(
                         render()({
                           value: item().value,
                           title: item().title,
-                          disabled: !!item().disabled,
+                          disabled: item().disabled === true,
                           index: items().indexOf(item()),
                           group: item().group,
                         })
@@ -387,7 +447,7 @@ export function LayoutSelect(
           borderRadius: radius.md,
           overflow: "hidden",
           boxShadow: shadow().popover,
-          ...(props.popupStyle as ViewStyle | undefined),
+          ...selectStyle(props.popupStyle),
         }}
         itemStyle={{
           color: c().foreground,
@@ -404,11 +464,11 @@ export function LayoutSelect(
           height: searchHeight,
           borderBottomWidth: 1,
           borderColor: c().border,
-          ...(props.searchStyle as TextStyle | undefined),
+          ...selectStyle(props.searchStyle),
         }}
         groupStyle={{
           ...groupHeaderStyle(type("caption"), fonts(), c()),
-          ...(props.groupStyle as TextStyle | undefined),
+          ...selectStyle(props.groupStyle),
         }}
       />
     </If>

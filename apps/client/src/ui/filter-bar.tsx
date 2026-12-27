@@ -1,5 +1,5 @@
-import type { ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type ViewStyle, View, type JSX } from "nsh";
+
 import { row } from "./theme";
 import { control, space } from "./tokens";
 import { uiText } from "../i18n";
@@ -18,7 +18,7 @@ export function FilterBar(props: {
   clear: () => void;
   clearLabel?: string;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   return (
     <If when={props.items.length}>
       <View style={{ ...row, gap: space[8], flexWrap: "wrap", ...props.style }}>
@@ -28,7 +28,9 @@ export function FilterBar(props: {
               label={item().label}
               selected
               style={{ maxWidth: "100%" }}
-              onRemove={() => item().remove()}
+              onRemove={() => {
+                item().remove();
+              }}
             />
           )}
         </Each>

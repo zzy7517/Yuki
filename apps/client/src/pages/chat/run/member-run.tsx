@@ -1,18 +1,6 @@
-import type {
-  AttachmentView,
-  LogBlock,
-  MessageView,
-  SessionViewSections,
-  TranscriptSection,
-  ViewCore,
-} from "@yuki/client-contracts";
-import type { JSX, ViewRef } from "nsh";
-import { logBlocks, runFromOf, savedTools } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, View } from "nsh";
 import {
   Button,
   colors,
-  DetailSkeleton,
   focusRing,
   grow,
   Icon,
@@ -20,18 +8,40 @@ import {
   row,
   Selectable,
   SmoothScroll,
-} from "../../../components";
-import { AgentFace } from "../../../components/agent-face";
-import { CloseButton } from "../../../ui/button";
-import { StatusDot } from "../../../components/status-dot";
-import {
+  CloseButton,
+  StatusDot,
   avatar,
   control,
   icon,
   opacity,
   space,
   weight,
-} from "../../../components/tokens";
+} from "../../../ui";
+import {
+  type AttachmentView,
+  type LogBlock,
+  type MessageView,
+  type SessionViewSections,
+  type TranscriptSection,
+  type ViewCore,
+  logBlocks,
+  runFromOf,
+  savedTools,
+  type AgentMessage,
+} from "@yuki/client-contracts";
+import {
+  type JSX,
+  type ViewRef,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  View,
+} from "nsh";
+
+import { DetailSkeleton } from "../../../components";
+import { AgentFace } from "../../../components/agent-face";
+
 import { formatLocale, uiText } from "../../../i18n";
 import { clock, followSession, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
@@ -51,7 +61,7 @@ import {
 } from "./run-timing";
 import { TranscriptLine } from "./transcript-line";
 
-function runDate(at: number) {
+function runDate(at: number): string {
   const date = new Date(at);
   const day =
     date.toDateString() === new Date().toDateString()
@@ -60,7 +70,9 @@ function runDate(at: number) {
           month: "short",
           day: "numeric",
         });
-  if (formatLocale() === "zh-CN") return `${day} ${clock(at)}`;
+  if (formatLocale() === "zh-CN") {
+    return `${day} ${clock(at)}`;
+  }
   const hour = date.getHours();
   const minutes = String(date.getMinutes()).padStart(2, "0");
   return `${day} ${hour % 12 || 12}:${minutes} ${hour < 12 ? "AM" : "PM"}`;
@@ -80,11 +92,13 @@ function savedLog(
   let insertAt = 0;
   const { steps, answer } = replyContent(reply);
   const blocks = steps.flatMap((block): LogBlock[] => {
-    if (block.type !== "steer") return [block];
+    if (block.type !== "steer") {
+      return [block];
+    }
     const insert = inserts[insertAt++];
     return insert ? [{ type: "user", id: insert.id, text: insert.text }] : [];
   });
-  return answer
+  return answer !== undefined && answer !== ""
     ? [...blocks, { type: "text", id: "answer", text: answer }]
     : blocks;
 }
@@ -106,7 +120,7 @@ export function MemberRun(props: {
   /** Tabs drawn in the header row before Expand and Close, off a phone (the member's Inspect). */
   tabs?: JSX.Element;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const expanded = signal(false);
@@ -114,11 +128,17 @@ export function MemberRun(props: {
   const open = signal<Record<string, boolean>>({});
   const now = signal(Date.now());
   const refs = new Map<string, ViewRef>();
-  const target = props.session ? `sessions.${props.session}` : "";
+  const target =
+    props.session !== undefined &&
+    props.session !== null &&
+    props.session !== ""
+      ? `sessions.${props.session}`
+      : "";
   followSession(() => props.session ?? undefined);
-  const transcript = () =>
+  const transcript = (): TranscriptSection | undefined =>
     host.section<TranscriptSection>(target, "transcript");
-  const core = () => host.section<ViewCore>(target, "core");
+  const core = (): ViewCore | undefined =>
+    host.section<ViewCore>(target, "core");
   const systems = () =>
     host.section<SessionViewSections["systems"]>(target, "systems");
   const modelSection = () =>
@@ -127,47 +147,57 @@ export function MemberRun(props: {
    * The session's level as it runs: the one asked for, or, where the model does not take it, the
    * model's default with the asked one named. A host too old to say what was asked shows what runs.
    */
-  const thinkingText = () => {
+  const thinkingText = (): string => {
     const section = modelSection();
-    if (section === undefined) return uiText("defaultThinking");
+    if (section === undefined) {
+      return uiText("defaultThinking");
+    }
     const asked =
       section.thinkingAsked === undefined
         ? section.thinkingLevel === "off"
           ? null
           : section.thinkingLevel
         : section.thinkingAsked;
-    if (asked === null) return uiText("defaultThinking");
+    if (asked === null) {
+      return uiText("defaultThinking");
+    }
     return asked === section.thinkingLevel
       ? uiText("runThinkingLevel", { level: asked })
       : uiText("runThinkingFellBack", { level: asked });
   };
-  const online = () => host.state().status === "open";
+  const online = (): boolean => host.state().status === "open";
   /** The reply is still being written. */
-  const replyLive = () =>
+  const replyLive = (): boolean =>
     props.reply !== undefined && activeReply(props.reply.status);
   /**
    * Whether the reply's run is in the view the panel reads: the reply is at work, its row says
    * where the run starts, and the view holds a row of it. Until then the view is the last run's,
    * its stream included, so a reply queued behind the run at work is not that run.
    */
-  const replyRunInView = () =>
+  const replyRunInView = (): boolean =>
     props.reply !== undefined &&
     replyLive() &&
     runInView(transcript()?.messages ?? [], runFromOf(props.reply.data));
-  const running = () =>
+  const running = (): boolean =>
     core()?.running === true && (!props.reply || replyRunInView());
-  const stream = () =>
+  const stream = (): AgentMessage | undefined =>
     running() || !props.reply ? core()?.streaming : undefined;
   effect(() => {
-    if (!running() || !online()) return;
+    if (!running() || !online()) {
+      return;
+    }
     now.set(Date.now());
-    const timer = setInterval(() => now.set(Date.now()), 1000);
-    cleanup(() => clearInterval(timer));
+    const timer = setInterval(() => {
+      now.set(Date.now());
+    }, 1000);
+    cleanup(() => {
+      clearInterval(timer);
+    });
   });
 
   const rows = computed(() => {
     const messages = transcript()?.messages ?? [];
-    if (props.reply)
+    if (props.reply) {
       return (
         replyRun(
           messages,
@@ -176,6 +206,7 @@ export function MemberRun(props: {
           savedTools(props.reply.data)[0]?.id,
         ) ?? []
       );
+    }
     const briefing = messages.findLastIndex(
       (entry) => entry.message.role === "user",
     );
@@ -210,28 +241,32 @@ export function MemberRun(props: {
     }
     return map;
   });
-  const headerName = () => {
+  const headerName = (): string => {
     const base = host.agentDisplay(props.agentId)?.name ?? uiText("agent");
-    if (!props.reply) return base;
+    if (!props.reply) {
+      return base;
+    }
     const role = resolveTaskMessageRole(props.reply, props.taskContext);
     return senderWithRole(base, role);
   };
   const timing = computed(() =>
     transcriptTiming(rows(), stream(), running() ? now() : undefined),
   );
-  const stamp = () => rows()[0]?.at ?? props.reply?.createdAt;
-  const failure = () => {
-    if (running() || blocks().some((block) => block.type === "error"))
+  const stamp = (): number => rows()[0]?.at ?? props.reply?.createdAt;
+  const failure = (): string | undefined => {
+    if (running() || blocks().some((block) => block.type === "error")) {
       return undefined;
+    }
     const from = rows()[0]?.seq;
     const failed = systems()?.rows.findLast(
       (entry) =>
         entry.kind === "run_failed" && from !== undefined && entry.seq >= from,
     );
-    if (failed)
+    if (failed) {
       return failed.args.error
         ? problemText(failed.args.error)
         : uiText("runGenericFailure");
+    }
     return props.reply?.status === "failed"
       ? props.reply.text || uiText("runGenericFailure")
       : undefined;
@@ -242,26 +277,35 @@ export function MemberRun(props: {
     ),
   );
 
-  const details = () => [running() ? uiText("running") : "", thinkingText()];
+  const details = (): string[] => [
+    running() ? uiText("running") : "",
+    thinkingText(),
+  ];
 
-  function toggleAll() {
+  function toggleAll(): void {
     const next = !expanded();
     expanded.set(next);
     open.set({});
-    if (!next) selected.set("");
+    if (!next) {
+      selected.set("");
+    }
   }
 
-  function select(ids: string[]) {
+  function select(ids: string[]): void {
     const step = blocks().find((block) => ids.includes(block.id));
-    if (!step) return;
+    if (!step) {
+      return;
+    }
     selected.set(step.id);
     open.update((items) => ({ ...items, [step.id]: true }));
     setTimeout(() => refs.get(step.id)?.reveal({ vertical: "nearest" }), 0);
   }
 
-  function selectKind(blocks: Iterable<string>) {
-    const ids = [...blocks];
-    if (!ids.length) return;
+  function selectKind(messageBlocks: Iterable<string>): void {
+    const ids = [...messageBlocks];
+    if (ids.length === 0) {
+      return;
+    }
     const current = ids.indexOf(selected());
     select([ids[(current + 1) % ids.length]!]);
   }
@@ -378,7 +422,9 @@ export function MemberRun(props: {
                       accessibilityState={{
                         selected: segment().blocks.includes(selected()),
                       }}
-                      onPress={() => select(segment().blocks)}
+                      onPress={() => {
+                        select(segment().blocks);
+                      }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       style={{
                         position: "absolute",
@@ -422,9 +468,9 @@ export function MemberRun(props: {
                           accessibilityLabel={uiText("showRunSteps", {
                             kind: uiText(runKinds[kind()].label),
                           })}
-                          onPress={() =>
-                            selectKind(trail().blocksByKind.get(kind()) ?? [])
-                          }
+                          onPress={() => {
+                            selectKind(trail().blocksByKind.get(kind()) ?? []);
+                          }}
                           focusVisibleStyle={focusRing(c(), "inset")}
                           style={{
                             ...row,
@@ -477,9 +523,12 @@ export function MemberRun(props: {
           <Each of={visible()} key={(block) => block.id}>
             {(block, index) => (
               <View
-                ref={(ref) => {
-                  if (ref) refs.set(block().id, ref);
-                  else refs.delete(block().id);
+                ref={(ref: ViewRef | null) => {
+                  if (ref) {
+                    refs.set(block().id, ref);
+                  } else {
+                    refs.delete(block().id);
+                  }
                 }}
               >
                 <TranscriptLine
@@ -515,7 +564,7 @@ export function MemberRun(props: {
               </Selectable>
             )}
           </If>
-          <If when={!visible().length && !failure()}>
+          <If when={visible().length === 0 && (failure() ?? "") === ""}>
             <If
               when={
                 !!target &&

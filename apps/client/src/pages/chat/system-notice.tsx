@@ -6,17 +6,23 @@ import {
 } from "@yuki/client-contracts";
 import { type JSX, signal, View } from "nsh";
 import { AgentFace } from "../../components/agent-face";
+import { Markdown } from "../../components";
+
 import {
+  Card,
+  Disclosure,
   colors,
   Icon,
   Label,
-  Markdown,
   row,
   Screen,
   Selectable,
-} from "../../components";
-import { avatar, border, control, icon, space } from "../../components/tokens";
-import { Card, Disclosure } from "../../ui";
+  avatar,
+  border,
+  control,
+  icon,
+  space,
+} from "../../ui";
 import { uiText } from "../../i18n";
 import { processRowHeight } from "./process-segments";
 import { useHost } from "../../services/host";
@@ -24,6 +30,7 @@ import {
   AgentRequestCard,
   agentRequestEvent,
   useAgentRequest,
+  type AgentRequestEvent,
 } from "./agent-request";
 
 /** A row drawn as a notice: a system row, except Captain's proposals, which stay cards. */
@@ -155,15 +162,16 @@ export function SystemNotice(props: {
   const c = colors();
   const layout = Screen();
   // A request between agents, arrived or answered: a folded card, not a line of notice.
-  const event = () => agentRequestEvent(props.item);
+  const event = (): AgentRequestEvent | undefined =>
+    agentRequestEvent(props.item);
   const request = useAgentRequest();
-  const requestId = () => {
+  const requestId = (): string | undefined => {
     const id = props.item.data.requestId;
     return typeof id === "string" ? id : undefined;
   };
-  const name = (id: string) =>
+  const name = (id: string): string =>
     host.agentDisplay(id)?.name ?? uiText("taskDeletedAgent");
-  const notice = () => systemNoticeOf(props.item);
+  const notice = (): SystemNoticeModel => systemNoticeOf(props.item);
   const workerUpdate = (): WorkerUpdateNotice | undefined => {
     const current = notice();
     return current.kind === "workerUpdate" ? current : undefined;
@@ -171,7 +179,7 @@ export function SystemNotice(props: {
   const folded = (): boolean =>
     event() !== undefined || workerUpdate() !== undefined;
   /** The member the notice is about, when it names one. */
-  const about = () => {
+  const about = (): string | undefined => {
     const current = notice();
     switch (current.kind) {
       case "stewardChanged":
@@ -184,7 +192,7 @@ export function SystemNotice(props: {
         return undefined;
     }
   };
-  const text = () => {
+  const text = (): string => {
     const current = notice();
     switch (current.kind) {
       case "stewardChanged":
@@ -224,9 +232,8 @@ export function SystemNotice(props: {
         return uiText("systemInterruptedTurnContinued");
       case "workerUpdate":
         return "";
-      case "text":
-        return current.text;
     }
+    return current.text;
   };
   return (
     <If

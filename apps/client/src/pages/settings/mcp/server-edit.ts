@@ -84,29 +84,42 @@ export function serverWrites(
 ): ServerWrite[] | ServerEditProblem {
   if (imports === undefined) {
     const problem = problemOf(draft);
-    if (problem) return problem;
-    if (taken.includes(draft.name.trim())) return "taken";
-    if (missingValue(draft)) return "required";
+    if (problem) {
+      return problem;
+    }
+    if (taken.includes(draft.name.trim())) {
+      return "taken";
+    }
+    if (missingValue(draft)) {
+      return "required";
+    }
     const args = addOf(draft);
     return existing
       ? [{ action: "update", args: { id: existing.id, ...args } }]
       : [{ action: "add", args }];
   }
 
-  if (!imports.length) return "json";
+  if (imports.length === 0) {
+    return "json";
+  }
   const names = imports.map(launchName);
-  if (names.some((name) => !nameOk(name))) return "name";
+  if (names.some((name) => !nameOk(name))) {
+    return "name";
+  }
   const reserved = new Set(taken);
   for (const name of names) {
-    if (reserved.has(name)) return "taken";
+    if (reserved.has(name)) {
+      return "taken";
+    }
     reserved.add(name);
   }
 
   return imports.map((server, index): ServerWrite => {
     const name = names[index]!;
     const imported = draftOfLaunch(server);
-    if (!existing || index !== 0)
+    if (!existing || index !== 0) {
       return { action: "add", args: { ...addOf(imported), name } };
+    }
     const launch = launchOf(keeping(imported, existing));
     return {
       action: "update",

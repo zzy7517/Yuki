@@ -4,6 +4,7 @@
  * the catalog has has to be one the host registers. The two are read here as text, because the
  * host does its registration at runtime and a client cannot import it.
  */
+import type { AgentArgs } from "../src/agent-requests";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +14,7 @@ import { hostRegistrationSources } from "./host-registration-sources";
 
 /** `op(wire, "<target>", "<action>"`, with whatever the wire is called there. */
 const registration =
-  /(?<![.\w])op\(\s*[\w.#]+\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/g;
+  /(?<![.\w])op\(\s*[\w.#]+\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/gu;
 
 /** Everything the host registers, as `target.action`. */
 function registered(): string[] {
@@ -130,7 +131,7 @@ it("keeps task temporary session ops bound to taskId without client paths", () =
 
 it("keeps fixed chats distinct from agent bindings and requires explicit pairing confirmation", () => {
   type Channels = import("../src/operations").ChannelArgs;
-  type Agents = import("../src/operations").AgentArgs;
+  type Agents = AgentArgs;
   const clear: Agents["setDefault"] = { agentId: null };
   const direct: Channels["add"] = {
     agentId: "agent",

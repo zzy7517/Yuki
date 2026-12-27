@@ -1,6 +1,8 @@
+import { type Layout, Palette, Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type { HostPluginView, MemorySettings } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { Layout } from "../../src/components";
+import { WireError } from "@yuki/client-transport";
+import { palette } from "../../src/components";
 import {
   colorScheme,
   mount,
@@ -10,7 +12,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Palette, palette, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";
 import { Settings } from "../../src/pages/settings/settings";
@@ -55,7 +57,7 @@ function parseVariant(): {
   initial: SettingsSection;
 } {
   const raw = UrlScheme.url() ?? "yuki://fixture/ready";
-  const withoutScheme = raw.replace(/^yuki:\/\/fixture\//, "");
+  const withoutScheme = raw.replace(/^yuki:\/\/fixture\//u, "");
   const [mode = "ready", query = ""] = withoutScheme.split("?");
   const params = new URLSearchParams(query);
   const initial =
@@ -118,7 +120,7 @@ function Fixture() {
       },
     );
   }
-  if (mode === "market")
+  if (mode === "market") {
     pluginList.push({
       id: "yuki.market-watch",
       name: "Tradex",
@@ -128,6 +130,7 @@ function Fixture() {
       capabilities: ["wire:ops"],
       enabled: false,
     });
+  }
 
   let memorySettings: MemorySettings = {
     enabled: false,
@@ -144,7 +147,7 @@ function Fixture() {
 
   let failLoadOnce = mode === "error";
 
-  const publish = (withPlugins = mode !== "error") =>
+  const publish = (withPlugins = mode !== "error") => {
     host.state.update((state) => {
       const { plugins: _droppedMissing, ...restMissing } = state.missing;
       const { plugins: _droppedTarget, ...restTargets } = state.targets;
@@ -201,6 +204,7 @@ function Fixture() {
         },
       };
     });
+  };
 
   publish();
 
@@ -228,7 +232,9 @@ function Fixture() {
         item.id === pluginId ? { ...item, enabled } : item,
       );
       publish(true);
-      const updated = pluginList.find((item) => item.id === pluginId)!;
+      const updated = expectPresent(
+        pluginList.find((item) => item.id === pluginId),
+      );
       return { plugin: updated } as T;
     }
     if (target === "conversations" && action === "setMemory") {

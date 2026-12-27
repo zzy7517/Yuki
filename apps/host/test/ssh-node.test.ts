@@ -100,25 +100,70 @@ exit ${options.gives === "nothing" ? 23 : 0}
       dist: "https://nodejs.invalid/dist/v24.22.3",
       builds,
     }),
-    close: () => rmSync(dir, { recursive: true, force: true }),
+    close: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
 
 /** What the asking came to: the failure it threw, or the error itself when it is not one. */
 const failureOf = (error: unknown): NodeFailure => {
-  if (!(error instanceof NodeFailure)) throw error;
+  if (!(error instanceof NodeFailure)) {
+    throw error;
+  }
   return error;
 };
 const ask = (...args: Parameters<typeof obtainNode>) =>
   obtainNode(...args).catch((error: unknown) => error);
 
 describe("the Node the host brings", () => {
+  it("shares a live download across SSH connections and preserves a different writer's temporary file", async () => {
+    const r = release();
+    try {
+      const options = r.node(join(r.dir, "data"));
+      mkdirSync(options.dir, { recursive: true });
+      const other = join(options.dir, "release.tar.gz.part");
+      writeFileSync(other, "in progress");
+      const downloads = await Promise.allSettled([
+        obtainNode("linux-x64", "tar.gz", options),
+        obtainNode("linux-x64", "tar.gz", options),
+      ]);
+      expect(downloads.map((result) => result.status)).toEqual([
+        "fulfilled",
+        "fulfilled",
+      ]);
+      expect(readFileSync(r.asked, "utf8").trim().split("\n")).toHaveLength(1);
+      expect(readFileSync(other, "utf8")).toBe("in progress");
+    } finally {
+      r.close();
+    }
+  });
+
+  it("rechecks the cached archive after a previously verified file was replaced", async () => {
+    const r = release();
+    try {
+      const options = r.node(join(r.dir, "data"));
+      const { path, archive } = await obtainNode(
+        "linux-x64",
+        "tar.gz",
+        options,
+      );
+      await obtainNode("linux-x64", "tar.gz", options);
+      writeFileSync(path, "corrupt");
+      await obtainNode("linux-x64", "tar.gz", options);
+      expect(sha256Of(path)).toBe(archive.sha256);
+      expect(readFileSync(r.asked, "utf8").trim().split("\n")).toHaveLength(2);
+    } finally {
+      r.close();
+    }
+  });
+
   it("is pinned to no less than the Node the remote program is made of runs on", () => {
     const { version, node } = oar();
-    const least = Number(/>=\s*(\d+)/.exec(node)?.[1]);
+    const least = Number(/>=\s*(\d+)/u.exec(node)?.[1]);
     expect(Number.isInteger(least)).toBe(true);
     // oar says of itself what Node it runs on; the host may ask for more, never for less.
-    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/u);
     expect(MIN_NODE).toBeGreaterThanOrEqual(least);
     expect(nodeOk(`v${least}.0.0`)).toBe(true);
     expect(nodeOk(`${MIN_NODE}`)).toBe(true);
@@ -129,16 +174,17 @@ describe("the Node the host brings", () => {
     expect(nodeOk("")).toBe(false);
     expect(nodeOk("nonsense")).toBe(false);
     // The build brought is of that Node or later, with a checksum pinned for each kind.
-    expect(Number(/^(\d+)/.exec(NODE_VERSION)?.[1])).toBeGreaterThanOrEqual(
+    expect(Number(/^(\d+)/u.exec(NODE_VERSION)?.[1])).toBeGreaterThanOrEqual(
       MIN_NODE,
     );
-    for (const target of ["linux-x64", "linux-arm64"] as const)
+    for (const target of ["linux-x64", "linux-arm64"] as const) {
       for (const kind of ["tar.gz", "tar.xz"] as const) {
         expect(NODE_BUILDS[target][kind].file).toBe(
           `node-v${NODE_VERSION}-${target}.${kind}`,
         );
-        expect(NODE_BUILDS[target][kind].sha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(NODE_BUILDS[target][kind].sha256).toMatch(/^[0-9a-f]{64}$/u);
       }
+    }
   });
 
   it("is fetched into a directory that is not there yet, made by the host, and kept checked", async () => {
@@ -157,11 +203,12 @@ describe("the Node the host brings", () => {
       expect(sha256Of(path)).toBe(archive.sha256);
       // Nothing half-fetched is left, and nothing else was kept there.
       expect(readdirSync(join(data, "node"))).toEqual(["release.tar.gz"]);
-      // Asked as curl is: the file written to its part, from the release's address.
-      expect(readFileSync(r.asked, "utf8")).toBe(
-        `${join(data, "node", "release.tar.gz.part")} https://nodejs.invalid/dist/v24.22.3/release.tar.gz\n`,
-      );
-      // Asked once: what is checked in this run of the host is not read again for it.
+      const line = readFileSync(r.asked, "utf8");
+      expect(line.startsWith(join(data, "node", ".download-"))).toBe(true);
+      expect(
+        line.endsWith(" https://nodejs.invalid/dist/v24.22.3/release.tar.gz\n"),
+      ).toBe(true);
+      // Asked once: a cached archive that still matches the pin avoids another fetch.
       expect(await obtainNode("linux-x64", "tar.gz", r.node(data))).toEqual({
         path,
         archive,
@@ -196,11 +243,11 @@ describe("the Node the host brings", () => {
       );
       expect(reads(failure.text)).toBe(true);
       expect(reads(failure.next)).toBe(true);
-      expect(failure.text).not.toMatch(/curl|\(|\d{3}/);
+      expect(failure.text).not.toMatch(/curl|\(|\d{3}/u);
       expect(failure.message).toBe(failure.text);
       // What the fetch said, with how it ended, is kept for the Details.
       expect(failure.said).toMatch(
-        /\/curl ended with status 23: curl: \(23\) Failure writing output to destination\.$/,
+        /\/curl ended with status 23: curl: \(23\) Failure writing output to destination\.$/u,
       );
       expect(failure.said).not.toContain(failure.text);
       // The directory was made for it, and nothing half-fetched was left behind.
@@ -221,7 +268,7 @@ describe("the Node the host brings", () => {
       expect(reads(failure.text)).toBe(true);
       expect(reads(failure.next)).toBe(true);
       expect(failure.said).toMatch(
-        /^sha256 [0-9a-f]{64} for release\.tar\.gz, pinned [0-9a-f]{64}$/,
+        /^sha256 [0-9a-f]{64} for release\.tar\.gz, pinned [0-9a-f]{64}$/u,
       );
       expect(readdirSync(join(data, "node"))).toEqual([]);
     } finally {
@@ -249,7 +296,7 @@ describe("the Node the host brings", () => {
         `Install yuki-no-such-fetch, or install Node.js ${MIN_NODE} or later on the host, then connect again.`,
       );
       expect(reads(failure.next)).toBe(true);
-      expect(failure.said).toMatch(/ENOENT/);
+      expect(failure.said).toMatch(/ENOENT/u);
     } finally {
       r.close();
     }
@@ -268,7 +315,7 @@ describe("the Node the host brings", () => {
       );
       expect(reads(failure.text)).toBe(true);
       expect(reads(failure.next)).toBe(true);
-      expect(failure.said).toMatch(/EEXIST|ENOTDIR/);
+      expect(failure.said).toMatch(/EEXIST|ENOTDIR/u);
       expect(() => readFileSync(r.asked, "utf8")).toThrow();
     } finally {
       r.close();

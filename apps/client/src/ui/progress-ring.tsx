@@ -1,5 +1,6 @@
-import type { JSX, ViewStyle } from "nsh";
 import {
+  type JSX,
+  type ViewStyle,
   cleanup,
   createMotion,
   effect,
@@ -9,6 +10,7 @@ import {
   untracked,
   View,
 } from "nsh";
+
 import { motion } from "./motion";
 import { colors, fill } from "./theme";
 import { hint } from "./tooltip";
@@ -34,7 +36,10 @@ const ringMetrics: Record<ProgressRingSize, { px: number; stroke: number }> = {
 };
 
 /** Keep the shorter arc visible and fade the longer arc in or out as the reading changes. */
-export function crossfade(from: number, to: number) {
+export function crossfade(
+  from: number,
+  to: number,
+): { under: number; over: number; fade: [number, number] } {
   const grew = to > from;
   return {
     under: Math.min(from, to),
@@ -48,13 +53,21 @@ function resolveTone(
   pct: number,
 ): Exclude<ProgressRingTone, "completion" | "usage"> {
   if (tone === "completion") {
-    if (pct >= 75) return "success";
-    if (pct >= 40) return "warning";
+    if (pct >= 75) {
+      return "success";
+    }
+    if (pct >= 40) {
+      return "warning";
+    }
     return "destructive";
   }
   if (tone === "usage") {
-    if (pct >= 90) return "destructive";
-    if (pct >= 70) return "warning";
+    if (pct >= 90) {
+      return "destructive";
+    }
+    if (pct >= 70) {
+      return "warning";
+    }
     return "neutral";
   }
   return tone;
@@ -70,9 +83,10 @@ function ringSvg(
   const circumference = 2 * Math.PI * radius;
   const length = (parts.arc?.fraction ?? 0) * circumference;
   const base = `<circle cx="${center}" cy="${center}" r="${radius}" fill="none" stroke-width="${strokeWidth}"`;
-  const track = parts.track
-    ? `${base} stroke="${parts.track}" stroke-opacity="0.18"/>`
-    : "";
+  const track =
+    parts.track !== undefined && parts.track !== ""
+      ? `${base} stroke="${parts.track}" stroke-opacity="0.18"/>`
+      : "";
   const arc =
     parts.arc && length > 0
       ? `<g transform="rotate(-90 ${center} ${center})">${base} stroke="${parts.arc.color}" stroke-linecap="round" stroke-dasharray="${length} ${circumference}"/></g>`
@@ -96,27 +110,41 @@ export function ProgressRing(props: {
   tooltip?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
-  const metric = () => ringMetrics[props.size ?? "md"];
-  const box = () => metric().px;
-  const stroke = () => props.strokeWidth ?? metric().stroke;
-  const max = () => (props.max && props.max > 0 ? props.max : 100);
-  const fraction = () => Math.min(1, Math.max(0, props.value / max()));
-  const pct = () => Math.round(fraction() * 100);
+  const metric = (): { px: number; stroke: number } =>
+    ringMetrics[props.size ?? "md"];
+  const box = (): number => metric().px;
+  const stroke = (): number => props.strokeWidth ?? metric().stroke;
+  const max = (): number =>
+    props.max !== undefined && Boolean(props.max) && props.max > 0
+      ? props.max
+      : 100;
+  const fraction = (): number => Math.min(1, Math.max(0, props.value / max()));
+  const pct = (): number => Math.round(fraction() * 100);
 
-  const strokeColor = () => {
+  const strokeColor = (): string => {
     const resolved = resolveTone(props.tone ?? "neutral", pct());
-    if (resolved === "accent") return c().brand;
-    if (resolved === "info") return c().blue;
-    if (resolved === "success") return c().green;
-    if (resolved === "warning") return c().warning;
-    if (resolved === "destructive") return c().red;
+    if (resolved === "accent") {
+      return c().brand;
+    }
+    if (resolved === "info") {
+      return c().blue;
+    }
+    if (resolved === "success") {
+      return c().green;
+    }
+    if (resolved === "warning") {
+      return c().warning;
+    }
+    if (resolved === "destructive") {
+      return c().red;
+    }
     return c().mutedInk;
   };
 
-  const track = () => ringSvg(box(), stroke(), { track: c().ink });
-  const arcImage = (f: number) =>
+  const track = (): string => ringSvg(box(), stroke(), { track: c().ink });
+  const arcImage = (f: number): string =>
     ringSvg(box(), stroke(), {
       arc: { color: strokeColor(), fraction: f },
     });
@@ -130,7 +158,9 @@ export function ProgressRing(props: {
 
   effect(() => {
     const to = fraction();
-    if (to === shown) return;
+    if (to === shown) {
+      return;
+    }
     const run = ++runs;
     const from = shown;
     shown = to;
@@ -143,8 +173,12 @@ export function ProgressRing(props: {
     const steps = crossfade(from, to);
     fade.opacity.set(steps.fade[0]);
     fading.set(true);
-    if (steps.over !== from) over.set(steps.over);
-    if (steps.under !== from) under.set(steps.under);
+    if (steps.over !== from) {
+      over.set(steps.over);
+    }
+    if (steps.under !== from) {
+      under.set(steps.under);
+    }
     void fade
       .play({
         keyframes: { opacity: steps.fade },
@@ -152,24 +186,36 @@ export function ProgressRing(props: {
         easing: steps.fade[0] === 0 ? motion.open : motion.close,
       })
       .then(({ finished }) => {
-        if (run !== runs || !finished) return;
+        if (run !== runs || !finished) {
+          return;
+        }
         under.set(to);
         over.set(to);
         fading.set(false);
       });
   });
-  cleanup(() => fade.stop());
+  cleanup(() => {
+    fade.stop();
+  });
 
   return (
     <View
-      role={props.label ? "progressbar" : undefined}
+      role={
+        props.label !== undefined && props.label !== ""
+          ? "progressbar"
+          : undefined
+      }
       accessibilityLabel={props.label}
       accessibilityValue={
-        props.label
+        props.label !== undefined && props.label !== ""
           ? { min: 0, max: max(), now: Math.round(fraction() * max()) }
           : undefined
       }
-      tooltip={props.tooltip ? hint(props.tooltip, c) : undefined}
+      tooltip={
+        props.tooltip !== undefined && props.tooltip !== ""
+          ? hint(props.tooltip, c)
+          : undefined
+      }
       style={{
         // design-value: optical size preset from Tone UI ToneProgressRing (xs 16 / sm 24 / md 42 / lg 64)
         width: box(),

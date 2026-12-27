@@ -1,13 +1,14 @@
+import { type Layout, Screen } from "../../src/ui";
 import type {
   MachineView,
   RelayDeviceView,
   RelayPairingCodeView,
   RelayStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { Layout } from "../../src/components";
+import { WireError } from "@yuki/client-transport";
+
 import { keymap, mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";
 import { RemoteAccessSettings } from "../../src/pages/settings/remote-access";
@@ -69,7 +70,7 @@ function parseVariant(): {
   standalone: boolean;
 } {
   const raw = UrlScheme.url() ?? "yuki://fixture/disabled";
-  const withoutScheme = raw.replace(/^yuki:\/\/fixture\//, "");
+  const withoutScheme = raw.replace(/^yuki:\/\/fixture\//u, "");
   const [mode = "disabled", query = ""] = withoutScheme.split("?");
   const params = new URLSearchParams(query);
   const initial = (params.get("initial") as SettingsSection | null) ?? "Agents";
@@ -161,9 +162,12 @@ function Fixture() {
   const relayDevices = signal<RelayDeviceView[]>(initialDevices());
 
   const ops = (): string[] => {
-    if (mode === "unsupported") return ["machines.list"];
-    if (mode === "pair-only")
+    if (mode === "unsupported") {
+      return ["machines.list"];
+    }
+    if (mode === "pair-only") {
       return ["machines.list", "relay.createPairingCode"];
+    }
     const base = [
       "machines.list",
       "relay.status",

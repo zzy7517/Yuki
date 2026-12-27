@@ -1,3 +1,4 @@
+import { Palette, Screen, space } from "../../src/ui";
 import type {
   CodeReviewFinding,
   CodeReviewReport,
@@ -13,20 +14,20 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import {
   PluginActionSlot,
   PluginReportModal,
   ReviewFindingCard,
 } from "../../src/plugins";
-import { space } from "../../src/components/tokens";
+
 import { TaskTriageBadges } from "../../src/pages/tasks/priority-badge";
 import { createHost, Host } from "../../src/services/host";
 
 function parseMode(): string {
   const raw = UrlScheme.url() ?? "yuki://fixture/enabled";
-  return raw.replace(/^yuki:\/\/fixture\//, "").split("?")[0] || "enabled";
+  return raw.replace(/^yuki:\/\/fixture\//u, "").split("?")[0] || "enabled";
 }
 
 function sampleActions(): PluginActionView[] {
@@ -208,8 +209,12 @@ function Fixture() {
               <ReviewFindingCard
                 finding={sampleFinding}
                 selected={findingSelected()}
-                onToggle={() => findingSelected.set(!findingSelected())}
-                onDismiss={() => findingDismissed.set(true)}
+                onToggle={() => {
+                  findingSelected.set(!findingSelected());
+                }}
+                onDismiss={() => {
+                  findingDismissed.set(true);
+                }}
               />
             </If>
             <PluginReportModal phone={layout() === "phone"} />

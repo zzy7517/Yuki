@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import type { GitReply } from "@yuki/reposcan";
 import {
@@ -29,7 +30,7 @@ describe("git-remotes hardening and shared time budget", () => {
           defaultBranch: "main",
           wantedBranch: badBranch,
         }),
-      ).rejects.toThrow(/Invalid Git branch reference/);
+      ).rejects.toThrow(/Invalid Git branch reference/u);
     }
     expect(calls).toHaveLength(0);
 
@@ -57,7 +58,9 @@ describe("git-remotes hardening and shared time budget", () => {
       defaultBranch: "main",
     });
     expect(res1.baseRef).toBe("origin/main");
-    const fetch1 = targetedCalls.find((args) => args.includes("fetch"))!;
+    const fetch1 = expectPresent(
+      targetedCalls.find((args) => args.includes("fetch")),
+    );
     expect(fetch1).toEqual([
       "-c",
       "protocol.ext.allow=never",
@@ -105,7 +108,9 @@ describe("git-remotes hardening and shared time budget", () => {
       defaultBranch: null,
     });
     expect(res2.baseRef).toBe("upstream/develop");
-    const fetch2 = untargetedCalls.find((args) => args.includes("fetch"))!;
+    const fetch2 = expectPresent(
+      untargetedCalls.find((args) => args.includes("fetch")),
+    );
     expect(fetch2).toEqual([
       "-c",
       "protocol.ext.allow=never",
@@ -126,7 +131,7 @@ describe("git-remotes hardening and shared time budget", () => {
   });
 
   it("injects BatchMode=yes and shares remaining limitMs budget across candidate ls-remote attempts on a machine", async () => {
-    let clock = 1_000;
+    let clock = 1000;
     const seenAttempts: {
       args: readonly string[];
       target: string;
@@ -139,10 +144,10 @@ describe("git-remotes hardening and shared time budget", () => {
       _what: string,
       limitMs?: number,
     ): Promise<GitReply> => {
-      const target = args[args.indexOf("--") + 1]!;
+      const target = expectPresent(args[args.indexOf("--") + 1]);
       seenAttempts.push({ args, target, limitMs });
       // Each failed auth attempt consumes 7.5s out of a 15s total budget.
-      clock += 7_500;
+      clock += 7500;
       return {
         ok: false,
         why: "refused",
@@ -176,7 +181,7 @@ describe("git-remotes hardening and shared time budget", () => {
       "core.sshCommand=ssh -o BatchMode=yes",
     );
     expect(seenAttempts[1]?.target).toBe("git@github.com:org/private.git");
-    expect(seenAttempts[1]?.limitMs).toBe(7_500);
+    expect(seenAttempts[1]?.limitMs).toBe(7500);
     expect(seenAttempts[1]?.args).toContain(
       "core.sshCommand=ssh -o BatchMode=yes",
     );

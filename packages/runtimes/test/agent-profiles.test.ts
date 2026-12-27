@@ -214,10 +214,15 @@ describe("AgentProfileStore & environment isolation", () => {
       const env: Record<string, string> = { ...inherited };
       for (const [key, value] of Object.entries(overlay)) {
         for (const name of Object.keys(env)) {
-          if (name.toUpperCase() === key.toUpperCase()) delete env[name];
+          if (name.toUpperCase() === key.toUpperCase()) {
+            delete env[name];
+          }
         }
-        if (value === null) delete env[key];
-        else env[key] = value;
+        if (value === null) {
+          delete env[key];
+        } else {
+          env[key] = value;
+        }
       }
       return env;
     };
@@ -469,7 +474,7 @@ describe("syncAgentProfileSharedAssets", () => {
         enabled: true,
         hostHomeDir: hostHome,
       }),
-    ).rejects.toThrow(/symlink intermediate path/i);
+    ).rejects.toThrow(/symlink intermediate path/iu);
 
     // Corrupted marker fails closed on disable instead of silently leaving files behind.
     const markersDir = join(profileDir, "shared-asset-markers");
@@ -483,7 +488,7 @@ describe("syncAgentProfileSharedAssets", () => {
         enabled: false,
         hostHomeDir: hostHome,
       }),
-    ).rejects.toThrow(/Corrupted shared asset marker/i);
+    ).rejects.toThrow(/Corrupted shared asset marker/iu);
   });
 });
 
@@ -518,7 +523,9 @@ describe("RuntimeAdmin & accountUsageOf isolated profiles", () => {
     );
     expect(r1.kind).toBe("pending");
     expect(r2.kind).toBe("pending");
-    if (r1.kind !== "pending" || r2.kind !== "pending") return;
+    if (r1.kind !== "pending" || r2.kind !== "pending") {
+      return;
+    }
 
     // Cross-profile ticket polling is rejected.
     expect(
@@ -594,7 +601,7 @@ describe("RuntimeAdmin & accountUsageOf isolated profiles", () => {
     });
 
     const read = await accountUsageOf(unsupportedRuntime, {
-      timeoutMs: 5_000,
+      timeoutMs: 5000,
       env: { CLAUDE_CONFIG_DIR: "/tmp/p1" },
       isolatedProfile: true,
     });

@@ -1,12 +1,13 @@
+import { type Layout, Button, Screen } from "../../src/ui";
 import type {
   LayerStatus,
   MachineView,
   RustHostStatusView,
   SshHostView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";
 import { Settings } from "../../src/pages/settings/settings";
@@ -307,8 +308,9 @@ function Fixture() {
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
     const data = (args ?? {}) as Record<string, unknown>;
-    if (target === "agents" && action === "library")
+    if (target === "agents" && action === "library") {
       return { sequence: 1, sections: { list: [] } } as T;
+    }
     if (target === "sshHosts" && action === "details") {
       const match = [devSsh, boxSsh].find((item) => item.id === data.hostId);
       return { host: match ?? devSsh, log: "" } as T;
@@ -399,9 +401,9 @@ function Fixture() {
                 />
                 <Button
                   label="Change service"
-                  onPress={() =>
-                    host.address.set({ origin: "http://second.invalid" })
-                  }
+                  onPress={() => {
+                    host.address.set({ origin: "http://second.invalid" });
+                  }}
                 />
                 <If when={slowRust}>
                   <Button

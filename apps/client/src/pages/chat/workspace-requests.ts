@@ -20,7 +20,7 @@ export function workspaceRequests() {
     status,
     opened,
     tree,
-    invalidateAll() {
+    invalidateAll(): void {
       status.invalidate();
       opened.invalidate();
       tree.invalidate();

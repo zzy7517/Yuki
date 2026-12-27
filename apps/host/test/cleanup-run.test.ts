@@ -7,6 +7,7 @@
  * whatever a case says the machine said, and what was asked of it is kept. The verdict itself is
  * `cleanup.test.ts`'s; the whole host with real git is `workspaces.test.ts`'s.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   WorkspaceCleanupRun,
   WorkspaceCleanupRunRow,
@@ -29,7 +30,7 @@ const clean: WorktreeFacts = {
   changed: { staged: 0, unstaged: 0, untracked: 0 },
   ahead: 0,
   atRisk: { count: 0, samplePaths: [], complete: true },
-  sizeBytes: 1_024,
+  sizeBytes: 1024,
   said: null,
 };
 
@@ -59,7 +60,9 @@ interface Machine extends WorkspaceMachine {
 /** A promise a case opens when it is ready: a machine's `take` waits on it. */
 function latch(): { wait: Promise<void>; open(): void } {
   let open!: () => void;
-  const wait = new Promise<void>((resolve) => (open = resolve));
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
   return { wait, open };
 }
 
@@ -77,11 +80,13 @@ function machine(
     name: id,
     online: true,
     taken: [],
-    inspect: async () => await speak(),
+    inspect: async () => speak(),
     leftovers: async () => ({ leftovers: [] }),
     async take(input) {
       out.taken.push(input);
-      if (hold !== undefined) await hold.wait;
+      if (hold !== undefined) {
+        await hold.wait;
+      }
       return { result: "removed", branch: "none" };
     },
     async removeDead() {},
@@ -119,7 +124,7 @@ function yard(over: {
       ["p1", "p2"].map((id) => {
         const one = {
           id,
-          machineId: over.machines[0]!.id,
+          machineId: expectPresent(over.machines[0]).id,
           path: `/repo/${id}`,
           git: true,
           position: 0,
@@ -155,9 +160,9 @@ function yard(over: {
     },
     // No run is kept here but the one a case reads back: a store that remembers the last is enough.
     store: {
-      all: () => [],
+      readAll: () => [],
       run: () => ({ changes: 0 }),
-    } as unknown as ConstructorParameters<typeof WorkspaceCleanup>[0]["store"],
+    },
     localRoot: "/worktrees",
     now: () => NOW,
   });
@@ -251,7 +256,7 @@ describe("the rules at work against a machine", () => {
     let reads = 0;
     const flaky = machine("far", async () => {
       reads += 1;
-      return reads === 1 ? clean : await silent();
+      return reads === 1 ? clean : silent();
     });
     const { run } = yard({ machines: [flaky] });
     expect(await run()).toMatchObject({
@@ -372,24 +377,28 @@ describe("the rules at work against a machine", () => {
         return clean;
       });
       const { cleanup } = yard({ machines: [here] });
-      for (let move = 0; move < 7; move += 1) cleanup.schedule("linked");
-      await vi.advanceTimersByTimeAsync(1_000);
+      for (let move = 0; move < 7; move += 1) {
+        cleanup.schedule("linked");
+      }
+      await vi.advanceTimersByTimeAsync(1000);
       // Not yet: the moves are still coming.
       expect(reads).toBe(0);
-      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(1000);
       // One look for the seven, reading twice as a look does.
       expect(reads).toBe(2);
       expect(here.taken).toHaveLength(1);
       // And one for the next link, later: the fake host keeps the task's path, so it takes the
       // same worktree again.
-      for (let move = 0; move < 7; move += 1) cleanup.schedule("linked");
-      await vi.advanceTimersByTimeAsync(2_000);
+      for (let move = 0; move < 7; move += 1) {
+        cleanup.schedule("linked");
+      }
+      await vi.advanceTimersByTimeAsync(2000);
       expect(reads).toBe(4);
       expect(here.taken).toHaveLength(2);
       // Stopped, a look asked for goes nowhere.
       cleanup.schedule("linked");
       cleanup.stop();
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(2000);
       expect(reads).toBe(4);
     } finally {
       vi.useRealTimers();
@@ -529,11 +538,9 @@ describe("the rules at work against a machine", () => {
       },
       settings: { get: () => null, set: () => {} },
       store: {
-        all: () => [],
+        readAll: () => [],
         run: () => ({ changes: 0 }),
-      } as unknown as ConstructorParameters<
-        typeof WorkspaceCleanup
-      >[0]["store"],
+      },
       localRoot: "/worktrees",
       now: () => NOW,
     });

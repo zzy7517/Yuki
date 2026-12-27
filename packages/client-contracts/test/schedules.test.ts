@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import {
   advanceCronRunPast,
@@ -37,21 +38,27 @@ describe("schedule cron engine", () => {
       "Asia/Shanghai",
       Date.parse("2026-06-01T00:59:30.000Z"),
     );
-    expect(new Date(shanghai!).toISOString()).toBe("2026-06-01T01:00:00.000Z");
+    expect(new Date(expectPresent(shanghai)).toISOString()).toBe(
+      "2026-06-01T01:00:00.000Z",
+    );
 
     const nyWinter = computeNextCronRunAt(
       "0 9 * * 1-5",
       "America/New_York",
       Date.parse("2026-01-05T13:59:30.000Z"),
     );
-    expect(new Date(nyWinter!).toISOString()).toBe("2026-01-05T14:00:00.000Z");
+    expect(new Date(expectPresent(nyWinter)).toISOString()).toBe(
+      "2026-01-05T14:00:00.000Z",
+    );
 
     const nySummer = computeNextCronRunAt(
       "0 9 * * 1-5",
       "America/New_York",
       Date.parse("2026-07-06T12:59:30.000Z"),
     );
-    expect(new Date(nySummer!).toISOString()).toBe("2026-07-06T13:00:00.000Z");
+    expect(new Date(expectPresent(nySummer)).toISOString()).toBe(
+      "2026-07-06T13:00:00.000Z",
+    );
   });
 
   it("skips spring-forward DST gaps and fires fall-back repeated local times only once", () => {
@@ -61,7 +68,7 @@ describe("schedule cron engine", () => {
       "America/New_York",
       Date.parse("2026-03-08T06:59:00.000Z"),
     );
-    expect(new Date(afterSpring!).toISOString()).toBe(
+    expect(new Date(expectPresent(afterSpring)).toISOString()).toBe(
       "2026-03-09T06:30:00.000Z",
     );
 
@@ -72,14 +79,18 @@ describe("schedule cron engine", () => {
       "America/New_York",
       Date.parse("2026-11-01T05:29:00.000Z"),
     );
-    expect(new Date(firstFall!).toISOString()).toBe("2026-11-01T05:30:00.000Z");
+    expect(new Date(expectPresent(firstFall)).toISOString()).toBe(
+      "2026-11-01T05:30:00.000Z",
+    );
 
     const nextFall = computeNextCronRunAt(
       "30 1 * * *",
       "America/New_York",
-      firstFall!,
+      expectPresent(firstFall),
     );
-    expect(new Date(nextFall!).toISOString()).toBe("2026-11-02T06:30:00.000Z");
+    expect(new Date(expectPresent(nextFall)).toISOString()).toBe(
+      "2026-11-02T06:30:00.000Z",
+    );
 
     // If afterMs lands inside the repeated 01:00 EST hour (after the 06:00Z fall-back),
     // computeNextCronRunAt must still skip the repeated 01:30 EST occurrence at 06:30Z.
@@ -88,7 +99,7 @@ describe("schedule cron engine", () => {
       "America/New_York",
       Date.parse("2026-11-01T06:05:00.000Z"),
     );
-    expect(new Date(fromInsideRepeated!).toISOString()).toBe(
+    expect(new Date(expectPresent(fromInsideRepeated)).toISOString()).toBe(
       "2026-11-02T06:30:00.000Z",
     );
 
@@ -99,7 +110,7 @@ describe("schedule cron engine", () => {
       "Asia/Jerusalem",
       Date.parse("2026-10-24T23:05:00.000Z"),
     );
-    expect(new Date(jerusalemRepeated!).toISOString()).toBe(
+    expect(new Date(expectPresent(jerusalemRepeated)).toISOString()).toBe(
       "2026-10-25T23:30:00.000Z",
     );
 
@@ -110,7 +121,7 @@ describe("schedule cron engine", () => {
       "Antarctica/Troll",
       Date.parse("2026-10-25T02:05:00.000Z"),
     );
-    expect(new Date(trollRepeated!).toISOString()).toBe(
+    expect(new Date(expectPresent(trollRepeated)).toISOString()).toBe(
       "2026-10-26T02:30:00.000Z",
     );
   });
@@ -121,7 +132,9 @@ describe("schedule cron engine", () => {
       "UTC",
       Date.parse("2026-10-17T00:00:00.000Z"),
     );
-    expect(new Date(leap!).toISOString()).toBe("2028-02-29T00:00:00.000Z");
+    expect(new Date(expectPresent(leap)).toISOString()).toBe(
+      "2028-02-29T00:00:00.000Z",
+    );
 
     const impossible = computeNextCronRunAt(
       "0 0 30 2 *",
@@ -138,7 +151,9 @@ describe("schedule cron engine", () => {
       Date.parse("2026-01-01T09:00:00.000Z"),
       Date.parse("2026-01-05T10:00:00.000Z"),
     );
-    expect(new Date(skipped!).toISOString()).toBe("2026-01-06T09:00:00.000Z");
+    expect(new Date(expectPresent(skipped)).toISOString()).toBe(
+      "2026-01-06T09:00:00.000Z",
+    );
   });
 
   it("previews multiple upcoming run times accurately including impossible dates", () => {

@@ -41,41 +41,57 @@ export function connectSocket(options: {
   // socket is done its listener is taken off, whichever way it ended.
   const stop = (): void => {
     signal.removeEventListener("abort", stop);
-    if (timer !== undefined) clearInterval(timer);
+    if (timer !== undefined) {
+      clearInterval(timer);
+    }
     timer = undefined;
     if (
       ws.readyState === WebSocket.OPEN ||
       ws.readyState === WebSocket.CONNECTING
-    )
+    ) {
       ws.close();
+    }
   };
   signal.addEventListener("abort", stop, { once: true });
 
   return new Promise((resolve, reject) => {
     const fail = (error: Error): void => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       stop();
-      if (isReady) die(error);
-      else reject(error);
+      if (isReady) {
+        die(error);
+      } else {
+        reject(error);
+      }
     };
     const ctx: SocketContext = {
       send(payload) {
         ws.send(JSON.stringify(payload));
       },
       sendIfOpen(payload) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
       },
       ready(account) {
-        if (settled || isReady) return;
+        if (settled || isReady) {
+          return;
+        }
         isReady = true;
         resolve({ account, close: stop });
       },
       fail,
       heartbeat(intervalMs, tick) {
-        if (timer !== undefined) clearInterval(timer);
+        if (timer !== undefined) {
+          clearInterval(timer);
+        }
         timer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) tick();
+          if (ws.readyState === WebSocket.OPEN) {
+            tick();
+          }
         }, intervalMs);
       },
       close: stop,
@@ -86,10 +102,14 @@ export function connectSocket(options: {
       return;
     }
 
-    ws.addEventListener("error", () => fail(new ChannelError(closedMessage)));
+    ws.addEventListener("error", () => {
+      fail(new ChannelError(closedMessage));
+    });
     ws.addEventListener("open", () => options.onOpen?.(ctx));
     ws.addEventListener("close", (event) => {
-      if (options.onClose?.(event, ctx) === true) return;
+      if (options.onClose?.(event, ctx) === true) {
+        return;
+      }
       fail(new ChannelError(closedMessage));
     });
     ws.addEventListener("message", (event) => {
@@ -128,7 +148,9 @@ export function pushSession(
   return connect(
     (frame) => {
       const message = read(frame);
-      if (message === undefined) return;
+      if (message === undefined) {
+        return;
+      }
       cursor = message.cursor;
       if (waiter !== undefined) {
         const take = waiter;
@@ -146,35 +168,46 @@ export function pushSession(
       const session: ChannelSession = {
         account: socket.account,
         poll(from) {
-          if (failed !== undefined) return Promise.reject(failed);
-          if (signal.aborted)
+          if (failed !== undefined) {
+            return Promise.reject(failed);
+          }
+          if (signal.aborted) {
             return Promise.reject(new DOMException("aborted", "AbortError"));
+          }
           const pending = queue.splice(0);
-          if (pending.length > 0)
+          if (pending.length > 0) {
             return Promise.resolve({
               messages: pending,
-              cursor: cursor || from || "",
+              cursor: cursor || (from ?? "") || "",
             });
+          }
           return new Promise((resolve, reject) => {
             // The session's signal lives as long as the channel. A listener left on it after
             // this wait ends piles up across polls (`MaxListenersExceededWarning`).
             const listen = new AbortController();
-            const stop = () => listen.abort();
-            waiter = (messages) => {
-              stop();
-              resolve({ messages, cursor: cursor || from || "" });
+            const stop = (): void => {
+              listen.abort();
             };
-            failWaiter = (error) => {
+            waiter = (messages): void => {
+              stop();
+              resolve({ messages, cursor: cursor || (from ?? "") || "" });
+            };
+            failWaiter = (error): void => {
               stop();
               reject(error);
             };
             signal.addEventListener(
               "abort",
-              () => die(new DOMException("aborted", "AbortError")),
+              () => {
+                die(new DOMException("aborted", "AbortError"));
+              },
               { signal: listen.signal },
             );
-            if (signal.aborted) die(new DOMException("aborted", "AbortError"));
-            else if (failed !== undefined) die(failed);
+            if (signal.aborted) {
+              die(new DOMException("aborted", "AbortError"));
+            } else if (failed !== undefined) {
+              die(failed);
+            }
           });
         },
         close() {

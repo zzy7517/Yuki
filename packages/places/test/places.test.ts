@@ -2,7 +2,13 @@
  * Places on a real POSIX filesystem (a temporary home), and on a Windows one kept in memory, so
  * both sets of rules are exercised wherever the tests run.
  */
-import type { PlaceRunner, RunResult } from "../src";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type PlaceRunner,
+  type RunResult,
+  Places,
+  SEARCH_LIMITS,
+} from "../src";
 import {
   mkdir,
   mkdtemp,
@@ -14,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Places, SEARCH_LIMITS } from "../src";
+
 import { fakeFs } from "./fake-fs";
 
 const ok = (stdout = ""): RunResult => ({ code: 0, stdout, stderr: "" });
@@ -31,13 +37,18 @@ function programs(
   const calls: string[][] = [];
   const run: PlaceRunner = async (command, args) => {
     calls.push([command, ...args]);
-    if (command === "git")
+    if (command === "git") {
       return options.git === false ? missing : ok("git version 2.45.0");
+    }
     if (command === "gh") {
       const gh = options.gh ?? "missing";
-      if (gh === "missing") return missing;
-      if (args[0] === "--version") return ok("gh version 2.60.0");
-      if (args[0] === "auth")
+      if (gh === "missing") {
+        return missing;
+      }
+      if (args[0] === "--version") {
+        return ok("gh version 2.60.0");
+      }
+      if (args[0] === "auth") {
         return gh === "ready"
           ? ok()
           : {
@@ -45,6 +56,7 @@ function programs(
               stdout: "",
               stderr: "You are not logged into any GitHub hosts.",
             };
+      }
       return ok(JSON.stringify(options.repos ?? []));
     }
     return missing;
@@ -54,18 +66,22 @@ function programs(
 
 const made: string[] = [];
 afterEach(async () => {
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function home(): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "eta-places-")));
+  const temporary = await mkdtemp(join(tmpdir(), "eta-places-"));
+  const dir = await realpath(temporary);
   made.push(dir);
   return dir;
 }
 
 const dirs = async (root: string, paths: string[]) => {
-  for (const path of paths) await mkdir(join(root, path), { recursive: true });
+  for (const path of paths) {
+    await mkdir(join(root, path), { recursive: true });
+  }
 };
 
 describe("list", () => {
@@ -103,7 +119,8 @@ describe("list", () => {
     const at = await home();
     await writeFile(join(at, "file"), "x");
     const places = new Places({ home: at, os: "linux", run: programs().run });
-    expect((await places.list()).path).toBe(at);
+    const rootListing = await places.list();
+    expect(rootListing.path).toBe(at);
     await expect(places.list("~/nope")).rejects.toMatchObject({
       failure: { code: "not_found" },
     });
@@ -113,7 +130,7 @@ describe("list", () => {
     await expect(places.list("relative")).rejects.toMatchObject({
       failure: { code: "not_absolute" },
     });
-    await expect(places.list("C:\\Users")).rejects.toMatchObject({
+    await expect(places.list(String.raw`C:\Users`)).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
   });
@@ -122,13 +139,15 @@ describe("list", () => {
     const fs = fakeFs(
       "win32",
       [
-        "C:\\Users\\Ada\\code\\eta\\.git",
-        "C:\\Users\\Ada\\AppData\\Local",
-        "C:\\Users\\Ada\\Documents",
-        "D:\\work",
+        String.raw`C:\Users\Ada\code\eta\.git`,
+        String.raw`C:\Users\Ada\AppData\Local`,
+        String.raw`C:\Users\Ada\Documents`,
+        String.raw`D:\work`,
       ],
       {
-        links: { "C:\\Users\\Ada\\My Documents": "C:\\Users\\Ada\\Documents" },
+        links: {
+          "C:\\Users\\Ada\\My Documents": String.raw`C:\Users\Ada\Documents`,
+        },
       },
     );
     const places = new Places({
@@ -138,7 +157,7 @@ describe("list", () => {
       run: programs().run,
     });
     const listing = await places.list("~");
-    expect(listing.path).toBe("C:\\Users\\Ada");
+    expect(listing.path).toBe(String.raw`C:\Users\Ada`);
     expect(listing.display).toBe("~");
     expect(listing.drives).toEqual(["C:\\", "D:\\"]);
     expect(listing.entries.map((e) => [e.name, e.hidden])).toEqual([
@@ -209,9 +228,12 @@ describe("list", () => {
     expect(listing.entries.filter((e) => e.kind === undefined)).toHaveLength(3);
     expect(listing.truncated).toBe(false);
     // Asked of without `files`, the same directory lists what it always did.
-    expect(
-      (await places.list("~/Developer")).entries.map((entry) => entry.name),
-    ).toEqual(["all-notes", "eta", "notes"]);
+    const directories = await places.list("~/Developer");
+    expect(directories.entries.map((entry) => entry.name)).toEqual([
+      "all-notes",
+      "eta",
+      "notes",
+    ]);
     // As a machine is asked of it, the flag travels with the op.
     const served = await places.serve({
       op: "list",
@@ -224,8 +246,9 @@ describe("list", () => {
   it("with `files`, keeps to the listing's cap, the directories first and the hidden last", async () => {
     const at = await home();
     await dirs(at, ["many/a", "many/b"]);
-    for (let i = 0; i < 999; i += 1)
+    for (let i = 0; i < 999; i += 1) {
       await writeFile(join(at, "many", `f${String(i).padStart(4, "0")}`), "x");
+    }
     await writeFile(join(at, "many", ".hidden"), "x");
     const places = new Places({ home: at, os: "linux", run: programs().run });
     const listing = await places.list("~/many", true);
@@ -247,7 +270,7 @@ describe("list", () => {
       listing.entries
         .slice(2)
         .map((entry) => entry.name)
-        .every((name, i, all) => i === 0 || all[i - 1]! <= name),
+        .every((name, i, all) => i === 0 || expectPresent(all[i - 1]) <= name),
     ).toBe(true);
     // Without `files`, nothing of the files is said, and the cap is not reached.
     expect(await places.list("~/many")).toMatchObject({
@@ -258,6 +281,21 @@ describe("list", () => {
 });
 
 describe("search", () => {
+  it("reports truncation only when a typed path leaves out a match", async () => {
+    const at = await home();
+    await dirs(at, ["Developer/new-project", "Developer/new-project-copy"]);
+    const places = new Places({ home: at, os: "linux", run: programs().run });
+    expect(await places.search("~/Developer/new-p", 2)).toMatchObject({
+      truncated: false,
+    });
+    expect(await places.search("~/Developer/new-project", 1)).toMatchObject({
+      truncated: true,
+    });
+    expect(await places.search("~/Developer/new-project", 2)).toMatchObject({
+      truncated: false,
+    });
+  });
+
   it("finds directories by name under the home, the name's match first", async () => {
     const at = await home();
     await dirs(at, [
@@ -277,10 +315,12 @@ describe("search", () => {
       true,
     );
     // Across the path when the name alone does not match.
-    expect(
-      (await places.search("eta web")).matches.map((m) => m.display),
-    ).toContain("~/Developer/eta/apps/web");
-    expect((await places.search("")).matches).toEqual([]);
+    const crossPath = await places.search("eta web");
+    expect(crossPath.matches.map((m) => m.display)).toContain(
+      "~/Developer/eta/apps/web",
+    );
+    const empty = await places.search("");
+    expect(empty.matches).toEqual([]);
   });
 
   it("skips node_modules, .git, hidden directories and links, and keeps to its depth", async () => {
@@ -293,7 +333,8 @@ describe("search", () => {
       "a/target-ok",
     ]);
     const places = new Places({ home: at, os: "linux", run: programs().run });
-    const names = (await places.search("target")).matches.map((m) => m.name);
+    const targets = await places.search("target");
+    const names = targets.matches.map((m) => m.name);
     expect(names).toEqual(["target-ok"]);
     expect(SEARCH_LIMITS.maxDepth).toBeLessThan(8);
   });
@@ -311,51 +352,56 @@ describe("search", () => {
     const found = await places.search("proj", 5);
     expect(found.matches).toHaveLength(5);
     expect(found.truncated).toBe(true);
-    expect((await places.search("proj", 500)).matches).toHaveLength(12);
+    const allProjects = await places.search("proj", 500);
+    expect(allProjects.matches).toHaveLength(12);
   });
 
   it("reuses a directory's listing for a moment", async () => {
     const at = await home();
     await dirs(at, ["one"]);
-    let now = 1_000;
+    let now = 1000;
     const places = new Places({
       home: at,
       os: "linux",
       run: programs().run,
       now: () => now,
     });
-    expect((await places.search("two")).matches).toEqual([]);
+    const before = await places.search("two");
+    expect(before.matches).toEqual([]);
     await dirs(at, ["two"]);
-    expect((await places.search("two")).matches).toEqual([]);
+    const cached = await places.search("two");
+    expect(cached.matches).toEqual([]);
     now += SEARCH_LIMITS.cacheMs + 1;
-    expect((await places.search("two")).matches.map((m) => m.name)).toEqual([
-      "two",
-    ]);
+    const expired = await places.search("two");
+    expect(expired.matches.map((m) => m.name)).toEqual(["two"]);
   });
 
   it("a typed path lists inside it, hidden ones too", async () => {
     const at = await home();
     await dirs(at, ["Developer/new-thing", "Developer/newer", ".config/app"]);
     const places = new Places({ home: at, os: "linux", run: programs().run });
-    expect(
-      (await places.search("~/Developer/new")).matches.map((m) => m.display),
-    ).toEqual(["~/Developer/new-thing", "~/Developer/newer"]);
-    expect(
-      (await places.search("~/.config")).matches.map((m) => m.display),
-    ).toEqual(["~/.config"]);
-    expect(
-      (await places.search("~/.co")).matches.map((m) => m.display),
-    ).toEqual(["~/.config"]);
-    expect(
-      (await places.search(`${at}/Developer/`)).matches.map((m) => m.display),
-    ).toEqual(["~/Developer", "~/Developer/new-thing", "~/Developer/newer"]);
+    const matching = await places.search("~/Developer/new");
+    expect(matching.matches.map((m) => m.display)).toEqual([
+      "~/Developer/new-thing",
+      "~/Developer/newer",
+    ]);
+    const hidden = await places.search("~/.config");
+    expect(hidden.matches.map((m) => m.display)).toEqual(["~/.config"]);
+    const prefix = await places.search("~/.co");
+    expect(prefix.matches.map((m) => m.display)).toEqual(["~/.config"]);
+    const allChildren = await places.search(`${at}/Developer/`);
+    expect(allChildren.matches.map((m) => m.display)).toEqual([
+      "~/Developer",
+      "~/Developer/new-thing",
+      "~/Developer/newer",
+    ]);
   });
 
   it("on Windows, a drive path is typed and the home is walked with backslashes", async () => {
     const fs = fakeFs("win32", [
-      "C:\\Users\\Ada\\code\\eta",
-      "C:\\Users\\Ada\\AppData\\eta-cache",
-      "D:\\eta-data",
+      String.raw`C:\Users\Ada\code\eta`,
+      String.raw`C:\Users\Ada\AppData\eta-cache`,
+      String.raw`D:\eta-data`,
     ]);
     const places = new Places({
       home: "C:\\Users\\Ada",
@@ -363,20 +409,22 @@ describe("search", () => {
       fs,
       run: programs().run,
     });
-    expect((await places.search("eta")).matches.map((m) => m.display)).toEqual([
-      "~\\code\\eta",
+    const inHome = await places.search("eta");
+    expect(inHome.matches.map((m) => m.display)).toEqual([
+      String.raw`~\code\eta`,
     ]);
-    expect((await places.search("D:\\et")).matches.map((m) => m.path)).toEqual([
-      "D:\\eta-data",
-    ]);
-    expect((await places.search("d:/")).matches.map((m) => m.path)).toEqual([
+    const drive = await places.search(String.raw`D:\et`);
+    expect(drive.matches.map((m) => m.path)).toEqual([String.raw`D:\eta-data`]);
+    const root = await places.search("d:/");
+    expect(root.matches.map((m) => m.path)).toEqual([
       "d:\\",
-      "d:\\eta-data",
+      String.raw`d:\eta-data`,
     ]);
     // A POSIX path on Windows is a name to look for, not a place.
-    expect((await places.search("/eta")).matches.map((m) => m.display)).toEqual(
-      ["~\\code\\eta"],
-    );
+    const byName = await places.search("/eta");
+    expect(byName.matches.map((m) => m.display)).toEqual([
+      String.raw`~\code\eta`,
+    ]);
   });
 });
 
@@ -388,7 +436,8 @@ describe("mkdir", () => {
       path: join(at, "fresh"),
       display: "~/fresh",
     });
-    expect((await places.list("~/fresh")).entries).toEqual([]);
+    const created = await places.list("~/fresh");
+    expect(created.entries).toEqual([]);
     await expect(places.mkdir("~", "fresh")).rejects.toMatchObject({
       failure: { code: "exists" },
     });
@@ -404,7 +453,7 @@ describe("mkdir", () => {
   });
 
   it("on Windows: a drive parent, and the names Windows refuses", async () => {
-    const fs = fakeFs("win32", ["C:\\Users\\Ada", "D:\\work"]);
+    const fs = fakeFs("win32", [String.raw`C:\Users\Ada`, String.raw`D:\work`]);
     const places = new Places({
       home: "C:\\Users\\Ada",
       os: "win32",
@@ -422,7 +471,7 @@ describe("mkdir", () => {
     await expect(places.mkdir("~", "con")).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
-    await expect(places.mkdir("~", "a\\b")).rejects.toMatchObject({
+    await expect(places.mkdir("~", String.raw`a\b`)).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
   });
@@ -444,7 +493,7 @@ describe("resolve", () => {
       directory: false,
     });
     expect(await places.resolve("~/none")).toMatchObject({ exists: false });
-    const fs = fakeFs("win32", ["C:\\Users\\Ada\\code"]);
+    const fs = fakeFs("win32", [String.raw`C:\Users\Ada\code`]);
     const win = new Places({
       home: "C:\\Users\\Ada",
       os: "win32",
@@ -507,6 +556,8 @@ describe("capabilities and repositories", () => {
     const ready = programs({
       gh: "ready",
       repos: [
+        null,
+        { fullName: 123 },
         {
           fullName: "0xfe-project/eta",
           description: "",
@@ -560,7 +611,10 @@ describe("serve", () => {
       ok: false,
       failure: { code: "not_absolute" },
     });
-    expect(await places.serve({ op: "teleport" } as never)).toMatchObject({
+    expect(
+      await places.serve({ op: "clone", url: "file://invalid", target: 7 }),
+    ).toEqual({ ok: false, failure: { code: "invalid" } });
+    expect(await places.serve({ op: "teleport" })).toMatchObject({
       ok: false,
       failure: { code: "unsupported" },
     });

@@ -1,6 +1,8 @@
 /*
  * Shared helpers for the SSH agent/task test suites (`ssh-agents*.test.ts`).
  */
+import { sqlText, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -38,7 +40,7 @@ export const runIs = async (
     `the run of the task to be ${status} (it reads ${runOf(world, taskId)?.status}: ${runOf(world, taskId)?.error ?? ""})`,
     60_000,
   );
-  return runOf(world, taskId)!;
+  return expectPresent(runOf(world, taskId));
 };
 
 // The scripted CLI ends with a tool call and no final text. When the host
@@ -54,7 +56,8 @@ export async function expectMissedReport(
     session_id: sessionId,
   });
   expect(
-    world.host.store.value<string>(
+    world.host.store.readValue(
+      sqlText,
       "SELECT status FROM task WHERE id = ?",
       taskId,
     ),
@@ -96,7 +99,7 @@ export const textOf = (world: World, sessionId: string): string =>
 
 /** The pieces the scripted CLI said so far, in the order they were read. */
 export const pieces = (world: World, sessionId: string): number[] =>
-  [...textOf(world, sessionId).matchAll(/piece (\d+)\/\d+/g)].map((one) =>
+  [...textOf(world, sessionId).matchAll(/piece (\d+)\/\d+/gu)].map((one) =>
     Number(one[1]),
   );
 
@@ -107,10 +110,13 @@ export const sessionsOf = (world: World, hostId: string) =>
 
 /** What the machine calls a session of the host's, by the host's id of it. */
 export const nativeOf = (world: World, sessionId: string): string =>
-  world.host.store.value<string>(
-    "SELECT native_id FROM session WHERE id = ?",
-    sessionId,
-  )!;
+  expectPresent(
+    world.host.store.readValue(
+      sqlNullableText,
+      "SELECT native_id FROM session WHERE id = ?",
+      sessionId,
+    ),
+  );
 
 /** Wait until the machine no longer has the session live. */
 export const goneFrom = async (
@@ -122,16 +128,21 @@ export const goneFrom = async (
     const one = (await sessionsOf(world, hostId)).find(
       (it) => it.sessionId === native,
     );
-    if (one === undefined || !one.live) return;
-    if (Date.now() > end)
+    if (one === undefined || !one.live) {
+      return;
+    }
+    if (Date.now() > end) {
       throw new Error(`the session ${native} is live on the machine still`);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
   }
 };
 
 /** What a turn ended by the machine's word of a session's end says, and must not, here. */
 export const ENDED_THERE =
-  /stopped before this reply finished|ended on the machine/;
+  /stopped before this reply finished|ended on the machine/u;
 
 /** Wait until a host's connection is in a status, on a host that is up. */
 export const standing = (
@@ -162,7 +173,7 @@ export const longTurns = (
   for (const args of [
     ["add", "."],
     ["commit", "--quiet", "-m", "Knobs"],
-  ])
+  ]) {
     execFileSync("git", [
       "-C",
       repo,
@@ -172,6 +183,7 @@ export const longTurns = (
       "user.email=tests@example.invalid",
       ...args,
     ]);
+  }
 };
 
 /** The lab's fake `claude` on the "host's" PATH: through oar's own Claude adapter, which keeps a session's id when the conversation is resumed. */

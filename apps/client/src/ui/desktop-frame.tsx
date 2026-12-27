@@ -1,9 +1,23 @@
-import type { ResizeEdge, WindowRef, WindowState } from "nsh/desktop";
-import type { ViewProps, ViewStyle } from "nsh";
-import type { light } from "./theme";
-import { colorScheme, context, effect, Image, platform, View } from "nsh";
-import { currentWindow, isAvailable } from "nsh/desktop";
-import { colors, row } from "./theme";
+import {
+  type ResizeEdge,
+  type WindowRef,
+  type WindowState,
+  currentWindow,
+  isAvailable,
+} from "nsh/desktop";
+import {
+  type ViewProps,
+  type ViewStyle,
+  colorScheme,
+  context,
+  effect,
+  Image,
+  platform,
+  View,
+  type JSX,
+} from "nsh";
+import { type light, colors, row } from "./theme";
+
 import { border, control, icon, layer, opacity, space } from "./tokens";
 import { useText } from "../i18n";
 import { hint } from "./tooltip";
@@ -18,16 +32,18 @@ const symbols = {
 
 export const nativeWindowControls = platform.os === "macos";
 
-export function trafficLightWidth(win?: WindowRef) {
-  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+export function trafficLightWidth(win?: WindowRef): number {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen") {
     return 0;
+  }
   // Keep the tools clear even before AppKit reports the title bar area.
   return win.titleBar().left || space[64];
 }
 
-export function trafficLightHeight(win?: WindowRef) {
-  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+export function trafficLightHeight(win?: WindowRef): number {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen") {
     return 0;
+  }
   return win.titleBar().height || control.lg;
 }
 
@@ -69,11 +85,14 @@ export function fitWindowBounds(
     bounds.size.height <= 0 ||
     visible.size.width <= 0 ||
     visible.size.height <= 0
-  )
+  ) {
     return null;
+  }
   const overflowX = bounds.size.width > visible.size.width;
   const overflowY = bounds.size.height > visible.size.height;
-  if (!overflowX && !overflowY) return null;
+  if (!overflowX && !overflowY) {
+    return null;
+  }
   return {
     origin: {
       x: overflowX ? visible.origin.x : bounds.origin.x,
@@ -89,11 +108,15 @@ export function fitWindowBounds(
 /** Clamp an overflowing normal window once on startup without touching fitting or restored bounds. */
 export function useStartupWindowBoundsGuard(
   win: Pick<WindowRef, "state" | "setBounds"> | undefined,
-) {
-  if (!win) return;
+): void {
+  if (!win) {
+    return;
+  }
   let checked = false;
   effect(() => {
-    if (checked) return;
+    if (checked) {
+      return;
+    }
     const state = win.state();
     if (
       !state?.display ||
@@ -101,12 +124,17 @@ export function useStartupWindowBoundsGuard(
       state.minimized ||
       state.bounds.size.width <= 0 ||
       state.bounds.size.height <= 0
-    )
+    ) {
       return;
+    }
     checked = true;
-    if (state.mode !== "normal") return;
+    if (state.mode !== "normal") {
+      return;
+    }
     const fitted = fitWindowBounds(state.bounds, state.display.visibleBounds);
-    if (fitted) win.setBounds(fitted);
+    if (fitted) {
+      win.setBounds(fitted);
+    }
   });
 }
 
@@ -114,12 +142,16 @@ export function useStartupWindowBoundsGuard(
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native
 // resizing and full-screen behavior while letting the app draw underneath.
 export function useDesktopFrame(): WindowRef | undefined {
-  if (!isAvailable) return undefined;
+  if (!isAvailable) {
+    return undefined;
+  }
   const win = currentWindow();
   effect(() => {
-    if (nativeWindowControls)
+    if (nativeWindowControls) {
       win.set({ titleBar: { style: "hidden", height: control.lg } });
-    else win.set({ frame: "none" });
+    } else {
+      win.set({ frame: "none" });
+    }
   });
   return win;
 }
@@ -131,8 +163,10 @@ export function desktopTranslucent(): boolean {
 export function useWindowBackdrop(
   win: WindowRef | undefined,
   translucent: () => boolean,
-) {
-  if (!win) return;
+): void {
+  if (!win) {
+    return;
+  }
   effect(() => {
     const glass = translucent();
     win.set({
@@ -145,7 +179,9 @@ export function useWindowBackdrop(
 export function chromeBackdrop(
   enabled = true,
 ): Pick<ViewProps, "macos" | "windows"> {
-  if (!enabled || !desktopTranslucent()) return {};
+  if (!enabled || !desktopTranslucent()) {
+    return {};
+  }
   return {
     macos: {
       backdrop: {
@@ -166,10 +202,10 @@ export function chromeSurface(c: typeof light, enabled = true): string {
 
 /** Let the OS handle each press, including snap layouts, zoom and close requests.
  * Browser windows and in-app dialogs never get these desktop hit targets. */
-export function WindowControls(props: { win: WindowRef }) {
+export function WindowControls(props: { win: WindowRef }): JSX.Element {
   const text = useText();
   const c = colors();
-  const restore = () => {
+  const restore = (): boolean => {
     const mode = props.win.state()?.mode;
     return mode === "maximized" || mode === "fullScreen";
   };
@@ -177,7 +213,7 @@ export function WindowControls(props: { win: WindowRef }) {
     <View style={{ ...row, flexShrink: 0, gap: space[1] }}>
       <Each of={["minimize", "maximize", "close"] as const}>
         {(action) => {
-          const symbol = () =>
+          const symbol = (): "close" | "minimize" | "maximize" | "restore" =>
             action() === "maximize" && restore() ? "restore" : action();
           const label = () =>
             text(
@@ -243,7 +279,7 @@ const grips: Record<ResizeEdge, ViewStyle> = {
   bottomRight: { ...corner, bottom: edge, right: edge },
 };
 
-export function WindowResizeEdges(props: { win: WindowRef }) {
+export function WindowResizeEdges(props: { win: WindowRef }): JSX.Element {
   return (
     <If when={props.win.state()?.mode === "normal"}>
       <Each of={Object.keys(grips) as ResizeEdge[]}>

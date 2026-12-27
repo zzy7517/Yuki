@@ -1,10 +1,26 @@
 import { projectLocation } from "./directories";
-import type { ProjectView } from "@yuki/client-contracts";
-import type { JSX, Signal, ViewStyle } from "nsh";
-import type { Layout } from "../../components";
-import type { EmptyAction } from "../../components/empty-state";
-import { computed, effect, Scroll, signal, View } from "nsh";
+import type { ProjectView, SshHostView } from "@yuki/client-contracts";
 import {
+  type JSX,
+  type Signal,
+  type ViewStyle,
+  computed,
+  effect,
+  Scroll,
+  signal,
+  View,
+} from "nsh";
+
+import { type EmptyAction, EmptyState } from "../../components/empty-state";
+
+import { ListSkeleton } from "../../components/loading-skeleton";
+
+import { showToast } from "../../components/toast";
+import {
+  ConfirmDialog,
+  FloatingBar,
+  SearchField,
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -18,10 +34,6 @@ import {
   row,
   textFaces,
   textStyle,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { ListSkeleton } from "../../components/loading-skeleton";
-import {
   border,
   control,
   icon,
@@ -30,11 +42,11 @@ import {
   shadow,
   space,
   weight,
-} from "../../components/tokens";
-import { CheckControl } from "../../ui/selection-controls";
-import { showToast } from "../../components/toast";
-import { ConfirmDialog, FloatingBar, SearchField } from "../../ui";
-import { createDataTable, DataTableToolbar } from "../../ui/data-table";
+  CheckControl,
+  createDataTable,
+  DataTableToolbar,
+} from "../../ui";
+
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -56,23 +68,25 @@ type ViewMode = "list" | "board";
  * What a project is to the list: its tasks and its last change. A host that says nothing of
  * them leaves a project with no tasks and its last change at its own.
  */
-const doneOf = (project: ProjectView) => project.tasks?.done ?? 0;
-const totalOf = (project: ProjectView) => project.tasks?.total ?? 0;
-const activityOf = (project: ProjectView) =>
+const doneOf = (project: ProjectView): number => project.tasks?.done ?? 0;
+const totalOf = (project: ProjectView): number => project.tasks?.total ?? 0;
+const activityOf = (project: ProjectView): number =>
   project.lastActivityAt ?? project.updatedAt;
 /** What kind of directory it is, as the list says it. */
-const kindOf = (project: ProjectView) =>
+const kindOf = (project: ProjectView): string =>
   project.mode === "git"
     ? uiText("projectKindGitProject")
     : project.git === true
       ? uiText("projectKindGit")
       : uiText("projectKindFolder");
-const isGit = (project: ProjectView) =>
+const isGit = (project: ProjectView): boolean =>
   project.mode === "git" || project.git === true;
 /** How far its tasks are: not started, under way, or all of them done. */
-const progressOf = (project: ProjectView) => {
+const progressOf = (project: ProjectView): "none" | "done" | "started" => {
   const total = totalOf(project);
-  if (total === 0) return "none" as const;
+  if (total === 0) {
+    return "none" as const;
+  }
   return doneOf(project) >= total ? ("done" as const) : ("started" as const);
 };
 
@@ -116,7 +130,7 @@ const groupHeight = 40;
 export function Projects(props: {
   layout: Layout;
   taskId: string;
-  onDetailChange?: (visible: boolean) => void;
+  onDetailChange?: (projectId: string) => void;
   onOpenTask: (id: string) => void;
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
@@ -131,36 +145,43 @@ export function Projects(props: {
   onOpenContact?: (projectId: string, agentId: string) => void;
   /** The project whose page is to open (its settings), and when that was asked. */
   openProject?: { id: string; n: number } | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   /** The project whose page is open, by id. */
   const open = signal("");
   /** A project entered: the project's own page. */
-  const enter = (id: string) => open.set(id);
-  const settings = (id: string) => open.set(id);
+  const enter = (id: string): void => {
+    open.set(id);
+  };
+  const settings = (id: string): void => {
+    open.set(id);
+  };
   effect(() => {
     const asked = props.openProject;
-    if (asked && host.projects().some((entry) => entry.id === asked.id))
+    if (asked && host.projects().some((entry) => entry.id === asked.id)) {
       open.set(asked.id);
+    }
   });
   /** The dialog from the empty state, which opens on its start. */
   const adding = signal(false);
   const list = createProjectListState();
-  const opened = () => host.projects().find((entry) => entry.id === open());
+  const opened = (): ProjectView | undefined =>
+    host.projects().find((entry) => entry.id === open());
   effect(() => {
     if (open() !== "" && !opened() && host.state().status === "open") {
       open.set("");
     }
   });
-  effect(() => props.onDetailChange?.(!!opened()));
+  effect(() => props.onDetailChange?.(opened()?.id ?? ""));
   /** The project whose page was shown before the last change. */
   let page = "";
   effect(() => {
     const now = open();
     const left = page;
     page = now;
-    if (left !== "" && left !== now && props.taskId !== "")
+    if (left !== "" && left !== now && props.taskId !== "") {
       props.onLeaveTasks();
+    }
   });
   return (
     <>
@@ -172,7 +193,9 @@ export function Projects(props: {
             list={list}
             onOpen={enter}
             onSettings={settings}
-            onAdd={() => adding.set(true)}
+            onAdd={() => {
+              adding.set(true);
+            }}
             onAdded={enter}
           />
         }
@@ -182,15 +205,21 @@ export function Projects(props: {
             layout={props.layout}
             project={project()}
             taskId={props.taskId}
-            onBack={() => open.set("")}
+            onBack={() => {
+              open.set("");
+            }}
             onOpenTask={props.onOpenTask}
             onRelatedTask={props.onRelatedTask}
             onCloseTask={props.onCloseTask}
             onLeaveTasks={props.onLeaveTasks}
-            onCreateTask={() => props.onCreateTask(project().id)}
+            onCreateTask={() => {
+              props.onCreateTask(project().id);
+            }}
             onOpenConversation={props.onOpenConversation}
             onOpenContact={props.onOpenContact}
-            onNewTopic={() => props.onNewTopic(project().id)}
+            onNewTopic={() => {
+              props.onNewTopic(project().id);
+            }}
           />
         )}
       </If>
@@ -198,7 +227,9 @@ export function Projects(props: {
         <AddProjectDialog
           layout={props.layout}
           empty
-          onClose={() => adding.set(false)}
+          onClose={() => {
+            adding.set(false);
+          }}
           onAdded={(id) => {
             adding.set(false);
             enter(id);
@@ -211,7 +242,7 @@ export function Projects(props: {
 
 /** The scope choices, as the title's menu takes them. */
 const scopes = () => ["all", "active", "archived"] as const;
-const scopeLabel = (scope: Scope) =>
+const scopeLabel = (scope: Scope): string =>
   uiText(
     scope === "all"
       ? "projectScopeAll"
@@ -248,6 +279,14 @@ function createProjectListState() {
   };
 }
 
+const toggleIn = (target: Signal<string[]>, value: string): void => {
+  target.set(
+    target().includes(value)
+      ? target().filter((one) => one !== value)
+      : [...target(), value],
+  );
+};
+
 function ProjectList(props: {
   layout: Layout;
   list: ReturnType<typeof createProjectListState>;
@@ -259,13 +298,13 @@ function ProjectList(props: {
   onAdd: () => void;
   /** A project added from the header's menu; it is entered. */
   onAdded: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   follow(() => "projects");
   const load = useLoadState({ targets: () => ["projects"] });
   const sshHosts = useSshHosts();
@@ -282,9 +321,10 @@ function ProjectList(props: {
   } = props.list;
   /** The projects ticked for what the batch bar does to them. */
   const selected = signal<string[]>([]);
-  const machineName = (machineId: string) =>
+  const machineName = (machineId: string): string | undefined =>
     sshHostOf(sshHosts(), machineId)?.name;
-  const all = () => host.projects().filter((entry) => entry.kind === "project");
+  const all = (): ProjectView[] =>
+    host.projects().filter((entry) => entry.kind === "project");
   const scoped = computed(() =>
     all().filter(
       (entry) =>
@@ -331,25 +371,31 @@ function ProjectList(props: {
    * project on another machine and none here has no such id to name, so the group is the one the
    * host calls its own — `machineId` of the projects that no SSH host claims.
    */
-  const localMachine = () => {
+  const localMachine = (): string => {
     const one = all().find(
-      (entry) => entry.machineId !== null && !machineName(entry.machineId),
+      (entry) =>
+        entry.machineId !== null && (machineName(entry.machineId) ?? "") === "",
     );
     return one?.machineId ?? "";
   };
   /** The board's columns: every value of the field, in its own order, and the empty ones too. */
-  const boardGroups = (field: GroupField, byKey: Map<string, Group>) => {
-    if (field === "kind")
+  const boardGroups = (
+    field: GroupField,
+    byKey: Map<string, Group>,
+  ): Group[] => {
+    if (field === "kind") {
       return [
         { key: "git", label: uiText("projectsFilterKindGit") },
         { key: "folder", label: uiText("projectsFilterKindFolder") },
       ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
-    if (field === "progress")
+    }
+    if (field === "progress") {
       return [
         { key: "none", label: uiText("projectsGroupNoTasks") },
         { key: "started", label: uiText("projectsGroupInProgress") },
         { key: "done", label: uiText("projectsGroupDone") },
       ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
+    }
     // This machine's column leads, and stands only when something of it is here.
     const here = byKey.get(localMachine());
     const rest = [...byKey.values()].filter(
@@ -360,15 +406,17 @@ function ProjectList(props: {
   const groups = computed<Group[]>(() => {
     const field = groupField();
     const items = listed();
-    if (field === "none") return [];
+    if (field === "none") {
+      return [];
+    }
     const byKey = new Map<string, Group>();
-    const add = (key: string, label: string, project: ProjectView) => {
+    const add = (key: string, label: string, project: ProjectView): void => {
       const one = byKey.get(key) ?? { key, label, items: [] };
       one.items.push(project);
       byKey.set(key, one);
     };
     for (const project of items) {
-      if (field === "kind")
+      if (field === "kind") {
         add(
           isGit(project) ? "git" : "folder",
           isGit(project)
@@ -376,7 +424,7 @@ function ProjectList(props: {
             : uiText("projectsFilterKindFolder"),
           project,
         );
-      else if (field === "machine")
+      } else if (field === "machine") {
         add(
           project.machineId ?? "__git__",
           project.machineId === null
@@ -384,7 +432,7 @@ function ProjectList(props: {
             : (machineName(project.machineId) ?? uiText("projectThisMachine")),
           project,
         );
-      else if (field === "progress") {
+      } else {
         const state = progressOf(project);
         add(
           state,
@@ -403,7 +451,7 @@ function ProjectList(props: {
     // shows only the ones that have rows.
     return view() === "board" ? boardGroups(field, byKey) : [...byKey.values()];
   });
-  const anyFilter = () =>
+  const anyFilter = (): boolean =>
     withoutKinds().length > 0 || withoutMachines().length > 0;
   /** Clear what hid every project: the search, the scope, the filters, or all of them. */
   const noMatchActions = (): EmptyAction[] =>
@@ -411,7 +459,9 @@ function ProjectList(props: {
       query().trim()
         ? {
             label: uiText("projectsClearSearch"),
-            onPress: () => query.set(""),
+            onPress: () => {
+              query.set("");
+            },
           }
         : undefined,
       anyFilter()
@@ -426,36 +476,38 @@ function ProjectList(props: {
       scope() !== "all"
         ? {
             label: uiText("projectsClearScope"),
-            onPress: () => scope.set("all"),
+            onPress: () => {
+              scope.set("all");
+            },
           }
         : undefined,
     ].filter((action) => action !== undefined);
-  const toggleIn = (target: Signal<string[]>, value: string) =>
-    target.set(
-      target().includes(value)
-        ? target().filter((one) => one !== value)
-        : [...target(), value],
-    );
-  const selectedProjects = () =>
+  const selectedProjects = (): ProjectView[] =>
     all().filter((entry) => selected().includes(entry.id));
-  const toggleSelected = (id: string) => toggleIn(selected, id);
-  const canDelete = () => host.can("projects.delete");
+  const toggleSelected = (id: string): void => {
+    toggleIn(selected, id);
+  };
+  const canDelete = (): boolean => host.can("projects.delete");
   const confirmingDelete = signal<string[]>([]);
   const deleting = signal(false);
-  const deleteError = signal<string | undefined>(undefined);
-  const closeDelete = () => {
+  const deleteError = signal<string | undefined>();
+  const closeDelete = (): void => {
     confirmingDelete.set([]);
     deleteError.set(undefined);
   };
-  const askDelete = (ids: string[]) => {
-    if (!ids.length) return;
+  const askDelete = (ids: string[]): void => {
+    if (ids.length === 0) {
+      return;
+    }
     deleteError.set(undefined);
     confirmingDelete.set(ids);
   };
   /** Soft-delete one or more archived projects; keeps local files and historical references intact. */
-  async function deleteProjects() {
+  async function deleteProjects(): Promise<void> {
     const ids = confirmingDelete();
-    if (!canDelete() || deleting() || !ids.length) return;
+    if (!canDelete() || deleting() || ids.length === 0) {
+      return;
+    }
     deleting.set(true);
     deleteError.set(undefined);
     try {
@@ -480,7 +532,7 @@ function ProjectList(props: {
     }
   }
   /** Put a project away, or bring it back; a refusal is said, and the row stays where it was. */
-  async function archiveOne(id: string, archived: boolean) {
+  async function archiveOne(id: string, archived: boolean): Promise<void> {
     try {
       await host.call("projects", "update", { projectId: id, archived });
     } catch (problem) {
@@ -490,14 +542,15 @@ function ProjectList(props: {
   }
   /** The same for every ticked project: what went through leaves the tick, what was refused stays
    * ticked, so the bar can be tried again. */
-  async function archiveSelected(archived: boolean) {
+  async function archiveSelected(archived: boolean): Promise<void> {
     const ids = selected();
     for (const id of ids) {
       const before = all().find((entry) => entry.id === id)?.archived;
       await archiveOne(id, archived);
       const after = all().find((entry) => entry.id === id)?.archived;
-      if (before !== after)
+      if (before !== after) {
         selected.set(selected().filter((one) => one !== id));
+      }
     }
   }
   /**
@@ -505,7 +558,7 @@ function ProjectList(props: {
    * from A. The order stays what it was only when the field is not changed (a column head pressed
    * again turns it around, where it is).
    */
-  const chooseSort = (field: SortField) => {
+  const chooseSort = (field: SortField): void => {
     sort.set(field);
     newestFirst.set(field === "activity");
   };
@@ -513,7 +566,7 @@ function ProjectList(props: {
    * How the Sort menu words the order the list is in; choosing the item turns the order around. By
    * time it is newest or oldest first, by name it is A to Z or Z to A.
    */
-  const orderLabel = () =>
+  const orderLabel = (): string =>
     uiText(
       sort() === "name"
         ? newestFirst()
@@ -553,7 +606,9 @@ function ProjectList(props: {
                     ).length,
                   )}
                   checked={scope() === one()}
-                  onSelect={() => scope.set(one())}
+                  onSelect={() => {
+                    scope.set(one());
+                  }}
                 />
               )}
             </Each>
@@ -585,19 +640,25 @@ function ProjectList(props: {
           <ActionItem
             label={uiText("projectsFilterKindGit")}
             checked={!withoutKinds().includes("git")}
-            onSelect={() => toggleIn(withoutKinds, "git")}
+            onSelect={() => {
+              toggleIn(withoutKinds, "git");
+            }}
           />
           <ActionItem
             label={uiText("projectsFilterKindFolder")}
             checked={!withoutKinds().includes("folder")}
-            onSelect={() => toggleIn(withoutKinds, "folder")}
+            onSelect={() => {
+              toggleIn(withoutKinds, "folder");
+            }}
           />
           <Each of={[...sshHosts()]} key={(one) => one.id}>
             {(one) => (
               <ActionItem
                 label={one().name}
                 checked={!withoutMachines().includes(one().machineId)}
-                onSelect={() => toggleIn(withoutMachines, one().machineId)}
+                onSelect={() => {
+                  toggleIn(withoutMachines, one().machineId);
+                }}
               />
             )}
           </Each>
@@ -623,7 +684,9 @@ function ProjectList(props: {
             selected={searching()}
             onPress={() => {
               searching.set(!searching());
-              if (!searching()) query.set("");
+              if (!searching()) {
+                query.set("");
+              }
             }}
           />
         </If>
@@ -652,34 +715,46 @@ function ProjectList(props: {
           <ActionItem
             label={uiText("projectsViewList")}
             checked={view() === "list"}
-            onSelect={() => view.set("list")}
+            onSelect={() => {
+              view.set("list");
+            }}
           />
           <ActionItem
             label={uiText("projectsViewBoard")}
             checked={view() === "board"}
-            onSelect={() => view.set("board")}
+            onSelect={() => {
+              view.set("board");
+            }}
           />
           <If when={view() === "list"}>
             <ActionItem
               label={uiText("projectsGroupNone")}
               checked={group() === "none"}
-              onSelect={() => group.set("none")}
+              onSelect={() => {
+                group.set("none");
+              }}
             />
           </If>
           <ActionItem
             label={uiText("projectsGroupKind")}
             checked={groupField() === "kind"}
-            onSelect={() => group.set("kind")}
+            onSelect={() => {
+              group.set("kind");
+            }}
           />
           <ActionItem
             label={uiText("projectsGroupMachine")}
             checked={groupField() === "machine"}
-            onSelect={() => group.set("machine")}
+            onSelect={() => {
+              group.set("machine");
+            }}
           />
           <ActionItem
             label={uiText("projectsGroupProgress")}
             checked={groupField() === "progress"}
-            onSelect={() => group.set("progress")}
+            onSelect={() => {
+              group.set("progress");
+            }}
           />
         </ActionMenu>
         <ActionMenu
@@ -692,16 +767,22 @@ function ProjectList(props: {
           <ActionItem
             label={uiText("projectsSortName")}
             checked={sort() === "name"}
-            onSelect={() => chooseSort("name")}
+            onSelect={() => {
+              chooseSort("name");
+            }}
           />
           <ActionItem
             label={uiText("projectsSortActivity")}
             checked={sort() === "activity"}
-            onSelect={() => chooseSort("activity")}
+            onSelect={() => {
+              chooseSort("activity");
+            }}
           />
           <ActionItem
             label={orderLabel()}
-            onSelect={() => newestFirst.set(!newestFirst())}
+            onSelect={() => {
+              newestFirst.set(!newestFirst());
+            }}
           />
         </ActionMenu>
         <AddProjectMenu
@@ -797,7 +878,9 @@ function ProjectList(props: {
                     onOpen={props.onOpen}
                     onSettings={props.onSettings}
                     onArchive={(id, archived) => void archiveOne(id, archived)}
-                    onDelete={(id) => askDelete([id])}
+                    onDelete={(id) => {
+                      askDelete([id]);
+                    }}
                   />
                 }
               >
@@ -811,14 +894,19 @@ function ProjectList(props: {
                   newestFirst={newestFirst()}
                   canDelete={canDelete()}
                   onSort={(field) => {
-                    if (sort() === field) newestFirst.set(!newestFirst());
-                    else chooseSort(field);
+                    if (sort() === field) {
+                      newestFirst.set(!newestFirst());
+                    } else {
+                      chooseSort(field);
+                    }
                   }}
                   onToggle={toggleSelected}
                   onOpen={props.onOpen}
                   onSettings={props.onSettings}
                   onArchive={(id, archived) => void archiveOne(id, archived)}
-                  onDelete={(id) => askDelete([id])}
+                  onDelete={(id) => {
+                    askDelete([id]);
+                  }}
                 />
               </If>
             }
@@ -829,7 +917,9 @@ function ProjectList(props: {
               onOpen={props.onOpen}
               onSettings={props.onSettings}
               onArchive={(id, archived) => void archiveOne(id, archived)}
-              onDelete={(id) => askDelete([id])}
+              onDelete={(id) => {
+                askDelete([id]);
+              }}
               selected={selected()}
               onToggle={toggleSelected}
             />
@@ -841,11 +931,13 @@ function ProjectList(props: {
           count={selectedProjects().length}
           archived={selectedProjects().every((entry) => entry.archived)}
           canDelete={canDelete()}
-          onClear={() => selected.set([])}
+          onClear={() => {
+            selected.set([]);
+          }}
           onArchive={(archived) => void archiveSelected(archived)}
-          onDelete={() =>
-            askDelete(selectedProjects().map((entry) => entry.id))
-          }
+          onDelete={() => {
+            askDelete(selectedProjects().map((entry) => entry.id));
+          }}
         />
       </If>
       <If when={canDelete() && confirmingDelete().length > 0}>
@@ -889,7 +981,7 @@ function ColumnHead(props: {
   onPress?: () => void;
   sorted?: boolean;
   descending?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   /** The label, and the arrow that says which way it sorts — before the label on a head that
    * stands to the right, so the caption's own right edge is the column's edge either way. */
@@ -897,17 +989,21 @@ function ColumnHead(props: {
     <>
       <If when={props.sorted && props.align === "right"}>
         <Icon
-          name={props.descending ? "down" : "arrowUp"}
+          name={props.descending === true ? "down" : "arrowUp"}
           size={icon.sm}
           tone="muted"
         />
       </If>
-      <Label variant="caption" tone={props.sorted ? "ink" : "muted"} lines={1}>
+      <Label
+        variant="caption"
+        tone={props.sorted === true ? "ink" : "muted"}
+        lines={1}
+      >
         {props.label}
       </Label>
       <If when={props.sorted && props.align !== "right"}>
         <Icon
-          name={props.descending ? "down" : "arrowUp"}
+          name={props.descending === true ? "down" : "arrowUp"}
           size={icon.sm}
           tone="muted"
         />
@@ -922,7 +1018,7 @@ function ColumnHead(props: {
       hoverStyle={props.onPress ? { backgroundColor: c().selected } : undefined}
       focusVisibleStyle={props.onPress ? focusRing(c(), "inset") : undefined}
       style={{
-        ...(props.flex
+        ...(props.flex === true
           ? { flex: 1, minWidth: 0 }
           : {
               ...(props.width === undefined ? {} : { width: props.width }),
@@ -957,9 +1053,9 @@ function TaskProgress(props: {
   done: number;
   /** Its own width; else it takes what is left. */
   width?: number;
-}) {
+}): JSX.Element {
   const c = colors();
-  const percent = () =>
+  const percent = (): number =>
     props.total === 0 ? 0 : Math.round((100 * props.done) / props.total);
   return (
     <View
@@ -1023,13 +1119,13 @@ function TaskProgress(props: {
 }
 
 /** The machine a project is on, as a capsule beside its name; nothing for one on this machine. */
-function MachineCapsule(props: { project: ProjectView }) {
+function MachineCapsule(props: { project: ProjectView }): JSX.Element {
   const sshHosts = useSshHosts();
-  const isGitProject = () => props.project.mode === "git";
-  const boundMachines = () =>
+  const isGitProject = (): boolean => props.project.mode === "git";
+  const boundMachines = (): number =>
     new Set((props.project.checkouts ?? []).map((one) => one.machineId)).size;
-  const where = () =>
-    props.project.machineId
+  const where = (): SshHostView | undefined =>
+    props.project.machineId !== null && props.project.machineId !== ""
       ? sshHostOf(sshHosts(), props.project.machineId)
       : undefined;
   const c = colors();
@@ -1084,7 +1180,10 @@ function MachineCapsule(props: { project: ProjectView }) {
 }
 
 /** The project's name, its machine and its marked state; a tablet has the path under them. */
-function NameCell(props: { project: ProjectView; path?: boolean }) {
+function NameCell(props: {
+  project: ProjectView;
+  path?: boolean;
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
@@ -1133,7 +1232,7 @@ function PressedRow(props: {
   onPress: () => void;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1150,7 +1249,7 @@ function PressedRow(props: {
         borderBottomWidth: 1,
         borderColor: c().border,
         cursor: "pointer",
-        opacity: props.faded ? opacity.muted : 1,
+        opacity: props.faded === true ? opacity.muted : 1,
         ...props.style,
       }}
     >
@@ -1164,7 +1263,7 @@ function RowCheck(props: {
   name: string;
   checked: boolean;
   onChange: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ width: column.check, flexShrink: 0 }}>
@@ -1189,7 +1288,7 @@ function RowMenu(props: {
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
   onDelete: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ width: column.menu, flexShrink: 0 }}>
@@ -1206,20 +1305,26 @@ function RowMenu(props: {
       >
         <ActionItem
           label={uiText("manageProject")}
-          onSelect={() => props.onSettings(props.project.id)}
+          onSelect={() => {
+            props.onSettings(props.project.id);
+          }}
         />
         <If
           when={props.project.archived}
           else={
             <ActionItem
               label={uiText("projectRemove")}
-              onSelect={() => props.onArchive(true)}
+              onSelect={() => {
+                props.onArchive(true);
+              }}
             />
           }
         >
           <ActionItem
             label={uiText("projectRestore")}
-            onSelect={() => props.onArchive(false)}
+            onSelect={() => {
+              props.onArchive(false);
+            }}
           />
           <If when={props.canDelete}>
             <ActionItem
@@ -1234,7 +1339,7 @@ function RowMenu(props: {
 }
 
 /** A group's band: what the rows under it share, and how many there are. */
-function GroupBand(props: { label: string; count: number }) {
+function GroupBand(props: { label: string; count: number }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1280,10 +1385,11 @@ function ProjectTable(props: {
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
   onDelete: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const layout = () => (props.tablet ? "tablet" : "desktop");
-  const rows = () =>
+  const layout = (): "desktop" | "tablet" =>
+    props.tablet ? "tablet" : "desktop";
+  const rows = (): Group[] =>
     props.grouped ? props.groups : [{ key: "", label: "", items: props.items }];
   /** The slots between the tick and the menu: the name takes what the others leave. */
   const Columns = (props2: {
@@ -1293,7 +1399,7 @@ function ProjectTable(props: {
     kind: JSX.Element;
     tasks: JSX.Element;
     activity: JSX.Element;
-  }) => (
+  }): JSX.Element => (
     <>
       <View style={{ width: column.icon, flexShrink: 0, alignItems: "center" }}>
         {props2.icon}
@@ -1305,7 +1411,7 @@ function ProjectTable(props: {
       {props2.activity}
     </>
   );
-  const Row = (project: ProjectView) => (
+  const Row = (project: ProjectView): JSX.Element => (
     <View
       style={{
         ...row,
@@ -1320,13 +1426,17 @@ function ProjectTable(props: {
       <RowCheck
         name={project.name}
         checked={props.selected.includes(project.id)}
-        onChange={() => props.onToggle(project.id)}
+        onChange={() => {
+          props.onToggle(project.id);
+        }}
       />
       {/* The row's own press, between its tick and its menu: the two keep their own targets. */}
       <View
         role="button"
         accessibilityLabel={project.name}
-        onPress={() => props.onOpen(project.id)}
+        onPress={() => {
+          props.onOpen(project.id);
+        }}
         hoverStyle={{ backgroundColor: c().selected }}
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{
@@ -1394,8 +1504,12 @@ function ProjectTable(props: {
         project={project}
         canDelete={props.canDelete}
         onSettings={props.onSettings}
-        onArchive={(archived) => props.onArchive(project.id, archived)}
-        onDelete={() => props.onDelete(project.id)}
+        onArchive={(archived) => {
+          props.onArchive(project.id, archived);
+        }}
+        onDelete={() => {
+          props.onDelete(project.id);
+        }}
       />
     </View>
   );
@@ -1428,7 +1542,9 @@ function ProjectTable(props: {
               <ColumnHead
                 label={uiText("projectName")}
                 flex
-                onPress={() => props.onSort("name")}
+                onPress={() => {
+                  props.onSort("name");
+                }}
                 sorted={props.sorting === "name"}
                 descending={props.newestFirst}
               />
@@ -1456,7 +1572,9 @@ function ProjectTable(props: {
                 label={uiText("projectActivity")}
                 width={column.activity[layout()]}
                 align="right"
-                onPress={() => props.onSort("activity")}
+                onPress={() => {
+                  props.onSort("activity");
+                }}
                 sorted={props.sorting === "activity"}
                 descending={props.newestFirst}
               />
@@ -1489,12 +1607,12 @@ function PhoneRows(props: {
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
   onDelete: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <Each of={props.items} key={(entry) => entry.id}>
       {(entry) => {
-        const project = () => entry();
+        const project = (): ProjectView => entry();
         return (
           <View
             style={{
@@ -1515,7 +1633,9 @@ function PhoneRows(props: {
                 minWidth: 0,
                 borderBottomWidth: 0,
               }}
-              onPress={() => props.onOpen(project().id)}
+              onPress={() => {
+                props.onOpen(project().id);
+              }}
             >
               <View
                 style={{
@@ -1586,10 +1706,12 @@ function PhoneRows(props: {
                 project={project()}
                 canDelete={props.canDelete}
                 onSettings={props.onSettings}
-                onArchive={(archived) =>
-                  props.onArchive(project().id, archived)
-                }
-                onDelete={() => props.onDelete(project().id)}
+                onArchive={(archived) => {
+                  props.onArchive(project().id, archived);
+                }}
+                onDelete={() => {
+                  props.onDelete(project().id);
+                }}
               />
             </View>
           </View>
@@ -1609,7 +1731,7 @@ function BoardCard(props: {
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
   onDelete: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1626,7 +1748,9 @@ function BoardCard(props: {
       <View
         role="button"
         accessibilityLabel={props.project.name}
-        onPress={() => props.onOpen(props.project.id)}
+        onPress={() => {
+          props.onOpen(props.project.id);
+        }}
         hoverStyle={{ backgroundColor: c().selectedSoft }}
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{
@@ -1688,7 +1812,9 @@ function BoardCard(props: {
         <CheckControl
           label={uiText("projectsSelect", { name: props.project.name })}
           checked={props.selected}
-          onChange={() => props.onToggle(props.project.id)}
+          onChange={() => {
+            props.onToggle(props.project.id);
+          }}
           size={icon.md}
           indicatorStyle={{
             borderColor: props.selected ? c().ink : c().strong,
@@ -1717,7 +1843,7 @@ function ProjectBoard(props: {
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
   onDelete: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <Scroll
@@ -1786,10 +1912,12 @@ function ProjectBoard(props: {
                         onToggle={props.onToggle}
                         onOpen={props.onOpen}
                         onSettings={props.onSettings}
-                        onArchive={(archived) =>
-                          props.onArchive(project().id, archived)
-                        }
-                        onDelete={() => props.onDelete(project().id)}
+                        onArchive={(archived) => {
+                          props.onArchive(project().id, archived);
+                        }}
+                        onDelete={() => {
+                          props.onDelete(project().id);
+                        }}
                       />
                     )}
                   </Each>
@@ -1826,7 +1954,7 @@ function BatchBar(props: {
   onClear: () => void;
   onArchive: (archived: boolean) => void;
   onDelete: () => void;
-}) {
+}): JSX.Element {
   return (
     <FloatingBar
       count={props.count}
@@ -1841,7 +1969,9 @@ function BatchBar(props: {
         icon={props.archived ? "refresh" : "archive"}
         tone="ghost"
         size={control.sm}
-        onPress={() => props.onArchive(!props.archived)}
+        onPress={() => {
+          props.onArchive(!props.archived);
+        }}
       />
       <If when={props.archived && props.canDelete}>
         <Button

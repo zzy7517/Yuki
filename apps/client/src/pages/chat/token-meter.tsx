@@ -1,16 +1,28 @@
+import type { EditorHandle } from "../../components/editor/plugin";
+import {
+  colors,
+  Icon,
+  Label,
+  row,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+  Meter,
+  ProgressRing,
+} from "../../ui";
 import type {
   ConversationMemberUsage,
   ConversationUsage,
 } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { colors, Icon, Label, row } from "../../components";
-import type { EditorHandle } from "../../components/editor/editor";
+import { View, type JSX } from "nsh";
+
 import { canHover, touchSlop } from "../../ui/pointer";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+
 import { formatLocale, uiText } from "../../i18n";
 import { createPressable } from "../../ui/behaviors";
-import { Meter } from "../../ui/meter";
-import { ProgressRing } from "../../ui/progress-ring";
+
 import {
   compactTokens,
   formatCompactCost,
@@ -23,7 +35,7 @@ import type { SessionDetails } from "./session-details";
 
 type ScopedUsage = ConversationMemberUsage | ConversationUsage;
 
-function usageFacts(u: ScopedUsage) {
+function usageFacts(u: ScopedUsage): string[] {
   const locale = formatLocale();
   const lines: string[] = [];
   if (u.cost !== null && u.cost > 0) {
@@ -47,8 +59,12 @@ function usageFacts(u: ScopedUsage) {
 }
 
 function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
-  if (fraction >= 0.9) return "red";
-  if (fraction >= 0.7) return "warning";
+  if (fraction >= 0.9) {
+    return "red";
+  }
+  if (fraction >= 0.7) {
+    return "warning";
+  }
   return "muted";
 }
 
@@ -58,12 +74,14 @@ export function TokenMeter(props: {
   active: boolean;
   narrow: boolean;
   onToggle: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const { context, usage } = props.details;
-  const usageSummary = () => {
+  const usageSummary = (): string => {
     const u = usage();
-    if (!u) return "";
+    if (!u) {
+      return "";
+    }
     const parts = [uiText("usageTok", { count: compactTokens(u.total) })];
     if (!props.narrow) {
       if (u.cost !== null && u.cost > 0) {
@@ -79,9 +97,9 @@ export function TokenMeter(props: {
     return parts.join(" · ");
   };
 
-  const label = () =>
+  const label = (): string =>
     [usageSummary(), contextLabel()].filter(Boolean).join(" · ");
-  const contextLabel = () => {
+  const contextLabel = (): string => {
     const reading = context();
     return reading ? uiText("contextRing", { detail: reading.detail }) : "";
   };
@@ -102,8 +120,11 @@ export function TokenMeter(props: {
       }}
       onPress={(event) => {
         // Keyboard and assistive activations have no pointer clicks.
-        if (!canHover || event.clickCount === 0) press.press();
-        else if (restoreFocus) props.editor?.focus();
+        if (!canHover || event.clickCount === 0) {
+          press.press();
+        } else if (restoreFocus) {
+          props.editor?.focus();
+        }
       }}
       testID="composer-token-meter"
       hitSlop={touchSlop(control.sm)}
@@ -158,8 +179,10 @@ export function TokenMeter(props: {
 }
 
 /** The context window is a snapshot. Cumulative spend has a different denominator. */
-export function TokenBreakdown(props: { details: SessionDetails }) {
-  const content = () => (
+export function TokenBreakdown(props: {
+  details: SessionDetails;
+}): JSX.Element {
+  const content = (): JSX.Element => (
     <View style={{ gap: space[12] }}>
       <If
         when={props.details.showContext() ? props.details.context() : undefined}
@@ -244,7 +267,7 @@ export function TokenBreakdown(props: { details: SessionDetails }) {
   );
 }
 
-function UsageValue(props: { label: string; count: number }) {
+function UsageValue(props: { label: string; count: number }): JSX.Element {
   return (
     <View style={{ flexGrow: 1, gap: space[2] }}>
       <Label variant="caption" tone="muted">

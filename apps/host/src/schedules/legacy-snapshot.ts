@@ -1,16 +1,32 @@
-import type { RemoteScheduleSpec } from "@yuki/client-contracts";
-import type { ReplyOf } from "@yuki/remote-protocol";
+import { isRemoteScheduleRun } from "@yuki/remote-protocol/schedule-run";
+import { isObject, type PulledSchedules } from "./transport";
 import { effectiveDirectoriesOf, type Projects } from "../projects";
 import type { ScheduleRecord } from "./store";
 
-type Owner = RemoteScheduleSpec["owner"];
+interface Owner {
+  readonly projectId: string;
+  readonly directoryId: string;
+}
+
+function ownerOf(raw: unknown): Owner | undefined {
+  if (
+    !isObject(raw) ||
+    typeof raw.projectId !== "string" ||
+    typeof raw.directoryId !== "string"
+  ) {
+    return undefined;
+  }
+  return { projectId: raw.projectId, directoryId: raw.directoryId };
+}
 
 export function isLocalOwner(
   projects: Projects,
   machineId: string,
-  owner: Owner,
+  owner: Owner | undefined,
 ): boolean {
-  if (!owner || typeof owner.projectId !== "string") return false;
+  if (!owner || typeof owner.projectId !== "string") {
+    return false;
+  }
   return effectiveDirectoriesOf(projects.get(owner.projectId)).some(
     (dir) => dir.machineId === machineId && dir.id === owner.directoryId,
   );
@@ -26,25 +42,46 @@ export class LegacyScheduleSnapshot {
   constructor(
     projects: Projects,
     machineId: string,
-    snapshot: ReplyOf<"schedules.pullRuns">,
+    snapshot: PulledSchedules,
   ) {
     this.#machineId = machineId;
     this.#projects = projects;
     for (const spec of snapshot.schedules) {
-      if (!isLocalOwner(projects, machineId, spec.owner))
+      if (!isObject(spec) || typeof spec.id !== "string") {
+        throw new Error("Unidentified legacy schedule");
+      }
+      const owner = ownerOf(spec.owner);
+      if (
+        this.#owners.has(spec.id) ||
+        !owner ||
+        !isLocalOwner(projects, machineId, owner)
+      ) {
         this.#blocked.add(spec.id);
-      this.#owners.set(spec.id, spec.owner);
+      }
+      if (owner) {
+        this.#owners.set(spec.id, owner);
+      }
     }
     for (const run of snapshot.runs) {
+      if (!isRemoteScheduleRun(run)) {
+        if (!isObject(run) || typeof run.scheduleId !== "string") {
+          throw new Error("Unidentified legacy schedule receipt");
+        }
+        this.#blocked.add(run.scheduleId);
+        this.#owners.delete(run.scheduleId);
+        continue;
+      }
       const plan = this.#owners.get(run.scheduleId);
       const owner = run.definition?.owner ?? plan;
-      if (!isLocalOwner(projects, machineId, owner))
+      if (!isLocalOwner(projects, machineId, owner)) {
         this.#blocked.add(run.scheduleId);
+      }
       if (
         owner?.projectId !== plan?.projectId ||
         owner?.directoryId !== plan?.directoryId
-      )
+      ) {
         this.#owners.delete(run.scheduleId);
+      }
     }
   }
 

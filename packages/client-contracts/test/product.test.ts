@@ -1,12 +1,12 @@
-import type {
-  AgentCall,
-  ConversationCall,
-  ConversationSummary,
-  MessageView,
-  SendResult,
+import {
+  type OperationCall,
+  type ConversationSummary,
+  type MessageView,
+  type SendResult,
+  agentOnlyChat,
+  systemNoticeOf,
 } from "../src/index";
 import { describe, expect, it } from "vitest";
-import { agentOnlyChat, systemNoticeOf } from "../src/index";
 
 const reply: MessageView = {
   id: "m2",
@@ -29,7 +29,7 @@ const reply: MessageView = {
 
 describe("the product's targets on the generic pipe", () => {
   it("carries a call and its result as plain JSON", () => {
-    const send: ConversationCall = {
+    const send: OperationCall<"conversations"> = {
       op: "call",
       target: "conversations",
       action: "send",
@@ -42,13 +42,13 @@ describe("the product's targets on the generic pipe", () => {
         clientId: "client-1",
       },
     };
-    const agentCall: AgentCall = {
+    const agentCall: OperationCall<"agents"> = {
       op: "call",
       target: "agents",
       action: "delete",
       args: { agentId: "a1" },
     };
-    const steward: ConversationCall = {
+    const steward: OperationCall<"conversations"> = {
       op: "call",
       target: "conversations",
       action: "setSteward",

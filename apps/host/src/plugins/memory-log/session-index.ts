@@ -1,5 +1,35 @@
+import {
+  sqlText,
+  sqlNullableText,
+  sqlNumber,
+  rowOf,
+  optionalRow,
+} from "@yuki/host-core/store";
 import type { DatabaseSync } from "node:sqlite";
 import type { SessionIndexRow } from "./types";
+
+const readSession = rowOf({
+  id: sqlText,
+  scope: sqlText,
+  project_name: sqlNullableText,
+  task_id: sqlNullableText,
+  title: sqlText,
+  archived: sqlNumber,
+  deleted: sqlNumber,
+});
+const readEvent = rowOf({
+  seq: sqlNumber,
+  ts: sqlNumber,
+  role: sqlText,
+  kind: sqlText,
+  tool_name: sqlNullableText,
+  content: sqlText,
+});
+const readSessionInfo = rowOf({
+  keywords: sqlText,
+  end_seq: sqlNumber,
+  updated_at: sqlNumber,
+});
 
 function extractKeywords(texts: readonly string[]): string[] {
   const counts = new Map<string, number>();
@@ -33,10 +63,14 @@ function extractKeywords(texts: readonly string[]): string[] {
   ]);
   for (const text of texts) {
     const matches = text.match(codePattern);
-    if (!matches) continue;
+    if (!matches) {
+      continue;
+    }
     for (const raw of matches) {
-      const token = raw.replace(/^`|`$/gu, "").trim();
-      if (token.length < 2 || stop.has(token.toLowerCase())) continue;
+      const token = raw.replaceAll(/^`|`$/gu, "").trim();
+      if (token.length < 2 || stop.has(token.toLowerCase())) {
+        continue;
+      }
       counts.set(token, (counts.get(token) ?? 0) + 1);
     }
   }
@@ -54,21 +88,14 @@ export function rebuildSessionIndex(
   db: DatabaseSync,
   sessionId: string,
 ): SessionIndexRow | null {
-  const session = db
-    .prepare(
-      "SELECT id, scope, project_name, task_id, title, archived, deleted FROM sessions WHERE id = ?",
-    )
-    .get(sessionId) as
-    | {
-        id: string;
-        scope: string;
-        project_name: string | null;
-        task_id: string | null;
-        title: string;
-        archived: number;
-        deleted: number;
-      }
-    | undefined;
+  const session = optionalRow(
+    db
+      .prepare(
+        "SELECT id, scope, project_name, task_id, title, archived, deleted FROM sessions WHERE id = ?",
+      )
+      .get(sessionId),
+    readSession,
+  );
   if (!session || session.archived === 1 || session.deleted === 1) {
     return null;
   }
@@ -80,19 +107,17 @@ export function rebuildSessionIndex(
          WHERE session_id = ?
          ORDER BY seq ASC`,
     )
-    .all(sessionId) as {
-    seq: number;
-    ts: number;
-    role: string;
-    kind: string;
-    tool_name: string | null;
-    content: string;
-  }[];
-  if (events.length === 0) return null;
+    .all(sessionId)
+    .map((row) => readEvent(row));
+  if (events.length === 0) {
+    return null;
+  }
 
   const first = events[0];
   const last = events[events.length - 1];
-  if (!first || !last) return null;
+  if (!first || !last) {
+    return null;
+  }
 
   const firstUser =
     events.find((e) => e.kind === "user_msg") ??
@@ -114,15 +139,17 @@ export function rebuildSessionIndex(
   );
 
   const openSnippet = firstUser.content
-    .replace(/\s+/gu, " ")
+    .replaceAll(/\s+/gu, " ")
     .trim()
     .slice(0, 120);
   const closeSnippet = lastMeaningful.content
-    .replace(/\s+/gu, " ")
+    .replaceAll(/\s+/gu, " ")
     .trim()
     .slice(0, 120);
   const summaryParts: string[] = [];
-  if (session.title) summaryParts.push(session.title);
+  if (session.title) {
+    summaryParts.push(session.title);
+  }
   if (openSnippet && openSnippet !== session.title) {
     summaryParts.push(`Start: ${openSnippet}`);
   }
@@ -171,13 +198,11 @@ export function rebuildSessionIndex(
   );
 
   const projectName =
-    session.scope !== "personal" && session.project_name?.trim()
-      ? session.project_name.trim()
-      : undefined;
+    session.scope === "personal" ? undefined : session.project_name?.trim();
   return {
     sessionId,
     scope: session.scope,
-    ...(projectName ? { projectName } : {}),
+    ...(projectName !== undefined && projectName !== "" ? { projectName } : {}),
     taskId: session.task_id,
     summary,
     keywords,
@@ -198,19 +223,24 @@ export function refineSessionIndex(
   keywords?: readonly string[],
   expectedEndSeq?: number,
 ): boolean {
-  const existing = db
-    .prepare(
-      "SELECT keywords, end_seq, updated_at FROM session_index WHERE session_id = ?",
-    )
-    .get(sessionId) as
-    | { keywords: string; end_seq: number; updated_at: number }
-    | undefined;
-  if (!existing) return false;
+  const existing = optionalRow(
+    db
+      .prepare(
+        "SELECT keywords, end_seq, updated_at FROM session_index WHERE session_id = ?",
+      )
+      .get(sessionId),
+    readSessionInfo,
+  );
+  if (!existing) {
+    return false;
+  }
   if (expectedEndSeq !== undefined && existing.end_seq !== expectedEndSeq) {
     return false;
   }
   const clean = summary.trim().slice(0, 600);
-  if (!clean) return false;
+  if (!clean) {
+    return false;
+  }
   const serializedKeywords = keywords
     ? JSON.stringify(keywords.slice(0, 16))
     : existing.keywords;

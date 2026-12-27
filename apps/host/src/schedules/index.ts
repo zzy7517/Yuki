@@ -4,15 +4,19 @@ import type {
   ScheduleUpdateInput,
   ScheduleView,
 } from "@yuki/client-contracts";
-import { watchScheduleWork } from "../work-in-flight";
-import { Refusal } from "../wire";
-import { type AgentSchedulePolicy, checkAgentPolicy } from "./agent-policy";
-import type {
-  HostScheduleCreateInput,
-  HostSchedulesDeps,
-  ScheduleContext,
-  SchedulePlans,
+import { type ScheduleAccount, watchScheduleWork } from "../work-in-flight";
+import type { Store } from "@yuki/host-core/store";
+import type { ScheduleChange } from "./change";
+import {
+  executionFor,
+  type HostScheduleCreateInput,
+  type HostSchedulesDeps,
+  type ScheduleContext,
+  type SchedulePlans,
 } from "./context";
+import { Refusal } from "@yuki/host-core/wire";
+import { type AgentSchedulePolicy, checkAgentPolicy } from "./agent-policy";
+
 import {
   changedBinding,
   executorChange,
@@ -52,12 +56,20 @@ export class HostSchedules implements SchedulePlans {
     | "push"
     | "wire"
   >;
+  readonly #db: Store;
   readonly #local: LocalSchedules;
   readonly #remote: RemoteSchedules;
+  #verified:
+    | {
+        readonly plans: ReadonlySet<string>;
+        readonly operation: ScheduleChange["operation"];
+      }
+    | undefined;
   readonly #unwatch: () => void;
   readonly #results: ScheduleResults;
 
   constructor(deps: HostSchedulesDeps) {
+    this.#db = deps.store;
     this.store = new SchedulesStore(deps.store);
     const context: ScheduleContext = {
       ...deps,
@@ -71,10 +83,12 @@ export class HostSchedules implements SchedulePlans {
     this.#results = new ScheduleResults(context);
     this.#local = new LocalSchedules(context, this.#results);
     this.#remote = new RemoteSchedules(context, this.#results);
-    this.#unwatch = watchScheduleWork(deps.store, () => [
-      ...this.#local.work(),
-      ...this.#remote.running(),
-    ]);
+    this.#unwatch = watchScheduleWork(deps.store, {
+      read: () => [...this.#local.work(), ...this.#remote.running()],
+      protectProfile: this.#protectProfile.bind(this),
+      covers: (id, action) =>
+        this.#verified?.operation === action && this.#verified.plans.has(id),
+    });
   }
 
   register(): () => void {
@@ -333,11 +347,39 @@ export class HostSchedules implements SchedulePlans {
       ...(status === "active" ? { pausedAt: null } : {}),
       updatedAt: now,
     };
-    if (policy) {
-      checkAgentPolicy(policy, this.store, this.#deps.projects, patch, latest);
-    }
-    const updated = this.#update(id, patch);
-    return this.#viewOf(await this.#publish(updated, latest.machineId));
+    const transfer =
+      latest.machineId !== patch.machineId ||
+      latest.projectId !== patch.projectId ||
+      latest.directoryId !== patch.directoryId ||
+      (executor !== undefined &&
+        (latest.runtimeId !== executor.runtimeId ||
+          latest.agentId !== executor.agentId));
+    const write = (): ScheduleRecord => {
+      if (executor || transfer) {
+        verifyTarget(this.#deps, target, executor ?? latest);
+      }
+      if (policy) {
+        checkAgentPolicy(
+          policy,
+          this.store,
+          this.#deps.projects,
+          patch,
+          latest,
+        );
+      }
+      const updated = this.#update(id, patch);
+      if (updated.machineId !== latest.machineId) {
+        this.store.forgetUnusedEndpoint(latest.machineId);
+      }
+      return updated;
+    };
+    // A transfer withdraws the old definition before the new target can run it.
+    const updated =
+      latest.machineId !== this.#deps.primaryMachineId &&
+      (transfer || (latest.status === "active" && status === "completed"))
+        ? await this.#protectPlan(id, "delete", write)
+        : write();
+    return this.#viewOf(await this.#publish(updated));
   }
 
   #update(
@@ -351,18 +393,9 @@ export class HostSchedules implements SchedulePlans {
     return updated;
   }
 
-  async #publish(
-    record: ScheduleRecord,
-    previousMachine = record.machineId,
-  ): Promise<ScheduleRecord> {
+  async #publish(record: ScheduleRecord): Promise<ScheduleRecord> {
     this.#deps.push();
     const { primaryMachineId } = this.#deps;
-    if (
-      previousMachine !== record.machineId &&
-      previousMachine !== primaryMachineId
-    ) {
-      await this.#remote.remove(previousMachine, record.id);
-    }
     if (record.machineId !== primaryMachineId) {
       await this.#remote.upsert(record);
     }
@@ -370,7 +403,9 @@ export class HostSchedules implements SchedulePlans {
   }
 
   #pause(id: string, now: number, lastError?: string): ScheduleRecord {
-    this.#local.revoke(id);
+    this.#db.afterCommit(() => {
+      this.#local.revoke(id);
+    });
     return this.#update(id, {
       status: "paused",
       nextRunAt: null,
@@ -383,9 +418,11 @@ export class HostSchedules implements SchedulePlans {
   async pauseSchedule(id: string): Promise<ScheduleView> {
     const current = this.#runnable(id);
     if (current.status === "paused") {
-      return this.#viewOf(current);
+      return this.#protectPlan(id, "pause", () => this.#viewOf(current));
     }
-    const paused = this.#pause(id, this.#deps.now());
+    const paused = await this.#protectPlan(id, "pause", () =>
+      this.#pause(id, this.#deps.now()),
+    );
     return this.#viewOf(await this.#publish(paused));
   }
 
@@ -438,78 +475,134 @@ export class HostSchedules implements SchedulePlans {
     if (!current) {
       return false;
     }
-    const deleted = this.store.delete(id);
+    const deleted = await this.#protectPlan(id, "delete", () => {
+      const removed = this.store.delete(id);
+      if (current.machineId !== this.#deps.primaryMachineId) {
+        this.store.forgetUnusedEndpoint(current.machineId);
+      }
+      return removed;
+    });
     this.#deps.push();
-    if (deleted && current.machineId !== this.#deps.primaryMachineId) {
-      await this.#remote.remove(current.machineId, id);
-    }
     return deleted;
   }
 
-  async onProjectArchived(projectId: string): Promise<void> {
-    await this.#pauseForProjects([projectId]);
+  async #protectPlan<T>(
+    id: string,
+    operation: ScheduleChange["operation"],
+    commit: () => T,
+  ): Promise<T> {
+    const changed = await this.#remote.protect(
+      { operation, records: () => [this.#require(id)] },
+      () => this.#db.transaction(commit),
+    );
+    return changed;
   }
 
-  async onProjectDeleted(projectIds: readonly string[]): Promise<void> {
-    await this.#pauseForProjects(projectIds);
+  #withVerified<T>(
+    records: readonly ScheduleRecord[],
+    operation: ScheduleChange["operation"],
+    commit: () => T,
+  ): T {
+    const previous = this.#verified;
+    this.#verified = {
+      plans: new Set(records.map((plan) => plan.id)),
+      operation,
+    };
+    try {
+      return commit();
+    } finally {
+      this.#verified = previous;
+    }
   }
 
-  // A project can be deleted after an offline archive. Even a paused local
-  // schedule can still be active on the daemon.
-  async #pauseForProjects(projectIds: readonly string[]): Promise<void> {
-    if (projectIds.length === 0) {
-      return;
-    }
-    const projects = new Set(projectIds);
-    const remoteMachines = new Set<string>();
-    const nowMs = this.#deps.now();
-    let affected = false;
-    for (const record of this.store.list()) {
-      if (!projects.has(record.projectId)) {
-        continue;
-      }
-      affected = true;
-      if (record.status === "active") {
-        this.#pause(record.id, nowMs);
-      }
-      if (record.machineId !== this.#deps.primaryMachineId) {
-        remoteMachines.add(record.machineId);
-      }
-    }
-    if (affected) {
-      this.#deps.push();
-    }
-    const pending: Promise<void>[] = [];
-    for (const id of remoteMachines) {
-      pending.push(this.syncMachine(id));
-    }
-    await Promise.all(pending);
+  /** A merged owner change cannot expose a deleted agent/project with live plans.
+   * Re-select following every remote check, without awaiting inside SQLite. */
+  async #changeOwner<T>(
+    change: ScheduleChange,
+    commit: () => T,
+    reason?: string,
+  ): Promise<T> {
+    const changed = await this.#remote.protect(change, () =>
+      this.#db.transaction(() => {
+        const records = change.records();
+        const result = this.#withVerified(records, change.operation, commit);
+        const now = this.#deps.now();
+        for (const record of records) {
+          if (record.status === "active") {
+            this.#pause(record.id, now, reason);
+          }
+        }
+        if (records.length > 0) {
+          this.#db.afterCommit(() => {
+            this.#deps.push();
+          });
+        }
+        return result;
+      }),
+    );
+    return changed;
   }
 
-  /** Pause active schedules pinned to an agent that was soft-deleted and sync SSH daemons. */
-  onAgentDeleted(agentId: string): void {
-    const nowMs = this.#deps.now();
-    const remoteUpdates: ScheduleRecord[] = [];
-    let changed = false;
-    for (const record of this.store.list()) {
-      if (record.agentId !== agentId || record.status !== "active") {
-        continue;
-      }
-      const updated = this.#pause(
-        record.id,
-        nowMs,
-        "Assigned agent was deleted",
-      );
-      changed = true;
-      if (updated.machineId !== this.#deps.primaryMachineId) {
-        remoteUpdates.push(updated);
-      }
-    }
-    if (changed) {
-      this.#deps.push();
-    }
-    for (const updated of remoteUpdates) {
-      void this.#remote.upsert(updated);
-    }
+  async changeProjects<T>(
+    projectIds: readonly string[],
+    operation: "archive" | "delete",
+    commit: () => T,
+  ): Promise<T> {
+    const projects = new Set(projectIds.map((id) => id.trim()));
+    const changed = await this.#changeOwner(
+      {
+        operation,
+        busyCode: "project_in_use",
+        records: () =>
+          this.store.list().filter((plan) => projects.has(plan.projectId)),
+      },
+      commit,
+    );
+    return changed;
+  }
+
+  async deleteAgent<T>(agentId: string, commit: () => T): Promise<T> {
+    const changed = await this.#changeOwner(
+      {
+        operation: "delete",
+        busyCode: "agent_in_use",
+        records: () =>
+          this.store.list().filter((plan) => plan.agentId === agentId),
+      },
+      commit,
+      "Assigned agent was deleted",
+    );
+    return changed;
+  }
+
+  async #protectProfile<T>(
+    profile: ScheduleAccount,
+    commit: () => T,
+  ): Promise<T> {
+    const plans = (): ScheduleRecord[] =>
+      this.store.listByMachine(profile.machineId);
+    // The agent may have changed both runtime and account since publication.
+    // Only the daemon knows the binding used by its definition or active run.
+    const possible = plans().some(
+      (plan) =>
+        plan.agentId !== null ||
+        plan.runtimeId === null ||
+        plan.runtimeId === profile.runtime,
+    );
+    const changed = await this.#changeOwner(
+      {
+        operation: "delete",
+        busyCode: "profile_in_use",
+        ...(possible ? { profile } : {}),
+        records: () =>
+          plans().filter(
+            (plan) =>
+              executionFor(plan, this.#deps.agents).profileId === profile.id,
+          ),
+      },
+      commit,
+      "Assigned account was deleted",
+    );
+    return changed;
   }
 }

@@ -13,6 +13,7 @@
  *
  * The model is a script; what its tools answer is read from the host.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
@@ -40,12 +41,12 @@ import { World, registryOf, runtimeOf } from "./world";
  */
 function brain() {
   const turn = async (said: ScriptedTurn) => {
-    const tools = (await toolsOf(said))!;
+    const tools = expectPresent(await toolsOf(said));
     const last = said.input.trimEnd().split("\n").at(-1) ?? "";
-    const call = /^CALL (\S+)(?: (.*))?$/.exec(last);
+    const call = /^CALL (\S+)(?: (.*))?$/u.exec(last);
     if (call !== null) {
       const reply = await tools.call(
-        call[1]!,
+        expectPresent(call[1]),
         call[2] === undefined ? {} : JSON.parse(call[2]),
       );
       said.say(reply.text);
@@ -75,7 +76,7 @@ async function newTopic(
 
 /** The task numbers a tool's answer lists (`- #12 [status] …`). */
 const listed = (text: string): number[] =>
-  [...text.matchAll(/(?:^|\n)- #(\d+) \[/g)].map((one) => Number(one[1]));
+  [...text.matchAll(/(?:^|\n)- #(\d+) \[/gu)].map((one) => Number(one[1]));
 
 /** Say something in a chat and give the reply's text, when it is done. */
 async function askIn(
@@ -89,7 +90,7 @@ async function askIn(
     text,
     ...(mentions === undefined ? {} : { mentions }),
   });
-  const reply = sent.replies.at(-1)!;
+  const reply = expectPresent(sent.replies.at(-1));
   await world.settled(conversationId, reply.id, "done");
   return (
     world.timeline(conversationId).find((row) => row.id === reply.id)?.text ??
@@ -119,9 +120,11 @@ async function readAll(
       mentions,
     );
     pages.push(page);
-    const next = /call again with cursor "(\d+)"/.exec(page);
-    if (next === null) return pages;
-    cursor = next[1]!;
+    const next = /call again with cursor "(\d+)"/u.exec(page);
+    if (next === null) {
+      return pages;
+    }
+    cursor = expectPresent(next[1]);
   }
   throw new Error("the list never ended");
 }
@@ -202,8 +205,9 @@ async function stage(world: World): Promise<Staged> {
     qTopic.id,
     free.id,
     globalLeader.conversationId,
-  ])
+  ]) {
     world.client.wire.subscribe(`conversations.${id}`);
+  }
 
   const batch = async (args: TaskArgs["create"]) =>
     (await world.call<TaskResults["create"]>("tasks", "create", args)).tasks;
@@ -217,7 +221,7 @@ async function stage(world: World): Promise<Staged> {
     conversationId: topic.id,
     tasks: of("topic", 30, ada),
   });
-  const parent = topicTasks[1]!;
+  const parent = expectPresent(topicTasks[1]);
   const children = await batch({
     conversationId: topic.id,
     parent: parent.id,
@@ -231,15 +235,17 @@ async function stage(world: World): Promise<Staged> {
   });
   const elsewhere = await batch({ projectId: q.id, tasks: of("q", 8, bob) });
   // Four made on the project's page, then said in a free chat: of this project, from elsewhere.
-  for (const one of direct.slice(0, 4))
+  for (const one of direct.slice(0, 4)) {
     await world.call("tasks", "link", {
       taskId: one.id,
       conversationId: free.id,
     });
+  }
 
   const move = async (tasks: BoardTaskDetail[], status: string) => {
-    for (const one of tasks)
+    for (const one of tasks) {
       await world.call("tasks", "update", { taskId: one.id, status });
+    }
   };
   await move(mainTasks.slice(0, 5), "in_progress");
   await move(mainTasks.slice(5, 9), "in_review");
@@ -248,9 +254,10 @@ async function stage(world: World): Promise<Staged> {
   const cancelled = mainTasks.slice(16, 19);
   await move(done, "done");
   await move(cancelled, "cancelled");
-  const archived = [mainTasks[19]!, topicTasks[0]!];
-  for (const one of archived)
+  const archived = [expectPresent(mainTasks[19]), expectPresent(topicTasks[0])];
+  for (const one of archived) {
     await world.call("tasks", "archive", { taskId: one.id });
+  }
 
   const open = new Set(
     [...mainTasks, ...topicTasks, ...children, ...direct, ...backlog]
@@ -314,9 +321,9 @@ describe("a Leader's view of the project's tasks", () => {
     expect(
       pages
         .slice(0, -1)
-        .every((page) => /call again with cursor "\d+"/.test(page)),
+        .every((page) => /call again with cursor "\d+"/u.test(page)),
     ).toBe(true);
-    expect(pages.at(-1)).not.toMatch(/call again with cursor/);
+    expect(pages.at(-1)).not.toMatch(/call again with cursor/u);
     // Every open task once, and nothing else: not Q's, not what is finished or put away.
     expect(numbers.length).toBe(staged.open.size);
     expect(new Set(numbers)).toEqual(staged.open);
@@ -325,8 +332,9 @@ describe("a Leader's view of the project's tasks", () => {
       ...staged.done,
       ...staged.cancelled,
       ...staged.archived,
-    ])
+    ]) {
       expect(numbers).not.toContain(one.number);
+    }
     // The order is stable — by where the work stands, and there newest first — so reading it
     // all again gives the same pages.
     expect(await readAll(world, { scope: "project" }, staged.main)).toEqual(
@@ -351,13 +359,13 @@ describe("a Leader's view of the project's tasks", () => {
     expect(whole[0]).toMatch(
       new RegExp(`^Open tasks of the 2 projects you manage`),
     );
-    expect(whole[0]).toContain(`Project \"${staged.p.name}\":`);
-    expect(whole[0]).toContain(`Project \"${staged.q.name}\":`);
+    expect(whole[0]).toContain(`Project "${staged.p.name}":`);
+    expect(whole[0]).toContain(`Project "${staged.q.name}":`);
     const every = new Set(whole.flatMap(listed));
     expect(every).toEqual(
       new Set([...staged.open, ...staged.elsewhere.map((one) => one.number)]),
     );
-  }, 60000);
+  }, 60_000);
 
   it("keeps a chat's own list its own, and gives the whole project to any chat of it, while leading is the global Leader's alone", async () => {
     world = await World.start({
@@ -453,11 +461,13 @@ describe("a Leader's view of the project's tasks", () => {
     ).toContain("you are not the global Leader in this chat");
     const whole = await readAll(world, { scope: "leading" }, door);
     expect(whole[0]).toContain("Open tasks of the 2 projects you manage");
-    expect(whole[0]).toContain(`Project \"${staged.p.name}\":`);
-    expect(whole[0]).toContain(`Project \"${staged.q.name}\":`);
+    expect(whole[0]).toContain(`Project "${staged.p.name}":`);
+    expect(whole[0]).toContain(`Project "${staged.q.name}":`);
     // The projects' groups come in the order the host lists the projects, not mixed by number.
-    expect(whole[0]!.indexOf(`Project \"${staged.p.name}\"`)).toBeLessThan(
-      whole[0]!.indexOf(`Project \"${staged.q.name}\"`),
+    expect(
+      expectPresent(whole[0]).indexOf(`Project "${staged.p.name}"`),
+    ).toBeLessThan(
+      expectPresent(whole[0]).indexOf(`Project "${staged.q.name}"`),
     );
     const every = new Set(whole.flatMap(listed));
     expect(every).toEqual(
@@ -470,7 +480,7 @@ describe("a Leader's view of the project's tasks", () => {
       'CALL list_tasks {"scope":"project","view":"open"}',
     );
     expect(listed(now).length).toBeGreaterThan(0);
-    expect(now).toMatch(/^Open tasks of the project /);
+    expect(now).toMatch(/^Open tasks of the project /u);
     expect(
       await askIn(
         world,
@@ -478,7 +488,7 @@ describe("a Leader's view of the project's tasks", () => {
         'CALL list_tasks {"scope":"leading","view":"open"}',
       ),
     ).toContain("a project has no Leader of its own");
-  }, 60000);
+  }, 60_000);
 
   it("says status, run, what a task waits for and whether the person is waited on, each apart, and leaves what is finished out", async () => {
     world = await World.start({
@@ -517,8 +527,9 @@ describe("a Leader's view of the project's tasks", () => {
       mainPage.indexOf(`${STANDING_SAID[standing]} (`);
     // What waits on something comes before work merely not started: waiting, then acceptance,
     // then in progress with no run, then to do.
-    for (const standing of ["idle", "review", "waiting", "todo"] as const)
+    for (const standing of ["idle", "review", "waiting", "todo"] as const) {
       expect(at(standing)).toBeGreaterThan(0);
+    }
     expect(at("waiting")).toBeLessThan(at("review"));
     expect(at("review")).toBeLessThan(at("idle"));
     expect(at("idle")).toBeLessThan(at("todo"));
@@ -532,21 +543,27 @@ describe("a Leader's view of the project's tasks", () => {
     // Blocked is said as what it waits for, apart from the status.
     const blocked = all
       .split("\n")
-      .find((line) => line.startsWith(`- #${staged.mainTasks[9]!.number} [`));
+      .find((line) =>
+        line.startsWith(`- #${expectPresent(staged.mainTasks[9]).number} [`),
+      );
     expect(blocked).toContain("[blocked]");
-    expect(blocked).toMatch(/ — blocked — /);
+    expect(blocked).toMatch(/ — blocked — /u);
     // A parent does not run, and counts its subtasks; each says whose it is.
     expect(all).toMatch(
       new RegExp(
         `- #${staged.parent.number} \\[todo\\] .* — does not run itself: its status is its subtasks' — subtasks 0/3 done — `,
       ),
     );
-    for (const _child of staged.children)
-      expect(all).toContain(`subtask of #${staged.parent.number}`);
+    const subtasks = all
+      .split("\n")
+      .filter((line) => line.includes(`subtask of #${staged.parent.number}`));
+    expect(subtasks).toHaveLength(staged.children.length);
     // One made on the project's page and said in a free chat is the project's, and says where.
     const linked = all
       .split("\n")
-      .find((line) => line.startsWith(`- #${staged.direct[0]!.number} [`));
+      .find((line) =>
+        line.startsWith(`- #${expectPresent(staged.direct[0]).number} [`),
+      );
     expect(linked).toContain(`said in the chat \"`);
 
     // Asking for closed work in this view is a refusal, and finished work never gets in.
@@ -585,7 +602,7 @@ describe("a Leader's view of the project's tasks", () => {
       main,
       'CALL list_tasks {"scope":"project"}',
     );
-    expect(plain).toMatch(/^20 tasks:\n/);
+    expect(plain).toMatch(/^20 tasks:\n/u);
     expect(plain).toContain(
       `(${staged.open.size - 20} more match and are not listed: call again with view \"open\"`,
     );
@@ -595,7 +612,7 @@ describe("a Leader's view of the project's tasks", () => {
       'CALL list_tasks {"scope":"project","search":"main 2","status":"todo","limit":100}',
     );
     // (The plain list's lines have no dash in front.)
-    const plainNumbers = [...some.matchAll(/(?:^|\n)#(\d+) \[/g)].map((one) =>
+    const plainNumbers = [...some.matchAll(/(?:^|\n)#(\d+) \[/gu)].map((one) =>
       Number(one[1]),
     );
     expect(plainNumbers.sort((a, b) => a - b)).toEqual(
@@ -604,7 +621,7 @@ describe("a Leader's view of the project's tasks", () => {
         .map((one) => one.number)
         .sort((a, b) => a - b),
     );
-  }, 60000);
+  }, 60_000);
 
   it("opens only the global Leader's door with one line of counts, without project default runtimes", async () => {
     world = await World.start({
@@ -680,7 +697,7 @@ describe("a Leader's view of the project's tasks", () => {
     await readAll(world, { scope: "project" }, main);
     expect(world.host.store.all(tasksNow)).toEqual(before);
     expect(JSON.stringify(world.host.store.all(inbox))).toBe(inboxBefore);
-  }, 60000);
+  }, 60_000);
 
   it("reads a task's standing off its status, its run and what it waits for", () => {
     const task = (fields: object) =>

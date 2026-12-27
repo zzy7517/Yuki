@@ -1,10 +1,10 @@
-import type { MessageView } from "../src/index";
-import { describe, expect, it } from "vitest";
 import {
+  type MessageView,
   captainOutcomeOperationId,
   captainProposalOf,
   isCaptainOutcome,
 } from "../src/index";
+import { describe, expect, it } from "vitest";
 
 const OPERATION = "6f1c2a3b-0d4e-4f5a-8b6c-7d8e9f0a1b2c";
 
@@ -141,10 +141,11 @@ describe("a proposal card's row", () => {
       { event: "captain_proposal", operationId: OPERATION, proposal },
       { event: "captain_proposal", kind: "create_group", proposal },
       { event: "captain_group_proposal", operationId: OPERATION },
-    ])
+    ]) {
       expect(
         captainProposalOf(message({ kind: "system", data })),
         JSON.stringify(data),
       ).toBeUndefined();
+    }
   });
 });

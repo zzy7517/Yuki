@@ -9,12 +9,16 @@ function App() {
         <ActionItem
           label="Rename"
           checked={chosen() === "Rename"}
-          onSelect={() => chosen.set("Rename")}
+          onSelect={() => {
+            chosen.set("Rename");
+          }}
         />
         <ActionItem
           label="Archive"
           tone="red"
-          onSelect={() => chosen.set("Archive")}
+          onSelect={() => {
+            chosen.set("Archive");
+          }}
         />
       </ActionMenu>
       <Text>{`chosen:${chosen()}`}</Text>

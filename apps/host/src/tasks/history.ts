@@ -1,6 +1,12 @@
 import type { AgentMessage, MessageView } from "@yuki/client-contracts";
 import { replyOf } from "../conversations/reply";
-import { newId, type Store } from "../store";
+import {
+  newId,
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
 export function taskRequest(
@@ -24,7 +30,7 @@ export function taskRequest(
     rootMessageId: id,
     replyToId: null,
     data: {
-      woke: executor ? [executor] : [],
+      woke: executor !== null && executor !== "" ? [executor] : [],
       attachments: task.descriptionAttachments,
     },
     createdAt: task.createdAt,
@@ -52,7 +58,7 @@ export function legacyHistory(
     > &
       Partial<Pick<MessageView, "thinking" | "status">>,
     id = conversationId === taskId ? `${taskId}-${messages.length}` : newId(),
-  ) => {
+  ): string => {
     messages.push({
       ...request,
       ...row,
@@ -91,7 +97,8 @@ export function legacyHistory(
       comments.set(messageId, entry.id);
     } else if (
       entry.actor.kind !== "agent" &&
-      entry.body &&
+      entry.body !== null &&
+      entry.body !== "" &&
       (entry.kind === "run_failed" || entry.kind === "run_interrupted")
     ) {
       add({
@@ -99,7 +106,13 @@ export function legacyHistory(
         author: "agent",
         agentId: executor,
         text: entry.body,
-        data: { taskRunId: entry.runId },
+        data: {
+          taskRunId: entry.runId,
+          ...(entry.kind === "run_failed" &&
+          entry.data.failureSource === "worktree"
+            ? { failureSource: "worktree" }
+            : {}),
+        },
         status: entry.kind === "run_failed" ? "failed" : "stopped",
       });
     }
@@ -107,11 +120,15 @@ export function legacyHistory(
   let session: string | undefined;
   let rows: AgentMessage[] = [];
   let at = 0;
-  const flush = () => {
-    if (!rows.length) return;
+  const flush = (): void => {
+    if (rows.length === 0) {
+      return;
+    }
     const { text, thinking, activity, process } = replyOf(rows);
     rows = [];
-    if (!text && !thinking && !process.length && !activity.length) return;
+    if (!text && !thinking && process.length === 0 && activity.length === 0) {
+      return;
+    }
     add({
       createdAt: at,
       author: "agent",
@@ -121,21 +138,24 @@ export function legacyHistory(
       thinking,
     });
   };
-  for (const entry of store.all<{
-    session_id: string;
-    message: string;
-    created_at: number;
-  }>(
+  for (const entry of store.readAll(
+    rowOf({ session_id: sqlText, message: sqlText, created_at: sqlNumber }),
     `SELECT e.session_id,e.message,e.created_at FROM session_entry e JOIN session s ON s.id=e.session_id
        WHERE s.task_id=? AND s.agent_id=? ORDER BY s.created_at,s.rowid,e.seq`,
     taskId,
     executor,
   )) {
     const message = JSON.parse(entry.message) as AgentMessage;
-    if (session !== entry.session_id || message.role === "user") flush();
-    if (!rows.length) at = entry.created_at;
+    if (session !== entry.session_id || message.role === "user") {
+      flush();
+    }
+    if (rows.length === 0) {
+      at = entry.created_at;
+    }
     session = entry.session_id;
-    if (message.role !== "user") rows.push(message);
+    if (message.role !== "user") {
+      rows.push(message);
+    }
   }
   flush();
   messages.sort((a, b) => a.createdAt - b.createdAt);

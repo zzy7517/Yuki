@@ -1,3 +1,5 @@
+import { sqlNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentResults,
   ConversationResults,
@@ -50,7 +52,11 @@ describe("deleting agents with historical references", () => {
       conversationId: directChat.id,
       text: "Hello Ada in project",
     });
-    await world.settled(directChat.id, directSend.replies[0]!.id, "done");
+    await world.settled(
+      directChat.id,
+      expectPresent(directSend.replies[0]).id,
+      "done",
+    );
     const directSessionId = await world.session(directChat.id, ada.id);
     expect(directSessionId).toBeTruthy();
 
@@ -60,7 +66,7 @@ describe("deleting agents with historical references", () => {
       conversationId: free.id,
       text: "Hello Ada solo",
     });
-    await world.settled(free.id, freeSend.replies[0]!.id, "done");
+    await world.settled(free.id, expectPresent(freeSend.replies[0]).id, "done");
 
     const archived = await world.conversation(ada.homeProjectId, [ada.id]);
     await world.call("conversations", "update", {
@@ -85,7 +91,7 @@ describe("deleting agents with historical references", () => {
       `INSERT INTO task_run (id, task_id, agent_id, status, session_id, created_at, started_at, finished_at)
        VALUES ('run-hist', 'task-hist', ?, 'completed', ?, ?, ?, ?)`,
       ada.id,
-      directSessionId!,
+      expectPresent(directSessionId),
       now,
       now,
       now,
@@ -99,7 +105,7 @@ describe("deleting agents with historical references", () => {
     store.run(
       `INSERT INTO task_question (id, task_id, run_id, session_id, agent_id, prompt, status, created_at, updated_at)
        VALUES ('q-hist', 'task-hist', 'run-hist', ?, ?, 'Ship it?', 'answered', ?, ?)`,
-      directSessionId!,
+      expectPresent(directSessionId),
       ada.id,
       now,
       now,
@@ -126,17 +132,19 @@ describe("deleting agents with historical references", () => {
       `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cost, status)
        VALUES (?, ?, ?, ?, 'claude', 'claude:sonnet', 100, 50, 0.01, 'ok')`,
       now,
-      directSessionId!,
+      expectPresent(directSessionId),
       ada.id,
       directChat.id,
     );
 
-    const entryCountBefore = store.value<number>(
+    const entryCountBefore = store.readValue(
+      sqlNumber,
       "SELECT count(*) FROM session_entry WHERE session_id = ?",
-      directSessionId!,
+      expectPresent(directSessionId),
     );
     expect(entryCountBefore).toBeGreaterThan(0);
-    const usageCountBefore = store.value<number>(
+    const usageCountBefore = store.readValue(
+      sqlNumber,
       "SELECT count(*) FROM usage WHERE agent_id = ?",
       ada.id,
     );
@@ -159,19 +167,22 @@ describe("deleting agents with historical references", () => {
 
     // All historical rows survive intact with zero ON DELETE CASCADE destruction.
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM session WHERE id = ?",
-        directSessionId!,
+        expectPresent(directSessionId),
       ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM session_entry WHERE session_id = ?",
-        directSessionId!,
+        expectPresent(directSessionId),
       ),
     ).toBe(entryCountBefore);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM participant WHERE conversation_id = ? AND agent_id = ?",
         directChat.id,
         ada.id,
@@ -184,30 +195,38 @@ describe("deleting agents with historical references", () => {
       true,
     );
     expect(
-      store.value<number>("SELECT count(*) FROM task WHERE id = 'task-hist'"),
+      store.readValue(
+        sqlNumber,
+        "SELECT count(*) FROM task WHERE id = 'task-hist'",
+      ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM task_run WHERE id = 'run-hist'",
       ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM task_activity WHERE id = 'act-hist'",
       ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM task_question WHERE id = 'q-hist'",
       ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM agent_request WHERE id = 'req-hist'",
       ),
     ).toBe(1);
     expect(
-      store.value<number>(
+      store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM usage WHERE agent_id = ?",
         ada.id,
       ),
@@ -313,8 +332,10 @@ describe("deleting agents with historical references", () => {
     const schedNow = Date.now();
     world.host.store.run(
       `INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, cron, timezone, status, created_at, updated_at)
-       VALUES ('sched-1', 'Nightly', 'Check', ?, 'dir-1', 'm', ?, '0 * * * *', 'UTC', 'active', ?, ?)`,
+       VALUES ('sched-1', 'Nightly', 'Check', ?, ?, ?, ?, '0 * * * *', 'UTC', 'active', ?, ?)`,
       project.id,
+      project.directories?.[0]?.id ?? "",
+      project.machineId,
       ada.id,
       schedNow,
       schedNow,
@@ -432,7 +453,7 @@ describe("deleting agents with historical references", () => {
     );
     expect(busyErr.params?.reason).toBe("busy");
     releaseTurn?.();
-    await world.settled(free.id, sent.replies[0]!.id, "done");
+    await world.settled(free.id, expectPresent(sent.replies[0]).id, "done");
 
     // 9. System role blocks with agent_in_use (reason=system).
     world.host.store.run(

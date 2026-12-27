@@ -32,12 +32,12 @@ import type { LocalDaemon } from "./local-daemon";
 import type { Sessions } from "./sessions";
 import { lookupSessionOwner } from "./sessions/owner";
 import type { SshHosts } from "./ssh/hosts";
-import type { Store } from "./store";
+import type { Store } from "@yuki/host-core/store";
 
 export { isValidMachineResources } from "./ssh/machine-resources";
 
 const DEFAULT_PRIMARY_POLL_MS = 15_000;
-const REMOTE_RESOURCES_TIMEOUT_MS = 8_000;
+const REMOTE_RESOURCES_TIMEOUT_MS = 8000;
 
 export interface MachineResourceServiceDeps {
   readonly primaryId: string;
@@ -72,7 +72,7 @@ export class MachineResourceService {
     this.#ssh = deps.ssh;
     this.#sessions = deps.sessions;
     this.#localDaemon = deps.localDaemon;
-    this.#now = deps.now ?? (() => Date.now());
+    this.#now = deps.now ?? ((): number => Date.now());
     this.#onPrimaryChanged = deps.onPrimaryChanged;
     this.#sampler =
       deps.sampler ??
@@ -126,9 +126,9 @@ export class MachineResourceService {
   /** On-demand machine + active-session resource snapshot for primary or SSH machines. */
   async sampleMachine(machineId: string): Promise<MachineResourcesResult> {
     if (machineId === this.#primaryId) {
-      return await this.#samplePrimary();
+      return this.#samplePrimary();
     }
-    return await this.#sampleSsh(machineId);
+    return this.#sampleSsh(machineId);
   }
 
   async #samplePrimary(): Promise<MachineResourcesResult> {
@@ -156,9 +156,13 @@ export class MachineResourceService {
         let totalLiveSessions = 0;
         let truncated = false;
         for (const snapshot of valid) {
-          for (const warning of snapshot.warnings) warnings.add(warning);
+          for (const warning of snapshot.warnings) {
+            warnings.add(warning);
+          }
           totalLiveSessions += snapshot.totalLiveSessions;
-          if (snapshot.sessionsTruncated) truncated = true;
+          if (snapshot.sessionsTruncated) {
+            truncated = true;
+          }
           for (const entry of snapshot.sessions) {
             if (!merged.has(entry.sessionId)) {
               merged.set(entry.sessionId, entry);

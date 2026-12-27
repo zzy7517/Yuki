@@ -50,7 +50,9 @@ export class TimedCache<K, V> {
         return Promise.resolve(hit.value);
       }
       const going = this.#inflight.get(key);
-      if (going !== undefined) return going;
+      if (going !== undefined) {
+        return going;
+      }
     } else {
       this.invalidate(key);
     }
@@ -105,7 +107,9 @@ export class TimedCache<K, V> {
     this.#tokens.set(key, (this.#tokens.get(key) ?? 0) + 1);
     this.#inflight.delete(key);
     const hit = this.#entries.get(key);
-    if (hit !== undefined) hit.expired = true;
+    if (hit !== undefined) {
+      hit.expired = true;
+    }
   }
 
   /**

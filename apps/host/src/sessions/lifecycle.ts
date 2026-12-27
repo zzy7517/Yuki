@@ -1,6 +1,6 @@
 /** The process lease for a session is shared by direct opens, broker recovery and SSH replay. */
 import type { SessionRecord } from "./store";
-import { messageOf } from "../store";
+import { messageOf } from "@yuki/host-core/store";
 import { Unavailable, type Live, type RunOutcome } from "./live";
 
 type Attached =
@@ -40,7 +40,7 @@ export class SessionLifecycle {
   get stopping(): boolean {
     return this.#closing;
   }
-  pending(id: string) {
+  pending(id: string): boolean {
     return this.#opening.has(id);
   }
 
@@ -53,7 +53,9 @@ export class SessionLifecycle {
       const live = await start(signal);
       return { live, outcome: live.rejoined };
     });
-    if ("gone" in joined) throw new Unavailable(joined.why);
+    if ("gone" in joined) {
+      throw new Unavailable(joined.why);
+    }
     return joined.live;
   }
 
@@ -63,8 +65,9 @@ export class SessionLifecycle {
   ): Promise<Attached> {
     return this.#begin(record, (signal) => {
       const current = this.#live.get(record.id);
-      if (current && !current.gone)
+      if (current && !current.gone) {
         return Promise.resolve({ live: current, outcome: current.rejoined });
+      }
       return start(signal);
     });
   }
@@ -74,17 +77,21 @@ export class SessionLifecycle {
     start: (signal: AbortSignal) => Promise<Attached>,
   ): Promise<Attached> {
     const id = record.id;
-    if (this.#closing)
+    if (this.#closing) {
       return Promise.resolve({ gone: true, why: "The host is stopping." });
+    }
     const opening = this.#opening.get(id);
-    if (opening) return opening.outcome;
+    if (opening) {
+      return opening.outcome;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     // CLI adapters need not support cancellation. Release callers immediately,
     // leaving the original operation responsible for any resources arriving late.
     const cancelled = Promise.withResolvers<Attached>();
-    const cancel = () =>
+    const cancel = (): void => {
       cancelled.resolve({ gone: true, why: signal.reason.message });
+    };
     signal.addEventListener("abort", cancel, { once: true });
     const started = Promise.resolve(this.#lettingGo.get(id)).then(() => {
       signal.throwIfAborted();
@@ -92,8 +99,9 @@ export class SessionLifecycle {
     });
     const outcome = Promise.race([started, cancelled.promise]).finally(() => {
       signal.removeEventListener("abort", cancel);
-      if (this.#opening.get(id)?.controller === controller)
+      if (this.#opening.get(id)?.controller === controller) {
         this.#opening.delete(id);
+      }
     });
     this.#opening.set(id, { record, controller, outcome });
     return outcome;
@@ -101,7 +109,9 @@ export class SessionLifecycle {
 
   cancelWhere(matches: (record: SessionRecord) => boolean): void {
     for (const [id, opening] of this.#opening) {
-      if (!matches(opening.record)) continue;
+      if (!matches(opening.record)) {
+        continue;
+      }
       this.#opening.delete(id);
       opening.controller.abort(
         new Unavailable(
@@ -114,48 +124,62 @@ export class SessionLifecycle {
   // A fresh session persists its native id before listeners can read it.
   register(live: Live, signal?: AbortSignal): void {
     signal?.throwIfAborted();
-    if (this.#closing) throw new Unavailable("The host is stopping.");
+    if (this.#closing) {
+      throw new Unavailable("The host is stopping.");
+    }
     this.#live.set(live.record.id, live);
     this.hooks.changed(live.record.id);
   }
   closing(): void {
     this.#closing = true;
     this.cancelWhere(() => true);
-    for (const live of this.#live.values()) live.releasing();
+    for (const live of this.#live.values()) {
+      live.releasing();
+    }
   }
 
   async release(live: Live): Promise<void> {
-    if (this.#live.get(live.record.id) !== live)
+    if (this.#live.get(live.record.id) !== live) {
       return this.#lettingGo.get(live.record.id);
+    }
     this.hooks.flush(live);
     this.#live.delete(live.record.id);
-    const letting = live
-      .release()
-      .catch((error: unknown) =>
-        this.hooks.warn(
-          `[sessions] letting a runtime go failed: ${messageOf(error)}`,
-        ),
-      )
-      .finally(() => {
-        this.hooks.flush(live);
-        this.#lettingGo.delete(live.record.id);
-      });
+    const letting = this.#releaseRuntime(live);
     this.#lettingGo.set(live.record.id, letting);
     this.hooks.changed(live.record.id);
     this.hooks.pushChildren(live.record.id);
     await letting;
-    if (live.draining) this.hooks.drain();
+    if (live.draining) {
+      this.hooks.drain();
+    }
   }
+  async #releaseRuntime(live: Live): Promise<void> {
+    try {
+      await live.release();
+    } catch (error) {
+      this.hooks.warn(
+        `[sessions] letting a runtime go failed: ${messageOf(error)}`,
+      );
+    } finally {
+      this.hooks.flush(live);
+      this.#lettingGo.delete(live.record.id);
+    }
+  }
+
   detachRemote(options?: { deferToolClose?: boolean }): () => void {
     const closers: Array<() => void> = [];
     for (const live of [...this.#live.values()]) {
       if (live.remote && !live.detached && !live.gone) {
         const closeTools = this.#detach(live, options);
-        if (closeTools !== undefined) closers.push(closeTools);
+        if (closeTools !== undefined) {
+          closers.push(closeTools);
+        }
       }
     }
     return () => {
-      for (const close of closers) close();
+      for (const close of closers) {
+        close();
+      }
     };
   }
 
@@ -165,7 +189,9 @@ export class SessionLifecycle {
     options?: { deferToolClose?: boolean },
   ): (() => void) | undefined {
     this.hooks.flush(live);
-    if (this.#live.get(live.record.id) !== live) return undefined;
+    if (this.#live.get(live.record.id) !== live) {
+      return undefined;
+    }
     this.#live.delete(live.record.id);
     const closeTools = live.detach(options);
     this.hooks.changed(live.record.id);

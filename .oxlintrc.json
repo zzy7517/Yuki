@@ -65,6 +65,12 @@
   },
   "overrides": [
     {
+      "files": ["apps/client/[Aa]pp.tsx"],
+      "rules": {
+        "unicorn/filename-case": ["error", { "case": "pascalCase" }]
+      }
+    },
+    {
       "files": ["apps/**", "packages/**", "scripts/**", "tools/**", "test/**"],
       "rules": {
         "eslint/max-params": "off",

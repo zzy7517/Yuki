@@ -3,6 +3,7 @@
  * message gives it by rule, and how a name the user typed is never written over. The two-step
  * naming's second step (an agent tidying the title) has its own file (`chat-title.test.ts`).
  */
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import {
   DERIVED_TITLE_MAX,
@@ -47,7 +48,9 @@ async function named(
 
 /** A moment for the naming that runs after a message to have had its say. */
 const settle = (): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, 120));
+  new Promise((resolve) => {
+    setTimeout(resolve, 120);
+  });
 
 describe("the title a first message gives a chat", () => {
   it("is the words of the first line, without the markdown that shaped them", () => {
@@ -97,7 +100,7 @@ describe("the title a first message gives a chat", () => {
 
   it(`keeps ${DERIVED_TITLE_MAX} code points and one ellipsis, never two`, () => {
     const long = "a".repeat(40);
-    const title = deriveTitle(long)!;
+    const title = expectPresent(deriveTitle(long));
     expect([...title]).toHaveLength(DERIVED_TITLE_MAX + 1);
     expect(title.endsWith("…")).toBe(true);
     expect(title.includes("….")).toBe(false);
@@ -106,7 +109,7 @@ describe("the title a first message gives a chat", () => {
     );
     // An ellipsis the message already ended with is not kept twice.
     const ended = `${"c".repeat(40)}…`;
-    expect([...deriveTitle(ended)!]).toHaveLength(DERIVED_TITLE_MAX + 1);
+    expect(deriveTitle(ended)).toBe(`${"c".repeat(DERIVED_TITLE_MAX)}…`);
   });
 
   it("is a slash command as it was typed, and a file's name when nothing was said", () => {
@@ -178,7 +181,7 @@ describe("a title a model answered", () => {
     expect(tidyTitle("   \n  ")).toBeUndefined();
     expect(tidyTitle("。！？…")).toBeUndefined();
     expect(tidyTitle('""')).toBeUndefined();
-    const long = tidyTitle("d".repeat(90))!;
+    const long = expectPresent(tidyTitle("d".repeat(90)));
     expect([...long]).toHaveLength(REFINED_TITLE_MAX + 1);
     expect(long.endsWith("…")).toBe(true);
   });
@@ -187,7 +190,7 @@ describe("a title a model answered", () => {
     const prompt = namingPrompt("Fix the login bug");
     expect(prompt).toContain("the title alone");
     expect(prompt).toContain("fewer than eight");
-    expect(prompt).toMatch(/language/);
+    expect(prompt).toMatch(/language/u);
     expect(prompt).toContain("Fix the login bug");
   });
 });

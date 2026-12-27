@@ -1,6 +1,6 @@
 import type { AgentRequestEnd, AgentRequestView } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
-import { op, publish, Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import type { AgentCollaboration, AgentRequest } from "./index";
 
 const end = (

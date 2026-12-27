@@ -9,12 +9,21 @@ import {
   type TaskTierCandidate,
 } from "@yuki/client-contracts";
 import { type JSX, type Signal, signal, View } from "nsh";
-import { Button, Field, Label, row } from "../../components";
-import { space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { onlyOnMachineNote } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
-import { SettingCell, SettingGroup, SettingRow } from "../../ui";
+import {
+  SettingCell,
+  SettingGroup,
+  SettingRow,
+  Button,
+  Field,
+  Label,
+  row,
+  space,
+  weight,
+} from "../../ui";
 import { candidateLabel, tierName } from "../tasks/dispatch";
 import { RuntimePicker } from "./agents/runtime";
 import { holdHostWhile } from "./host-switch";
@@ -34,11 +43,12 @@ export function DispatchTiers(props: {
   promptDraft?: Signal<string | undefined>;
 }): JSX.Element {
   const host = useHost();
-  const settings = () => host.section<TaskBoardSettings>("tasks", "settings");
-  const supported = () =>
+  const settings = (): TaskBoardSettings | undefined =>
+    host.section<TaskBoardSettings>("tasks", "settings");
+  const supported = (): boolean =>
     settings()?.dispatchTiers !== undefined ||
     settings()?.dispatchTiersByHost !== undefined;
-  const perHost = () =>
+  const perHost = (): boolean =>
     settings()?.dispatchTiersByHost !== undefined &&
     props.machineId !== undefined;
   const tiers = (): TaskDispatchTiersConfig =>
@@ -46,11 +56,11 @@ export function DispatchTiers(props: {
   const saving = signal(false);
   const savingPrompt = signal(false);
   const editing = signal<Edit | null>(null);
-  const localPromptDraft = signal<string | undefined>(undefined);
+  const localPromptDraft = signal<string | undefined>();
   const promptDraft = props.promptDraft ?? localPromptDraft;
-  const savedPrompt = () => settings()?.dispatchPrompt ?? "";
-  const promptValue = () => promptDraft() ?? savedPrompt();
-  const promptDirty = () =>
+  const savedPrompt = (): string => settings()?.dispatchPrompt ?? "";
+  const promptValue = (): string => promptDraft() ?? savedPrompt();
+  const promptDirty = (): boolean =>
     promptDraft() !== undefined && promptValue().trim() !== savedPrompt();
   holdHostWhile(() => saving() || savingPrompt() || Boolean(editing()));
   const choices = (tier: TaskDispatchTier): readonly TaskTierCandidate[] =>
@@ -98,7 +108,7 @@ export function DispatchTiers(props: {
       await host.call(
         "tasks",
         "setSettings",
-        perHost() && machineId
+        perHost() && machineId !== undefined && machineId !== ""
           ? { dispatchTiersByHost: { [machineId]: nextTiers } }
           : { dispatchTiers: nextTiers },
       );
@@ -276,12 +286,14 @@ export function DispatchTiers(props: {
               onSelect={(agentId) => {
                 const currentEdit = edit();
                 const picked = host.agent(agentId);
-                if (picked?.runtimeOnly) {
+                if (picked?.runtimeOnly === true) {
                   void change(currentEdit, {
                     runtime: picked.runtime,
                     model: picked.model,
                     thinkingLevel: picked.thinkingLevel,
-                    ...(picked.profileId
+                    ...(picked.profileId !== undefined &&
+                    picked.profileId !== null &&
+                    picked.profileId !== ""
                       ? { profileId: picked.profileId }
                       : {}),
                   });

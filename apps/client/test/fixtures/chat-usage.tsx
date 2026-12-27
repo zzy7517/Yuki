@@ -1,11 +1,11 @@
+import { type Layout, Button, Screen } from "../../src/ui";
 import type {
   ConversationInfo,
   ConversationUsage,
   MemberView,
 } from "@yuki/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
-import type { Layout } from "../../src/components";
-import { Button, Screen } from "../../src/components";
+
 import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
 import { useSessionDetails } from "../../src/pages/chat/session-details";
 import { ComposerStatusBar } from "../../src/pages/chat/prompt-composer";
@@ -49,9 +49,9 @@ const convUsage: ConversationUsage = {
   conversationId: "conv-group",
   requests: 5,
   input: 30_000,
-  output: 8_000,
+  output: 8000,
   cacheRead: 70_000,
-  cacheWrite: 2_000,
+  cacheWrite: 2000,
   reasoning: null,
   total: 110_000,
   cost: 0.415,
@@ -65,9 +65,9 @@ const convUsage: ConversationUsage = {
       agentId: "ada",
       requests: 3,
       input: 20_000,
-      output: 6_000,
+      output: 6000,
       cacheRead: 70_000,
-      cacheWrite: 2_000,
+      cacheWrite: 2000,
       reasoning: null,
       total: 98_000,
       cost: 0.415,
@@ -80,7 +80,7 @@ const convUsage: ConversationUsage = {
       agentId: "bo",
       requests: 2,
       input: 10_000,
-      output: 2_000,
+      output: 2000,
       cacheRead: 0,
       cacheWrite: 0,
       reasoning: null,
@@ -141,7 +141,7 @@ function Fixture() {
           },
           spend: {
             input: { value: 20_000, coverage: "complete" },
-            output: { value: 6_000, coverage: "complete" },
+            output: { value: 6000, coverage: "complete" },
             cache: { value: 72_000, coverage: "complete" },
           },
           tools: [],
@@ -165,7 +165,7 @@ function Fixture() {
           },
           spend: {
             input: { value: 10_000, coverage: "complete" },
-            output: { value: 2_000, coverage: "complete" },
+            output: { value: 2000, coverage: "complete" },
             cache: null,
           },
           tools: [],
@@ -198,9 +198,24 @@ function Fixture() {
       <Screen.Provider value={layout}>
         <View style={{ flex: 1, gap: 8 }}>
           <View style={{ flexDirection: "row", gap: 4 }}>
-            <Button label="Use Ada" onPress={() => activeAgent.set("ada")} />
-            <Button label="Use Bo" onPress={() => activeAgent.set("bo")} />
-            <Button label="Use Cy" onPress={() => activeAgent.set("cy")} />
+            <Button
+              label="Use Ada"
+              onPress={() => {
+                activeAgent.set("ada");
+              }}
+            />
+            <Button
+              label="Use Bo"
+              onPress={() => {
+                activeAgent.set("bo");
+              }}
+            />
+            <Button
+              label="Use Cy"
+              onPress={() => {
+                activeAgent.set("cy");
+              }}
+            />
           </View>
           <StatusBar />
           <If when={layout() === "phone"}>

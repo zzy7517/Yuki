@@ -55,7 +55,7 @@ const ALLOWED_SQL_FUNCTIONS = new Set([
 ]);
 
 function sqlLiteral(value: string): string {
-  return `'${value.replace(/'/gu, "''")}'`;
+  return `'${value.replaceAll("'", "''")}'`;
 }
 
 export function isBlankOrCommentTail(tail: string): boolean {
@@ -80,7 +80,9 @@ export function isBlankOrCommentTail(tail: string): boolean {
     }
     if (ch === "/" && tail[i + 1] === "*") {
       const end = tail.indexOf("*/", i + 2);
-      if (end === -1) return false;
+      if (end === -1) {
+        return false;
+      }
       i = end + 2;
       continue;
     }
@@ -101,7 +103,9 @@ export function queryReadOnly(
   options?: { maxRows?: number },
 ): ReadOnlyQueryResult {
   const trimmed = sql.trim();
-  if (!trimmed) throw new Error("SQL query is empty");
+  if (!trimmed) {
+    throw new Error("SQL query is empty");
+  }
   if (scopes.length === 0) {
     return { columns: [], rows: [], truncated: false };
   }
@@ -180,9 +184,7 @@ export function queryReadOnly(
         truncated = true;
         break;
       }
-      const plain: Record<string, unknown> = {
-        ...(rawRow as Record<string, unknown>),
-      };
+      const plain: Record<string, unknown> = { ...rawRow };
       const size = JSON.stringify(plain).length;
       if (bytes + size > MAX_QUERY_BYTES && rows.length > 0) {
         truncated = true;

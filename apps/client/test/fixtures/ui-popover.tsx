@@ -9,7 +9,12 @@ function App() {
         open={open()}
         onOpenChange={open.set}
         trigger={
-          <Button label="Open popover" onPress={() => open.set(!open())} />
+          <Button
+            label="Open popover"
+            onPress={() => {
+              open.set(!open());
+            }}
+          />
         }
       >
         <Text>Popover content</Text>

@@ -17,8 +17,9 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     const bin = join(source, "target/release");
     await mkdir(bin, { recursive: true });
     await writeFile(join(source, "LICENSE"), "test");
-    for (const name of ["layerfs", "layerfs-daemon"])
+    for (const name of ["layerfs", "layerfs-daemon"]) {
       await writeFile(join(bin, name), "test", { mode: 0o755 });
+    }
     const platform =
       process.arch === "arm64" ? "linux-aarch64" : "linux-x86_64";
     const bundle = join(source, "target/bundle", platform);
@@ -52,7 +53,9 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     let previous;
     for (const base of ["", "https://packages.example.invalid"]) {
       const name = await pack(source, out, base);
-      if (previous) assert.equal(name, previous);
+      if (previous) {
+        assert.equal(name, previous);
+      }
       previous = name;
       const file = join(out, name);
       const sha256 = createHash("sha256")
@@ -61,22 +64,25 @@ test("packages the native layout and pins the exact archive for offline and HTTP
       const packages = JSON.parse(
         await readFile(join(out, "packages.json"), "utf8"),
       );
-      assert.deepEqual(packages[process.platform + "-" + process.arch], {
+      assert.deepEqual(packages[`${process.platform}-${process.arch}`], {
         sha256,
-        url: base ? base + "/" + name : "",
+        url: base ? `${base}/${name}` : "",
       });
       if (base) {
         assert.deepEqual(await catalog([out]), packages);
-        await assert.rejects(catalog([out, out]), /duplicate/);
-      } else await assert.rejects(catalog([out]));
+        await assert.rejects(catalog([out, out]), /duplicate/u);
+      } else {
+        await assert.rejects(catalog([out]));
+      }
       const entries = execFileSync("tar", ["-tzf", file], { encoding: "utf8" });
-      assert.match(entries, /bin\/layerfs\n/);
-      if (process.platform === "linux")
+      assert.match(entries, /bin\/layerfs\n/u);
+      if (process.platform === "linux") {
         assert.ok(entries.includes("bundle/" + platform + "/bundle.json"));
+      }
     }
     await assert.rejects(pack(source, out, "http://example.invalid"));
     await writeFile(join(out, previous), "changed");
-    await assert.rejects(catalog([out]), /Invalid release package/);
+    await assert.rejects(catalog([out]), /Invalid release package/u);
     if (process.platform === "linux") {
       for (const mismatch of [
         { version: "2.0.0" },
@@ -98,7 +104,7 @@ test("packages the native layout and pins the exact archive for offline and HTTP
 });
 
 test("stages native locked builds and seals Linux including corresponding sources", () => {
-  const id = "sha256:" + "1".repeat(64);
+  const id = `sha256:${"1".repeat(64)}`;
   assert.throws(() => buildSteps("linux", "/src", "latest", id));
   assert.throws(() => buildSteps("win32", "/src"));
   const mac = buildSteps("darwin", "/src");

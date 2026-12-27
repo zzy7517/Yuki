@@ -1,4 +1,12 @@
-import type { JSX } from "nsh";
+import {
+  type JSX,
+  keymap,
+  cleanup,
+  effect,
+  signal,
+  untracked,
+  View,
+} from "nsh";
 import type {
   PlaceEntry,
   PlaceListing,
@@ -7,10 +15,9 @@ import type {
   PlacesResults,
 } from "@yuki/client-contracts";
 import type { IconName } from "../../../ui/icons";
-import { keymap } from "nsh";
-import { cleanup, effect, signal, untracked, View } from "nsh";
-import { SearchField } from "../../../ui";
+
 import {
+  SearchField,
   Button,
   colors,
   focusRing,
@@ -21,9 +28,14 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../../components";
+  control,
+  icon,
+  opacity,
+  space,
+} from "../../../ui";
+
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { control, icon, opacity, space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
 import { sshUp, useSshHosts } from "../../../services/ssh-hosts";
@@ -39,22 +51,22 @@ const doubleClickWait = 220;
 const fileNoteTime = 2000;
 
 /** Whether what was typed names a path rather than filters the folder shown. */
-const isPath = (query: string) => /^(\/|~|\.)/.test(query);
+const isPath = (query: string): boolean => /^(\/|~|\.)/u.test(query);
 
 /**
  * A path's directory, as the machine writes it (`/home/dev` of `/home/dev/x`; `/` of `/x`).
  */
-const dirname = (path: string) => {
+const dirname = (path: string): string => {
   const at = path.lastIndexOf("/");
   return at <= 0 ? "/" : path.slice(0, at);
 };
 /** The last of a path, as a name to filter by. */
-const shortName = (path: string) =>
-  path.replace(/\/+$/, "").split("/").at(-1) ?? path;
+const shortName = (path: string): string =>
+  path.replace(/\/+$/u, "").split("/").at(-1) ?? path;
 
 /** Two paths joined as one, for the machine to normalize (`..`, a doubled separator). */
-const joined = (base: string, more: string) =>
-  `${base.replace(/\/+$/, "")}/${more.replace(/^\/+/, "")}`;
+const joined = (base: string, more: string): string =>
+  `${base.replace(/\/+$/u, "")}/${more.replace(/^\/+/u, "")}`;
 
 /**
  * What the box asks for: a folder to list and the names to keep.
@@ -71,19 +83,35 @@ function askOf(
   current: string,
 ): { target: string; filter: string; byPath: boolean } {
   const text = typed.trim();
-  if (text === "") return { target: current, filter: "", byPath: false };
-  if (!isPath(text))
+  if (text === "") {
+    return { target: current, filter: "", byPath: false };
+  }
+  if (!isPath(text)) {
     return { target: current, filter: text.toLowerCase(), byPath: false };
+  }
   if (
     text === "." ||
     text === ".." ||
     text.startsWith("./") ||
     text.startsWith("../")
-  )
+  ) {
     return { target: joined(current, text), filter: "", byPath: true };
-  if (text.endsWith("/")) return { target: text, filter: "", byPath: true };
+  }
+  if (text.endsWith("/")) {
+    return { target: text, filter: "", byPath: true };
+  }
   return { target: text, filter: "", byPath: true };
 }
+
+/** A typed path that is no folder yet: said under the box, while its directory is listed. */
+const whyNot = (resolved: PlaceResolved): string | undefined => {
+  if (!resolved.exists) {
+    return uiText("apNotFound", { path: resolved.path });
+  }
+  return !resolved.directory
+    ? uiText("apNotDirectory", { path: resolved.path })
+    : undefined;
+};
 
 /**
  * The browser that walks to a folder on a machine, this computer or an SSH host (after orca's
@@ -113,26 +141,28 @@ export function FolderBrowser(props: {
   phone?: boolean;
   /** Drawn above the listing: what the chooser needs beside the folder (a new project's Leader). */
   /** False while the folder may be looked at but not chosen (the project's Leader is not picked). */
-}) {
-  const touch = () => (props.phone ? control.touch : control.lg);
+}): JSX.Element {
+  const touch = (): 32 | 44 =>
+    props.phone === true ? control.touch : control.lg;
   /** The footer's buttons' size: a finger's on a phone. */
-  const finger = () => (props.phone ? control.touch : control.md);
+  const finger = (): 28 | 44 =>
+    props.phone === true ? control.touch : control.md;
   const host = useHost();
   const sshHosts = useSshHosts();
   const c = colors();
   const type = textFaces();
   follow(() => "places");
-  const listing = signal<PlaceListing | undefined>(undefined);
+  const listing = signal<PlaceListing | undefined>();
   const loading = signal(false);
   /** Why the folder asked for could not be listed, said under the box. */
-  const failure = signal<string | undefined>(undefined);
+  const failure = signal<string | undefined>();
   const query = signal("");
   /** The entry highlighted from the keyboard; none while the pointer is what moves. */
-  const active = signal<number | undefined>(undefined);
+  const active = signal<number | undefined>();
   /** What the bottom line says for a moment instead of what will be chosen: that a file is no project. */
-  const note = signal<string | undefined>(undefined);
+  const note = signal<string | undefined>();
   /** The machine's home, known once it listed it. */
-  const home = signal<string | undefined>(undefined);
+  const home = signal<string | undefined>();
   /** The names the listing shown was asked to keep, when a typed path named some: set as each listing comes. */
   const keptNames = signal("");
   const ask = signal(askOf("", props.start ?? ""));
@@ -143,38 +173,42 @@ export function FolderBrowser(props: {
   });
 
   /** Asks for a folder, listed as the box asks (`askOf`). */
-  function show(typed: string) {
+  function show(typedValue: string): void {
     const current = untracked(listing)?.path ?? props.start ?? "";
-    ask.set(askOf(typed, current));
+    ask.set(askOf(typedValue, current));
   }
-  function enter(folder: { path: string }) {
+  function enter(folder: { path: string }): void {
     query.set("");
     failure.set(undefined);
     note.set(undefined);
     active.set(undefined);
     ask.set({ target: folder.path, filter: "", byPath: false });
   }
-  function up() {
+  function up(): void {
     const parent = untracked(listing)?.parent;
-    if (parent) enter(parent);
+    if (parent) {
+      enter(parent);
+    }
   }
-  function goHome() {
+  function goHome(): void {
     query.set("");
     failure.set(undefined);
     ask.set({ target: "", filter: "", byPath: false });
   }
-  function choose(folder: PlaceRef) {
+  function choose(folder: PlaceRef): void {
     props.onPick(folder);
   }
-  function typed(text: string) {
+  function typed(text: string): void {
     query.set(text);
     note.set(undefined);
     show(text);
   }
   /** A folder pressed: entered after a moment, unless a second press turns that into choosing it. */
   let pending: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(pending));
-  function pressFolder(entry: PlaceRef, clicks: number) {
+  cleanup(() => {
+    clearTimeout(pending);
+  });
+  function pressFolder(entry: PlaceRef, clicks: number): void {
     if (clicks > 1) {
       clearTimeout(pending);
       pending = undefined;
@@ -182,20 +216,28 @@ export function FolderBrowser(props: {
       return;
     }
     clearTimeout(pending);
-    pending = setTimeout(() => enter(entry), doubleClickWait);
+    pending = setTimeout(() => {
+      enter(entry);
+    }, doubleClickWait);
   }
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(noteTimer));
-  function pressFile() {
+  cleanup(() => {
+    clearTimeout(noteTimer);
+  });
+  function pressFile(): void {
     note.set(props.fileNote ?? uiText("apBrowserFile"));
     clearTimeout(noteTimer);
-    noteTimer = setTimeout(() => note.set(undefined), fileNoteTime);
+    noteTimer = setTimeout(() => {
+      note.set(undefined);
+    }, fileNoteTime);
   }
 
   // Where home is, asked of the machine once, so Home is a button from the first moment.
   effect(() => {
     const machineId = props.machineId;
-    if (!host.can("places.capabilities")) return;
+    if (!host.can("places.capabilities")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -206,7 +248,9 @@ export function FolderBrowser(props: {
       })
       .then(
         (value) => {
-          if (current && value.home) home.set(value.home);
+          if (current && value.home) {
+            home.set(value.home);
+          }
         },
         () => {},
       );
@@ -216,27 +260,24 @@ export function FolderBrowser(props: {
   // resolves it first (so `~`, `..` and a name half typed are its to read, not this one's).
   effect(() => {
     const { target, filter, byPath } = ask();
-    if (!host.can("places.list")) return;
+    if (!host.can("places.list")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
     });
     const mine = ++sequence;
     const machineId = props.machineId;
-    const list = (path: string | undefined) =>
-      host.call<PlacesResults["list"]>("places", "list", {
+    const list = async (path: string | undefined): Promise<PlaceListing> => {
+      const result = await host.call<PlacesResults["list"]>("places", "list", {
         machineId,
-        ...(path ? { path } : {}),
+        ...(path !== undefined && path !== "" ? { path } : {}),
         files: true,
       });
-    /** A typed path that is no folder yet: said under the box, while its directory is listed. */
-    const whyNot = (resolved: PlaceResolved) =>
-      !resolved.exists
-        ? uiText("apNotFound", { path: resolved.path })
-        : !resolved.directory
-          ? uiText("apNotDirectory", { path: resolved.path })
-          : undefined;
-    const run = () => {
+      return result;
+    };
+    const run = (): void => {
       loading.set(true);
       const request = byPath
         ? host
@@ -265,18 +306,25 @@ export function FolderBrowser(props: {
       request
         .then(
           ({ value, kept: names, why }) => {
-            if (!current || !alive || mine !== sequence) return;
+            if (!current || !alive || mine !== sequence) {
+              return;
+            }
             failure.set(why);
             // Home is where the first crumb `~` leads, or the folder listed when none was asked for.
             const tilde = value.crumbs.find((crumb) => crumb.name === "~");
-            if (tilde) home.set(tilde.path);
-            else if (!target) home.set(value.path);
+            if (tilde) {
+              home.set(tilde.path);
+            } else if (!target) {
+              home.set(value.path);
+            }
             keptNames.set(names);
             listing.set(value);
             active.set(undefined);
           },
           (problem: unknown) => {
-            if (!current || !alive || mine !== sequence) return;
+            if (!current || !alive || mine !== sequence) {
+              return;
+            }
             const place = placeFailure(problem);
             failure.set(
               place.code === "not_found"
@@ -288,7 +336,9 @@ export function FolderBrowser(props: {
           },
         )
         .finally(() => {
-          if (current) loading.set(false);
+          if (current) {
+            loading.set(false);
+          }
         });
     };
     if (!byPath) {
@@ -296,20 +346,23 @@ export function FolderBrowser(props: {
       return;
     }
     const timer = setTimeout(run, pathDebounce);
-    cleanup(() => clearTimeout(timer));
+    cleanup(() => {
+      clearTimeout(timer);
+    });
   });
   // The host's connection coming back lists the folder again, if its going had left the
   // listing failed: a kept connection finds its way back on its own, and so does the browser.
   let wasUp = true;
   effect(() => {
     const one = sshHosts().find((entry) => entry.machineId === props.machineId);
-    const up = one === undefined || sshUp(one);
+    const isUp = one === undefined || sshUp(one);
     const before = wasUp;
-    wasUp = up;
-    if (up && !before && untracked(failure) !== undefined)
+    wasUp = isUp;
+    if (isUp && !before && untracked(failure) !== undefined) {
       show(untracked(query));
+    }
   });
-  const filter = () => (ask().byPath ? keptNames() : ask().filter);
+  const filter = (): string => (ask().byPath ? keptNames() : ask().filter);
 
   const entries = (): PlaceEntry[] => {
     const words = filter();
@@ -328,29 +381,41 @@ export function FolderBrowser(props: {
     {
       down: () => {
         const count = entries().length;
-        if (count) active.set(Math.min((active() ?? -1) + 1, count - 1));
+        if (count) {
+          active.set(Math.min((active() ?? -1) + 1, count - 1));
+        }
       },
       up: () => {
         const now = active();
-        if (now !== undefined) active.set(Math.max(now - 1, 0));
+        if (now !== undefined) {
+          active.set(Math.max(now - 1, 0));
+        }
       },
       enter: () => {
         // The one walked to by the keys; else a filter that leaves one folder means it; else the first.
         const all = entries();
-        const folders = all.filter((entry) => entry.kind !== "file");
+        const firstFolder = all.find((entry) => entry.kind !== "file");
         const index = active();
         const entry =
           index !== undefined && index < all.length
-            ? all[index]
-            : (folders[0] ?? all[0]);
-        if (!entry) return;
-        if (entry.kind === "file") pressFile();
-        else enter(entry);
+            ? all.at(index)
+            : (firstFolder ?? all.at(0));
+        if (entry === undefined) {
+          return;
+        }
+        if (entry.kind === "file") {
+          pressFile();
+        } else {
+          enter(entry);
+        }
       },
       escape: () => {
         // The box first, the browser after it.
-        if (query() !== "") typed("");
-        else props.onCancel();
+        if (query() !== "") {
+          typed("");
+        } else {
+          props.onCancel();
+        }
       },
     },
     { when: "always" },
@@ -358,25 +423,32 @@ export function FolderBrowser(props: {
   keymap.bind(
     {
       backspace: () => {
-        if (query() === "") up();
+        if (query() === "") {
+          up();
+        }
       },
     },
     { when: "notEditing" },
   );
 
-  const shown = () => listing();
-  const current = () => shown()?.path ?? "";
-  const canChoose = () => shown() !== undefined;
+  const shown = (): PlaceListing | undefined => listing();
+  const current = (): string => shown()?.path ?? "";
+  const canChoose = (): boolean => shown() !== undefined;
   /** What the button would choose: said by the chooser, else as a project that opens. */
   const chosen = (folder: PlaceListing): string =>
     props.chosenNote?.(folder) ??
-    uiText(props.machineId ? "apOpensHost" : "apOpensHere", {
-      path: folder.display,
-      // The host's own name: "this host" would read as the computer in hand.
-      name:
-        sshHosts().find((entry) => entry.machineId === props.machineId)?.name ??
-        "",
-    });
+    uiText(
+      props.machineId !== undefined && props.machineId !== ""
+        ? "apOpensHost"
+        : "apOpensHere",
+      {
+        path: folder.display,
+        // The host's own name: "this host" would read as the computer in hand.
+        name:
+          sshHosts().find((entry) => entry.machineId === props.machineId)
+            ?.name ?? "",
+      },
+    );
   const fieldStyle = {
     height: touch(),
     paddingHorizontal: space[12],
@@ -406,7 +478,7 @@ export function FolderBrowser(props: {
             icon="house"
             label={uiText("apBrowserHome")}
             size={touch()}
-            disabled={!home() || current() === home()}
+            disabled={(home() ?? "") === "" || current() === home()}
             onPress={goHome}
           />
           <SmoothScroll
@@ -427,7 +499,9 @@ export function FolderBrowser(props: {
                     <View
                       role="button"
                       accessibilityLabel={crumb().name}
-                      onPress={() => enter(crumb())}
+                      onPress={() => {
+                        enter(crumb());
+                      }}
                       hoverStyle={{ backgroundColor: c().selected }}
                       focusVisibleStyle={focusRing(c())}
                       style={{
@@ -461,7 +535,9 @@ export function FolderBrowser(props: {
             // Focused and empty: Backspace goes up, as it does when the box is not being
             // edited. With text, the field deletes; this does not take the key.
             const key = event.key.toLowerCase();
-            if (key !== "backspace" || query() !== "") return;
+            if (key !== "backspace" || query() !== "") {
+              return;
+            }
             up();
           }}
           onSubmit={() => shown() && choose(shown()!)}
@@ -499,8 +575,8 @@ export function FolderBrowser(props: {
           </If>
           <Each of={entries()} key={(entry) => entry.path}>
             {(entry, index) => {
-              const file = () => entry().kind === "file";
-              const highlighted = () => active() === index();
+              const file = (): boolean => entry().kind === "file";
+              const highlighted = (): boolean => active() === index();
               return (
                 <View
                   role={file() ? undefined : "button"}
@@ -508,7 +584,9 @@ export function FolderBrowser(props: {
                   onPress={
                     file()
                       ? pressFile
-                      : (event) => pressFolder(entry(), event.clickCount)
+                      : (event): void => {
+                          pressFolder(entry(), event.clickCount);
+                        }
                   }
                   hoverStyle={
                     file() ? undefined : { backgroundColor: c().selected }
@@ -549,7 +627,7 @@ export function FolderBrowser(props: {
       {/* What the button chooses, and for a moment that a file is no folder. */}
       <Label
         variant="small"
-        tone={note() ? "red" : "muted"}
+        tone={(note() ?? "") !== "" ? "red" : "muted"}
         lines={1}
         style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
       >
@@ -592,16 +670,16 @@ export function FolderIconButton(props: {
   size?: number;
   disabled?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
       role="button"
       accessibilityLabel={props.label}
       accessibilityState={{ disabled: props.disabled }}
-      onPress={props.disabled ? undefined : props.onPress}
+      onPress={props.disabled === true ? undefined : props.onPress}
       hoverStyle={
-        props.disabled ? undefined : { backgroundColor: c().selected }
+        props.disabled === true ? undefined : { backgroundColor: c().selected }
       }
       focusVisibleStyle={focusRing(c())}
       style={{
@@ -609,8 +687,8 @@ export function FolderIconButton(props: {
         height: props.size ?? control.lg,
         alignItems: "center",
         justifyContent: "center",
-        cursor: props.disabled ? "default" : "pointer",
-        opacity: props.disabled ? opacity.disabled : 1,
+        cursor: props.disabled === true ? "default" : "pointer",
+        opacity: props.disabled === true ? opacity.disabled : 1,
       }}
     >
       <Icon name={props.icon} size={icon.md} />

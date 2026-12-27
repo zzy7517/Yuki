@@ -15,14 +15,20 @@ import type {
   McpServerView,
   McpToolView,
   McpUnreadFile,
+  AgentView,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { Layout } from "../../../components";
-import { cleanup, computed, effect, signal, untracked, View } from "nsh";
-import { colors, grow, row } from "../../../components";
-import { StatusDot } from "../../../components/status-dot";
+import {
+  type JSX,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+
 import { EmptyState } from "../../../components/empty-state";
-import { control, space, weight } from "../../../components/tokens";
+
 import { uiText, useText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
@@ -41,6 +47,14 @@ import {
   SettingCell,
   SettingGroup,
   ToggleSwitch,
+  type Layout,
+  colors,
+  grow,
+  row,
+  StatusDot,
+  control,
+  space,
+  weight,
 } from "../../../ui";
 import {
   AgentChip,
@@ -78,7 +92,7 @@ import {
 } from "../runtimes/status";
 import { emptyStyle } from "../section";
 import type { LibraryTarget } from "../skills/library";
-import { detailOf, statusOf } from "./health";
+import { detailOf, statusOf, type Status } from "./health";
 import {
   draftOf,
   draftOfMarket,
@@ -132,8 +146,12 @@ function runtimeOfTarget(
   target: ChipAgent,
   hostAgent: (id: string) => { runtime: string } | undefined,
 ): string | undefined {
-  if (target.id.startsWith("runtime:")) return target.id.slice(8);
-  if (target.runtime !== undefined) return target.runtime;
+  if (target.id.startsWith("runtime:")) {
+    return target.id.slice(8);
+  }
+  if (target.runtime !== undefined) {
+    return target.runtime;
+  }
   return hostAgent(target.id)?.runtime;
 }
 
@@ -141,7 +159,9 @@ function nativeOriginFor(
   server: McpServerView,
   runtime: string | undefined,
 ): McpNativeOrigin | undefined {
-  if (runtime === undefined) return undefined;
+  if (runtime === undefined) {
+    return undefined;
+  }
   return server.nativeRuntimes?.find((one) => one.runtime === runtime);
 }
 
@@ -149,7 +169,9 @@ function runtimeDiffFor(
   server: McpServerView,
   runtime: string | undefined,
 ): McpRuntimeDiff | undefined {
-  if (runtime === undefined) return undefined;
+  if (runtime === undefined) {
+    return undefined;
+  }
   return server.diffRuntimes?.find((one) => one.runtime === runtime);
 }
 
@@ -187,32 +209,34 @@ export function McpSettings(props: {
   runtimes?: readonly AgentRuntimeInfo[] | undefined;
   layout: Layout;
   onBack: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const { notify, current, online } = useLibraryEffects();
   const text = useText();
   follow(() => (host.can("mcp.add") ? "mcp" : undefined));
   follow(() => "agents");
   follow(() => "machines");
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const { split, onLayout } = useSplitMode(() => props.layout);
-  const servers = () => host.list<McpServerView>("mcp");
-  const unread = () => host.section<McpUnreadFile[]>("mcp", "unread") ?? [];
-  const agents = () => props.targets ?? host.people();
-  const primaryId = () =>
+  const servers = (): McpServerView[] => host.list<McpServerView>("mcp");
+  const unread = (): McpUnreadFile[] =>
+    host.section<McpUnreadFile[]>("mcp", "unread") ?? [];
+  const agents = (): AgentView[] | LibraryTarget[] =>
+    props.targets ?? host.people();
+  const primaryId = (): string | undefined =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
   const load = useLoadState({ targets: () => ["mcp"] });
 
   const query = signal("");
-  const whose = signal<string | undefined>(undefined);
+  const whose = signal<string | undefined>();
   /** At most one row's on-demand runtime share popover is open at any time. */
-  const openShareId = signal<string | undefined>(undefined);
+  const openShareId = signal<string | undefined>();
 
-  const editor = signal<{ draft: Draft; existing?: McpServerView } | undefined>(
-    undefined,
-  );
-  const removing = signal<McpServerView | undefined>(undefined);
+  const editor = signal<
+    { draft: Draft; existing?: McpServerView } | undefined
+  >();
+  const removing = signal<McpServerView | undefined>();
   const renaming = signal<
     | {
         item: McpServerView;
@@ -221,7 +245,7 @@ export function McpSettings(props: {
         error?: string | undefined;
       }
     | undefined
-  >(undefined);
+  >();
 
   const pending = createPendingReconciler<McpServerView, Pending>(
     servers,
@@ -231,11 +255,12 @@ export function McpSettings(props: {
   );
   holdHostWhile(() => !!editor() || !!renaming() || !!removing());
   const pendingOf = (id: string): Pending => pending.get(id) ?? {};
-  const setPending = (id: string, next: Pending | undefined): void =>
+  const setPending = (id: string, next: Pending | undefined): void => {
     pending.set(
       id,
       next !== undefined && Object.keys(next).length > 0 ? next : undefined,
     );
+  };
   const onOf = (one: McpServerView): boolean =>
     pendingOf(one.id).enabled ?? one.enabled;
   const tickedOf = (one: McpServerView): readonly string[] =>
@@ -248,14 +273,18 @@ export function McpSettings(props: {
     const out = new Map<string, string>();
     for (const target of agents()) {
       const rt = runtimeOfTarget(target, host.agent);
-      if (rt !== undefined) out.set(target.id, rt);
+      if (rt !== undefined) {
+        out.set(target.id, rt);
+      }
     }
     return out;
   });
 
   const search = computed(() => query().trim().toLowerCase());
   const matches = (one: McpServerView, needle: string): boolean => {
-    if (needle === "") return true;
+    if (needle === "") {
+      return true;
+    }
     return [
       one.name,
       lineOf(one),
@@ -269,9 +298,13 @@ export function McpSettings(props: {
   };
 
   const isLocalTarget = (target: ChipAgent): boolean => {
-    if (target.id.startsWith("runtime:")) return true;
+    if (target.id.startsWith("runtime:")) {
+      return true;
+    }
     const person = host.agent(target.id);
-    if (person === undefined) return true;
+    if (person === undefined) {
+      return true;
+    }
     const machineId = person.machineId;
     const primary = primaryId();
     return (
@@ -287,8 +320,12 @@ export function McpSettings(props: {
     target: ChipAgent,
     rt: string | undefined,
   ): boolean => {
-    if (assignedTo(target, one.agents)) return true;
-    if (!isLocalTarget(target)) return false;
+    if (assignedTo(target, one.agents)) {
+      return true;
+    }
+    if (!isLocalTarget(target)) {
+      return false;
+    }
     return (
       nativeOriginFor(one, rt) !== undefined ||
       runtimeDiffFor(one, rt) !== undefined
@@ -298,9 +335,13 @@ export function McpSettings(props: {
   const theirsList = computed<readonly McpServerView[]>(() => {
     const id = whose();
     const all = servers();
-    if (id === undefined) return all;
+    if (id === undefined) {
+      return all;
+    }
     const target = targetById().get(id);
-    if (target === undefined) return all;
+    if (target === undefined) {
+      return all;
+    }
     const rt = runtimeByTargetId().get(id);
     return all.filter((one) => belongsToTarget(one, target, rt));
   });
@@ -308,13 +349,17 @@ export function McpSettings(props: {
   const shown = computed<readonly McpServerView[]>(() => {
     const needle = search();
     const list = theirsList();
-    if (needle === "") return list;
+    if (needle === "") {
+      return list;
+    }
     return list.filter((one) => matches(one, needle));
   });
 
   effect(() => {
     const id = untracked(() => whose());
-    if (id !== undefined && !targetById().has(id)) whose.set(undefined);
+    if (id !== undefined && !targetById().has(id)) {
+      whose.set(undefined);
+    }
   });
 
   const {
@@ -348,15 +393,21 @@ export function McpSettings(props: {
     void host
       .call("mcp", "check", { ids })
       .catch((error: unknown) => {
-        if (!current()) return;
+        if (!current()) {
+          return;
+        }
         notify({ title: problemDetail(error) });
         // Keep the slot marked in `asked` across backoff so a failing RPC never spins in a tight loop.
         const handle = setTimeout(() => {
           retryTimers.delete(handle);
           for (const item of items) {
-            if (asked.get(item.id) === item.slot) asked.delete(item.id);
+            if (asked.get(item.id) === item.slot) {
+              asked.delete(item.id);
+            }
           }
-          untracked(() => clock.set(Date.now()));
+          untracked(() => {
+            clock.set(Date.now());
+          });
         }, CHECK_ERROR_RETRY_MS);
         retryTimers.add(handle);
       })
@@ -365,7 +416,9 @@ export function McpSettings(props: {
       });
   };
   effect(() => {
-    if (!host.can("mcp.check")) return;
+    if (!host.can("mcp.check")) {
+      return;
+    }
     const all = servers();
     const nowMs = clock();
     const inFlightHost = all.filter((one) => one.checking).length;
@@ -380,15 +433,18 @@ export function McpSettings(props: {
         !one.enabled ||
         one.checking ||
         one.agents.length === 0
-      )
+      ) {
         continue;
+      }
       const slot =
         one.health === null
           ? `w${one.updatedAt}`
           : one.retryAt !== null && one.retryAt <= nowMs
             ? `r${one.retryAt}`
             : undefined;
-      if (slot === undefined || asked.get(one.id) === slot) continue;
+      if (slot === undefined || asked.get(one.id) === slot) {
+        continue;
+      }
       candidates.push({ id: one.id, slot });
     }
     if (candidates.length > 0 && budget > 0) {
@@ -397,26 +453,37 @@ export function McpSettings(props: {
         const idx = candidates.findIndex((c) => c.id === currentId);
         if (idx > 0) {
           const [picked] = candidates.splice(idx, 1);
-          if (picked !== undefined) candidates.unshift(picked);
+          candidates.unshift(picked);
         }
       }
       const batchItems = candidates.slice(0, budget);
-      for (const item of batchItems) asked.set(item.id, item.slot);
-      untracked(() => ask(batchItems));
+      for (const item of batchItems) {
+        asked.set(item.id, item.slot);
+      }
+      untracked(() => {
+        ask(batchItems);
+      });
     }
     const next = all.flatMap((one) =>
       one.retryAt !== null && one.retryAt > nowMs ? [one.retryAt] : [],
     );
     clearTimeout(timer);
-    if (next.length > 0)
+    if (next.length > 0) {
       timer = setTimeout(
-        () => untracked(() => clock.set(Date.now())),
+        () => {
+          untracked(() => {
+            clock.set(Date.now());
+          });
+        },
         Math.min(...next) - Date.now() + 100,
       );
+    }
   });
   cleanup(() => {
     clearTimeout(timer);
-    for (const handle of retryTimers) clearTimeout(handle);
+    for (const handle of retryTimers) {
+      clearTimeout(handle);
+    }
     retryTimers.clear();
   });
 
@@ -427,14 +494,20 @@ export function McpSettings(props: {
 
   effect(() => {
     const openId = openShareId();
-    if (openId === undefined) return;
+    if (openId === undefined) {
+      return;
+    }
     if (batch.picking() || mobileDetailOpen()) {
       handoffShareId = undefined;
-      untracked(() => openShareId.set(undefined));
+      untracked(() => {
+        openShareId.set(undefined);
+      });
       return;
     }
     if (!fold.visible().some((one) => one.id === openId)) {
-      untracked(() => openShareId.set(undefined));
+      untracked(() => {
+        openShareId.set(undefined);
+      });
     }
   });
 
@@ -446,7 +519,9 @@ export function McpSettings(props: {
       const rt = rts.get(target.id);
       let n = 0;
       for (const one of all) {
-        if (belongsToTarget(one, target, rt)) n += 1;
+        if (belongsToTarget(one, target, rt)) {
+          n += 1;
+        }
       }
       counts.set(target.id, n);
     }
@@ -496,12 +571,26 @@ export function McpSettings(props: {
     return agents().filter((target) => {
       const local = isLocalTarget(target);
       const rt = rts.get(target.id);
-      if (local && nativeOriginFor(one, rt) !== undefined) return true;
-      if (local && runtimeDiffFor(one, rt) !== undefined) return false;
+      if (local && nativeOriginFor(one, rt) !== undefined) {
+        return true;
+      }
+      if (local && runtimeDiffFor(one, rt) !== undefined) {
+        return false;
+      }
       return assignedTo(target, ticked);
     });
   };
 
+  async function removeServer(id: string): Promise<void> {
+    removing.set(undefined);
+    editor.set(undefined);
+    handleRemoved(id);
+    try {
+      await host.call("mcp", "remove", { id });
+    } catch (error) {
+      notify({ title: problemDetail(error) });
+    }
+  }
   const writeServer = async (
     id: string,
     body: Change,
@@ -509,13 +598,17 @@ export function McpSettings(props: {
     undo?: () => void,
   ): Promise<McpServerView | undefined> => {
     const previous = pendingOf(id);
-    if (openShareId() === id) handoffShareId = id;
+    if (openShareId() === id) {
+      handoffShareId = id;
+    }
     setPending(id, { ...previous, ...patch });
     try {
       const result = await host.call("mcp", "update", { ...body, id });
       if (result.server.id !== id) {
         setPending(id, undefined);
-        if (selectedId() === id) selectedId.set(result.server.id);
+        if (selectedId() === id) {
+          selectedId.set(result.server.id);
+        }
         if (
           handoffShareId === id &&
           !batch.picking() &&
@@ -524,11 +617,15 @@ export function McpSettings(props: {
         ) {
           openShareId.set(result.server.id);
         }
-        if (handoffShareId === id) handoffShareId = undefined;
+        if (handoffShareId === id) {
+          handoffShareId = undefined;
+        }
       }
       return result.server;
     } catch (error) {
-      if (handoffShareId === id) handoffShareId = undefined;
+      if (handoffShareId === id) {
+        handoffShareId = undefined;
+      }
       setPending(id, undefined);
       undo?.();
       notify({ title: problemDetail(error) });
@@ -541,7 +638,9 @@ export function McpSettings(props: {
     target: ChipAgent,
     checked: boolean,
   ): void => {
-    if (!host.can("mcp.update")) return;
+    if (!host.can("mcp.update")) {
+      return;
+    }
     const current = tickedOf(one);
     const next = checked
       ? assignedTo(target, current)
@@ -565,18 +664,26 @@ export function McpSettings(props: {
 
   const batchShare = async (target: ChipAgent, on: boolean): Promise<void> => {
     const selected = batch.selectedItems();
-    if (selected.length === 0 || !host.can("mcp.update")) return;
+    if (selected.length === 0 || !host.can("mcp.update")) {
+      return;
+    }
     batch.busy.set(true);
     let updated = 0;
     try {
       const local = isLocalTarget(target);
       const rt = runtimeByTargetId().get(target.id);
       for (const one of selected) {
-        if (local && !on && nativeOriginFor(one, rt) !== undefined) continue;
-        if (local && on && runtimeDiffFor(one, rt) !== undefined) continue;
+        if (local && !on && nativeOriginFor(one, rt) !== undefined) {
+          continue;
+        }
+        if (local && on && runtimeDiffFor(one, rt) !== undefined) {
+          continue;
+        }
         const current = tickedOf(one);
         const already = assignedTo(target, current);
-        if (on === already) continue;
+        if (on === already) {
+          continue;
+        }
         const next = on
           ? [...current, target.id]
           : withoutTarget(target, current);
@@ -585,7 +692,9 @@ export function McpSettings(props: {
           { agents: next },
           { agents: next },
         );
-        if (res !== undefined) updated += 1;
+        if (res !== undefined) {
+          updated += 1;
+        }
       }
       if (updated > 0) {
         notify({
@@ -607,22 +716,29 @@ export function McpSettings(props: {
       .call("mcp", "market", words === "" ? {} : { query: words })
       .then((result) => {
         const cards = result.servers.map(cardOf);
-        if (words === "") featured.set(cards);
-        else if (result.error !== null) throw new Error(result.error);
+        if (words === "") {
+          featured.set(cards);
+        } else if (result.error !== null) {
+          throw new Error(result.error);
+        }
         return cards;
       });
   effect(() => {
-    if (host.can("mcp.market"))
+    if (host.can("mcp.market")) {
       untracked(() => void find("").catch(() => undefined));
+    }
   });
   const added = (one: MarketCard): boolean =>
     one.have !== null || servers().some((mine) => mine.name === one.name);
-  const openEditor = (one: McpServerView): void =>
+  const openEditor = (one: McpServerView): void => {
     editor.set({ draft: draftOf(one), existing: one });
+  };
 
   async function saveRename(): Promise<void> {
     const state = renaming();
-    if (!state || state.busy || !online()) return;
+    if (!state || state.busy || !online()) {
+      return;
+    }
     const trimmed = state.name.trim();
     if (trimmed === state.item.name) {
       renaming.set(undefined);
@@ -658,7 +774,7 @@ export function McpSettings(props: {
     }
   }
 
-  const discoverView = () => (
+  const discoverView = (): JSX.Element => (
     <Discover<MarketCard>
       title={uiText("mcpDiscover")}
       searchLabel={uiText("mcpSearchRegistry")}
@@ -676,7 +792,9 @@ export function McpSettings(props: {
                 const mine = servers().find(
                   (it) => it.name === one.have || it.name === one.name,
                 );
-                if (mine) selectServer(mine.id);
+                if (mine) {
+                  selectServer(mine.id);
+                }
               }}
             />
           }
@@ -685,14 +803,16 @@ export function McpSettings(props: {
             label={uiText("discoverAdd")}
             size={control.sm}
             disabled={!host.can("mcp.add")}
-            onPress={() => editor.set({ draft: draftOfMarket(one) })}
+            onPress={() => {
+              editor.set({ draft: draftOfMarket(one) });
+            }}
           />
         </If>
       )}
     />
   );
 
-  const hasToolbar = () =>
+  const hasToolbar = (): boolean =>
     servers().length > 0 || query().trim() !== "" || agents().length > 1;
 
   return (
@@ -730,7 +850,9 @@ export function McpSettings(props: {
                     label={uiText("libraryPick")}
                     tone="ghost"
                     size={control.sm}
-                    onPress={() => batch.picking.set(true)}
+                    onPress={() => {
+                      batch.picking.set(true);
+                    }}
                   />
                 }
               >
@@ -761,7 +883,9 @@ export function McpSettings(props: {
               icon="plus"
               size={control.sm}
               disabled={!host.can("mcp.add")}
-              onPress={() => editor.set({ draft: emptyDraft() })}
+              onPress={() => {
+                editor.set({ draft: emptyDraft() });
+              }}
             />
           </>
         }
@@ -780,7 +904,9 @@ export function McpSettings(props: {
                     compact
                     label={uiText("mcpSearchServers")}
                     value={query()}
-                    onChange={(value) => query.set(value)}
+                    onChange={(value) => {
+                      query.set(value);
+                    }}
                   />
                 </View>
               </If>
@@ -789,7 +915,9 @@ export function McpSettings(props: {
                   agents={agents()}
                   count={rowsOf}
                   value={() => whose()}
-                  onChange={(id) => whose.set(id)}
+                  onChange={(id) => {
+                    whose.set(id);
+                  }}
                 />
               </If>
             </>
@@ -849,7 +977,7 @@ export function McpSettings(props: {
               >
                 <LibraryListGroup roving={roving}>
                   <Each of={fold.visible()} key={(one) => one.id}>
-                    {(one) => (
+                    {(one): JSX.Element => (
                       <LibraryListRow
                         id={one().id}
                         testID={`mcp-row-${one().id}`}
@@ -900,17 +1028,19 @@ export function McpSettings(props: {
                                 : cur,
                           );
                         }}
-                        onShareToggle={(target, next) =>
-                          toggleTargetOnServer(one(), target, next)
-                        }
-                        onShareLocked={(target, kind) =>
-                          notifyLocked(target, kind)
-                        }
+                        onShareToggle={(target, next) => {
+                          toggleTargetOnServer(one(), target, next);
+                        }}
+                        onShareLocked={(target, kind) => {
+                          notifyLocked(target, kind);
+                        }}
                         picking={
                           batch.picking()
                             ? {
                                 checked: batch.picked().has(one().id),
-                                onToggle: () => batch.toggle(one().id),
+                                onToggle: () => {
+                                  batch.toggle(one().id);
+                                },
                               }
                             : undefined
                         }
@@ -926,7 +1056,9 @@ export function McpSettings(props: {
                         }
                         narrow={!split()}
                         roving={roving}
-                        onSelect={() => selectServer(one().id)}
+                        onSelect={() => {
+                          selectServer(one().id);
+                        }}
                       />
                     )}
                   </Each>
@@ -999,15 +1131,19 @@ export function McpSettings(props: {
                         await writeServer(one().id, body, patch, undo);
                       }}
                       onLocked={notifyLocked}
-                      onEdit={() => openEditor(one())}
-                      onRename={() =>
+                      onEdit={() => {
+                        openEditor(one());
+                      }}
+                      onRename={() => {
                         renaming.set({
                           item: one(),
                           name: one().name,
                           busy: false,
-                        })
-                      }
-                      onRemove={() => removing.set(one())}
+                        });
+                      }}
+                      onRemove={() => {
+                        removing.set(one());
+                      }}
                     />
                   )}
                 </Each>
@@ -1028,11 +1164,13 @@ export function McpSettings(props: {
             valid={online() && state().name.trim() !== ""}
             selectAll
             error={online() ? state().error : uiText("reviewOffline")}
-            onChange={(value) =>
-              renaming.set({ ...state(), name: value, error: undefined })
-            }
+            onChange={(value) => {
+              renaming.set({ ...state(), name: value, error: undefined });
+            }}
             onSave={() => void saveRename()}
-            onClose={() => renaming.set(undefined)}
+            onClose={() => {
+              renaming.set(undefined);
+            }}
           />
         )}
       </If>
@@ -1052,10 +1190,14 @@ export function McpSettings(props: {
                 detailMode.set("item");
               }
             }}
-            onClose={() => editor.set(undefined)}
+            onClose={() => {
+              editor.set(undefined);
+            }}
             onRemove={
               opened().existing?.origin === "catalog"
-                ? () => removing.set(opened().existing)
+                ? (): void => {
+                    removing.set(opened().existing);
+                  }
                 : undefined
             }
           />
@@ -1071,17 +1213,11 @@ export function McpSettings(props: {
             tone="danger"
             phone={phone()}
             onConfirm={() => {
-              const id = one().id;
-              removing.set(undefined);
-              editor.set(undefined);
-              handleRemoved(id);
-              void host
-                .call("mcp", "remove", { id })
-                .catch((error: unknown) =>
-                  notify({ title: problemDetail(error) }),
-                );
+              void removeServer(one().id);
             }}
-            onClose={() => removing.set(undefined)}
+            onClose={() => {
+              removing.set(undefined);
+            }}
           />
         )}
       </If>
@@ -1105,14 +1241,14 @@ function ServerDetail(props: {
   onEdit: () => void;
   onRename: () => void;
   onRemove: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const { notify, current } = useLibraryEffects();
   const c = colors();
   const text = useText();
-  const item = () => props.item;
-  const isNativeOnly = () => item().origin === "native";
-  const tools = signal<readonly McpToolView[] | undefined>(undefined);
+  const item = (): McpServerView => props.item;
+  const isNativeOnly = (): boolean => item().origin === "native";
+  const tools = signal<readonly McpToolView[] | undefined>();
   const loading = signal(false);
   const off = signal(new Set<string>(props.item.disabledTools));
   const reconnecting = signal(false);
@@ -1120,8 +1256,8 @@ function ServerDetail(props: {
   holdHostWhile(pendingTools);
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const status = () => statusOf(item());
-  const signIn = () =>
+  const status = (): Status => statusOf(item());
+  const signIn = (): boolean =>
     item().auth === "needs_login" || item().health?.state === "auth";
   const failed = (): boolean => {
     const health = item().health;
@@ -1130,22 +1266,34 @@ function ServerDetail(props: {
 
   effect(() => {
     const saved = item().disabledTools;
-    if (toolTimer === undefined) off.set(new Set(saved));
+    if (toolTimer === undefined) {
+      off.set(new Set(saved));
+    }
   });
 
   // Load tools automatically for catalog servers when enabled and healthy/unchecked.
   effect(() => {
     const one = item();
-    if (one.origin === "native") return;
+    if (one.origin === "native") {
+      return;
+    }
     const state = one.health?.state;
-    if (one.checking || !one.enabled) return;
-    if (state !== "ok" && one.health !== null) return;
-    if (untracked(() => loading() || tools() !== undefined)) return;
+    if (one.checking || !one.enabled) {
+      return;
+    }
+    if (state !== "ok" && one.health !== null) {
+      return;
+    }
+    if (untracked(() => loading() || tools() !== undefined)) {
+      return;
+    }
     untracked(() => void loadTools());
   });
 
   async function loadTools(): Promise<void> {
-    if (isNativeOnly()) return;
+    if (isNativeOnly()) {
+      return;
+    }
     loading.set(true);
     try {
       const result = await host.call("mcp", "tools", { id: item().id });
@@ -1158,12 +1306,16 @@ function ServerDetail(props: {
   }
 
   async function reconnect(): Promise<void> {
-    if (isNativeOnly()) return;
+    if (isNativeOnly()) {
+      return;
+    }
     reconnecting.set(true);
     tools.set(undefined);
     try {
       const result = await host.call("mcp", "reconnect", { id: item().id });
-      if (current() && result.health?.state === "ok") await loadTools();
+      if (current() && result.health?.state === "ok") {
+        await loadTools();
+      }
     } catch (error) {
       notify({ title: problemDetail(error) });
     } finally {
@@ -1173,25 +1325,34 @@ function ServerDetail(props: {
 
   const switchTool = (name: string, value: boolean): void => {
     const next = new Set(off());
-    if (value) next.delete(name);
-    else next.add(name);
+    if (value) {
+      next.delete(name);
+    } else {
+      next.add(name);
+    }
     off.set(next);
     clearTimeout(toolTimer);
     pendingTools.set(true);
     toolTimer = setTimeout(() => {
       pendingTools.set(false);
       toolTimer = undefined;
-      void props.onWrite({ disabledTools: [...off()] }, {}, () =>
-        off.set(new Set(item().disabledTools)),
-      );
+      void props.onWrite({ disabledTools: [...off()] }, {}, () => {
+        off.set(new Set(item().disabledTools));
+      });
     }, TOOLS_MS);
   };
-  cleanup(() => clearTimeout(toolTimer));
+  cleanup(() => {
+    clearTimeout(toolTimer);
+  });
 
   const isLocalTarget = (target: ChipAgent | undefined): boolean => {
-    if (target === undefined || target.id.startsWith("runtime:")) return true;
+    if (target === undefined || target.id.startsWith("runtime:")) {
+      return true;
+    }
     const person = host.agent(target.id);
-    if (person === undefined) return true;
+    if (person === undefined) {
+      return true;
+    }
     return (
       person.machineId === null ||
       person.machineId === undefined ||
@@ -1203,21 +1364,27 @@ function ServerDetail(props: {
   const isTargetActive = (target: ChipAgent): boolean => {
     const local = isLocalTarget(target);
     const rt = runtimeOfTarget(target, host.agent);
-    if (local && nativeOriginFor(item(), rt) !== undefined) return true;
-    if (local && runtimeDiffFor(item(), rt) !== undefined) return false;
+    if (local && nativeOriginFor(item(), rt) !== undefined) {
+      return true;
+    }
+    if (local && runtimeDiffFor(item(), rt) !== undefined) {
+      return false;
+    }
     return assignedTo(target, props.ticked);
   };
 
-  const enabledCount = () =>
+  const enabledCount = (): number =>
     props.targets.filter((target) => isTargetActive(target)).length;
 
-  const isRuntimeMode = () =>
+  const isRuntimeMode = (): boolean =>
     props.targets.some((one) => one.id.startsWith("runtime:")) ||
     host.can("agents.library");
 
   const enabledSummary = (): string => {
     const count = enabledCount();
-    if (count === 0) return uiText("mcpUnenabled");
+    if (count === 0) {
+      return uiText("mcpUnenabled");
+    }
     if (isRuntimeMode()) {
       return uiText(
         count === 1 ? "mcpEnabledInRuntimeOne" : "mcpEnabledInRuntimeCount",
@@ -1230,15 +1397,23 @@ function ServerDetail(props: {
   };
 
   const dotColor = (): string => {
-    if (!props.on) return c().faint;
-    if (status().tone === "red") return c().red;
-    if (status().tone === "warning") return c().warning;
+    if (!props.on) {
+      return c().faint;
+    }
+    if (status().tone === "red") {
+      return c().red;
+    }
+    if (status().tone === "warning") {
+      return c().warning;
+    }
     return enabledCount() > 0 ? c().green : c().faint;
   };
 
-  const editableTargets = () =>
+  const editableTargets = (): ChipAgent[] =>
     props.targets.filter((target) => {
-      if (!isLocalTarget(target)) return true;
+      if (!isLocalTarget(target)) {
+        return true;
+      }
       const rt = runtimeOfTarget(target, host.agent);
       return (
         nativeOriginFor(item(), rt) === undefined &&
@@ -1246,13 +1421,15 @@ function ServerDetail(props: {
       );
     });
 
-  const everyone = () => {
+  const everyone = (): boolean => {
     const able = editableTargets();
     return able.length > 0 && able.every((target) => isTargetActive(target));
   };
 
   const toggleTarget = (target: ChipAgent, checked: boolean): void => {
-    if (!props.canEdit) return;
+    if (!props.canEdit) {
+      return;
+    }
     const local = isLocalTarget(target);
     const rt = runtimeOfTarget(target, host.agent);
     if (local && !checked && nativeOriginFor(item(), rt) !== undefined) {
@@ -1272,17 +1449,23 @@ function ServerDetail(props: {
   };
 
   const toggleAll = (): void => {
-    if (!props.canEdit) return;
+    if (!props.canEdit) {
+      return;
+    }
     // Preserve hidden/uninstalled targets, differing-config runtimes, and native owners.
     const managed = props.targets.filter((t) => {
-      if (!isLocalTarget(t)) return true;
+      if (!isLocalTarget(t)) {
+        return true;
+      }
       const rt = runtimeOfTarget(t, host.agent);
       return runtimeDiffFor(item(), rt) === undefined;
     });
     const preserved = preservedTargets(managed, props.ticked);
     const nativeTargets = managed
       .filter((t) => {
-        if (!isLocalTarget(t)) return false;
+        if (!isLocalTarget(t)) {
+          return false;
+        }
         const rt = runtimeOfTarget(t, host.agent);
         return nativeOriginFor(item(), rt) !== undefined;
       })
@@ -1371,7 +1554,11 @@ function ServerDetail(props: {
         detail = item().direct
           ? uiText("mcpDirectSession")
           : uiText("mcpSharedRouter");
-      } else if (target === undefined && rtInfo?.detail) {
+      } else if (
+        target === undefined &&
+        rtInfo?.detail !== undefined &&
+        rtInfo.detail !== ""
+      ) {
         detail = rtInfo.detail;
       } else {
         detail = uiText("mcpUnenabled");
@@ -1406,7 +1593,7 @@ function ServerDetail(props: {
     if (props.runtimes !== undefined) {
       const targetById = new Map(props.targets.map((t) => [t.id, t]));
       return props.runtimes.filter(isInstalledRuntime).map((rt) => {
-        const key = "runtime:" + rt.id;
+        const key = `runtime:${rt.id}`;
         return buildEntry(key, rt.label, rt.id, targetById.get(key), rt);
       });
     }
@@ -1785,7 +1972,9 @@ function ServerDetail(props: {
                 testID={`mcp-chip-${item().id}-${entry().key}`}
                 onToggle={(checked) => {
                   const target = entry().target;
-                  if (target) toggleTarget(target, checked);
+                  if (target) {
+                    toggleTarget(target, checked);
+                  }
                 }}
               />
             )}
@@ -1913,7 +2102,9 @@ function ServerDetail(props: {
                         checked={!off().has(tool().name)}
                         compact
                         disabled={!props.canEdit}
-                        onChange={(value) => switchTool(tool().name, value)}
+                        onChange={(value) => {
+                          switchTool(tool().name, value);
+                        }}
                       />
                     </SettingCell>
                   )}
@@ -1945,9 +2136,9 @@ function ServerDetail(props: {
 /**
  * The runtimes' configuration files that exist on disk and could not be read to the end.
  */
-function UnreadFiles(props: { files: readonly McpUnreadFile[] }) {
+function UnreadFiles(props: { files: readonly McpUnreadFile[] }): JSX.Element {
   const c = colors();
-  const files = () => props.files;
+  const files = (): readonly McpUnreadFile[] => props.files;
   return (
     <View
       testID="mcp-unread"

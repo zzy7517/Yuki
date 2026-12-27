@@ -1,6 +1,4 @@
-import type { NativeChildView, ViewCore } from "@yuki/client-contracts";
-import { computed, effect, signal, View, windowSize } from "nsh";
-import { HoverCard } from "nsh/base";
+import type { EditorHandle } from "../../components/editor/plugin";
 import {
   Button,
   colors,
@@ -8,21 +6,23 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import type { EditorHandle } from "../../components/editor/editor";
-import { motion } from "../../components/motion";
-import {
+  motion,
   control,
   icon,
   radius,
   shadow,
   space,
   weight,
-} from "../../components/tokens";
+  dialogWidth,
+} from "../../ui";
+import type { NativeChildView, ViewCore } from "@yuki/client-contracts";
+import { computed, effect, signal, View, windowSize, type JSX } from "nsh";
+import { HoverCard } from "nsh/base";
+
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import { createDismissable } from "../../ui/behaviors";
-import { dialogWidth } from "../../ui/dialog";
+
 import { AgentTree } from "./children";
 import { effectiveNativeChildStatus } from "../../services/native-child-status";
 import { AgentPlan } from "./member-steps";
@@ -48,16 +48,18 @@ export function ComposerUsageCard(props: {
   details: SessionDetails;
   editor?: EditorHandle;
   narrow: boolean;
-}) {
+}): JSX.Element {
   const open = signal(false);
-  const close = () => open.set(false);
+  const close = (): void => {
+    open.set(false);
+  };
   effect(() => {
     props.details.agentId();
     props.details.session();
     close();
   });
 
-  function UsageTray() {
+  function UsageTray(): JSX.Element {
     createDismissable({ onDismiss: close });
     return (
       <ComposerSessionTray
@@ -82,7 +84,9 @@ export function ComposerUsageCard(props: {
       }}
       onOpenChange={(event) => {
         // TokenMeter handles touch and keyboard activation once.
-        if (event.reason !== "triggerPress") open.set(event.open);
+        if (event.reason !== "triggerPress") {
+          open.set(event.open);
+        }
       }}
       trigger={
         <TokenMeter
@@ -90,7 +94,9 @@ export function ComposerUsageCard(props: {
           editor={props.editor}
           active={open()}
           narrow={props.narrow}
-          onToggle={() => open.set(!open())}
+          onToggle={() => {
+            open.set(!open());
+          }}
         />
       }
     >
@@ -104,7 +110,7 @@ export function ComposerSessionPills(props: {
   active: SessionPillKind | null;
   narrow: boolean;
   onToggle: (kind: SessionPillKind) => void;
-}) {
+}): JSX.Element {
   const kinds = ["steps", "subagents", "goal"] as const;
   return (
     <>
@@ -128,7 +134,9 @@ export function ComposerSessionPills(props: {
                   })
                 : undefined
             }
-            onPress={() => props.onToggle(kind)}
+            onPress={() => {
+              props.onToggle(kind);
+            }}
           />
         </If>
       ))}
@@ -144,19 +152,27 @@ export function ComposerSessionTray(props: {
   onOpenSubagent?:
     | ((child: NativeChildView, sessionId: string) => void)
     | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const details = props.details;
   const goalBusy = signal(false);
-  function updateGoal(action: "pause" | "resume" | "clear") {
+  async function updateGoal(
+    action: "pause" | "resume" | "clear",
+  ): Promise<void> {
     const current = details.goal();
     const session = details.session();
-    if (!session || !current || goalBusy()) return;
+    if (session === undefined || session === "" || !current || goalBusy()) {
+      return;
+    }
     goalBusy.set(true);
-    void host
-      .action(() => changeGoal(host, session, current, action))
-      .finally(() => goalBusy.set(false));
+    try {
+      await host.action(async () => {
+        await changeGoal(host, session, current, action);
+      });
+    } finally {
+      goalBusy.set(false);
+    }
   }
 
   return (
@@ -235,8 +251,8 @@ export function ComposerSessionTray(props: {
                 <AgentTree
                   nodes={details.children()}
                   onOpen={
-                    props.onOpenSubagent && details.session()
-                      ? (child) => {
+                    props.onOpenSubagent && (details.session() ?? "") !== ""
+                      ? (child): void => {
                           props.onOpenSubagent!(child, details.session()!);
                           props.onClose();
                         }
@@ -270,13 +286,13 @@ export function ComposerSessionTray(props: {
                             size={control.sm}
                             tone="ghost"
                             disabled={goalBusy()}
-                            onPress={() =>
-                              updateGoal(
+                            onPress={() => {
+                              void updateGoal(
                                 current().status === "paused"
                                   ? "resume"
                                   : "pause",
-                              )
-                            }
+                              );
+                            }}
                           />
                         </If>
                         <If when={host.can("sessions.clearGoal")}>
@@ -285,7 +301,9 @@ export function ComposerSessionTray(props: {
                             size={control.sm}
                             tone="ghost"
                             disabled={goalBusy()}
-                            onPress={() => updateGoal("clear")}
+                            onPress={() => {
+                              void updateGoal("clear");
+                            }}
                           />
                         </If>
                       </View>
@@ -311,7 +329,7 @@ export function ReadOnlySubagentsBar(props: {
   onOpenSubagent?:
     | ((child: NativeChildView, sessionId: string) => void)
     | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   followSession(props.sessionId);
@@ -320,13 +338,17 @@ export function ReadOnlySubagentsBar(props: {
   let lastSession: string | undefined;
   effect(() => {
     const id = props.sessionId();
-    if (id !== lastSession) open.set(false);
+    if (id !== lastSession) {
+      open.set(false);
+    }
     lastSession = id;
   });
 
   const children = computed(() => {
     const id = props.sessionId();
-    if (!id) return [];
+    if (id === undefined || id === "") {
+      return [];
+    }
     const core = host.section<ViewCore>(`sessions.${id}`, "core");
     const parentRunning = core?.running === true;
     const raw =
@@ -341,7 +363,7 @@ export function ReadOnlySubagentsBar(props: {
     () => children().filter((child) => child.status === "running").length,
   );
 
-  const title = () =>
+  const title = (): string =>
     running() && !props.phone
       ? uiText("composerSubagentsRunningPill", {
           count: children().length,
@@ -400,7 +422,9 @@ export function ReadOnlySubagentsBar(props: {
                 size={control.md}
                 labelTone="muted"
                 exit
-                onPress={() => open.set(false)}
+                onPress={() => {
+                  open.set(false);
+                }}
               />
             </View>
             <SmoothScroll
@@ -417,8 +441,8 @@ export function ReadOnlySubagentsBar(props: {
                 <AgentTree
                   nodes={children()}
                   onOpen={
-                    props.onOpenSubagent && props.sessionId()
-                      ? (child) => {
+                    props.onOpenSubagent && (props.sessionId() ?? "") !== ""
+                      ? (child): void => {
                           props.onOpenSubagent!(child, props.sessionId()!);
                           open.set(false);
                         }
@@ -448,7 +472,9 @@ export function ReadOnlySubagentsBar(props: {
             hoverTone="ink"
             selected={open()}
             expanded={open()}
-            onPress={() => open.set(!open())}
+            onPress={() => {
+              open.set(!open());
+            }}
           />
         </View>
       </View>

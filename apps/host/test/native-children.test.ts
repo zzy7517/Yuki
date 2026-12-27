@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { it, expect } from "vitest";
 import { antigravityTaskViews, type EventBody } from "@botiverse/oar";
 import { vibeTaskViews } from "@botiverse/oar/community";
@@ -120,7 +121,9 @@ it("shows Vibe children mapped from spawn metadata and ignores a list query", ()
       },
     },
   ]) {
-    for (const body of vibeTaskViews(update)) see(body);
+    for (const body of vibeTaskViews(update)) {
+      see(body);
+    }
   }
   expect(children.view()).toMatchObject([
     { name: "Reply with pong.", status: "running", background: true },
@@ -305,7 +308,7 @@ it("preserves explicit task_started title across Claude-style task_updated progr
     description: "Survey browser-engine state machines",
     background: true,
   });
-  const before = children.view()[0]!;
+  const before = expectPresent(children.view()[0]);
   expect(before).toMatchObject({
     name: "Survey browser-engine state machines",
     status: "running",
@@ -465,8 +468,10 @@ it("handles Antigravity manage_subagents kill by ConversationIds via parent tool
     feed({ kind: "task_ended", taskId: "conv-a", status: "stopped" }),
   ).toEqual([]);
 
-  const aId = children.view().find((v) => v.name === "Researcher A")!.id;
-  const aDetail = children.detail("sess-1", aId, "s-a", true)!;
+  const aId = expectPresent(
+    children.view().find((v) => v.name === "Researcher A"),
+  ).id;
+  const aDetail = expectPresent(children.detail("sess-1", aId, "s-a", true));
   expect(aDetail.steps.filter((s) => s.kind === "status")).toHaveLength(1);
   expect(children.view().map((v) => [v.name, v.status])).toEqual([
     ["Researcher A", "stopped"],
@@ -511,7 +516,9 @@ it("reconciles Antigravity subagents from manage_subagents list non-running stat
       kind: "task_started",
       taskType: "agent",
       taskId: spec.childId ?? spec.callId,
-      ...(spec.childId ? { childSessionId: spec.childId } : {}),
+      ...(spec.childId !== undefined && spec.childId !== ""
+        ? { childSessionId: spec.childId }
+        : {}),
       toolCallId: spec.callId,
       description: spec.role,
       nativeType: "research",

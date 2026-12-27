@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // A long file name in a sent message stays inside the bubble, whatever the width.
@@ -19,8 +20,8 @@ async function inside(fixture: string, width: number, label: string) {
   });
   await app.waitFor(label);
   await app.wait(300);
-  const bubble = app.layout("label:Your message")!;
-  const chip = app.layout(label)!;
+  const bubble = expectPresent(app.layout("label:Your message"));
+  const chip = expectPresent(app.layout(label));
   expect(chip.width).toBeGreaterThan(0);
   expect(chip.x + chip.width).toBeLessThanOrEqual(bubble.x + bubble.width);
   expect(chip.x + chip.width).toBeLessThanOrEqual(width);
@@ -55,6 +56,8 @@ test("a long picture name beside short text keeps the bubble steady on a desktop
     label,
   );
   await app.wait(300);
-  expect(app.layout("label:Your message")!.width).toBe(bubble.width);
-  expect(bubble.width).toBeGreaterThan(app.layout(label)!.width);
+  expect(expectPresent(app.layout("label:Your message")).width).toBe(
+    bubble.width,
+  );
+  expect(bubble.width).toBeGreaterThan(expectPresent(app.layout(label)).width);
 });

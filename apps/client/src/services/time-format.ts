@@ -38,10 +38,15 @@ export function relativeTime(at: number): string {
   const locale = formatLocale();
   const minutes = Math.floor(Math.abs(Date.now() - at) / 60_000);
   const chinese = locale === "zh-CN";
-  if (minutes < 1) return chinese ? "刚刚" : "now";
-  if (minutes < 60) return `${minutes}${chinese ? " 分钟" : "m"}`;
-  if (minutes < 1440)
+  if (minutes < 1) {
+    return chinese ? "刚刚" : "now";
+  }
+  if (minutes < 60) {
+    return `${minutes}${chinese ? " 分钟" : "m"}`;
+  }
+  if (minutes < 1440) {
     return `${Math.floor(minutes / 60)}${chinese ? " 小时" : "h"}`;
+  }
   return shortDate(at);
 }
 
@@ -53,9 +58,13 @@ export function shortMonthDay(at: number): string {
 
 /** Short date + clock (`M/D HH:MM`) in the active app language. */
 export function shortDateTime(value: number | string | null): string {
-  if (value === null) return "";
+  if (value === null) {
+    return "";
+  }
   const at = new Date(value);
-  if (Number.isNaN(at.getTime())) return "";
+  if (Number.isNaN(at.getTime())) {
+    return "";
+  }
   return at.toLocaleString(formatLocale(), {
     month: "numeric",
     day: "numeric",

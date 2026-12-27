@@ -1,12 +1,14 @@
+import { Button, colors, Label, row, space } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   BoardTaskDetail,
   RoutineInfo,
   RoutineSummary,
 } from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
-import { Button, colors, Label, row } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
-import { space } from "../../src/components/tokens";
+
 import { ArchiveSettings } from "../../src/pages/settings/archive";
 import { createHost, Host } from "../../src/services/host";
 
@@ -186,9 +188,9 @@ function Fixture(props: { mode: string }) {
                 targets: {
                   ...state.targets,
                   routines: {
-                    ...state.targets.routines!,
+                    ...expectPresent(state.targets.routines),
                     sections: {
-                      ...state.targets.routines!.sections,
+                      ...expectPresent(state.targets.routines).sections,
                       list: currentList.map((item) =>
                         item.id === payload.routineId
                           ? { ...item, enabled: payload.enabled }
@@ -197,9 +199,9 @@ function Fixture(props: { mode: string }) {
                     },
                   },
                   "routines.r1": {
-                    ...state.targets["routines.r1"]!,
+                    ...expectPresent(state.targets["routines.r1"]),
                     sections: {
-                      ...state.targets["routines.r1"]!.sections,
+                      ...expectPresent(state.targets["routines.r1"]).sections,
                       info: { ...currentInfo, enabled: payload.enabled },
                     },
                   },
@@ -216,9 +218,9 @@ function Fixture(props: { mode: string }) {
                 targets: {
                   ...state.targets,
                   tasks: {
-                    ...state.targets.tasks!,
+                    ...expectPresent(state.targets.tasks),
                     sections: {
-                      ...state.targets.tasks!.sections,
+                      ...expectPresent(state.targets.tasks).sections,
                       archived: archived.filter(
                         (item) => item.id !== payload.taskId,
                       ),
@@ -235,10 +237,14 @@ function Fixture(props: { mode: string }) {
   }) as typeof host.call;
 
   function flushOk() {
-    while (resolvers.length) resolvers.shift()?.();
+    while (resolvers.length > 0) {
+      resolvers.shift()?.();
+    }
   }
   function flushFail() {
-    while (rejectors.length) rejectors.shift()?.(new Error("Host rejected"));
+    while (rejectors.length > 0) {
+      rejectors.shift()?.(new Error("Host rejected"));
+    }
   }
 
   return (
@@ -254,7 +260,9 @@ function Fixture(props: { mode: string }) {
         <View style={{ ...row, gap: space[8] }}>
           <Button
             label={shouldFail() ? "Mode: fail" : "Mode: succeed"}
-            onPress={() => shouldFail.set(!shouldFail())}
+            onPress={() => {
+              shouldFail.set(!shouldFail());
+            }}
           />
           <Button label="Resolve" onPress={flushOk} />
           <Button label="Reject" onPress={flushFail} />

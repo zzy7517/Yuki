@@ -1,5 +1,6 @@
+import { Screen } from "../../src/ui";
 import { mount, signal, View } from "nsh";
-import { Screen } from "../../src/components";
+
 import { ChatList } from "../../src/navigation/chat-list";
 import { createHost, Host } from "../../src/services/host";
 import { answerArchives, list, threeGroups } from "./group-sort-groups";

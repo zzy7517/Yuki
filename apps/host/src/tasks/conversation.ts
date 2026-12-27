@@ -1,80 +1,38 @@
-import type { InputImage } from "@botiverse/oar";
 import {
-  reviewerCommentData,
   type AgentMessage,
   type MessageView,
+  reviewerCommentData,
 } from "@yuki/client-contracts";
-import type { AgentSnapshot } from "../agents";
-import type { Engine } from "../conversations/engine";
+import type { Where, TaskBriefing, Said } from "./briefing";
 import type { Execution, TurnStop } from "../conversations/execution";
-import type { Live, Sessions, StoredTurnContextSources } from "../sessions";
 import {
-  INTERRUPTED_TURN_CONTINUATION_TEXT,
-  isInterruptedTurnContinuationId,
-} from "../sessions/interrupted-turn-continuation";
-import type { TaskChats } from "./chats";
-import { Unavailable } from "../sessions";
-import { messageOf } from "../store";
-import { Refusal } from "../wire";
-import type { TaskBoard } from "./board";
-import type { TaskBriefing, Said, Where } from "./briefing";
-import type { RunFailure, RunRecord, TaskRunStore } from "./runs";
+  type TaskTurnDeps,
+  type Ended,
+  failedTaskTurn,
+  THE_RUN_FAILED,
+} from "./task-turn";
+import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
-
-export const THE_RUN_FAILED =
-  "The run could not be carried out. Its own words are in the host's log.";
-export interface Ended {
-  status: "completed" | "failed" | "interrupted";
-  /** Settled executor answer, only for a turn without a report or pending question. */
-  reviewReplyId?: string | undefined;
-  error?: string | undefined;
-  failure?: RunFailure | undefined;
-}
-
-function failureFromThrown(error: unknown): RunFailure | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error))
-    return undefined;
-  const code = error.code;
-  if (typeof code !== "string") return undefined;
-  if (code === "ENOENT")
-    return { code: "configuration_missing", retryable: false };
-  if (code === "EACCES" || code === "EPERM")
-    return { code: "permission", retryable: false };
-  return undefined;
-}
+import type { AgentSnapshot } from "../agents";
+import type { Live, RunOutcome, StoredTurnContextSources } from "../sessions";
+import {
+  isInterruptedTurnContinuationId,
+  INTERRUPTED_TURN_CONTINUATION_TEXT,
+} from "../sessions/interrupted-turn-continuation";
+import type { InputImage } from "@botiverse/oar";
 
 /** What the session said last, for a run that did not say it on the task: the words of its last message. */
 function lastSaid(rows: readonly AgentMessage[]): string {
   for (let at = rows.length - 1; at >= 0; at--) {
     const row = rows[at];
-    if (row === undefined || row.role !== "assistant") continue;
+    if (row === undefined || row.role !== "assistant") {
+      continue;
+    }
     return row.content
       .map((block) => (block.type === "text" ? block.text : ""))
       .join("");
   }
   return "";
-}
-
-export type RunSessions = Pick<
-  Sessions,
-  | "ensure"
-  | "open"
-  | "get"
-  | "resumeTask"
-  | "recoverUsage"
-  | "runOver"
-  | "detachRemote"
->;
-
-interface Dependencies {
-  reviews: import("./bug-review").BugReviews;
-  chats: Pick<TaskChats, "reserveReply">;
-  sessions: RunSessions;
-  engine: Engine;
-  board: TaskBoard;
-  runs: TaskRunStore;
-  runtimeLabel(id: string, machineId?: string | null): string;
-  warn(message: string): void;
 }
 
 type Start =
@@ -111,7 +69,7 @@ export class TaskConversation {
   clearThroughSeq?: number | undefined;
 
   constructor(
-    private readonly deps: Dependencies,
+    private readonly deps: TaskTurnDeps,
     private readonly run: RunRecord,
     private readonly briefing: TaskBriefing,
     private readonly closing: () => boolean,
@@ -127,13 +85,13 @@ export class TaskConversation {
     return this.deps.runs.isReported(this.run.id);
   }
 
-  get nativeId() {
+  get nativeId(): string | null | undefined {
     return this.#execution?.session.nativeId;
   }
-  get opened() {
+  get opened(): boolean {
     return !!this.#execution;
   }
-  stop(reason: TurnStop, error?: string, throughSeq?: number) {
+  stop(reason: TurnStop, error?: string, throughSeq?: number): void {
     if (this.stopped === undefined && throughSeq !== undefined) {
       this.clearThroughSeq = throughSeq;
     }
@@ -141,10 +99,11 @@ export class TaskConversation {
     this.stopError ??= error;
     this.#execution?.active?.stop(this.stopped);
   }
-  trySteer(input: MessageView | { text: string }) {
+  trySteer(input: MessageView | { text: string }): false | Promise<boolean> {
     const work = this.#execution;
-    if (!work?.active || this.reported || this.asked || this.stopped)
+    if (!work?.active || this.reported || this.asked || this.stopped) {
       return false;
+    }
     return this.deps.engine.trySteer(work.active, input, work.agent.id);
   }
 
@@ -156,31 +115,31 @@ export class TaskConversation {
     const { run } = this;
     const { engine, runs } = this.deps;
     const reviewing = run.agentId !== null;
-    let conversationId: string | undefined = engine.conversations.taskChatId(
-      task.id,
-    );
-    if (
+    const legacyReview =
       run.role === "bug_review" &&
-      this.deps.reviews.parentOf(task.id) === undefined
-    ) {
-      conversationId =
-        this.deps.reviews.row(task.id)?.conversation_id ?? undefined;
-    }
-    if (conversationId === undefined)
+      this.deps.reviews.parentOf(task.id) === undefined;
+    const conversationId = legacyReview
+      ? (this.deps.reviews.row(task.id)?.conversation_id ?? undefined)
+      : engine.conversations.taskChatId(task.id);
+    if (conversationId === undefined) {
       return {
         ended: {
           status: "failed",
           error: "The execution conversation is gone.",
         },
       };
-    const previous = run.continuesRunId
-      ? (runs.get(run.continuesRunId)?.sessionId ?? null)
-      : null;
+    }
+    const previous =
+      run.continuesRunId !== null && run.continuesRunId !== ""
+        ? (runs.get(run.continuesRunId)?.sessionId ?? null)
+        : null;
     let execution: Execution & { live: Live };
     try {
       const taken = await this.#open(
         task,
-        !reviewing && task.modelOverride
+        !reviewing &&
+          task.modelOverride !== undefined &&
+          task.modelOverride !== ""
           ? { ...agent, modelOverride: task.modelOverride }
           : agent,
         conversationId,
@@ -192,7 +151,7 @@ export class TaskConversation {
         return {
           ended: {
             status: "interrupted",
-            error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replace(/[{}[\]<>]/g, "").slice(0, 120)}), so it is interrupted.`,
+            error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replaceAll(/[{}[\]<>]/gu, "").slice(0, 120)}), so it is interrupted.`,
           },
         };
       }
@@ -200,7 +159,8 @@ export class TaskConversation {
       execution = taken;
     } catch (error) {
       return {
-        ended: this.#couldNotRun(
+        ended: failedTaskTurn(
+          this.deps.warn,
           error,
           run,
           this.deps.runtimeLabel(agent.runtime, agent.machineId),
@@ -210,25 +170,29 @@ export class TaskConversation {
     try {
       let through: number | undefined;
       let bound = execution.session.id;
-      execution.onStart = (session) => {
+      execution.onStart = (session): void => {
         if (!this.inputStarted) {
           this.inputStarted = true;
-          if (through !== undefined)
+          if (through !== undefined) {
             engine.queue.consumed(conversationId, run.agentId, through);
+          }
         }
         if (session.id !== bound) {
           bound = session.id;
           runs.setSession(run.id, session.id, session.cwd);
         }
       };
-      if ("resume" in source)
+      if ("resume" in source) {
         return await this.#turn(execution, conversationId, async () => ({
           prompt: "",
           images: [],
           inputIds: [],
           through: undefined,
         }));
-      if (this.stopped) return { ended: { status: "interrupted" } };
+      }
+      if (this.stopped) {
+        return { ended: { status: "interrupted" } };
+      }
       const isContinuation = isInterruptedTurnContinuationId(run.id);
       const prepare = async (): Promise<{
         prompt: string;
@@ -236,13 +200,14 @@ export class TaskConversation {
         inputIds: string[];
         through: number | undefined;
       }> => {
-        if ("reviewPrompt" in source)
+        if ("reviewPrompt" in source) {
           return {
             prompt: source.reviewPrompt,
             images: [],
             inputIds: [],
             through: undefined,
           };
+        }
         if (isContinuation) {
           // Do not consume unrelated queued user inputs when sending a synthetic `"continue"`,
           // and never leave a synthetic continuation row in `conversation_input`.
@@ -270,30 +235,42 @@ export class TaskConversation {
         }
         const inputs = engine.queue.inputs(conversationId, run.agentId);
         const inputIds = inputs.flatMap((input) =>
-          input.message_id ? [input.message_id] : [],
+          input.message_id !== null && input.message_id !== ""
+            ? [input.message_id]
+            : [],
         );
         const nextThrough = inputs.at(-1)?.seq;
         through = nextThrough;
-        if (nextThrough !== undefined) this.clearThroughSeq = nextThrough;
+        if (nextThrough !== undefined) {
+          this.clearThroughSeq = nextThrough;
+        }
         const words: Said[] = [];
         // Reuse the project chat excerpt. Leave the current request to the input queue.
         if (
           !reviewing &&
-          previous &&
+          previous !== null &&
+          previous !== "" &&
           this.deps.sessions.get(previous)?.agentId !== agent.id
         ) {
           const first = inputIds[0];
-          const before = first ? engine.timeline.get(first)?.seq : undefined;
+          const before =
+            first !== undefined && first !== ""
+              ? engine.timeline.get(first)?.seq
+              : undefined;
           const history = engine.handoffBefore(
             conversationId,
             before ?? Number.MAX_SAFE_INTEGER,
           );
-          if (history) words.push({ text: history });
+          if (history) {
+            words.push({ text: history });
+          }
         }
         for (const input of inputs) {
-          if (input.message_id) {
+          if (input.message_id !== null && input.message_id !== "") {
             const message = engine.timeline.get(input.message_id);
-            if (!message || message.conversationId !== conversationId) continue;
+            if (!message || message.conversationId !== conversationId) {
+              continue;
+            }
             words.push(
               await engine.messageFor(
                 engine.conversations.require(conversationId),
@@ -305,7 +282,9 @@ export class TaskConversation {
                 },
               ),
             );
-          } else if (input.note) words.push({ text: input.note });
+          } else if (input.note !== null && input.note !== "") {
+            words.push({ text: input.note });
+          }
         }
         const { prompt, images } = await this.briefing.initial(
           task,
@@ -346,14 +325,18 @@ export class TaskConversation {
     const { run } = this;
     const name = `#${task.number} ${task.title}`;
     if ("resume" in source) {
-      const session = run.sessionId ? sessions.get(run.sessionId) : undefined;
+      const session =
+        run.sessionId !== null && run.sessionId !== ""
+          ? sessions.get(run.sessionId)
+          : undefined;
       if (
         !session ||
         session.conversationId !== conversationId ||
         session.taskId !== task.id ||
         session.agentId !== agent.id
-      )
+      ) {
         return { gone: "its session was never opened" };
+      }
       const taken = await sessions.resumeTask(session, agent, run.id);
       if ("gone" in taken) {
         await sessions.recoverUsage(session.id, run.id, agent.machineId);
@@ -392,8 +375,9 @@ export class TaskConversation {
     let nudged = run.nudged;
     // A remote turn may have been taken up while a stop was arriving.
     // Let the engine stop and drain it before the run ends here.
-    if (this.stopped !== undefined && !execution.resumed)
+    if (this.stopped !== undefined && !execution.resumed) {
       return { ended: { status: "interrupted" } };
+    }
     let outcome;
     const isContinuation = isInterruptedTurnContinuationId(run.id);
     try {
@@ -403,131 +387,144 @@ export class TaskConversation {
         !isContinuation
           ? await engine.memoryNote(conversationId, agent.id)
           : "";
-      if (this.stopped !== undefined && !execution.resumed)
+      if (this.stopped !== undefined && !execution.resumed) {
         return { ended: { status: "interrupted" } };
+      }
       let prepared = await prepare();
-      outcome = await engine.inSequence(conversationId, agent.id, async () => {
-        if (this.stopped !== undefined && !execution.resumed)
-          return {
-            end: { status: "aborted" as const },
-            rows: [],
-          };
-        // Any pre-start message that arrived while awaiting memory/attachments
-        // or the lane queue is folded into this turn before the reply row opens.
-        if (execution.resumed === undefined) {
-          for (let attempt = 0; attempt < 3; attempt++) {
-            const latest = engine.queue.inputs(conversationId, run.agentId);
-            if (latest.at(-1)?.seq === prepared.through) break;
-            prepared = await prepare();
-            if (this.stopped !== undefined)
-              return {
-                end: { status: "aborted" as const },
-                rows: [],
-              };
+      outcome = await engine.inSequence(
+        conversationId,
+        agent.id,
+        async (): Promise<RunOutcome & { failureText?: string }> => {
+          if (this.stopped !== undefined && !execution.resumed) {
+            return {
+              end: { status: "aborted" as const },
+              rows: [],
+            };
           }
-        }
-        const contextSources: StoredTurnContextSources = {
-          observedAt: Date.now(),
-          ...(remembered.length > 0
-            ? { memory: { chars: remembered.length } }
-            : {}),
-          ...(prepared.prompt.length > 0
-            ? {
-                briefing: {
-                  chars: prepared.prompt.length,
-                  mode:
-                    run.role === "bug_review"
-                      ? ("review_prompt" as const)
-                      : ("task_briefing" as const),
-                },
+          // Any pre-start message that arrived while awaiting memory/attachments
+          // or the lane queue is folded into this turn before the reply row opens.
+          if (execution.resumed === undefined) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const latest = engine.queue.inputs(conversationId, run.agentId);
+              if (latest.at(-1)?.seq === prepared.through) {
+                break;
               }
-            : {}),
-          ...(prepared.images.length > 0
-            ? {
-                attachments: {
-                  files: 0,
-                  images: prepared.images.length,
-                  artifacts: 0,
-                  items: [],
-                },
+              prepared = await prepare();
+              if (this.stopped !== undefined) {
+                return {
+                  end: { status: "aborted" as const },
+                  rows: [],
+                };
               }
-            : {}),
-        };
-        const input = {
-          prompt: remembered + prepared.prompt,
-          images: prepared.images,
-          options: {
-            taskRunId: run.id,
-            hostQuestions: run.agentId === null && run.role !== "bug_review",
-            contextSources,
-            ...(isContinuation
+            }
+          }
+          const contextSources: StoredTurnContextSources = {
+            observedAt: Date.now(),
+            ...(remembered.length > 0
+              ? { memory: { chars: remembered.length } }
+              : {}),
+            ...(prepared.prompt.length > 0
               ? {
-                  verbatim: true,
-                  origin: {
-                    kind: "automation" as const,
-                    source: "interrupted-turn-continuation",
+                  briefing: {
+                    chars: prepared.prompt.length,
+                    mode:
+                      run.role === "bug_review"
+                        ? ("review_prompt" as const)
+                        : ("task_briefing" as const),
                   },
                 }
               : {}),
-          },
-          go: () =>
-            this.stopped === undefined &&
-            (!this.closing() || execution.resumed !== undefined),
-        };
-        if (run.role === "reviewer") {
-          onRunStarted?.();
-          return engine.turn(execution, input, { privateId: run.id });
-        }
-        const reserved = this.deps.chats.reserveReply(
-          conversationId,
-          agent.id,
-          run.id,
-          { inputIds: prepared.inputIds },
-        );
-        if (!reserved)
-          throw new Error("The execution conversation has no request.");
-        replyId = reserved.reply.id;
-        return engine.turn(
-          execution,
-          {
-            ...input,
-            finalAnswerPrompt: (rows) => {
-              if (
-                agent.runtime !== "pi" ||
-                nudged ||
-                this.reported ||
-                this.asked ||
-                this.closing() ||
-                !thinkingOnly(rows) ||
-                !this.deps.runs.claimNudge(run.id)
-              )
-                return undefined;
-              nudged = true;
-              return "Your last turn ended without a visible answer. Reply in the user's language with a brief summary of progress, what remains and any blockers. Do not use tools, repeat actions, or claim work you have not verified.";
+            ...(prepared.images.length > 0
+              ? {
+                  attachments: {
+                    files: 0,
+                    images: prepared.images.length,
+                    artifacts: 0,
+                    items: [],
+                  },
+                }
+              : {}),
+          };
+          const input = {
+            prompt: remembered + prepared.prompt,
+            images: prepared.images,
+            options: {
+              taskRunId: run.id,
+              hostQuestions: run.agentId === null && run.role !== "bug_review",
+              contextSources,
+              ...(isContinuation
+                ? {
+                    verbatim: true,
+                    origin: {
+                      kind: "automation" as const,
+                      source: "interrupted-turn-continuation",
+                    },
+                  }
+                : {}),
             },
-          },
-          {
-            conversation: engine.conversations.require(conversationId),
-            agent,
-            ...reserved,
-            // Run `run_started` only after `engine.turn` has transitioned the
-            // reply to `working` and registered `work.active`, preventing any
-            // synchronous torn-frame flicker on `board.onChange` -> `wire.pushNow`.
-            onWorking: onRunStarted,
-          },
-        );
-      });
+            go: (): boolean =>
+              this.stopped === undefined &&
+              (!this.closing() || execution.resumed !== undefined),
+          };
+          if (run.role === "reviewer") {
+            onRunStarted?.();
+            return engine.turn(execution, input, { privateId: run.id });
+          }
+          const reserved = this.deps.chats.reserveReply(
+            conversationId,
+            agent.id,
+            run.id,
+            { inputIds: prepared.inputIds },
+          );
+          if (!reserved) {
+            throw new Error("The execution conversation has no request.");
+          }
+          replyId = reserved.reply.id;
+          return engine.turn(
+            execution,
+            {
+              ...input,
+              finalAnswerPrompt: (rows): string | undefined => {
+                if (
+                  agent.runtime !== "pi" ||
+                  nudged ||
+                  this.reported ||
+                  this.asked ||
+                  this.closing() ||
+                  !thinkingOnly(rows) ||
+                  !this.deps.runs.claimNudge(run.id)
+                ) {
+                  return undefined;
+                }
+                nudged = true;
+                return "Your last turn ended without a visible answer. Reply in the user's language with a brief summary of progress, what remains and any blockers. Do not use tools, repeat actions, or claim work you have not verified.";
+              },
+            },
+            {
+              conversation: engine.conversations.require(conversationId),
+              agent,
+              ...reserved,
+              // Run `run_started` only after `engine.turn` has transitioned the
+              // reply to `working` and registered `work.active`, preventing any
+              // synchronous torn-frame flicker on `board.onChange` -> `wire.pushNow`.
+              onWorking: onRunStarted,
+            },
+          );
+        },
+      );
     } catch (error) {
       return {
-        ended: this.#couldNotRun(
+        ended: failedTaskTurn(
+          this.deps.warn,
           error,
           run,
           this.deps.runtimeLabel(agent.runtime, agent.machineId),
         ),
       };
     }
-    if (this.stopped !== undefined || outcome.end.status === "aborted")
+    if (this.stopped !== undefined || outcome.end.status === "aborted") {
       return { ended: { status: "interrupted" } };
+    }
     if (outcome.end.status === "failed") {
       return {
         ended: {
@@ -540,16 +537,17 @@ export class TaskConversation {
         },
       };
     }
-    if (run.role === "bug_review")
+    if (run.role === "bug_review") {
       return {
         ended: this.reported
           ? { status: "completed" }
           : { status: "failed", error: "Bug Review ended without a verdict." },
       };
+    }
     if (run.agentId !== null) {
       const lastAnswer = lastSaid(outcome.rows);
       // An answer that never went to the thread goes there now: what it said last is it.
-      if (!this.reported && lastAnswer.trim() !== "")
+      if (!this.reported && lastAnswer.trim() !== "") {
         await board.postMessage(
           run.taskId,
           lastAnswer,
@@ -559,6 +557,7 @@ export class TaskConversation {
             data: reviewerCommentData(),
           },
         );
+      }
       return { ended: { status: "completed" } };
     }
     if (this.reported || this.asked) {
@@ -572,7 +571,7 @@ export class TaskConversation {
     ) {
       return { ended: { status: "completed", reviewReplyId: replyId } };
     }
-    if (nudged && agent.runtime === "pi")
+    if (nudged && agent.runtime === "pi") {
       return {
         ended: {
           status: "failed",
@@ -581,38 +580,12 @@ export class TaskConversation {
           failure: { code: "pi_no_answer", retryable: false },
         },
       };
+    }
     return {
       ended: {
         status: "failed",
         error: "The run ended without a reply or a task report.",
       },
-    };
-  }
-
-  /**
-   * A run whose session could not be opened, or whose turn could not be given, as the timeline
-   * reads it. What the sessions say of a runtime that is not there is a sentence of the host's
-   * own already; what they say of one that would not open a session carries the runtime's words,
-   * which are for the host's log (`Unavailable`).
-   */
-  #couldNotRun(error: unknown, run: RunRecord, label: string): Ended {
-    // A refusal of the host's own (`machine_offline`) is a sentence already.
-    const said =
-      (error instanceof Unavailable && error.cause === undefined) ||
-      error instanceof Refusal;
-    if (!said)
-      this.deps.warn(
-        `[tasks] run ${run.id} of task ${run.taskId} could not run: ${error instanceof Error ? error.message : messageOf(error)}`,
-      );
-    return {
-      status: "failed",
-      error: said
-        ? messageOf(error)
-        : `${label} could not open the session this run works in. Its own words are in the host's log.`,
-      // Sorted as the runtime's failure is (not installed, not allowed), where it can be.
-      failure: failureFromThrown(
-        error instanceof Unavailable ? (error.cause ?? error) : error,
-      ),
     };
   }
 }

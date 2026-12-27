@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import {
   classifyClipboard,
@@ -70,7 +71,7 @@ describe("classifyClipboard", () => {
     });
   });
 
-  it("turns Windows newlines into \\n", () => {
+  it(String.raw`turns Windows newlines into \n`, () => {
     expect(classifyClipboard(samples.windowsNewlines, chat)).toEqual({
       kind: "block",
       text: "one\ntwo\nthree\nfour\nfive",
@@ -141,7 +142,9 @@ describe("document and draft", () => {
       mentions: ["agent-1"],
       files: ["f1"],
     });
-    expect(sent.text.slice(...sent.blocks[0]!)).toBe("a\nb\nc\nd");
+    expect(sent.text.slice(...expectPresent(sent.blocks[0]))).toBe(
+      "a\nb\nc\nd",
+    );
   });
 
   it("goes to a draft and back unchanged, mentions read as their text", () => {

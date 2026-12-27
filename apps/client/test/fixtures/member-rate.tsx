@@ -81,7 +81,7 @@ function Fixture() {
   }));
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
-  const generationEnds = () =>
+  const generationEnds = () => {
     host.state.update((s) => ({
       ...s,
       targets: {
@@ -92,12 +92,14 @@ function Fixture() {
         }),
       },
     }));
-  const generationStarts = () =>
+  };
+  const generationStarts = () => {
     host.state.update((s) => ({
       ...s,
       targets: { ...s.targets, "sessions.s-ada": session("s-ada", null) },
     }));
-  const firstEstimate = () =>
+  };
+  const firstEstimate = () => {
     host.state.update((s) => ({
       ...s,
       targets: {
@@ -108,11 +110,13 @@ function Fixture() {
         }),
       },
     }));
-  const runEnds = () =>
+  };
+  const runEnds = () => {
     host.state.update((s) => ({
       ...s,
       targets: { ...s.targets, conversations: list([summary("idle")]) },
     }));
+  };
   const noop = () => {};
   return (
     <Host.Provider value={host}>

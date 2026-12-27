@@ -16,7 +16,7 @@ export const rowFocus = signal<{
 
 /** A report belongs to a task but opens its own message. It is never a second task row. */
 export function inboxTaskId(item: InboxItemView): string | null {
-  return item.report ? null : item.taskId;
+  return item.report === true ? null : item.taskId;
 }
 
 /** The sidebar, Inbox page and notifications follow the same source. */
@@ -27,10 +27,22 @@ export function openInboxRow(
   onConversation?: (id: string) => void,
 ): boolean {
   const { kind, conversationId, messageId } = item;
-  if (kind === "draft" && item.draftTaskId) {
-    if (!onTask) return false;
-    if (conversationId && messageId)
+  if (
+    kind === "draft" &&
+    item.draftTaskId !== undefined &&
+    item.draftTaskId !== ""
+  ) {
+    if (!onTask) {
+      return false;
+    }
+    if (
+      conversationId !== null &&
+      conversationId !== "" &&
+      messageId !== null &&
+      messageId !== ""
+    ) {
       rowFocus.set({ conversationId, messageId });
+    }
     const ids = rows.map(inboxTaskId).filter((id): id is string => id !== null);
     openFromInbox(
       ids.includes(item.draftTaskId) ? ids : [item.draftTaskId, ...ids],
@@ -40,16 +52,23 @@ export function openInboxRow(
     return true;
   }
   if (
-    conversationId &&
-    (kind === "draft" || kind === "schedule" || item.report)
+    conversationId !== null &&
+    conversationId !== "" &&
+    (kind === "draft" || kind === "schedule" || item.report === true)
   ) {
-    if (!onConversation) return false;
-    if (messageId) rowFocus.set({ conversationId, messageId });
+    if (!onConversation) {
+      return false;
+    }
+    if (messageId !== null && messageId !== "") {
+      rowFocus.set({ conversationId, messageId });
+    }
     onConversation(conversationId);
     return true;
   }
   const taskId = inboxTaskId(item);
-  if (!taskId || !onTask) return false;
+  if (taskId === null || taskId === "" || !onTask) {
+    return false;
+  }
   const ids = rows.map(inboxTaskId).filter((id): id is string => id !== null);
   openFromInbox(ids, taskId, onTask);
   return true;
@@ -65,11 +84,15 @@ export function snoozeUntil(
 ): number {
   const hours = { "1h": 1, "3h": 3, "1d": 24, "3d": 72, "1w": 24 * 7 }[choice];
   const until = now + hours * HOUR;
-  if (choice === "1h" || choice === "3h") return until;
+  if (choice === "1h" || choice === "3h") {
+    return until;
+  }
   const date = new Date(until);
   const hour = date.getHours();
   if (hour >= 22 || hour < 6) {
-    if (hour >= 22) date.setDate(date.getDate() + 1);
+    if (hour >= 22) {
+      date.setDate(date.getDate() + 1);
+    }
     date.setHours(9, 0, 0, 0);
     return date.getTime();
   }
@@ -81,10 +104,12 @@ export function parseSnoozeTime(
   text: string,
   now = Date.now(),
 ): number | undefined {
-  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/u.exec(
     text.trim(),
   );
-  if (match === null) return undefined;
+  if (match === null) {
+    return undefined;
+  }
   const year = Number(match[1]);
   const month = Number(match[2]) - 1;
   const day = Number(match[3]);
@@ -119,7 +144,7 @@ export function openFromInbox(
   ids: readonly string[],
   id: string,
   open: (id: string) => void,
-) {
+): void {
   inboxTrail.set([...ids]);
   open(id);
 }

@@ -4,6 +4,7 @@
  * configurations (`bridgeLocalMcpServers`) over private `0600` Unix sockets or
  * named pipes without exposing Bearer headers, env vars, or tokens in args.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
@@ -34,7 +35,7 @@ async function callShimRaw(
   stderr: string;
   replies: Record<string, unknown>[];
 }> {
-  return await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(command, [...args], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...envOverrides },
@@ -50,7 +51,7 @@ async function callShimRaw(
     child.on("error", reject);
     child.on("close", (code) => {
       const replies = stdout
-        .split(/\r?\n/)
+        .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter(Boolean)
         .map((line) => JSON.parse(line) as Record<string, unknown>);
@@ -105,7 +106,7 @@ describe("local stdio MCP bridge", () => {
       ],
     });
     const token = served.server.headers?.Authorization ?? "";
-    expect(token).toMatch(/^Bearer /);
+    expect(token).toMatch(/^Bearer /u);
 
     const bridged = await bridgeLocalTools(served, () => undefined);
     closers.push(bridged.close);
@@ -204,7 +205,9 @@ describe("local stdio MCP bridge", () => {
         },
         close: async () => undefined,
       },
-      (msg) => warnings.push(msg),
+      (msg) => {
+        warnings.push(msg);
+      },
       {
         fetch: (async () =>
           new Response("", { status: 503 })) as unknown as typeof fetch,
@@ -243,7 +246,9 @@ describe("local stdio MCP bridge", () => {
         },
         close: async () => undefined,
       },
-      (msg) => warnings.push(msg),
+      (msg) => {
+        warnings.push(msg);
+      },
       {
         timeoutMs: 80,
         fetch: ((_url: unknown, init?: RequestInit) =>
@@ -331,7 +336,7 @@ describe("local stdio MCP bridge", () => {
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
       "  const msg = JSON.parse(line);",
-      '  if (msg.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { secret: process.env.DIRECT_API_KEY ?? "missing" } }) + "\\n");',
+      String.raw`  if (msg.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { secret: process.env.DIRECT_API_KEY ?? "missing" } }) + "\n");`,
       "});",
     ].join("\n");
 
@@ -505,7 +510,7 @@ describe("local stdio MCP bridge", () => {
           }
         }
         seenMcpServers.push(servers);
-        return await base.session(installation, options);
+        return base.session(installation, options);
       },
     } as unknown as Runtime;
 
@@ -530,11 +535,15 @@ describe("local stdio MCP bridge", () => {
         conversationId: free.id,
         text: "Run with catalog MCP",
       });
-      const reply = await world.settled(free.id, sent.replies[0]!.id, "done");
+      const reply = await world.settled(
+        free.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       expect(reply.text).toBe("bridged ok");
 
       expect(seenMcpServers).toHaveLength(1);
-      const opened = seenMcpServers[0]!;
+      const opened = expectPresent(seenMcpServers[0]);
       // Both `yuki` host tools AND `secret-tool` catalog server were bridged to credential-free stdio
       expect(opened.map((s) => s.name)).toEqual(
         expect.arrayContaining(["yuki", "secret-tool"]),

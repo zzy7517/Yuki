@@ -1,13 +1,11 @@
-import { execFile } from "node:child_process";
+import { runCommand } from "../commands";
 import { constants } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
 import { layerChecks, layerIssue } from "./checks";
 import release from "./release.json" with { type: "json" };
 import { gitEnv } from "../git";
 
-const run = promisify(execFile);
 const executable = async (path: string): Promise<boolean> =>
   access(path, constants.X_OK).then(
     () => true,
@@ -16,9 +14,13 @@ const executable = async (path: string): Promise<boolean> =>
 
 async function find(name: string): Promise<string | undefined> {
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!isAbsolute(dir)) continue;
+    if (!isAbsolute(dir)) {
+      continue;
+    }
     const path = join(dir, name);
-    if (await executable(path)) return path;
+    if (await executable(path)) {
+      return path;
+    }
   }
   return undefined;
 }
@@ -35,24 +37,32 @@ export async function layerSettings(
     join(root, ".layerfs", "settings.json"),
     "utf8",
   ).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
+    if (error.code === "ENOENT") {
+      return;
+    }
     throw error;
   });
-  if (raw === undefined) return undefined;
+  if (raw === undefined) {
+    return undefined;
+  }
   const value: unknown = JSON.parse(raw);
   if (
     !value ||
     typeof value !== "object" ||
     !("enabled" in value) ||
     typeof value.enabled !== "boolean"
-  )
+  ) {
     throw new Error("Invalid LayerFS settings");
-  if (!("packageId" in value)) return { enabled: value.enabled };
+  }
+  if (!("packageId" in value)) {
+    return { enabled: value.enabled };
+  }
   if (
     typeof value.packageId !== "string" ||
-    !/^[a-f0-9]{64}$/.test(value.packageId)
-  )
+    !/^[a-f0-9]{64}$/u.test(value.packageId)
+  ) {
     throw new Error("Invalid LayerFS package");
+  }
   return { enabled: value.enabled, packageId: value.packageId };
 }
 
@@ -87,8 +97,12 @@ export const LAYERFS_VERSION = `v${release.version}`;
 export function hostMachineName(
   platform: NodeJS.Platform = process.platform,
 ): "linux-host" | "macos-host" | undefined {
-  if (platform === "linux") return "linux-host";
-  if (platform === "darwin") return "macos-host";
+  if (platform === "linux") {
+    return "linux-host";
+  }
+  if (platform === "darwin") {
+    return "macos-host";
+  }
   return undefined;
 }
 
@@ -100,15 +114,20 @@ export interface LayerCliError {
 
 /** Parse a LayerFS JSON refusal (exit 125) from execFile stderr/stdout. */
 export function parseLayerCliError(error: unknown): LayerCliError | undefined {
-  if (!(error instanceof Error) || !("code" in error) || error.code !== 125)
+  if (!(error instanceof Error) || !("code" in error) || error.code !== 125) {
     return undefined;
+  }
   for (const output of [
     "stderr" in error ? error.stderr : undefined,
     "stdout" in error ? error.stdout : undefined,
   ]) {
-    if (typeof output !== "string") continue;
+    if (typeof output !== "string") {
+      continue;
+    }
     const trimmed = output.trimStart();
-    if (!trimmed.startsWith("{")) continue;
+    if (!trimmed.startsWith("{")) {
+      continue;
+    }
     try {
       const parsed = parse(trimmed);
       return {
@@ -127,8 +146,12 @@ export function parseLayerCliError(error: unknown): LayerCliError | undefined {
 
 /** Map Node `process.arch` names (`x64` / `arm64`) to LayerFS Linux bundle architecture names. */
 export function linuxBundleArch(arch: string): string {
-  if (arch === "x64") return "x86_64";
-  if (arch === "arm64") return "aarch64";
+  if (arch === "x64") {
+    return "x86_64";
+  }
+  if (arch === "arm64") {
+    return "aarch64";
+  }
   return arch;
 }
 
@@ -136,12 +159,15 @@ export async function completeLayerBinary(
   cli: string,
   existing = false,
 ): Promise<boolean> {
-  if (!(await executable(cli))) return false;
+  if (!(await executable(cli))) {
+    return false;
+  }
   const folder = dirname(await realpath(cli));
-  if (process.platform === "darwin")
+  if (process.platform === "darwin") {
     return executable(join(folder, "layerfs-daemon"));
+  }
   const arch = linuxBundleArch(process.arch);
-  const bundle = join(folder, "..", "bundle", "linux-" + arch);
+  const bundle = join(folder, "..", "bundle", `linux-${arch}`);
   // Existing tasks retain the earlier lookup contract even if other bundle
   // components have disappeared. Only new installs and tasks require all files.
   const programs = existing
@@ -168,20 +194,31 @@ export async function installedLayer(
   existing = false,
 ): Promise<string | undefined> {
   const selected = process.env.YUKI_LAYERFS_BIN;
-  if (selected === "") return undefined;
+  if (selected === "") {
+    return undefined;
+  }
   if (selected !== undefined) {
-    if (!isAbsolute(selected))
+    if (!isAbsolute(selected)) {
       throw new Error("Expected an absolute LayerFS executable path");
+    }
     return selected;
   }
-  if (settings?.packageId) {
+  if (settings?.packageId !== undefined && settings.packageId !== "") {
     const bin = join(packageFolder(root, settings.packageId), "bin", "layerfs");
-    if (await completeLayerBinary(bin, existing)) return bin;
+    if (await completeLayerBinary(bin, existing)) {
+      return bin;
+    }
   }
   const managed = managedLayerBin(root);
-  if (await completeLayerBinary(managed, existing)) return managed;
+  if (await completeLayerBinary(managed, existing)) {
+    return managed;
+  }
   const cli = await find("layerfs");
-  return cli && (await completeLayerBinary(cli, existing)) ? cli : undefined;
+  return cli !== undefined &&
+    cli !== "" &&
+    (await completeLayerBinary(cli, existing))
+    ? cli
+    : undefined;
 }
 
 // Disabling the backend never strands a task that already owns a layer.
@@ -190,29 +227,35 @@ export async function layerBinary(
   existing = false,
 ): Promise<string | undefined> {
   const settings = await layerSettings(root);
-  if (!existing && settings?.enabled === false) return undefined;
+  if (!existing && settings?.enabled === false) {
+    return undefined;
+  }
   if (
     !settings &&
     process.platform !== "linux" &&
     process.env.YUKI_LAYERFS_BIN === undefined &&
     !existing
-  )
+  ) {
     return undefined;
+  }
   const bin = await installedLayer(root, settings, existing);
   if (
-    bin &&
+    bin !== undefined &&
+    bin !== "" &&
     !existing &&
     process.env.YUKI_LAYERFS_BIN === undefined &&
     (await layerRequirements(root))
-  )
+  ) {
     return undefined;
+  }
   return bin;
 }
 
 function parse(text: string): Record<string, unknown> {
   const value: unknown = JSON.parse(text);
-  if (typeof value !== "object" || value === null || Array.isArray(value))
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("Invalid LayerFS reply");
+  }
   return Object.fromEntries(Object.entries(value));
 }
 
@@ -228,7 +271,7 @@ export class LayerCli {
     delete env.LAYERFS_HOME;
     env.LAYERFS_ROOT = join(this.root, "runtime");
     env.LAYERFS_CALLER = "yuki";
-    const { stdout } = await run(this.bin, [...args, "--json"], {
+    const { stdout } = await runCommand(this.bin, [...args, "--json"], {
       cwd: this.root,
       env,
       timeout: 120_000,
@@ -243,11 +286,14 @@ export class LayerCli {
   ): Promise<boolean> {
     try {
       const reply = await this.call(kind, "get", name);
-      if (reply.state !== "ready")
+      if (reply.state !== "ready") {
         throw new Error("LayerFS " + kind + " is not ready");
+      }
       return true;
     } catch (error) {
-      if (parseLayerCliError(error)?.error === "NotFound") return false;
+      if (parseLayerCliError(error)?.error === "NotFound") {
+        return false;
+      }
       throw error;
     }
   }
@@ -255,8 +301,9 @@ export class LayerCli {
   /** Ensure the LayerFS project exists; returns true when freshly initialized. */
   async seed(project: string, create: () => Promise<string>): Promise<boolean> {
     await this.call("home", "init");
-    if (!(await this.exists("store", "tasks")))
+    if (!(await this.exists("store", "tasks"))) {
       await this.call("store", "create", "tasks");
+    }
     if (!(await this.exists("project", project))) {
       await this.call("project", "init", project, await create());
       return true;

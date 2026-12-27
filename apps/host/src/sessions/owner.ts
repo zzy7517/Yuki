@@ -2,7 +2,13 @@
  * Resolve host-side owner metadata (agent, task, or ordinary conversation) for a persisted session row.
  * Shared by `SshHosts.sessions` and `MachineResourceService` so both read the same SQL join.
  */
-import type { Store } from "../store";
+import {
+  type Store,
+  sqlText,
+  sqlNullableText,
+  sqlNullableNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 
 export interface SessionOwnerMeta {
   readonly id: string;
@@ -22,16 +28,17 @@ export function lookupSessionOwner(
   if (sessionId === null || sessionId === undefined || sessionId === "") {
     return undefined;
   }
-  const row = store.get<{
-    id: string;
-    agent_id: string;
-    agent_name: string | null;
-    task_id: string | null;
-    task_number: number | null;
-    task_title: string | null;
-    conversation_id: string | null;
-    conversation_title: string | null;
-  }>(
+  const row = store.readOne(
+    rowOf({
+      id: sqlText,
+      agent_id: sqlText,
+      agent_name: sqlNullableText,
+      task_id: sqlNullableText,
+      task_number: sqlNullableNumber,
+      task_title: sqlNullableText,
+      conversation_id: sqlNullableText,
+      conversation_title: sqlNullableText,
+    }),
     `SELECT s.id,
             s.agent_id,
             a.name AS agent_name,
@@ -75,7 +82,9 @@ export function lookupSessionOwner(
       WHERE s.id = ?`,
     sessionId,
   );
-  if (row === undefined) return undefined;
+  if (row === undefined) {
+    return undefined;
+  }
   return {
     id: row.id,
     agentId: row.agent_id,

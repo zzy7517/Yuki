@@ -1,3 +1,11 @@
+import {
+  sqlText,
+  sqlNullableText,
+  sqlNumber,
+  rowOf,
+  optionalRow,
+  requiredRow,
+} from "@yuki/host-core/store";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -9,37 +17,45 @@ import type {
   CodeReviewReport,
 } from "@yuki/client-contracts";
 
-interface ReportRow {
-  id: string;
-  task_id: string;
-  directory_id: string;
-  base_ref: string;
-  head_sha: string;
-  reviewer_label: string;
-  reviewer_model: string | null;
-  summary: string;
-  standards_used_json: string;
-  complete: number;
-  created_at: number;
-  updated_at: number;
-}
+const readReport = rowOf({
+  id: sqlText,
+  task_id: sqlText,
+  directory_id: sqlText,
+  base_ref: sqlText,
+  head_sha: sqlText,
+  reviewer_label: sqlText,
+  reviewer_model: sqlNullableText,
+  summary: sqlText,
+  standards_used_json: sqlText,
+  complete: sqlNumber,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+});
+const readExistingReport = rowOf({
+  id: sqlText,
+  created_at: sqlNumber,
+  complete: sqlNumber,
+});
+const readFinding = rowOf({
+  id: sqlText,
+  report_id: sqlText,
+  file_path: sqlText,
+  line_start: sqlNumber,
+  line_end: sqlNumber,
+  side: sqlText,
+  severity: sqlText,
+  category: sqlText,
+  title: sqlText,
+  body: sqlText,
+  suggestion: sqlNullableText,
+  rule_ref: sqlNullableText,
+  status: sqlText,
+  created_at: sqlNumber,
+});
 
-interface FindingRow {
-  id: string;
-  report_id: string;
-  file_path: string;
-  line_start: number;
-  line_end: number;
-  side: string;
-  severity: string;
-  category: string;
-  title: string;
-  body: string;
-  suggestion: string | null;
-  rule_ref: string | null;
-  status: string;
-  created_at: number;
-}
+type ReportRow = ReturnType<typeof readReport>;
+
+type FindingRow = ReturnType<typeof readFinding>;
 
 export interface NewCodeReviewFinding {
   filePath: string;
@@ -168,12 +184,15 @@ export class CodeReviewStore {
     headSha: string,
     requireComplete = false,
   ): CodeReviewReport | null {
-    const row = this.#db
-      .prepare(
-        `SELECT * FROM code_review_reports
+    const row = optionalRow(
+      this.#db
+        .prepare(
+          `SELECT * FROM code_review_reports
           WHERE task_id = ? AND directory_id = ? AND base_ref = ? AND head_sha = ?`,
-      )
-      .get(taskId, directoryId, baseRef, headSha) as ReportRow | undefined;
+        )
+        .get(taskId, directoryId, baseRef, headSha),
+      readReport,
+    );
     if (requireComplete && row?.complete !== 1) {
       return null;
     }
@@ -181,8 +200,8 @@ export class CodeReviewStore {
   }
 
   latestReport(taskId: string, directoryId?: string): CodeReviewReport | null {
-    const row = (
-      directoryId
+    const row = optionalRow(
+      directoryId !== undefined && directoryId !== ""
         ? this.#db
             .prepare(
               `SELECT * FROM code_review_reports
@@ -196,8 +215,9 @@ export class CodeReviewStore {
                 WHERE task_id = ?
                 ORDER BY updated_at DESC LIMIT 1`,
             )
-            .get(taskId)
-    ) as ReportRow | undefined;
+            .get(taskId),
+      readReport,
+    );
     return row ? this.#hydrate(row, true) : null;
   }
 
@@ -217,14 +237,15 @@ export class CodeReviewStore {
     now?: number;
   }): CodeReviewReport {
     const now = input.now ?? Date.now();
-    const existing = this.#db
-      .prepare(
-        `SELECT id, created_at, complete FROM code_review_reports
+    const existing = optionalRow(
+      this.#db
+        .prepare(
+          `SELECT id, created_at, complete FROM code_review_reports
           WHERE task_id = ? AND directory_id = ? AND base_ref = ? AND head_sha = ?`,
-      )
-      .get(input.taskId, input.directoryId, input.baseRef, input.headSha) as
-      | Pick<ReportRow, "id" | "created_at" | "complete">
-      | undefined;
+        )
+        .get(input.taskId, input.directoryId, input.baseRef, input.headSha),
+      readExistingReport,
+    );
 
     const reportId = existing?.id ?? randomUUID();
     const createdAt = existing?.created_at ?? now;
@@ -309,9 +330,12 @@ export class CodeReviewStore {
       throw error;
     }
 
-    const saved = this.#db
-      .prepare("SELECT * FROM code_review_reports WHERE id = ?")
-      .get(reportId) as unknown as ReportRow;
+    const saved = requiredRow(
+      this.#db
+        .prepare("SELECT * FROM code_review_reports WHERE id = ?")
+        .get(reportId),
+      readReport,
+    );
     return this.#hydrate(saved, false);
   }
 
@@ -322,29 +346,36 @@ export class CodeReviewStore {
     const result = this.#db
       .prepare("UPDATE code_review_findings SET status = ? WHERE id = ?")
       .run(status, findingId);
-    if (result.changes === 0) return null;
-    const row = this.#db
-      .prepare("SELECT * FROM code_review_findings WHERE id = ?")
-      .get(findingId) as FindingRow | undefined;
+    if (result.changes === 0) {
+      return null;
+    }
+    const row = optionalRow(
+      this.#db
+        .prepare("SELECT * FROM code_review_findings WHERE id = ?")
+        .get(findingId),
+      readFinding,
+    );
     return row ? toFinding(row) : null;
   }
 
   close(): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     this.#closed = true;
     this.#db.close();
   }
 
   #hydrate(row: ReportRow, cached: boolean): CodeReviewReport {
-    const findings = (
-      this.#db
-        .prepare(
-          `SELECT * FROM code_review_findings
+    const findings = this.#db
+      .prepare(
+        `SELECT * FROM code_review_findings
             WHERE report_id = ?
             ORDER BY file_path ASC, line_start ASC, rowid ASC`,
-        )
-        .all(row.id) as unknown as FindingRow[]
-    ).map(toFinding);
+      )
+      .all(row.id)
+      .map((finding) => readFinding(finding))
+      .map((item) => toFinding(item));
     return {
       id: row.id,
       taskId: row.task_id,

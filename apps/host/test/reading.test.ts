@@ -3,13 +3,15 @@
  * `context`, `spend` and `rate` sections of `sessions/index.ts`): how full the model's context
  * is, what the session spent, and how fast the model writes.
  */
-import type {
-  AgentMessage,
-  ContextReading,
-  GenerationRate,
-  MemberSpend,
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type AgentMessage,
+  type ContextReading,
+  type GenerationRate,
+  type MemberSpend,
+  contextReason,
 } from "@yuki/client-contracts";
-import { contextReason } from "@yuki/client-contracts";
+
 import { describe, expect, it } from "vitest";
 import { section, until } from "./client";
 import { Live, type SessionRecord } from "../src/sessions";
@@ -33,8 +35,10 @@ function context(
     runtime: options.runtime ?? "claude",
     model: () => model,
     saved: options.saved ?? null,
-    save: (next) => saved.push(next),
-    now: () => 1_000,
+    save: (next) => {
+      saved.push(next);
+    },
+    now: () => 1000,
   });
   return { reading, saved, rename: (next: string) => (model = next) };
 }
@@ -54,7 +58,7 @@ const kept: ContextSaved = {
   model: "claude:m-1",
   used: 12_000,
   window: 200_000,
-  observedAt: 2_000,
+  observedAt: 2000,
   compactedAt: null,
   reason: null,
 };
@@ -70,7 +74,7 @@ describe("how full the context is", () => {
       runId: null,
       observation: "last-observed",
     });
-    reading.sample(full(1_000), 2_000, 2_000);
+    reading.sample(full(1000), 2000, 2000);
     // A report is the runtime's word on a run; with none under way it is nobody's.
     expect(view(reading).reason).toBe("missing");
     expect(saved).toEqual([]);
@@ -81,14 +85,14 @@ describe("how full the context is", () => {
     reading.start("run-1");
     // The run's own first report is awaited: until then the last reading stands.
     expect(view(reading).observation).toBe("last-observed");
-    reading.sample(full(12_000), 2_000, 2_000);
+    reading.sample(full(12_000), 2000, 2000);
     expect(view(reading)).toEqual({
       session: "s1",
       source: "oar",
       model: "claude:m-1",
       used: 12_000,
       window: 200_000,
-      observedAt: 2_000,
+      observedAt: 2000,
       compactedAt: null,
       reason: null,
       runId: "run-1",
@@ -126,8 +130,8 @@ describe("how full the context is", () => {
   it("empties the reading when the runtime compacts, until it reports again", () => {
     const { reading, saved } = context();
     reading.start("run-1");
-    reading.sample(full(12_000), 2_000, 2_000);
-    reading.compacted(3_000, true);
+    reading.sample(full(12_000), 2000, 2000);
+    reading.compacted(3000, true);
     expect(view(reading)).toMatchObject({
       used: null,
       window: null,
@@ -136,29 +140,29 @@ describe("how full the context is", () => {
     // A boundary is kept at once: it must outlive what comes next.
     expect(saved.at(-1)).toMatchObject({
       reason: "compacted",
-      observedAt: 3_000,
-      compactedAt: 3_000,
+      observedAt: 3000,
+      compactedAt: 3000,
     });
-    reading.sample(full(2_000), 4_000, 4_000);
+    reading.sample(full(2000), 4000, 4000);
     expect(view(reading)).toMatchObject({
-      used: 2_000,
+      used: 2000,
       reason: null,
-      compactedAt: 3_000,
+      compactedAt: 3000,
     });
   });
 
   it("gives the reading to the model the runtime names, and holds it until that model reports", () => {
     const { reading, rename } = context();
     reading.start("run-1");
-    reading.sample(full(12_000), 2_000, 2_000);
+    reading.sample(full(12_000), 2000, 2000);
     rename("claude:m-2");
-    reading.remodel(3_000);
+    reading.remodel(3000);
     expect(view(reading)).toMatchObject({
       model: "claude:m-2",
       used: null,
       reason: "model",
     });
-    reading.sample(full(500), 4_000, 4_000);
+    reading.sample(full(500), 4000, 4000);
     expect(view(reading)).toMatchObject({
       model: "claude:m-2",
       used: 500,
@@ -169,18 +173,18 @@ describe("how full the context is", () => {
   it("keeps a reading through an empty report or an old one, and marks one that contradicts itself", () => {
     const { reading } = context();
     reading.start("run-1");
-    reading.sample(full(12_000), 2_000, 2_000);
+    reading.sample(full(12_000), 2000, 2000);
     // Right after a compaction the runtime knows nothing yet: that is no replacement.
-    reading.sample(full(0, null), 2_500, 2_500);
-    reading.sample(full(999), 1_500, 1_500);
+    reading.sample(full(0, null), 2500, 2500);
+    reading.sample(full(999), 1500, 1500);
     expect(view(reading)).toMatchObject({
       used: 12_000,
       window: 200_000,
-      observedAt: 2_000,
+      observedAt: 2000,
       reason: null,
     });
     // Tokens that are not the percentage the runtime gave for them are not shown as a share.
-    reading.sample(full(100, 200_000, 50), 3_000, 3_000);
+    reading.sample(full(100, 200_000, 50), 3000, 3000);
     expect(view(reading)).toMatchObject({ used: 100, reason: "inconsistent" });
   });
 
@@ -188,30 +192,30 @@ describe("how full the context is", () => {
     // Codex reports no window until its turn ends: its running input is not a reading then.
     const codex = context({ runtime: "codex" });
     codex.reading.start("run-1");
-    codex.reading.sample(full(5_000, null), 2_000, 2_000);
+    codex.reading.sample(full(5000, null), 2000, 2000);
     expect(view(codex.reading)).toMatchObject({
       used: null,
       window: null,
       reason: "missing",
     });
-    codex.reading.sample(full(5_000, 400_000), 3_000, 3_000);
+    codex.reading.sample(full(5000, 400_000), 3000, 3000);
     expect(view(codex.reading)).toMatchObject({
-      used: 5_000,
+      used: 5000,
       window: 400_000,
       reason: null,
     });
     // Claude Code's reports between its turns carry no tokens: only a real reading is one.
     const claude = context();
     claude.reading.start("run-1");
-    claude.reading.sample(full(0, 200_000, 0), 2_000, 2_000);
+    claude.reading.sample(full(0, 200_000, 0), 2000, 2000);
     expect(view(claude.reading)).toMatchObject({
       reason: "missing",
-      observedAt: 1_000,
+      observedAt: 1000,
     });
     // Anywhere else an empty context is a reading: nothing is in it.
     const pi = context({ runtime: "pi" });
     pi.reading.start("run-1");
-    pi.reading.sample(full(0, 200_000, 0), 2_000, 2_000);
+    pi.reading.sample(full(0, 200_000, 0), 2000, 2000);
     expect(view(pi.reading)).toMatchObject({
       used: 0,
       window: 200_000,
@@ -249,16 +253,24 @@ function open(p: ReturnType<typeof puppet>, runtime?: string) {
     resumed: false,
     instructed: false,
     warn: () => undefined,
-    onCommit: (_live, rows) => commits.push(...rows),
+    onCommit: (_live, rows) => {
+      commits.push(...rows);
+    },
     onChange: () => undefined,
     onIdle: () => undefined,
-    onContext: (_live, saved) => contexts.push(saved),
+    onContext: (_live, saved) => {
+      contexts.push(saved);
+    },
   });
   return { live, commits, contexts };
 }
 
-const end = (emit: (event: Say, record?: number) => void, record?: number) =>
-  emit({ kind: "turn_ended", outcome: { kind: "completed" } }, record);
+const end = (
+  emit: (event: Say, record?: number) => void,
+  entryRecord?: number,
+) => {
+  emit({ kind: "turn_ended", outcome: { kind: "completed" } }, entryRecord);
+};
 
 /**
  * A Claude Code result frame, as recorded against Claude Code 2.1.332 on a model that reports its
@@ -289,7 +301,9 @@ const EMPTY: Say = {
 /** A promise a script waits on until the test lets it go on. */
 function gate() {
   let open!: () => void;
-  const held = new Promise<void>((resolve) => (open = resolve));
+  const held = new Promise<void>((resolve) => {
+    open = resolve;
+  });
   return { held, open };
 }
 
@@ -298,7 +312,9 @@ describe("an open runtime session", () => {
     const p = puppet();
     Object.assign(p.session, {
       queue: async (text: string) => {
-        if (text === "throws") throw new Error("offline");
+        if (text === "throws") {
+          throw new Error("offline");
+        }
         return { kind: text === "reject" ? "rejected" : "accepted" };
       },
       withdraw: async () => ({ kind: "accepted" }),
@@ -564,8 +580,12 @@ describe("an open runtime session", () => {
             usage: { input_tokens: 0, output_tokens: 0 },
           },
         });
-        const resultFrame = (): void => frame(resultOf("glm-5.4"), [], record);
-        const report = (): void => emit(EMPTY, record);
+        const resultFrame = (): void => {
+          frame(resultOf("glm-5.4"), [], record);
+        };
+        const report = (): void => {
+          emit(EMPTY, record);
+        };
         if (frameFirst) {
           resultFrame();
           report();
@@ -638,7 +658,9 @@ describe("an open runtime session", () => {
     p.play(async (emit) => {
       // 400 characters is about 100 tokens.
       emit({ kind: "text_delta", text: "a".repeat(400), messageId: "m1" });
-      await new Promise((resolve) => setTimeout(resolve, 320));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 320);
+      });
       emit({ kind: "text_delta", text: "b".repeat(400), messageId: "m1" });
       await estimated.held;
       // The message ends with its call: what the runtime reported says how fast it was.
@@ -666,13 +688,13 @@ describe("an open runtime session", () => {
     // About 200 tokens over the better part of a third of a second.
     const estimate = live.rate() as GenerationRate;
     expect(estimate.tokensPerSec).toBeGreaterThan(400);
-    expect(estimate.tokensPerSec).toBeLessThan(1_200);
+    expect(estimate.tokensPerSec).toBeLessThan(1200);
     estimated.open();
     await until(() => live.rate()?.basis === "measured", "the measured rate");
     // 120 reported tokens over the same while.
     const fact = live.rate() as GenerationRate;
     expect(fact.tokensPerSec).toBeGreaterThan(200);
-    expect(fact.tokensPerSec).toBeLessThan(1_000);
+    expect(fact.tokensPerSec).toBeLessThan(1000);
     measured.open();
     await run;
     expect(live.rate()).toBeNull();
@@ -693,8 +715,8 @@ describe("a member's session, as a client reads it over the wire", () => {
         emit({
           kind: "usage",
           usage: {
-            tokens: { input: 1_100, output: 40, cacheRead: 1_000 },
-            context: full(1_140, 10_000, 11.4),
+            tokens: { input: 1100, output: 40, cacheRead: 1000 },
+            context: full(1140, 10_000, 11.4),
           },
         });
         end(emit);
@@ -715,7 +737,11 @@ describe("a member's session, as a client reads it over the wire", () => {
       });
 
       turn.open();
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       // A session's own sections follow a moment after the reply that ran in it.
       await until(
         () => read<MemberSpend>("spend")?.input !== null,
@@ -724,14 +750,14 @@ describe("a member's session, as a client reads it over the wire", () => {
       expect(read<MemberSpend>("spend")).toEqual({
         input: { value: 100, coverage: "complete" },
         output: { value: 40, coverage: "complete" },
-        cache: { value: 1_000, coverage: "complete" },
+        cache: { value: 1000, coverage: "complete" },
       });
       // How full the context was when the runtime last said, and under which model.
       expect(read<ContextReading>("context")).toMatchObject({
         session: sessionId,
         source: "oar",
         model: "pi:puppet-7",
-        used: 1_140,
+        used: 1140,
         window: 10_000,
         reason: null,
         runId: null,
@@ -745,7 +771,7 @@ describe("a member's session, as a client reads it over the wire", () => {
         emit({ kind: "text_delta", text: "two", messageId: "m2" });
         emit({
           kind: "usage",
-          usage: { tokens: { input: 1_600, output: 50 } },
+          usage: { tokens: { input: 1600, output: 50 } },
         });
         end(emit);
       });
@@ -753,7 +779,11 @@ describe("a member's session, as a client reads it over the wire", () => {
         conversationId: conversation.id,
         text: "again",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       await until(
         () => read<MemberSpend>("spend")?.input?.value === 600,
         "the second message's cost",
@@ -761,7 +791,7 @@ describe("a member's session, as a client reads it over the wire", () => {
       expect(read<MemberSpend>("spend")).toEqual({
         input: { value: 600, coverage: "complete" },
         output: { value: 50, coverage: "complete" },
-        cache: { value: 1_000, coverage: "partial" },
+        cache: { value: 1000, coverage: "partial" },
       });
       // The model the runtime named is the model its messages were written under.
       expect(
@@ -792,14 +822,18 @@ describe("a member's session, as a client reads it over the wire", () => {
         emit({
           kind: "usage",
           usage: {
-            tokens: { input: 1_100, output: 40 },
-            context: full(1_140, 10_000, 11.4),
+            tokens: { input: 1100, output: 40 },
+            context: full(1140, 10_000, 11.4),
           },
         });
         end(emit);
       });
       const sent = await world.send({ conversationId, text: "hi" });
-      await world.settled(conversationId, sent.replies[0]!.id, "done");
+      await world.settled(
+        conversationId,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       sessionId = await world.session(conversationId, agentId);
       await until(
         () =>
@@ -807,7 +841,7 @@ describe("a member's session, as a client reads it over the wire", () => {
             world.client,
             `sessions.${sessionId}`,
             "context",
-          )?.used === 1_140,
+          )?.used === 1140,
         "the reading",
       );
     } finally {
@@ -827,7 +861,7 @@ describe("a member's session, as a client reads it over the wire", () => {
       expect(reading).toMatchObject({
         session: sessionId,
         model: "pi:puppet-7",
-        used: 1_140,
+        used: 1140,
         window: 10_000,
         reason: null,
         runId: null,
@@ -837,7 +871,7 @@ describe("a member's session, as a client reads it over the wire", () => {
       expect(
         section<MemberSpend>(world.client, `sessions.${sessionId}`, "spend"),
       ).toEqual({
-        input: { value: 1_100, coverage: "complete" },
+        input: { value: 1100, coverage: "complete" },
         output: { value: 40, coverage: "complete" },
         cache: null,
       });

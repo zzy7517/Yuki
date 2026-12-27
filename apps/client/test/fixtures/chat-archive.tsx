@@ -1,3 +1,4 @@
+import { type Layout, Palette, Screen } from "../../src/ui";
 import type {
   ChatArchiveSettings,
   ConversationArgs,
@@ -12,12 +13,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import {
-  type Layout,
-  palette,
-  Palette,
-  Screen,
-} from "../../src/components/theme";
+import { palette } from "../../src/components/theme";
 import { ArchiveSettings } from "../../src/pages/settings/archive";
 import { createHost, Host } from "../../src/services/host";
 
@@ -55,7 +51,7 @@ function Fixture() {
   const calls = signal<string[]>([]);
   let chats = [chat("a", "Planning"), chat("b", "Design")];
   let settings: ChatArchiveSettings = { deleteAfterDays: 7 };
-  const draw = () =>
+  const draw = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -101,6 +97,7 @@ function Fixture() {
         },
       },
     }));
+  };
   draw();
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     calls.update((log) => [
@@ -113,7 +110,9 @@ function Fixture() {
       return { settings } as T;
     }
     if (action === "deleteArchived") {
-      if (mode === "fail") throw new Error("Could not delete chats");
+      if (mode === "fail") {
+        throw new Error("Could not delete chats");
+      }
       const { conversationIds } = args as ConversationArgs["deleteArchived"];
       chats = chats.filter((one) => !conversationIds.includes(one.id));
       draw();

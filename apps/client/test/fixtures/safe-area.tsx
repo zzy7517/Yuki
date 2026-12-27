@@ -1,11 +1,11 @@
+import { type Layout, Modal, SafeArea } from "../../src/ui";
 import type {
   ConversationSummary,
   MessageView,
   TimelineSection,
 } from "@yuki/client-contracts";
-import type { ViewRef } from "nsh";
-import type { Layout } from "../../src/components";
 import {
+  type ViewRef,
   keyboardFrame,
   mount,
   safeArea,
@@ -15,7 +15,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Modal, SafeArea } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -76,7 +76,9 @@ function Where(props: { name: string; view: () => ViewRef | undefined }) {
   const verdict = signal("");
   const look = async () => {
     const at = await props.view()?.measure();
-    if (!at) return;
+    if (!at) {
+      return;
+    }
     const safe = safeArea();
     const keyboard = keyboardFrame().height;
     const { width, height } = windowSize();

@@ -2,13 +2,20 @@ import type {
   SessionLiveFactsView,
   SessionViewSections,
   ViewDiagnostics,
+  AgentView,
+  AgentRuntime,
 } from "@yuki/client-contracts";
-import { cleanup, Clipboard, effect, signal, View } from "nsh";
+import { cleanup, Clipboard, effect, signal, View, type JSX } from "nsh";
+import { DetailSkeleton } from "../../../components";
+import { useContextUsage } from "../../../components/context-ring";
+
+import { uiText } from "../../../i18n";
+import { followSession, useHost } from "../../../services/host";
 import {
+  Disclosure,
   Button,
   Caption,
   colors,
-  DetailSkeleton,
   focusRing,
   grow,
   Icon,
@@ -16,12 +23,10 @@ import {
   row,
   Selectable,
   SmoothScroll,
-} from "../../../components";
-import { useContextUsage } from "../../../components/context-ring";
-import { control, icon, space } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
-import { followSession, useHost } from "../../../services/host";
-import { Disclosure } from "../../../ui";
+  control,
+  icon,
+  space,
+} from "../../../ui";
 import {
   ContextSourcesView,
   displayRuntimeLabel,
@@ -48,7 +53,9 @@ interface FoldItem {
  * Keys for names that come from another process and may repeat: the name, and which one of them
  * this is. A position alone would move an open fold onto another row when one is added.
  */
-function keyed<T extends { name: string }>(items: T[]) {
+function keyed<T extends { name: string }>(
+  items: T[],
+): { item: T; key: string }[] {
   const seen = new Map<string, number>();
   return items.map((item) => {
     const nth = (seen.get(item.name) ?? 0) + 1;
@@ -75,17 +82,18 @@ export function MemberContext(props: {
   session: string;
   agentId: string;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const retryTick = signal(0);
-  const target = () => (props.session ? `sessions.${props.session}` : "");
+  const target = (): string =>
+    props.session ? `sessions.${props.session}` : "";
   followSession(() => {
     retryTick();
     return props.session || undefined;
   });
   const usage = useContextUsage(() => props.session || undefined);
-  const open = signal<Record<string, boolean>>({});
+  const open = signal<Partial<Record<string, boolean>>>({});
   const copied = signal("");
   const sourcesState = signal<SourcesState>("idle");
   const queryingRuntime = signal(false);
@@ -95,28 +103,34 @@ export function MemberContext(props: {
     disposed = true;
   });
 
-  const agent = () => host.agent(props.agentId);
-  const runtime = () => agent()?.runtime ?? "";
-  const arrived = () =>
+  const agent = (): AgentView | undefined => host.agent(props.agentId);
+  const runtime = (): "" | AgentRuntime => agent()?.runtime ?? "";
+  const arrived = (): boolean =>
     Boolean(target()) && host.state().targets[target()] !== undefined;
-  const failed = () =>
+  const failed = (): boolean =>
     Boolean(target()) && Boolean(host.state().missing[target()]);
-  const section = <K extends keyof SessionViewSections & string>(name: K) =>
+  const section = <K extends keyof SessionViewSections & string>(
+    name: K,
+  ): SessionViewSections[K] | undefined =>
     target() ? host.section<SessionViewSections[K]>(target(), name) : undefined;
-  const liveFacts = () =>
+  const liveFacts = (): SessionLiveFactsView | null | undefined =>
     target()
       ? host.section<SessionLiveFactsView | null>(target(), "liveFacts")
       : undefined;
-  const prompt = () => section("prompt") as ViewDiagnostics | undefined;
+  const prompt = (): ViewDiagnostics | undefined => section("prompt");
 
-  const canBreakdown = () =>
+  const canBreakdown = (): boolean =>
     Boolean(props.session && host.can("sessions.breakdown"));
 
-  async function loadSources(includeRuntime: boolean) {
+  async function loadSources(includeRuntime: boolean): Promise<void> {
     const session = props.session;
-    if (!session || !host.can("sessions.breakdown")) return;
+    if (!session || !host.can("sessions.breakdown")) {
+      return;
+    }
     if (includeRuntime) {
-      if (queryingRuntime()) return;
+      if (queryingRuntime()) {
+        return;
+      }
       queryingRuntime.set(true);
     } else {
       sourcesState.set("loading");
@@ -127,7 +141,9 @@ export function MemberContext(props: {
         "breakdown",
         includeRuntime ? { session } : { session, includeRuntime: false },
       );
-      if (disposed || session !== props.session) return;
+      if (disposed || session !== props.session) {
+        return;
+      }
       const parsed = parseContextBreakdownResponse(response);
       if (parsed.hasData) {
         sourcesState.set(parsed);
@@ -135,8 +151,12 @@ export function MemberContext(props: {
         sourcesState.set("legacy");
       }
     } catch {
-      if (disposed || session !== props.session) return;
-      if (!includeRuntime) sourcesState.set("failed");
+      if (disposed || session !== props.session) {
+        return;
+      }
+      if (!includeRuntime) {
+        sourcesState.set("failed");
+      }
     } finally {
       if (!disposed && session === props.session && includeRuntime) {
         queryingRuntime.set(false);
@@ -159,15 +179,19 @@ export function MemberContext(props: {
     return typeof current === "object" ? current : undefined;
   };
 
-  const canQueryRuntime = () => {
+  const canQueryRuntime = (): boolean => {
     const facts = liveFacts();
-    if (facts === null) return false;
-    if (facts?.contextBreakdown !== undefined) return facts.contextBreakdown;
+    if (facts === null) {
+      return false;
+    }
+    if (facts?.contextBreakdown !== undefined) {
+      return facts.contextBreakdown;
+    }
     const meta = parsedSources()?.runtimeBreakdown;
     return Boolean(meta?.live && meta.supported);
   };
 
-  const runtimeLabel = () =>
+  const runtimeLabel = (): string =>
     displayRuntimeLabel(parsedSources()?.hostSources?.runtime ?? runtime());
 
   // Legacy built-in loop blocks (older hosts only).
@@ -206,9 +230,11 @@ export function MemberContext(props: {
     }));
   };
 
-  const summary = () => {
+  const summary = (): string => {
     const current = usage();
-    if (!current) return "";
+    if (!current) {
+      return "";
+    }
     const epoch = section("branch")?.compactionEpoch ?? 0;
     return [
       uiText("contextRing", { detail: current.detail }),
@@ -218,23 +244,28 @@ export function MemberContext(props: {
       .join(" · ");
   };
 
-  const loadingLegacy = () =>
+  const loadingLegacy = (): boolean =>
     !runtime() && !!target() && !failed() && !arrived();
 
-  const legacyNotice = () => {
-    if (runtime())
+  const legacyNotice = (): string => {
+    if (runtime()) {
       return uiText("contextOtherRuntime", {
         name: agent()?.name ?? uiText("agent"),
         runtime: displayRuntimeLabel(runtime()),
       });
-    if (!target()) return uiText("contextNoPrompt");
-    if (failed()) return uiText("contextReadFailed");
+    }
+    if (!target()) {
+      return uiText("contextNoPrompt");
+    }
+    if (failed()) {
+      return uiText("contextReadFailed");
+    }
     return "";
   };
 
-  function Fold(item: () => FoldItem) {
-    const opened = () => open()[item().key] === true;
-    const copyLabel = () =>
+  function Fold(item: () => FoldItem): JSX.Element {
+    const opened = (): boolean => open()[item().key] === true;
+    const copyLabel = (): string =>
       copied() === item().key
         ? uiText("copied")
         : uiText("copyBlock", { name: item().name });
@@ -249,9 +280,9 @@ export function MemberContext(props: {
       >
         <Disclosure.Root
           open={opened}
-          onOpenChange={(next) =>
-            open.update((items) => ({ ...items, [item().key]: next }))
-          }
+          onOpenChange={(next) => {
+            open.update((items) => ({ ...items, [item().key]: next }));
+          }}
         >
           <Disclosure.Trigger
             label={item().name}
@@ -271,7 +302,7 @@ export function MemberContext(props: {
               lines={1}
               style={{ flex: 1, minWidth: 0 }}
             >
-              {item().brief ? `· ${item().brief}` : ""}
+              {(item().brief ?? "") !== "" ? `· ${item().brief}` : ""}
             </Label>
             <If when={item().meta}>
               <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
@@ -298,7 +329,9 @@ export function MemberContext(props: {
                       await Clipboard.writeText(body);
                       copied.set(key);
                       setTimeout(() => {
-                        if (copied() === key) copied.set("");
+                        if (copied() === key) {
+                          copied.set("");
+                        }
                       }, 2500);
                     });
                   }}
@@ -325,7 +358,7 @@ export function MemberContext(props: {
               <Selectable>
                 <ToolOutput
                   text={
-                    item().body.replace(/^\s*\n|\s+$/g, "") ||
+                    item().body.replaceAll(/^\s*\n|\s+$/gu, "") ||
                     uiText("noRunDetails")
                   }
                 />
@@ -342,7 +375,7 @@ export function MemberContext(props: {
     caption: string;
     items: () => FoldItem[];
     empty: string;
-  }) {
+  }): JSX.Element {
     return (
       <View style={{ gap: space[4] }}>
         <View style={{ ...row, gap: space[8] }}>
@@ -450,7 +483,9 @@ export function MemberContext(props: {
               <Button
                 label={uiText("retry")}
                 icon="refresh"
-                onPress={() => retryTick.update((count) => count + 1)}
+                onPress={() => {
+                  retryTick.update((count) => count + 1);
+                }}
               />
             </View>
           </If>

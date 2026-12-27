@@ -16,7 +16,7 @@ export interface AgentMachineRef {
 export function preferredCheckoutMachine(
   project: ProjectView,
   online: readonly string[],
-) {
+): string {
   const bound = new Set(project.checkouts?.map((c) => c.machineId));
   const available = online.filter((id) => bound.has(id));
   const recent = project.machineConfigs
@@ -46,12 +46,14 @@ export function onlyOnMachineNote(
   machines: readonly Pick<MachineView, "id" | "name" | "kind">[],
 ): string | undefined {
   const primaryId = machines.find((machine) => machine.kind === "primary")?.id;
-  if (agentAllowedOnMachine(agent, targetMachineId, primaryId))
+  if (agentAllowedOnMachine(agent, targetMachineId, primaryId)) {
     return undefined;
+  }
   const id = machineOfAgent(agent, primaryId);
   const label = machines.find((machine) => machine.id === id)?.name ?? id;
-  if (label === undefined)
+  if (label === undefined) {
     return localizedText("Pinned to another machine", "固定在其他机器");
+  }
   return localizedText(`Only on ${label}`, `仅限 ${label}`);
 }
 
@@ -91,8 +93,12 @@ export function compareByName<T extends { name: string; id?: string }>(
   b: T,
 ): number {
   const byName = a.name.localeCompare(b.name);
-  if (byName !== 0) return byName;
-  if (a.id !== undefined && b.id !== undefined) return a.id.localeCompare(b.id);
+  if (byName !== 0) {
+    return byName;
+  }
+  if (a.id !== undefined && b.id !== undefined) {
+    return a.id.localeCompare(b.id);
+  }
   return 0;
 }
 
@@ -127,9 +133,11 @@ export function pickAgentForMachine<T extends NamedAgentRef>(
   primaryId: string | undefined,
 ): T | undefined {
   const sorted = agentsForMachine(agents, machineId, primaryId);
-  if (rememberedId) {
+  if (rememberedId !== undefined && rememberedId !== "") {
     const found = sorted.find((agent) => agent.id === rememberedId);
-    if (found) return found;
+    if (found) {
+      return found;
+    }
   }
   return sorted[0];
 }

@@ -1,14 +1,13 @@
-import type { UpgradeCheckView } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { signal, View } from "nsh";
+import type { UpgradeCheckView, UpgradeBusy } from "@yuki/client-contracts";
+import { type JSX, signal, View } from "nsh";
+
 import { showToast } from "../../../components/toast";
-import { row } from "../../../components";
-import { control, space, weight } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { useHost, upgradeTimeout } from "../../../services/host";
 import { refusalCode } from "../../../services/leader-refusal";
 import { problemText } from "../../../services/problem-text";
-import { Button, Label, Modal } from "../../../ui";
+import { Button, Label, Modal, row, control, space, weight } from "../../../ui";
 import { busyCounts, busyName, shortCommit } from "./view-model";
 
 /*
@@ -25,17 +24,20 @@ export function UpdateConfirm(props: {
   phone: boolean;
   together: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
-  const problem = signal<string | undefined>(undefined);
-  const underWay = () => props.view.busy;
-  const counts = () => busyCounts(underWay());
-  const named = () => underWay().slice(0, NAMED);
-  const target = () => shortCommit(props.view.target);
+  const problem = signal<string | undefined>();
+  const underWay = (): UpgradeBusy[] => props.view.busy;
+  const counts = (): { tasks: number; replies: number } =>
+    busyCounts(underWay());
+  const named = (): UpgradeBusy[] => underWay().slice(0, NAMED);
+  const target = (): string => shortCommit(props.view.target);
 
   async function start(force: boolean): Promise<void> {
-    if (busy()) return;
+    if (busy()) {
+      return;
+    }
     if (props.together) {
       props.onClose();
       void host.mac.start();

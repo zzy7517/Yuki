@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 test("MCP opens the chosen machine and ticks runtime ids instead of people", async () => {
@@ -10,8 +11,8 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
-  const first = app.layout("role:tab[This computer]")!;
-  const second = app.layout("role:tab[Build machine]")!;
+  const first = expectPresent(app.layout("role:tab[This computer]"));
+  const second = expectPresent(app.layout("role:tab[Build machine]"));
   expect(second.y).toBe(first.y);
   expect(second.x).toBeGreaterThan(first.x);
   expect(app.shows("text:Choose a host")).toBe(true);
@@ -24,10 +25,10 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
   expect(app.texts().join("\n")).not.toContain("agents.library ");
   await app.press("role:tab[Build machine]");
   await app.waitFor("text:remote-docs");
-  const tabs = app.layout("role:tablist[Edit host]")!;
-  const master = app.layout("id:library-master-pane")!;
-  const detail = app.layout("id:library-detail-pane")!;
-  expect(app.layout("label:Add server")!.y).toBeLessThan(tabs.y);
+  const tabs = expectPresent(app.layout("role:tablist[Edit host]"));
+  const master = expectPresent(app.layout("id:library-master-pane"));
+  const detail = expectPresent(app.layout("id:library-detail-pane"));
+  expect(expectPresent(app.layout("label:Add server")).y).toBeLessThan(tabs.y);
   expect(tabs.y + tabs.height).toBeLessThanOrEqual(master.y);
   expect(tabs.y + tabs.height).toBeLessThanOrEqual(detail.y);
   expect(tabs.width).toBeGreaterThan(master.width);
@@ -73,8 +74,8 @@ test("skills use the remote roots and installed runtime even without an agent th
   );
   await app.press("role:tab[Build machine]");
   await app.waitFor("text:remote-notes");
-  expect(app.layout("label:New skill")!.y).toBeLessThan(
-    app.layout("role:tablist[Edit host]")!.y,
+  expect(expectPresent(app.layout("label:New skill")).y).toBeLessThan(
+    expectPresent(app.layout("role:tablist[Edit host]")).y,
   );
   expect(app.shows("text:release-notes")).toBe(false);
   await app.press("id:skill-chip-s-notes-runtime:codex");
@@ -109,8 +110,8 @@ test("the phone header switches host without leaving the MCP page", async () => 
   await app.press("role:tab[Build machine]");
   await app.waitFor("text:remote-docs");
   expect(app.texts().filter((line) => line === "MCP servers")).toHaveLength(1);
-  expect(app.layout("label:Add server")!.y).toBeLessThan(
-    app.layout("role:tablist[Edit host]")!.y,
+  expect(expectPresent(app.layout("label:Add server")).y).toBeLessThan(
+    expectPresent(app.layout("role:tablist[Edit host]")).y,
   );
   await app.press("role:tab[This computer]");
   await app.waitFor("text:context7");
@@ -314,7 +315,7 @@ test("editing a skill holds its target until the draft is discarded", async () =
   expect(app.enabled("role:tab[Build machine]")).toBe(true);
   await app.press("label:Edit");
   const editor = "role:dialog >> label:Edit SKILL.md";
-  await app.waitUntil(() => !!app.value(editor));
+  await app.waitUntil(() => (app.value(editor) ?? "") !== "");
   await app.type(editor, " Draft.");
   expect(app.enabled("role:tab[Build machine]")).toBe(false);
   await app.keyboard.press("escape");
@@ -340,12 +341,12 @@ async function libraryWithClock(
       height: 820,
       locale: "en-US",
       platform: "linux",
-      urlScheme: "yuki://fixture/" + variant,
+      urlScheme: `yuki://fixture/${variant}`,
       clock: {},
     },
   );
   await app.press("label:Settings");
-  await app.press("label:" + section);
+  await app.press(`label:${section}`);
   return app;
 }
 
@@ -360,7 +361,7 @@ test("a single skill update holds the target until it settles", async () => {
     app.texts().join(" ").includes("skills.applyUpdate"),
   );
   expect(app.enabled("role:tab[Build machine]")).toBe(false);
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   await app.waitFor("text:Up to date");
   expect(app.enabled("role:tab[Build machine]")).toBe(true);
   app.dispose();
@@ -374,13 +375,13 @@ test("a temporary drop keeps the remote draft and blocks saving until reconnect"
   const editor = "role:dialog >> label:Edit SKILL.md";
   await app.waitUntil(() => app.value(editor) === "original");
   await app.type(editor, " draft");
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   await app.waitFor("text:Machine offline");
   expect(app.value(editor)).toBe("original draft");
   expect(app.enabled("label:Save")).toBe(false);
   await app.keyboard.press("mod+s");
   expect(app.texts().join(" ")).not.toContain('"save"');
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.shows("text:after-restart")).toBe(true);
   expect(app.value(editor)).toBe("original draft");
   await app.press("label:Save");
@@ -412,7 +413,7 @@ test("MCP login holds its host and a retired page never opens the authorization 
   await app.waitUntil(() => app.texts().join(" ").includes("mcp.login"));
   expect(app.enabled("role:tab[Build machine]")).toBe(false);
   await app.press("label:Appearance");
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.openedUrls()).toEqual([]);
   app.dispose();
 });
@@ -424,7 +425,7 @@ test("MCP removal holds the target after the confirmation closes", async () => {
   await app.press("label:Remove server");
   await app.waitUntil(() => app.texts().join(" ").includes("mcp.remove"));
   expect(app.enabled("role:tab[Build machine]")).toBe(false);
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.enabled("role:tab[Build machine]")).toBe(true);
   app.dispose();
 });
@@ -465,11 +466,11 @@ test("an SSH interruption keeps the MCP form but blocks saving and removal", asy
   await app.press("label:Edit remote-docs");
   await app.clear("label:Name");
   await app.type("label:Name", "my-draft");
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.shows("text:Machine offline")).toBe(true);
   expect(app.enabled("label:Save server")).toBe(false);
   expect(app.enabled("label:Remove server")).toBe(false);
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.value("label:Name")).toBe("my-draft");
   expect(app.enabled("label:Save server")).toBe(true);
   app.dispose();

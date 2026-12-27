@@ -1,14 +1,25 @@
-import type { ToolBlock } from "@yuki/client-contracts";
+import {
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  control,
+  icon,
+  space,
+  weight,
+  Badge,
+  CopyButton,
+  Disclosure,
+  Selectable,
+} from "../../../ui";
+import { type ToolBlock, commandOf } from "@yuki/client-contracts";
 import { fullOutputOf } from "@yuki/client-contracts/tool-shape";
-import { commandOf } from "@yuki/client-contracts";
-import { computed, openUrl, Scroll, View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../../../components";
-import { control, icon, space, weight } from "../../../components/tokens";
+
+import { computed, openUrl, Scroll, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
-import { Badge } from "../../../ui/badge";
-import { CopyButton } from "../../../ui/copy-button";
-import { Disclosure } from "../../../ui/disclosure";
-import { Selectable } from "../../../ui/selectable";
+
 import { toolKind } from "./run-timing";
 import { serialize, ToolInput, ToolOutput } from "./tool-code";
 
@@ -16,12 +27,13 @@ type Fields = Record<string, unknown>;
 function fields(value: unknown): value is Fields {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-function string(value: unknown) {
+function string(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
-function webUrl(value: unknown) {
-  if (typeof value !== "string" || !/^https?:\/\//i.test(value))
+function webUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^https?:\/\//iu.test(value)) {
     return undefined;
+  }
   try {
     const url = new URL(value);
     return url.hostname && !url.username && !url.password
@@ -32,11 +44,20 @@ function webUrl(value: unknown) {
   }
 }
 
-export function toolIcon(tool: ToolBlock, name: string) {
+export function toolIcon(
+  tool: ToolBlock,
+  name: string,
+): "file" | "terminal" | "pencil" | "plug" | "search" | "globe" | "database" {
   const data = fields(tool.details) ? tool.details : {};
-  if (tool.images?.length || /screenshot/i.test(name)) return "globe";
-  if (data.sqlResult || /sql/i.test(name)) return "database";
-  if (data.searchResults || /search/i.test(name)) return "search";
+  if ((tool.images?.length ?? 0) > 0 || /screenshot/iu.test(name)) {
+    return "globe";
+  }
+  if (Boolean(data.sqlResult) || /sql/iu.test(name)) {
+    return "database";
+  }
+  if (Boolean(data.searchResults) || /search/iu.test(name)) {
+    return "search";
+  }
   return (
     { read: "file", edit: "pencil", shell: "terminal", tool: "plug" } as const
   )[toolKind(name, tool.input)];
@@ -49,7 +70,9 @@ interface Table {
   rowCount?: number;
 }
 function isTable(data: unknown): data is Table {
-  if (!fields(data)) return false;
+  if (!fields(data)) {
+    return false;
+  }
   const { columns } = data;
   return (
     Array.isArray(columns) &&
@@ -76,7 +99,7 @@ function isTable(data: unknown): data is Table {
 const previewRows = 50;
 const cellWidth = 144;
 const previewHeight = 208;
-function SqlTable(props: { data: Table }) {
+function SqlTable(props: { data: Table }): JSX.Element {
   const c = colors();
   const rows = computed(() => [
     props.data.columns,
@@ -149,7 +172,7 @@ function isHit(value: unknown): value is Hit {
     )
   );
 }
-function SearchResults(props: { hits: Hit[] }) {
+function SearchResults(props: { hits: Hit[] }): JSX.Element {
   const c = colors();
   return (
     <View style={{ gap: space[4] }}>
@@ -158,7 +181,7 @@ function SearchResults(props: { hits: Hit[] }) {
       </Label>
       <Each of={props.hits.slice(0, previewRows)} key="index">
         {(hit) => {
-          const url = () => webUrl(hit().url);
+          const url = (): string | undefined => webUrl(hit().url);
           return (
             <View style={{ gap: space[2], paddingVertical: space[4] }}>
               <If
@@ -229,12 +252,15 @@ function SearchResults(props: { hits: Hit[] }) {
   );
 }
 
+const copyLabel = (): string =>
+  uiText("copyBlock", { name: uiText("runOutput") });
+
 /** Tool-specific views are derived only after expansion. Keep raw results available for copying. */
 export function ToolResult(props: {
   tool: ToolBlock;
   output?: string;
   compact?: boolean;
-}) {
+}): JSX.Element {
   const tool = () => props.tool;
   const data = computed(() => {
     const details = tool().details;
@@ -244,15 +270,24 @@ export function ToolResult(props: {
         details.searchResults ||
         details.rows ||
         details.results)
-    )
+    ) {
       return details;
+    }
     const raw = props.output;
-    if (raw && raw.length <= 64000 && /^\s*[\[{]/.test(raw)) {
+    if (
+      raw !== undefined &&
+      raw !== "" &&
+      raw.length <= 64_000 &&
+      /^\s*[[{]/u.test(raw)
+    ) {
       try {
         const parsed: unknown = JSON.parse(raw);
-        if (fields(parsed)) return parsed;
-        if (Array.isArray(parsed) && /search/i.test(tool().name))
+        if (fields(parsed)) {
+          return parsed;
+        }
+        if (Array.isArray(parsed) && /search/iu.test(tool().name)) {
           return { searchResults: parsed };
+        }
       } catch {
         /* A partial stream may not yet be JSON. */
       }
@@ -267,7 +302,7 @@ export function ToolResult(props: {
     const value = data().searchResults ?? data().results;
     return Array.isArray(value) && value.every(isHit) ? value : undefined;
   });
-  const exitCode = () => {
+  const exitCode = (): number | undefined => {
     const d = tool().details;
     return fields(d) &&
       typeof d.exitCode === "number" &&
@@ -275,15 +310,15 @@ export function ToolResult(props: {
       ? d.exitCode
       : undefined;
   };
-  const command = () => commandOf(tool().input);
-  const input = () => {
+  const command = (): string | undefined => commandOf(tool().input);
+  const input = (): Fields => {
     const value = tool().input;
     return fields(value) ? value : {};
   };
-  const query = () => string(input().query) ?? string(input().searchQuery);
-  const url = () => webUrl(input().url);
-  const copyLabel = () => uiText("copyBlock", { name: uiText("runOutput") });
-  const structured = () => table() || hits();
+  const query = (): string | undefined =>
+    string(input().query) ?? string(input().searchQuery);
+  const url = (): string | undefined => webUrl(input().url);
+  const structured = (): Hit[] | Table | undefined => table() ?? hits();
   return (
     <>
       <If when={props.tool.images?.length && url()}>
@@ -297,13 +332,13 @@ export function ToolResult(props: {
       </If>
       <If
         when={
-          command() ||
+          (command() ?? "") ||
           (structured() && query()) ||
-          (!props.compact && tool().input !== undefined)
+          (props.compact !== true && tool().input !== undefined)
         }
       >
         <ToolInput
-          name={command() ? "bash" : tool().name}
+          name={(command() ?? "") !== "" ? "bash" : tool().name}
           input={
             command() ?? (structured() ? query() : undefined) ?? tool().input
           }
@@ -320,7 +355,7 @@ export function ToolResult(props: {
           </Label>
         </Selectable>
       </If>
-      <If when={props.output || exitCode() !== undefined}>
+      <If when={(props.output ?? "") || exitCode() !== undefined}>
         <View
           style={{ ...row, justifyContent: "space-between", gap: space[8] }}
         >
@@ -357,7 +392,7 @@ export function ToolResult(props: {
               <Selectable>
                 <ToolOutput
                   text={text()}
-                  tone={props.compact ? "muted" : "ink"}
+                  tone={props.compact === true ? "muted" : "ink"}
                 />
               </Selectable>
             </Scroll>
@@ -368,8 +403,8 @@ export function ToolResult(props: {
   );
 }
 
-export function ToolPayload(props: { tool: ToolBlock }) {
-  const limit = 64000;
+export function ToolPayload(props: { tool: ToolBlock }): JSX.Element {
+  const limit = 64_000;
   return (
     <Disclosure.Root>
       <Disclosure.Trigger
@@ -382,7 +417,7 @@ export function ToolPayload(props: { tool: ToolBlock }) {
     </Disclosure.Root>
   );
 }
-function PayloadBody(props: { tool: ToolBlock; limit: number }) {
+function PayloadBody(props: { tool: ToolBlock; limit: number }): JSX.Element {
   const text = computed(() =>
     serialize({
       input: props.tool.input,

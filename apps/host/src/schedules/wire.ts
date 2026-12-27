@@ -3,8 +3,8 @@ import type {
   ScheduleResults,
   ScheduleUpdateInput,
 } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
-import { op, publish, type Args } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { op, publish, type Args } from "@yuki/host-core/wire";
 import type { HostScheduleCreateInput, SchedulePlans } from "./context";
 import { parseIsolation, parseMaxRuns } from "./definition";
 

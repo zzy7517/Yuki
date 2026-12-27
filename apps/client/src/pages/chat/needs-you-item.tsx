@@ -1,8 +1,11 @@
-import { type JSX, signal, View, type ViewStyle } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
-import { canHover } from "../../ui/pointer";
-import { hoverFade, motion } from "../../components/motion";
 import {
+  Button,
+  colors,
+  Icon,
+  Label,
+  row,
+  hoverFade,
+  motion,
   border,
   control,
   icon,
@@ -11,7 +14,11 @@ import {
   shadow,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import { type JSX, signal, View, type ViewStyle } from "nsh";
+
+import { canHover } from "../../ui/pointer";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { createPressable } from "../../ui/behaviors";
@@ -21,6 +28,7 @@ import {
   formatNeedTime,
   needKindIcon,
   needKindLabel,
+  type NeedPresentation,
 } from "./needs-you-preview";
 import { questionSubmission } from "./question-card";
 
@@ -49,13 +57,17 @@ export function useNeedRunner(
     work: () => Promise<unknown>,
     meta?: NeedResolvedMeta,
   ): Promise<void> {
-    if (disabled()) return;
+    if (disabled()) {
+      return;
+    }
     const snapshot = item();
     const ok = await submit(actionKey, async () => {
       await work();
       return true;
     });
-    if (ok) onResolved(snapshot, toastKey, meta);
+    if (ok === true) {
+      onResolved(snapshot, toastKey, meta);
+    }
   }
 
   return { run, busy, key, disabled };
@@ -102,15 +114,16 @@ export function NeedHeroCard(props: {
   const c = colors();
   // Keyed mount owns submission state for this exact item identity.
   const item = props.item;
-  const info = () => describeNeed(props.item);
+  const info = (): NeedPresentation => describeNeed(props.item);
   const { run, key, disabled } = useNeedRunner(
     () => props.item,
     props.onResolved,
   );
   const actionDisabled = (): boolean => disabled() || Boolean(props.cooling);
 
-  const time = () => formatNeedTime(props.item, props.now);
-  const bodyA11yLabel = () =>
+  const time = (): { short: string; full: string } =>
+    formatNeedTime(props.item, props.now);
+  const bodyA11yLabel = (): string =>
     [info().title, uiText(info().isLong ? "needsMore" : "needsDetails")]
       .filter(Boolean)
       .join(" · ");
@@ -180,7 +193,7 @@ export function NeedHeroCard(props: {
           </View>
         );
       case "decision": {
-        const meta = () => decisionMeta(item);
+        const meta = (): string => decisionMeta(item);
         return (
           <View style={{ gap: space[4] }}>
             <View testID="needs-hero-title">
@@ -241,7 +254,9 @@ export function NeedHeroCard(props: {
                 labelWeight={weight.medium}
                 label={uiText("needsDraftFeedbackHint")}
                 style={{ alignSelf: "flex-start", marginLeft: -space[8] }}
-                onPress={() => (props.onOpenFeedback ?? props.onOpenDrawer)()}
+                onPress={() => {
+                  (props.onOpenFeedback ?? props.onOpenDrawer)();
+                }}
               />
             </If>
             <View style={footerRowStyle()}>
@@ -375,7 +390,9 @@ export function NeedHeroCard(props: {
               dimDisabled={disabled() || !valid()}
               busy={key() === "needsDeny"}
               onPress={() => {
-                if (!valid()) return;
+                if (!valid()) {
+                  return;
+                }
                 void run("needsDeny", "needsToastDenied", () =>
                   host.call("channels", "rejectPair", item.request),
                 );
@@ -390,7 +407,9 @@ export function NeedHeroCard(props: {
               dimDisabled={disabled() || !valid()}
               busy={key() === "needsAllow"}
               onPress={() => {
-                if (!valid()) return;
+                if (!valid()) {
+                  return;
+                }
                 void run("needsAllow", "needsToastAllowed", () =>
                   host.call("channels", "confirmPair", item.request),
                 );
@@ -556,7 +575,7 @@ export function NeedReportRow(props: {
 }): JSX.Element {
   const host = useHost();
   const c = colors();
-  const info = () => describeNeed(props.item);
+  const info = (): NeedPresentation => describeNeed(props.item);
   const hovered = signal(false);
   const actionHovered = signal(false);
   const { run, busy, disabled } = useNeedRunner(
@@ -565,8 +584,9 @@ export function NeedReportRow(props: {
   );
   const showQuickRead = (): boolean =>
     canHover && !props.phone && hovered() && !disabled();
-  const time = () => formatNeedTime(props.item, props.now);
-  const a11yLabel = () =>
+  const time = (): { short: string; full: string } =>
+    formatNeedTime(props.item, props.now);
+  const a11yLabel = (): string =>
     [uiText("needsReport"), info().title, time().full]
       .filter(Boolean)
       .join(" · ");
@@ -591,7 +611,9 @@ export function NeedReportRow(props: {
 
   return (
     <View
-      onMouseEnter={() => hovered.set(canHover)}
+      onMouseEnter={() => {
+        hovered.set(canHover);
+      }}
       onMouseLeave={() => {
         hovered.set(false);
         actionHovered.set(false);
@@ -668,8 +690,12 @@ export function NeedReportRow(props: {
           focusable={false}
           accessibilityLabel={uiText("inboxMarkRead")}
           accessibilityState={{ busy: busy() }}
-          onMouseEnter={() => actionHovered.set(true)}
-          onMouseLeave={() => actionHovered.set(false)}
+          onMouseEnter={() => {
+            actionHovered.set(true);
+          }}
+          onMouseLeave={() => {
+            actionHovered.set(false);
+          }}
           onPress={markRead}
           style={{
             position: "absolute",

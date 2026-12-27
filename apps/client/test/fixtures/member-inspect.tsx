@@ -1,6 +1,7 @@
+import type { Layout } from "../../src/ui";
 import type { AgentView, ConversationSummary } from "@yuki/client-contracts";
 import { memberSnapshot } from "../../../../test/fixtures/member-context";
-import type { Layout } from "../../src/components";
+
 import { mount, Storage, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -150,10 +151,12 @@ function Fixture(props: { directAgentId?: string | undefined }) {
         ],
       };
     }
-    if (action === "resync" && session === "s-fay")
+    if (action === "resync" && session === "s-fay") {
       return new Promise(() => {});
-    if (action === "resync" && session === "s-dana")
+    }
+    if (action === "resync" && session === "s-dana") {
       throw new Error("no such session: s-dana");
+    }
     return undefined;
   }) as typeof host.call;
   const layout = (): Layout =>

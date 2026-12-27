@@ -1,9 +1,16 @@
-import type { JSX } from "nsh";
-import { cleanup, effect, signal, untracked, View } from "nsh";
-import { row } from "../../../components/theme";
-import { control, space, weight } from "../../../components/tokens";
+import { type JSX, cleanup, effect, signal, untracked, View } from "nsh";
+
 import { uiText } from "../../../i18n";
-import { Button, Card, Label, SearchField } from "../../../ui";
+import {
+  Button,
+  Card,
+  Label,
+  SearchField,
+  row,
+  control,
+  space,
+  weight,
+} from "../../../ui";
 import { SectionHeader } from "../section";
 
 /**
@@ -52,9 +59,9 @@ export function Discover<I extends DiscoverItem>(props: {
   const failed = signal(false);
   const again = signal(0);
   const shown = signal(SHOWN);
-  const searching = () => query().trim() !== "";
-  const items = () => (searching() ? answer() : props.featured());
-  const left = () => items().length - shown();
+  const searching = (): boolean => query().trim() !== "";
+  const items = (): readonly I[] => (searching() ? answer() : props.featured());
+  const left = (): number => items().length - shown();
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let asked = 0;
@@ -67,20 +74,28 @@ export function Discover<I extends DiscoverItem>(props: {
       failed.set(false);
     });
     if (text === "") {
-      untracked(() => busy.set(false));
+      untracked(() => {
+        busy.set(false);
+      });
       return;
     }
     const mine = ++asked;
-    untracked(() => busy.set(true));
+    untracked(() => {
+      busy.set(true);
+    });
     timer = setTimeout(() => {
       void props.find(text).then(
         (found) => {
-          if (mine !== asked) return;
+          if (mine !== asked) {
+            return;
+          }
           answer.set(found);
           busy.set(false);
         },
         () => {
-          if (mine !== asked) return;
+          if (mine !== asked) {
+            return;
+          }
           answer.set([]);
           busy.set(false);
           failed.set(true);
@@ -88,14 +103,16 @@ export function Discover<I extends DiscoverItem>(props: {
       );
     }, WAIT_MS);
   });
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+  });
 
   // Two cards to a row where two fit, each half of the room less the gap between them. The
   // room is what is inside the list's own sides (the width a layout tells of includes a view's
   // padding): a card as wide as the whole of it would run past the screen's edge.
   const room = signal(0);
-  const inner = () => room() - space[16] * 2;
-  const width = () => {
+  const inner = (): number => room() - space[16] * 2;
+  const width = (): number | undefined => {
     const all = inner();
     return room() === 0
       ? undefined
@@ -112,7 +129,9 @@ export function Discover<I extends DiscoverItem>(props: {
           label={props.searchLabel}
           placeholder={props.searchLabel}
           value={query()}
-          onChange={(value) => query.set(value)}
+          onChange={(value) => {
+            query.set(value);
+          }}
         />
       </View>
       <If when={failed()}>
@@ -130,7 +149,9 @@ export function Discover<I extends DiscoverItem>(props: {
           <Button
             label={uiText("retry")}
             size={control.sm}
-            onPress={() => again.set(again() + 1)}
+            onPress={() => {
+              again.set(again() + 1);
+            }}
           />
         </View>
       </If>
@@ -138,7 +159,9 @@ export function Discover<I extends DiscoverItem>(props: {
         when={items().length === 0}
         else={
           <View
-            onLayout={(event) => room.set(event.bounds.size.width)}
+            onLayout={(event) => {
+              room.set(event.bounds.size.width);
+            }}
             style={{
               ...row,
               flexWrap: "wrap",
@@ -199,7 +222,9 @@ export function Discover<I extends DiscoverItem>(props: {
           <Button
             label={uiText("discoverMore", { count: left() })}
             size={control.sm}
-            onPress={() => shown.set(items().length)}
+            onPress={() => {
+              shown.set(items().length);
+            }}
           />
         </View>
       </If>

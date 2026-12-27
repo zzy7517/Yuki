@@ -240,6 +240,12 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
+      '@yuki/client-transport':
+        specifier: '*'
+        version: link:../../packages/client-transport
+      '@yuki/json':
+        specifier: '*'
+        version: link:../../packages/json
       '@yuki/relay-contract':
         specifier: '*'
         version: link:../../packages/relay-contract
@@ -262,6 +268,9 @@ importers:
       '@ast-grep/cli':
         specifier: 0.51.3
         version: 0.51.3
+      '@yuki/client-wire-proto':
+        specifier: '*'
+        version: link:../../packages/client-wire-proto
       playwright-core:
         specifier: 1.66.1
         version: 1.66.1
@@ -292,6 +301,9 @@ importers:
       '@yuki/host-core':
         specifier: '*'
         version: link:../../packages/host-core
+      '@yuki/json':
+        specifier: '*'
+        version: link:../../packages/json
       '@yuki/machine-library':
         specifier: '*'
         version: link:../../packages/machine-library
@@ -338,6 +350,9 @@ importers:
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.2
+      '@yuki/client-transport':
+        specifier: '*'
+        version: link:../../packages/client-transport
 
   apps/relay:
     dependencies:
@@ -375,6 +390,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../../packages/json
       '@yuki/machine-library':
         specifier: '*'
         version: link:../../packages/machine-library
@@ -403,6 +421,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
     devDependencies:
       '@types/node':
         specifier: ^24.10.0
@@ -419,6 +440,9 @@ importers:
       '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../client-wire-proto
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
       '@yuki/relay-contract':
         specifier: '*'
         version: link:../relay-contract
@@ -445,7 +469,33 @@ importers:
         specifier: 4.1.9
         version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
+  packages/client-transport:
+    dependencies:
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
+      '@yuki/client-wire-proto':
+        specifier: '*'
+        version: link:../client-wire-proto
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
+    devDependencies:
+      '@types/node':
+        specifier: 22.19.19
+        version: 22.19.19
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
+
   packages/client-wire-proto:
+    dependencies:
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
     devDependencies:
       '@types/node':
         specifier: 22.19.19
@@ -465,12 +515,27 @@ importers:
       '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../client-wire-proto
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan
       '@yuki/runtimes':
         specifier: '*'
         version: link:../runtimes
+
+  packages/json:
+    devDependencies:
+      '@types/node':
+        specifier: 22.19.19
+        version: 22.19.19
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
   packages/machine-library:
     dependencies:
@@ -483,6 +548,9 @@ importers:
       '@yuki/host-core':
         specifier: '*'
         version: link:../host-core
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan
@@ -495,6 +563,9 @@ importers:
       '@botiverse/oar':
         specifier: 0.159.1
         version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
 
   packages/places:
     dependencies:
@@ -504,6 +575,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan
@@ -565,6 +639,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
     devDependencies:
       '@types/node':
         specifier: 22.19.19
@@ -584,6 +661,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
     devDependencies:
       '@types/node':
         specifier: 22.19.19

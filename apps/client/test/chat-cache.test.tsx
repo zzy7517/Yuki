@@ -1,8 +1,9 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/chat-cache.tsx";
 const start = (scenario: string, storage: Record<string, string> = {}) =>
-  open(fixture, { storage, urlScheme: "yuki://cache/" + scenario });
+  open(fixture, { storage, urlScheme: `yuki://cache/${scenario}` });
 
 test("recent messages, reading position and summaries survive restart only for the same machine", async () => {
   const first = await start("write");
@@ -12,10 +13,10 @@ test("recent messages, reading position and summaries survive restart only for t
   await next.waitFor("text:Release / Text room / 55");
   const other = await start("different", saved);
   await other.waitFor("text:No preview");
-  const key = Object.keys(saved).find((name) =>
-    name.startsWith("yuki.chat-preview."),
-  )!;
-  expect(saved[key]!.includes("pending")).toBe(false);
+  const key = expectPresent(
+    Object.keys(saved).find((name) => name.startsWith("yuki.chat-preview.")),
+  );
+  expect(expectPresent(saved[key]).includes("pending")).toBe(false);
   const broken = await start("read", { [key]: "{" });
   await broken.waitFor("text:No preview");
 });

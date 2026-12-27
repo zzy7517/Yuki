@@ -43,7 +43,9 @@ let buffer = Buffer.alloc(0);
 let ended = false;
 
 function finish(code) {
-  if (ended) return;
+  if (ended) {
+    return;
+  }
   ended = true;
   process.stdout.end(() => process.exit(code));
   setTimeout(() => process.exit(code), 200).unref();
@@ -79,17 +81,23 @@ socket.on("data", (chunk) => {
       finish(1);
       return;
     }
-    if (buffer.length < HEADER + length) break;
+    if (buffer.length < HEADER + length) {
+      break;
+    }
     const payload = buffer.subarray(HEADER, HEADER + length);
     buffer = buffer.subarray(HEADER + length);
-    if (type !== FRAME_REGULAR && type !== FRAME_HANDSHAKE) continue;
+    if (type !== FRAME_REGULAR && type !== FRAME_HANDSHAKE) {
+      continue;
+    }
     let message;
     try {
       message = JSON.parse(payload.toString("utf8"));
     } catch {
       continue;
     }
-    if (!("method" in message)) continue;
+    if (!("method" in message)) {
+      continue;
+    }
     const params = message.params ?? {};
     if (message.method === "mcp.write" && typeof params.data === "string") {
       const data = params.data;
@@ -115,10 +123,14 @@ process.stdin.on("data", (chunk) => {
   pending = Buffer.concat([pending, chunk]);
   for (;;) {
     const cut = pending.indexOf(0x0a);
-    if (cut === -1) return;
-    const line = pending.subarray(0, cut).toString("utf8").replace(/\r$/, "");
+    if (cut === -1) {
+      return;
+    }
+    const line = pending.subarray(0, cut).toString("utf8").replace(/\r$/u, "");
     pending = pending.subarray(cut + 1);
-    if (line.trim() !== "") send("mcp.write", { bridgeId, data: line });
+    if (line.trim() !== "") {
+      send("mcp.write", { bridgeId, data: line });
+    }
   }
 });
 process.stdin.on("end", () => {
@@ -129,5 +141,9 @@ process.stdin.on("end", () => {
   socket.end();
   finish(0);
 });
-process.stdin.on("error", () => finish(1));
-process.stdout.on("error", () => finish(1));
+process.stdin.on("error", () => {
+  finish(1);
+});
+process.stdout.on("error", () => {
+  finish(1);
+});

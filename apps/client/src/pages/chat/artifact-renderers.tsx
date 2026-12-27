@@ -3,29 +3,37 @@
  * Image, plain text File, and Binary metadata card).
  */
 import type { ArtifactReadTextResult } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, Scroll, View } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  grow,
-  Label,
-  Markdown,
-  row,
-  Selectable,
-  SmoothScroll,
-} from "../../components";
+import { cleanup, computed, effect, signal, Scroll, View, type JSX } from "nsh";
+import { Markdown } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { MermaidBlock } from "../../components/mermaid";
 import { Lightbox, PictureStage } from "../../components/picture-viewer";
-import { border, control, icon, radius, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { downloadArtifactFile } from "../../services/artifacts";
 import { canSaveFiles, type createFileSaver } from "../../services/file-saver";
 import { relativeTime } from "../../services/host";
 import { fileSize } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
-import { Card, LayoutSelect, Segmented, Tabs } from "../../ui";
+import {
+  Card,
+  LayoutSelect,
+  Segmented,
+  Tabs,
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  Selectable,
+  SmoothScroll,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+} from "../../ui";
 import type { ArtifactViewerState } from "./artifact-viewer-state";
 import { ArtifactWebViewFrame } from "./widgets/artifact-webview-frame";
 import type { SvgBackgroundMode } from "./widgets/artifact-webview";
@@ -37,7 +45,7 @@ const metaLabelWidth = 96;
 export function ArtifactDiffView(props: {
   state: ArtifactViewerState;
   active?: () => boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const s = props.state;
   return (
@@ -64,7 +72,9 @@ export function ArtifactDiffView(props: {
           value={String(s.effectiveDiffFrom())}
           onChange={({ value }) => {
             const parsed = Number(value);
-            if (Number.isFinite(parsed)) s.diffFrom.set(parsed);
+            if (Number.isFinite(parsed)) {
+              s.diffFrom.set(parsed);
+            }
           }}
         />
         <Label variant="caption" tone="muted">
@@ -132,7 +142,7 @@ export function ArtifactDiffView(props: {
 export function ArtifactSourceView(props: {
   state: ArtifactViewerState;
   onText: (text: string | undefined) => void;
-}) {
+}): JSX.Element {
   const s = props.state;
   const selected = signal("");
   const available = computed(() =>
@@ -143,12 +153,12 @@ export function ArtifactSourceView(props: {
   const path = computed(() =>
     available().some((file) => file.path === selected()) ? selected() : "",
   );
-  const source = signal<ArtifactReadTextResult | undefined>(undefined);
+  const source = signal<ArtifactReadTextResult | undefined>();
   const error = signal("");
   let seq = 0;
   effect(() => {
     const current = path() ? source() : s.textData();
-    props.onText(current?.binary ? undefined : current?.text);
+    props.onText(current?.binary === true ? undefined : current?.text);
   });
   cleanup(() => {
     props.onText(undefined);
@@ -159,9 +169,13 @@ export function ArtifactSourceView(props: {
     const file = path();
     source.set(undefined);
     error.set("");
-    if (!file) return;
+    if (!file) {
+      return;
+    }
     const v = s.activeVersionEntry();
-    if (!v || !s.host.can("artifacts.readSource")) return;
+    if (!v || !s.host.can("artifacts.readSource")) {
+      return;
+    }
     void s.host
       .call("artifacts", "readSource", {
         artifactId: v.artifactId,
@@ -169,10 +183,14 @@ export function ArtifactSourceView(props: {
         path: file,
       })
       .then((result) => {
-        if (seq === current) source.set(result);
+        if (seq === current) {
+          source.set(result);
+        }
       })
       .catch((reason) => {
-        if (seq === current) error.set(problemText(reason));
+        if (seq === current) {
+          error.set(problemText(reason));
+        }
       });
   });
   return (
@@ -207,7 +225,7 @@ export function ArtifactSourceView(props: {
                 }
               >
                 <If
-                  when={!source()?.binary}
+                  when={source()?.binary !== true}
                   else={
                     <Label tone="muted">{uiText("artifactBinaryNotice")}</Label>
                   }
@@ -229,7 +247,7 @@ export function ArtifactSourceView(props: {
   );
 }
 
-function EntrySource(props: { state: ArtifactViewerState }) {
+function EntrySource(props: { state: ArtifactViewerState }): JSX.Element {
   const c = colors();
   const s = props.state;
   return (
@@ -251,7 +269,7 @@ function EntrySource(props: { state: ArtifactViewerState }) {
       }
     >
       <If
-        when={!s.textData()?.binary}
+        when={s.textData()?.binary !== true}
         else={
           <View style={{ padding: space[16] }}>
             <Label variant="small" tone="muted">
@@ -264,8 +282,8 @@ function EntrySource(props: { state: ArtifactViewerState }) {
           <View style={{ paddingVertical: space[8] }}>
             <Each of={s.sourceLines()} key={(_line, idx) => String(idx)}>
               {(line, index) => {
-                const lineNo = () => index() + 1;
-                const selected = () => {
+                const lineNo = (): number => index() + 1;
+                const selected = (): boolean => {
                   const draft = s.annotation();
                   return (
                     draft !== undefined &&
@@ -293,9 +311,9 @@ function EntrySource(props: { state: ArtifactViewerState }) {
                         line: lineNo(),
                       })}
                       accessibilityState={{ selected: selected() }}
-                      onPress={() =>
-                        s.pickSourceLine(lineNo(), s.sourceLines())
-                      }
+                      onPress={() => {
+                        s.pickSourceLine(lineNo(), s.sourceLines());
+                      }}
                       hoverStyle={{ backgroundColor: c().selectedSoft }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       style={{
@@ -336,10 +354,11 @@ export function ArtifactPreviewView(props: {
   saver: ReturnType<typeof createFileSaver>;
   active?: () => boolean;
   onDraftPrompt?: (text: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const s = props.state;
-  const controlSize = () => (props.phone() ? control.touch : control.sm);
+  const controlSize = (): 24 | 44 =>
+    props.phone() ? control.touch : control.sm;
   return (
     <>
       {/* IMAGE */}
@@ -366,7 +385,9 @@ export function ArtifactPreviewView(props: {
               tone="ghost"
               size={controlSize()}
               labelVariant="caption"
-              onPress={() => s.imageActual.update((was) => !was)}
+              onPress={() => {
+                s.imageActual.update((was) => !was);
+              }}
             />
             <Button
               label={uiText("artifactImageFullscreen")}
@@ -375,7 +396,9 @@ export function ArtifactPreviewView(props: {
               size={controlSize()}
               iconSize={icon.sm}
               labelVariant="caption"
-              onPress={() => s.lightboxIndex.set(0)}
+              onPress={() => {
+                s.lightboxIndex.set(0);
+              }}
             />
           </View>
           <View
@@ -388,7 +411,9 @@ export function ArtifactPreviewView(props: {
             <PictureStage
               picture={s.picture}
               actual={s.imageActual}
-              onToggleActual={() => s.imageActual.update((was) => !was)}
+              onToggleActual={() => {
+                s.imageActual.update((was) => !was);
+              }}
               testID="artifact-image-stage"
             />
           </View>
@@ -434,7 +459,7 @@ export function ArtifactPreviewView(props: {
                   key={(block) => `${block.index}:${block.startLine}`}
                 >
                   {(block) => {
-                    const selected = () => {
+                    const selected = (): boolean => {
                       const draft = s.annotation();
                       return (
                         draft !== undefined &&
@@ -474,13 +499,13 @@ export function ArtifactPreviewView(props: {
                           size={controlSize()}
                           iconSize={icon.sm}
                           iconTestID={`artifact-md-annotate-${block().index}`}
-                          onPress={() =>
+                          onPress={() => {
                             s.openRangeAnnotation(
                               block().startLine,
                               block().endLine,
                               block().text,
-                            )
-                          }
+                            );
+                          }}
                         />
                       </View>
                     );
@@ -661,7 +686,11 @@ export function ArtifactPreviewView(props: {
   );
 }
 
-function MetaRow(props: { label: string; value: string; mono?: boolean }) {
+function MetaRow(props: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}): JSX.Element {
   return (
     <View style={{ ...row, alignItems: "baseline", gap: space[8] }}>
       <Label

@@ -2,7 +2,7 @@
 
 ## 职责与边界
 
-客户端是一套 nsh 应用。它不决定主机能做什么。连上时主机在 `hello` 里给出可调用的操作；客户端没有的就不画。项目页、SSH 主机、收件箱、更新，都服从这份名单。
+客户端是一套 nsh 应用。它不决定主机能做什么。[协议版本握手](../adr/0012-client-protocol.md)通过后，主机在 `hello` 里给出可调用的操作。客户端只绘制已声明的能力。项目页、SSH 主机、收件箱、更新，都服从这份名单。
 
 客户端不执行任务，不起 git，也不伪造一份操作名单来打开主机没有的界面。
 
@@ -12,8 +12,8 @@
 
 ## 事实来源
 
-- 操作名单由主机维护。[Wire](../../packages/client-contracts/src/wire.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。旧主机只发 `hello`，新连接总以新主机的声明为准。
-- Generative UI 的新差异卡片在调用前查询 `host.can("generativeUi.resolveDiff")`。同一连接停用后隐藏入口，再启用即可调用。[主机切换测试](../../apps/host/test/generative-ui-plugin.test.ts)和[客户端协议测试](../../packages/client-contracts/test/wire.test.ts)覆盖名单增删及旧主机回退。
+- 操作名单由主机维护。[Wire](../../packages/client-transport/src/index.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。新连接总以这次握手的声明为准。
+- Generative UI 的新差异卡片在调用前查询 `host.can("generativeUi.resolveDiff")`。同一连接停用后隐藏入口，再启用即可调用。[主机切换测试](../../apps/host/test/generative-ui-plugin.test.ts)和[客户端协议测试](../../packages/client-transport/test/wire.test.ts)覆盖名单增删及连接重建。
 - 多个组件同时查看同一会话时，[客户端](../../apps/client/src/services/host.ts)在当前连接内共享一次 `sessions.resync`。失败后仍尝试订阅，再次进入时重新同步。[重连](../../apps/client/test/follow-session-reconnect.test.tsx)后不复用上次的结果。
 - [待发消息](../../apps/client/src/pages/chat/outbox.ts)按消息 ID 去重，主机确认的位置优先。发送成功、丢弃或取回编辑时清除本次排队记录，移交草稿时保留。
 - 聊天更新沿用任务列表引用时，[列表比较和完成提示](../../apps/client/src/services/rows-moved.ts)直接跳过。列表变动时按 ID 比对已完成任务。[千条任务用例](../../apps/client/test/rows-moved.test.ts)检查无关帧零读取和真实完成只提醒一次。
@@ -32,7 +32,7 @@
 - 编辑目标只接受一台机器。Beta 与支持 `agents.library` 的 MCP、技能页共用目标，多机首次进入时没有选中项，点选主机后才加载该机的设置。切换时按机器重建详情，编辑或提交期间限制切换。仅有本机时，打开目录即显示待登录或冲突提示。旧主服务继续用自己的 MCP、技能资源库。见[资源库测试](../../apps/client/test/machine-library.test.tsx)。
 - SSH 日志页签按连接 ID 单独记忆选择。更新页区分客户端和主服务，SSH 主机只展示状态，远端程序随主服务更新。
 
-SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都按机器离线处理。[机器资源库](../../apps/client/src/pages/settings/library/machine-library.tsx)在写入期间锁定目标，离开后丢弃旧页面的授权跳转与通知。同一机器短暂离线时保留打开的表单并阻止提交，重连后重新读取列表，保留草稿，等待用户主动保存。[远端程序](../../apps/remote/src/daemon/library.ts)重启后响应序号会重置，客户端按连接区分新旧响应。预览文件时只消费读取结果，避免更新列表再次触发读取。移除机器、切换主服务或关闭设置会结束编辑，草稿不落盘。
+SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都按机器离线处理。[机器资源库](../../apps/client/src/pages/settings/library/machine-library.tsx)在写入期间锁定目标，离开后丢弃旧页面的授权跳转与通知。同一机器短暂离线时保留打开的表单并阻止提交，重连后重新读取列表，保留草稿，等待用户主动保存。[远端程序](../../packages/machine-library/src/index.ts)重启后响应序号会重置，客户端按连接区分新旧响应。预览文件时只消费读取结果，避免更新列表再次触发读取。移除机器、切换主服务或关闭设置会结束编辑，草稿不落盘。
 
 [运行方式列表](../../apps/client/src/pages/settings/runtimes/runtime-list.tsx)、[技能与 MCP 共享库](../../apps/client/src/pages/settings/library/machine-library.tsx)及[智能体编辑器运行方式下拉](../../apps/client/src/pages/settings/agents/form.ts)统一按 `status !== "missing"`（`isInstalledRuntime`）过滤未安装的运行方式，保留已登录、未登录与探测异常项；已有智能体若停留在未安装运行方式仍可读且可重试，技能与 MCP 切换或「全部」操作保留隐藏运行方式的底层配置。
 
@@ -46,7 +46,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装、停用和调整挂载上限分别检查 `layerfs.install`、`layerfs.disable` 和 `layerfs.setLimit`；工作区页的一键安全卸载已完成挂载检查 `workspaces.unmountFinished`，并在 `workspaces.report.layerfsMachines` 非空时按机器展示挂载槽位进度条（≥80% 警告、满槽错误）及列表项的运行中/已结束/空闲占槽标记。检测和包管理只传机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述和「设置 → Beta」复用同一个面板，直接显示主操作。打开时只检测，点击后按机器发起安装、停用或保存上限并重新读取状态，切换机器时丢弃迟到的结果。命令和检查项按需展开。[设置测试](../../apps/client/test/layerfs.test.tsx)、[工作区测试](../../apps/client/test/workspaces.test.tsx)和 [Beta 设置测试](../../apps/client/test/beta-settings.test.tsx)覆盖中英文、手机、重新检查、槽位释放、上限调整和指定机器的操作。
 
-主机提供 `layerfs.installChat` 且面板传入 `onConversation` 时，在线的本机与 SSH 机器在 `noPackage` 或 `needsFuse` 状态下都显示「让智能体来安装」。点击后调用 [layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts) 直接创建或复用该机器的临时安装会话，无需选择项目，只在机器上尚无可用智能体时就地弹出运行方式选择；收到会话 ID 后关闭设置并打开该聊天。仅提供 `layerfs.installTask` 和 `tasks.create` 的旧主机仍沿用原有的本机安装任务路径。
+主机提供 `layerfs.installChat` 且面板传入 `onConversation` 时，在线的本机与 SSH 机器在 `noPackage` 或 `needsFuse` 状态下都显示「让智能体来安装」。点击后调用 [layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts) 直接创建或复用该机器的临时安装会话，无需选择项目，只在机器上尚无可用智能体时就地弹出运行方式选择；收到会话 ID 后关闭设置并打开该聊天。返回时恢复进入安装会话前的项目或聊天和草稿。未声明安装会话能力时仅展示手动步骤。历史安装任务仍可按普通任务查看。
 
 请求期间禁用重复点击。切机、切项目、离开面板或重新检查后，旧回执不再跳转。任务列表推送即使先于创建回执到达也不作废请求。验证见[面板和工作区测试](../../apps/client/test/layerfs.test.tsx)。
 
@@ -112,9 +112,10 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 主要运行路径
 
-1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
-2. `useFeatures` 和各页的 `host.can("…")` 决定导航、按钮和设置节在不在。
-3. 用户的操作经 `host.call` 发给主机。主机没登记的操作，客户端不应画出入口。
+1. 直连或中转完成鉴权后，客户端先发含协议版本的 `hello`。[主机连接](../../apps/host/src/pipe/connection.ts)核实版本，随后发送操作目录和首屏状态。静默连接在 15 秒后关闭。双方的构建号可以不同。
+2. [客户端解码器](../../packages/client-transport/src/frames.ts)拒绝缺少协议版本、版本不匹配或结构错误的握手。连接进入 `incompatible` 后清除旧能力与快照，停止后台重试，保留本地草稿。更新后可显式重连。SSH 主机与守护进程之间仍按能力协商。
+3. `useFeatures` 和各页的 `host.can("…")` 决定导航、按钮和设置节在不在。
+4. 用户的操作经 `host.call` 发给主机。主机没登记的操作，客户端不应画出入口。
 
 ## 运行配置
 
@@ -124,7 +125,9 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 桌面启动
 
-非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
+[应用入口](../../apps/client/App.tsx)在一层[服务上下文](../../apps/client/src/app/app-services.tsx)和[窗口](../../apps/client/src/app/app-frame.tsx)中切换加载页、连接页和工作区。恢复连接前[检查本地存储里的主机与 Relay 凭据](../../apps/client/src/services/remembered-host.ts)，异常时保留原始记录，不能把损坏的 Relay 地址当作直连。只有最后一次启动或配对仍然有效时才使用异步结果。
+
+非 Flatpak 桌面端由 [bootLocalHost](../../apps/client/src/app/connection.ts) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
 
 [ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。Web 默认连接当前站点，保留开发联调用的 `?host=`。断网后重试原地址，授权失败时提示打开主机启动时给出的链接。启动页和重连横幅均不提供手动切换主机、填写地址或令牌的入口。Flatpak 仍禁止启动内置主机，本轮不提供 Linux 桌面发行包。
 
@@ -132,13 +135,15 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 手机配对
 
+[主机上的本地中继](../../apps/host/src/relay/lan.ts)在控制连接断线重连期间保持原监听端口。停止时等待正在绑定的服务完成关闭，重新启动才会占用端口。见[本地中继生命周期测试](../../apps/host/test/relay-local.test.ts)。
+
 [手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
 
 配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[手机中转](../state-machines.md#手机中转)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。
 
 ## 更新与重连
 
-「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。
+「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/upgrade.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。
 
 [createUpgradeWatch](../../apps/client/src/services/upgrade-watch.ts) 跟踪看到正在运行的更新，也跟踪 `upgrade.start` 返回的 ID，以免漏掉第一次轮询前已结束的更新。跟踪到终态时，[createHost](../../apps/client/src/services/host.ts) 作废旧检查，连接已恢复就重新检查，否则等到下一次有能力的 hello。首次读到的历史结果只供设置显示。两次轮询之间若出现新的终态，也会补查一次，不弹窗或发起更新。
 
@@ -148,11 +153,11 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [临时签名试用包](../mac-updates.md)不写入更新源或发行提交，沿用普通构建的能力判断。只有公证发行流程提供下述双端更新。
 
-[发行包](../mac-updates.md)内置更新地址、公钥和源码提交。[Mac 发布工作流](../../.github/workflows/mac-release.yml)在源码仓库新推送正式版本标签时触发。[预检](../../scripts/mac-release-source.mjs)核对标签提交已进入 `main`，随后按该提交构建并发布到独立的公开下载仓库。手动运行只试打包。nsh 从 Latest 读签名清单，归档地址固定到带源码提交的下载标签。应用还需从 hello 获得 `upgrade.check`、`upgrade.start`，且检查结果的 `releasePin` 为真才提供一起更新。旧主机会忽略额外参数，因此只给它显示原来的主机更新入口。[Upgrader.start](../../apps/host/src/upgrade/index.ts) 将可选的 `release` 与主机自己拉取的上游最新提交比较，等待结束再次拉取后还要一致。调用方不能指定任意历史版本。未传时沿用原流程。
+[发行包](../mac-updates.md)内置更新地址、公钥和源码提交。[Mac 发布工作流](../../.github/workflows/mac-release.yml)在源码仓库新推送正式版本标签时触发。[预检](../../scripts/mac-release-source.mjs)核对标签提交已进入 `main`，随后按该提交构建并发布到独立的公开下载仓库。手动运行只试打包。nsh 从 Latest 读签名清单，归档地址固定到带源码提交的下载标签。应用还需从 hello 获得 `upgrade.check`、`upgrade.start`，且检查结果的 `releasePin` 为真才提供一起更新。未声明固定版本更新能力时只显示主机更新入口。[Upgrader.start](../../apps/host/src/upgrade/index.ts) 将可选的 `release` 与主机自己拉取的上游最新提交比较，等待结束再次拉取后还要一致。调用方不能指定任意历史版本。未传时沿用原流程。
 
-[createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
+[createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。如果本次更新改变了协议，旧客户端无法再执行业务调用。直连客户端用已鉴权的 [HTTP 核验](../../apps/client/src/services/upgrade-watch.ts)核对本次更新 ID、目标提交和新主机的实际检出。核验失败或没有证明时应用保持打开。每次异步核验返回后还需要检查一次草稿和上传状态。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
 
-[App](../../apps/client/App.tsx) 在更新和重开前检查内存中的[工作区文件草稿和未发送的批注](../workspace/README.md#遇到外部修改)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
+[应用的主机连接](../../apps/client/src/app/application-host.ts)在更新和重开前检查内存中的[工作区文件草稿和未发送的批注](../workspace/README.md#遇到外部修改)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
 
 ## 约束
 
@@ -166,4 +171,4 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 - `pnpm test:client`（nsh）和 `pnpm lint:client`。
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
-- 契约：`packages/client-contracts/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。
+- 契约：`packages/client-transport/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。

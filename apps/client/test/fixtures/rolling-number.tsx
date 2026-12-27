@@ -14,7 +14,9 @@ function Fixture() {
             <View
               role="button"
               accessibilityLabel={`Set ${to()}`}
-              onPress={() => value.set(to())}
+              onPress={() => {
+                value.set(to());
+              }}
             >
               <Text>{`Set ${to()}`}</Text>
             </View>

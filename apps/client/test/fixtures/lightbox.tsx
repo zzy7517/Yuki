@@ -1,16 +1,19 @@
-import type { MessageView } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
-import type { ViewedPicture } from "../../src/components/picture-viewer";
-import { colorScheme, mount, signal, View, windowSize } from "nsh";
 import {
+  type Layout,
   Button,
   Label,
   Modal,
-  palette,
   Palette,
   Screen,
-} from "../../src/components";
-import { Lightbox } from "../../src/components/picture-viewer";
+} from "../../src/ui";
+import type { MessageView } from "@yuki/client-contracts";
+import { palette } from "../../src/components";
+import {
+  type ViewedPicture,
+  Lightbox,
+} from "../../src/components/picture-viewer";
+import { colorScheme, mount, signal, View, windowSize } from "nsh";
+
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";
 import { bindEscapeStack } from "../../src/ui/behaviors/dismissable";
@@ -119,14 +122,23 @@ function Fixture() {
       <Palette.Provider value={c}>
         <Screen.Provider value={layout}>
           <View style={{ flex: 1, padding: 16, gap: 12 }}>
-            <Button label="Open modal" onPress={() => modalOpen.set(true)} />
+            <Button
+              label="Open modal"
+              onPress={() => {
+                modalOpen.set(true);
+              }}
+            />
             <Button
               label="Open sized gallery"
-              onPress={() => sizedIndex.set(0)}
+              onPress={() => {
+                sizedIndex.set(0);
+              }}
             />
             <Button
               label="Open invalid index"
-              onPress={() => sizedIndex.set(-1)}
+              onPress={() => {
+                sizedIndex.set(-1);
+              }}
             />
             <Message
               item={item}
@@ -144,7 +156,9 @@ function Fixture() {
               <Modal
                 title="Underlying modal"
                 phone={layout() === "phone"}
-                onClose={() => modalOpen.set(false)}
+                onClose={() => {
+                  modalOpen.set(false);
+                }}
               >
                 <View style={{ padding: 16, gap: 12 }}>
                   <Label variant="body">Underlying modal body</Label>

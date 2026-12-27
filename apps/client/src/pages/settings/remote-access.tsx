@@ -5,18 +5,9 @@ import type {
 } from "@yuki/client-contracts";
 import qrcode from "qrcode-generator";
 import { cleanup, effect, Image, signal, View, type JSX } from "nsh";
-import {
-  Button,
-  colors,
-  Field,
-  grow,
-  Label,
-  row,
-  Selectable,
-  SmoothScroll,
-} from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
-import { border, control, radius, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -31,6 +22,18 @@ import {
   settingFieldStyle,
   StatusDot,
   ToggleSwitch,
+  Button,
+  colors,
+  Field,
+  grow,
+  Label,
+  row,
+  Selectable,
+  SmoothScroll,
+  border,
+  control,
+  radius,
+  space,
 } from "../../ui";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
@@ -67,41 +70,47 @@ export function pairingQrDataUrl(uri: string): string | null {
 export function RemoteAccessSettings(props: {
   phone: boolean;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const canConfigure = () => host.can("relay.configure");
-  const canStartLocal = () => host.can("relay.startLocal");
-  const canPair = () => host.can("relay.createPairingCode");
-  const canRevoke = () => host.can("relay.revokeDevice");
-  const supported = () => canConfigure() || canStartLocal() || canPair();
+  const canConfigure = (): boolean => host.can("relay.configure");
+  const canStartLocal = (): boolean => host.can("relay.startLocal");
+  const canPair = (): boolean => host.can("relay.createPairingCode");
+  const canRevoke = (): boolean => host.can("relay.revokeDevice");
+  const supported = (): boolean =>
+    canConfigure() || canStartLocal() || canPair();
   follow(() => (supported() ? "relay" : undefined));
 
-  const status = () => host.section<RelayStatusView>("relay", "status");
-  const devices = () => host.list<RelayDeviceView>("relay", "devices");
-  const activeDevices = () => devices().filter((d) => d.revokedAt === null);
+  const status = (): RelayStatusView | undefined =>
+    host.section<RelayStatusView>("relay", "status");
+  const devices = (): RelayDeviceView[] =>
+    host.list<RelayDeviceView>("relay", "devices");
+  const activeDevices = (): RelayDeviceView[] =>
+    devices().filter((d) => d.revokedAt === null);
 
   const urlDraft = signal("");
   const relayOnly = signal(true);
-  const pendingAction = signal<RelayAction | undefined>(undefined);
-  const pairing = signal<RelayPairingCodeView | undefined>(undefined);
+  const pendingAction = signal<RelayAction | undefined>();
+  const pairing = signal<RelayPairingCodeView | undefined>();
   const failure = signal("");
-  const revoking = signal<RelayDeviceView | undefined>(undefined);
+  const revoking = signal<RelayDeviceView | undefined>();
   const revokeError = signal("");
 
-  const busy = () => pendingAction() !== undefined;
-  const connected = () => status()?.status === "connected";
-  const urlDirty = () => {
+  const busy = (): boolean => pendingAction() !== undefined;
+  const connected = (): boolean => status()?.status === "connected";
+  const urlDirty = (): boolean => {
     const trimmed = urlDraft().trim();
     return Boolean(trimmed) && trimmed !== (status()?.url ?? "");
   };
   // At most one primary button on screen at a time (DESIGN §3): once connected to the entered
   // relay and pairing is supported, generating a QR code becomes the primary action; when not
   // connected and built-in local relay is supported, one-click start + QR is the primary action.
-  const primaryIsPairing = () => connected() && canPair() && !urlDirty();
-  const primaryIsLocalPair = () =>
+  const primaryIsPairing = (): boolean =>
+    connected() && canPair() && !urlDirty();
+  const primaryIsLocalPair = (): boolean =>
     !connected() && canStartLocal() && canPair() && !urlDirty();
-  const buttonSize = () => (props.phone ? control.md : undefined);
+  const buttonSize = (): 28 | undefined =>
+    props.phone ? control.md : undefined;
 
   let lastSyncedUrl: string | undefined;
   effect(() => {
@@ -115,7 +124,9 @@ export function RemoteAccessSettings(props: {
   // The invite and the host nonce must both still be valid.
   effect(() => {
     const code = pairing();
-    if (!code) return;
+    if (!code) {
+      return;
+    }
     const current = status();
     const remaining =
       Math.min(code.expiresAt, pairingExpiry(code.offer)) - Date.now();
@@ -140,15 +151,19 @@ export function RemoteAccessSettings(props: {
   // Dismiss revoke dialog if the device disappears externally while idle.
   effect(() => {
     const target = revoking();
-    if (!target || pendingAction() === "revoke") return;
+    if (!target || pendingAction() === "revoke") {
+      return;
+    }
     if (!activeDevices().some((item) => item.id === target.id)) {
       revoking.set(undefined);
       revokeError.set("");
     }
   });
 
-  async function saveRelay(nextUrl: string | null) {
-    if (busy() || !canConfigure()) return;
+  async function saveRelay(nextUrl: string | null): Promise<void> {
+    if (busy() || !canConfigure()) {
+      return;
+    }
     pendingAction.set(nextUrl === null ? "disconnect" : "configure");
     failure.set("");
     try {
@@ -166,8 +181,10 @@ export function RemoteAccessSettings(props: {
     }
   }
 
-  async function startLocalRelay(andPair: boolean) {
-    if (busy() || !canStartLocal()) return;
+  async function startLocalRelay(andPair: boolean): Promise<void> {
+    if (busy() || !canStartLocal()) {
+      return;
+    }
     pendingAction.set("local");
     failure.set("");
     try {
@@ -189,8 +206,10 @@ export function RemoteAccessSettings(props: {
     }
   }
 
-  async function generatePairing() {
-    if (busy() || !canPair()) return;
+  async function generatePairing(): Promise<void> {
+    if (busy() || !canPair()) {
+      return;
+    }
     pendingAction.set("pair");
     failure.set("");
     try {
@@ -207,8 +226,10 @@ export function RemoteAccessSettings(props: {
     }
   }
 
-  async function confirmRevoke(deviceId: string) {
-    if (busy() || !canRevoke()) return;
+  async function confirmRevoke(deviceId: string): Promise<void> {
+    if (busy() || !canRevoke()) {
+      return;
+    }
     pendingAction.set("revoke");
     revokeError.set("");
     try {
@@ -223,9 +244,13 @@ export function RemoteAccessSettings(props: {
 
   const connectionHint = (): string => {
     const current = status();
-    if (current?.status === "connected" && current.url) {
+    if (
+      current?.status === "connected" &&
+      current.url !== null &&
+      current.url !== ""
+    ) {
       const parts = [
-        current.managedLocal ? uiText("relayLocalBadge") : undefined,
+        current.managedLocal === true ? uiText("relayLocalBadge") : undefined,
         current.url,
         current.activeClients > 0
           ? uiText("relayActiveClientsCount", {
@@ -235,12 +260,20 @@ export function RemoteAccessSettings(props: {
       ].filter(Boolean);
       return parts.join(" · ");
     }
-    if (current?.url) return current.url;
+    if (
+      current?.url !== undefined &&
+      current.url !== null &&
+      current.url !== ""
+    ) {
+      return current.url;
+    }
     return uiText("relayNotConfigured");
   };
 
   const deviceMeta = (item: RelayDeviceView): string => {
-    if (item.connected) return uiText("relayDeviceConnected");
+    if (item.connected) {
+      return uiText("relayDeviceConnected");
+    }
     if (item.lastSeenAt !== null) {
       return `${uiText("relayDeviceIdle")} · ${uiText("machineLastSeen", {
         time: relativeTime(item.lastSeenAt),
@@ -249,7 +282,7 @@ export function RemoteAccessSettings(props: {
     return uiText("relayDeviceIdle");
   };
 
-  const shownError = () => failure() || status()?.error || "";
+  const shownError = (): string => failure() || (status()?.error ?? "") || "";
 
   return (
     <View style={grow}>
@@ -317,7 +350,9 @@ export function RemoteAccessSettings(props: {
                     onChange={urlDraft.set}
                     onSubmit={() => {
                       const trimmed = urlDraft().trim();
-                      if (trimmed && !busy()) void saveRelay(trimmed);
+                      if (trimmed && !busy()) {
+                        void saveRelay(trimmed);
+                      }
                     }}
                     style={settingFieldStyle(relayUrlFieldWidth)}
                   />
@@ -336,7 +371,7 @@ export function RemoteAccessSettings(props: {
                     when={
                       canStartLocal() &&
                       status()?.configured &&
-                      !status()?.managedLocal
+                      status()?.managedLocal !== true
                     }
                   >
                     <Button
@@ -472,9 +507,9 @@ export function RemoteAccessSettings(props: {
                         label={uiText("relayCopyPairCode")}
                         tone="plain"
                         size={buttonSize()}
-                        onError={(problem) =>
-                          failure.set(problemText(problem, host.names))
-                        }
+                        onError={(problem) => {
+                          failure.set(problemText(problem, host.names));
+                        }}
                       />
                     </If>
                     <Button
@@ -488,7 +523,8 @@ export function RemoteAccessSettings(props: {
                   </SettingCell>
                   <If when={pairing()}>
                     {(code) => {
-                      const qrSrc = () => pairingQrDataUrl(code().uri);
+                      const qrSrc = (): string | null =>
+                        pairingQrDataUrl(code().uri);
                       return (
                         <SettingCell
                           testID="relay-pairing-code"

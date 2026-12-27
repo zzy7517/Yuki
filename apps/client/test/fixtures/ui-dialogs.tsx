@@ -9,8 +9,18 @@ function App() {
   const saved = signal("");
   return (
     <View>
-      <Button label="Ask confirm" onPress={() => confirmOpen.set(true)} />
-      <Button label="Ask rename" onPress={() => fieldOpen.set(true)} />
+      <Button
+        label="Ask confirm"
+        onPress={() => {
+          confirmOpen.set(true);
+        }}
+      />
+      <Button
+        label="Ask rename"
+        onPress={() => {
+          fieldOpen.set(true);
+        }}
+      />
       <If when={confirmOpen()}>
         <ConfirmDialog
           title="Delete item?"
@@ -22,7 +32,9 @@ function App() {
             confirmed.set(true);
             confirmOpen.set(false);
           }}
-          onClose={() => confirmOpen.set(false)}
+          onClose={() => {
+            confirmOpen.set(false);
+          }}
         />
       </If>
       <If when={fieldOpen()}>
@@ -38,7 +50,9 @@ function App() {
             saved.set(name());
             fieldOpen.set(false);
           }}
-          onClose={() => fieldOpen.set(false)}
+          onClose={() => {
+            fieldOpen.set(false);
+          }}
         />
       </If>
       <Text>{`confirmed:${confirmed()} saved:${saved()}`}</Text>

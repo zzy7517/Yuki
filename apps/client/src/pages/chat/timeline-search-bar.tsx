@@ -1,7 +1,9 @@
-import type { InputRef, KeyEvent } from "nsh";
-import { effect, signal, untracked, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
 import {
+  Button,
+  colors,
+  Icon,
+  Label,
+  row,
   border,
   control,
   icon,
@@ -9,10 +11,20 @@ import {
   radius,
   shadow,
   space,
-} from "../../components/tokens";
+  Field,
+} from "../../ui";
+import {
+  type InputRef,
+  type KeyEvent,
+  effect,
+  signal,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../../i18n";
 import { createDismissable } from "../../ui/behaviors/dismissable";
-import { Field } from "../../ui/input";
 
 /** Compact width for the floating in-timeline search bar on desktop and tablet. */
 const searchBarWidth = 320;
@@ -36,38 +48,48 @@ export function TimelineSearchBar(props: {
   onNext: () => void;
   onPrev: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const composing = signal(false);
   let fieldRef: InputRef | undefined;
 
   createDismissable({
-    onDismiss: () => props.onClose(),
+    onDismiss: () => {
+      props.onClose();
+    },
   });
 
   effect(() => {
     const _signal = props.focusSignal;
     untracked(() => {
       fieldRef?.focus();
-      if (props.query) fieldRef?.setSelection(0, props.query.length);
+      if (props.query) {
+        fieldRef?.setSelection(0, props.query.length);
+      }
     });
   });
 
-  const counterText = () => {
-    if (!props.query.trim()) return "";
-    if (props.total <= 0) return "0 / 0";
+  const counterText = (): string => {
+    if (!props.query.trim()) {
+      return "";
+    }
+    if (props.total <= 0) {
+      return "0 / 0";
+    }
     return `${props.activeIndex + 1} / ${props.total}`;
   };
 
   let handledShiftEnter = false;
-  function handleKeyDown(event: KeyEvent) {
-    if (composing()) return;
+  function handleKeyDown(event: KeyEvent): void {
+    if (composing()) {
+      return;
+    }
     if (event.key === "Enter" && event.modifiers.shift) {
       handledShiftEnter = true;
       props.onPrev();
     }
   }
-  function handleSubmit() {
+  function handleSubmit(): void {
     if (handledShiftEnter) {
       handledShiftEnter = false;
       return;
@@ -75,7 +97,7 @@ export function TimelineSearchBar(props: {
     props.onNext();
   }
 
-  const buttonSize = () => (props.phone ? control.touch : control.sm);
+  const buttonSize = (): 24 | 44 => (props.phone ? control.touch : control.sm);
 
   return (
     <View
@@ -114,8 +136,12 @@ export function TimelineSearchBar(props: {
           autoFocus
           onChange={props.onChange}
           onSubmit={handleSubmit}
-          onCompositionChange={(event) => composing.set(event.composing)}
-          onBlur={() => composing.set(false)}
+          onCompositionChange={(event) => {
+            composing.set(event.composing);
+          }}
+          onBlur={() => {
+            composing.set(false);
+          }}
           onKeyDown={handleKeyDown}
           style={{
             borderWidth: 0,

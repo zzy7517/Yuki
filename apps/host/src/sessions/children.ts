@@ -8,7 +8,7 @@ import {
 } from "@botiverse/oar/agents";
 import type { Runtime } from "@botiverse/oar";
 import type { ChildView } from "@yuki/client-contracts";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 interface Child {
   id: string;
@@ -54,7 +54,7 @@ export class Children {
       });
     }
   }
-  get busy() {
+  get busy(): boolean {
     return [...this.#slots.values()].some(
       (child) =>
         child.crew !== undefined &&
@@ -90,7 +90,9 @@ export class Children {
   }
   #notify(): void {
     this.#onPersist?.(this.view());
-    if (!this.#closed) this.#changed();
+    if (!this.#closed) {
+      this.#changed();
+    }
   }
   async spawn(
     runtime: Runtime,
@@ -100,13 +102,14 @@ export class Children {
     options?: {
       readonly forHostId?: (childId: string) => Runtime;
     },
-  ) {
-    if (this.#closed) throw new Refusal("session_closed", "Session closed");
-    if (this.#slots.size >= MAX_SUBAGENTS)
+  ): Promise<`${string}-${string}-${string}-${string}-${string}`> {
+    this.#requireOpen();
+    if (this.#slots.size >= MAX_SUBAGENTS) {
       throw new Refusal(
         "child_limit",
         `Close one of the ${MAX_SUBAGENTS} subagents first`,
       );
+    }
     const id = randomUUID();
     const effective = options?.forHostId ? options.forHostId(id) : runtime;
     const crew = createSubagents({
@@ -124,7 +127,7 @@ export class Children {
         ...report,
         text:
           report.text.length > MAX_REPORT_CHARS
-            ? report.text.slice(0, MAX_REPORT_CHARS) + "…"
+            ? `${report.text.slice(0, MAX_REPORT_CHARS)}…`
             : report.text,
       };
       this.#notify();
@@ -137,11 +140,12 @@ export class Children {
       const result = await crew.spawn({
         runtime: runtime.id,
         task,
-        ...(model ? { model } : {}),
+        ...(model !== null && model !== "" ? { model } : {}),
       });
-      if (result.kind === "refused")
+      if (result.kind === "refused") {
         throw new Refusal(result.code, result.reason);
-      if (this.#closed) throw new Refusal("session_closed", "Session closed");
+      }
+      this.#requireOpen();
       slot.agent = result.agent;
       this.#notify();
       return id;
@@ -152,16 +156,22 @@ export class Children {
       throw error;
     }
   }
+  #requireOpen(): void {
+    if (this.#closed) {
+      throw new Refusal("session_closed", "Session closed");
+    }
+  }
   async control(
     id: string,
     action: string,
     text: string | undefined,
     turn: number | undefined,
     share: (report: string) => Promise<void>,
-  ) {
+  ): Promise<void> {
     const child = this.#slots.get(id);
-    if (!child || this.#closed)
+    if (!child || this.#closed) {
       throw new Refusal("unknown_child", "Unknown subagent");
+    }
     if (action === "close") {
       await child.agent?.close().catch(() => undefined);
       this.#slots.delete(id);
@@ -173,16 +183,19 @@ export class Children {
       const report = child.report;
       const persisted = child.persistedReport;
       if (report) {
-        if (report.turn !== turn || child.shared === turn)
+        if (report.turn !== turn || child.shared === turn) {
           throw new Refusal(
             "stale_report",
             "Choose the latest unshared report",
           );
+        }
         child.shared = turn;
         try {
           await share(formatReport(report));
         } catch (error) {
-          if (child.shared === turn) delete child.shared;
+          if (child.shared === turn) {
+            delete child.shared;
+          }
           throw error;
         }
         this.#notify();
@@ -201,23 +214,32 @@ export class Children {
       }
       throw new Refusal("stale_report", "Choose the latest unshared report");
     }
-    if (!child.agent)
+    if (!child.agent) {
       throw new Refusal(
         "unknown_child",
         "Subagent is no longer live after restart; close it or spawn a new one",
       );
+    }
     switch (action) {
       case "send": {
-        if (!text?.trim() || text.length > MAX_FOLLOW_UP_CHARS)
+        if (
+          text === undefined ||
+          text.trim() === "" ||
+          text.length > MAX_FOLLOW_UP_CHARS
+        ) {
           throw new Refusal("bad_message", "Enter a follow-up");
+        }
         const sent = await child.agent.send(text);
-        if (sent.kind === "rejected") throw new Refusal(sent.code, sent.reason);
+        if (sent.kind === "rejected") {
+          throw new Refusal(sent.code, sent.reason);
+        }
         break;
       }
       case "stop": {
         const stopped = await child.agent.interrupt();
-        if (stopped.kind === "rejected")
+        if (stopped.kind === "rejected") {
           throw new Refusal(stopped.code, stopped.reason);
+        }
         break;
       }
       default:
@@ -231,7 +253,7 @@ export class Children {
     this.#onPersist?.(this.view());
     this.#slots.clear();
   }
-  async close() {
+  async close(): Promise<void> {
     this.#closed = true;
     const pending = Array.from(this.#slots.values(), (child) =>
       child.crew ? child.crew.close() : Promise.resolve(),

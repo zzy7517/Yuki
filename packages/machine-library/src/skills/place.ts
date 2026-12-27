@@ -20,7 +20,15 @@ import {
   type RuntimeEnv,
 } from "@yuki/runtimes";
 import { lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { mkdir, rm, stat, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { messageOf } from "@yuki/host-core/store";
 import { copyFolder } from "./files";
@@ -85,10 +93,13 @@ export const said = messageOf;
 const isErrno = (error: unknown, code: string): boolean =>
   (error as NodeJS.ErrnoException | null)?.code === code;
 
-/** Whether two paths name the same folder, accounting for Windows case-folding and extended prefix. */
+/**
+ * A link may only be removed if it points to our folder. Keep Unicode spelling
+ * intact here, since distinct names can share a repository display key.
+ */
 export function sameFolder(left: string, right: string): boolean {
   const fold = (path: string): string => {
-    const plain = resolve(path).replace(/^\\\\\?\\/, "");
+    const plain = resolve(path).replace(/^\\\\\?\\/u, "");
     return process.platform === "win32" ? plain.toLowerCase() : plain;
   };
   return fold(left) === fold(right);
@@ -125,7 +136,9 @@ export function standingAt(
       ? { state: "linked" }
       : { state: "conflict", conflict: "link" };
   }
-  if (!entry.isDirectory()) return { state: "conflict", conflict: "file" };
+  if (!entry.isDirectory()) {
+    return { state: "conflict", conflict: "file" };
+  }
   let marker;
   try {
     marker = readFileSync(join(target, MARKER), "utf8");
@@ -197,7 +210,9 @@ async function link(
   try {
     await symlink(library, target, "dir");
   } catch (error) {
-    if (!windows || !isErrno(error, "EPERM")) throw error;
+    if (!windows || !isErrno(error, "EPERM")) {
+      throw error;
+    }
     await symlink(library, target, "junction");
   }
 }
@@ -214,7 +229,7 @@ export interface Placing {
   symlink: Symlink;
   /** The source files changed since a copy was written: write the copy again. */
   rewrite?: boolean;
-  /** Where a copy that is written again goes first; without one it is deleted. */
+  /** A previous copy must have a backup before it can be replaced. */
   aside?: ((target: string) => Promise<void>) | undefined;
   /** A folder that has to be there for anything to be made under it: a project's. */
   within?: string | undefined;
@@ -237,39 +252,36 @@ export async function ensurePlaced(input: Placing): Promise<Standing> {
 async function place(input: Placing): Promise<Standing> {
   const { id, library, target } = input;
   let standing = standingAt(id, library, target);
-  if (standing.state === "copied" && input.rewrite === true) {
-    if (input.aside === undefined)
-      await rm(target, { recursive: true, force: true });
-    else {
-      try {
-        await input.aside(target);
-      } catch {
-        // It stays, and is written over.
-      }
-    }
-    standing = standingAt(id, library, target);
-    if (standing.state === "copied") {
-      await copyFolder(library, target);
-      await mark(target, id);
-      return { state: "copied" };
-    }
+  const replacing = standing.state === "copied" && input.rewrite === true;
+  if (!replacing && standing.state !== "absent") {
+    return standing;
   }
-  if (standing.state !== "absent") return standing;
-  if (!(await isFolder(library)))
+  if (!(await isFolder(library))) {
     return {
       state: "error",
       detail: "the library's folder of the skill is gone",
     };
-  if (input.within !== undefined && !(await isFolder(input.within)))
+  }
+  if (input.within !== undefined && !(await isFolder(input.within))) {
     return {
       state: "error",
       detail: `${input.within} is not a folder: the project's folder is gone`,
     };
-  try {
-    await mkdir(dirname(target), { recursive: true });
-  } catch (error) {
-    return { state: "error", detail: said(error) };
   }
+  if (replacing) {
+    if (input.aside === undefined) {
+      return {
+        state: "error",
+        detail: "a skill backup is required before replacing a copy",
+      };
+    }
+    await input.aside(target);
+    standing = standingAt(id, library, target);
+    if (standing.state !== "absent") {
+      return standing;
+    }
+  }
+  await mkdir(dirname(target), { recursive: true });
   try {
     await link(
       library,
@@ -279,15 +291,37 @@ async function place(input: Placing): Promise<Standing> {
     );
     return { state: "linked" };
   } catch (error) {
-    if (isErrno(error, "EEXIST")) return standingAt(id, library, target);
+    if (isErrno(error, "EEXIST")) {
+      return standingAt(id, library, target);
+    }
   }
+  // Copy only into a private sibling. An unsuccessful link can race a user
+  // creating their own entry. Neither failure cleanup nor marker writes may
+  // target that entry, even if it appears in the middle of a long copy.
+  const staging = await mkdtemp(join(dirname(target), ".yuki-skill-copy-"));
+  let published = false;
   try {
-    await copyFolder(library, target);
-    await mark(target, id);
+    await copyFolder(library, staging);
+    await mark(staging, id);
+    const current = standingAt(id, library, target);
+    if (current.state !== "absent") {
+      return current;
+    }
+    try {
+      await rename(staging, target);
+      published = true;
+    } catch (error) {
+      const conflict = standingAt(id, library, target);
+      if (conflict.state !== "absent") {
+        return conflict;
+      }
+      throw error;
+    }
     return { state: "copied" };
-  } catch (error) {
-    await rm(target, { recursive: true, force: true }).catch(() => undefined);
-    return { state: "error", detail: said(error) };
+  } finally {
+    if (!published) {
+      await rm(staging, { recursive: true, force: true });
+    }
   }
 }
 
@@ -302,8 +336,12 @@ export async function takeAway(
   aside: (target: string) => Promise<void>,
 ): Promise<boolean> {
   const standing = standingAt(id, library, target);
-  if (standing.state === "linked") await unlink(target);
-  else if (standing.state === "copied") await aside(target);
-  else return false;
+  if (standing.state === "linked") {
+    await unlink(target);
+  } else if (standing.state === "copied") {
+    await aside(target);
+  } else {
+    return false;
+  }
   return true;
 }

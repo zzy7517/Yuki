@@ -34,7 +34,7 @@ export interface SubscriptionSummary {
 export function readingKey(
   reading: Pick<SubscriptionReading, "source" | "profileId">,
 ): string {
-  return reading.profileId
+  return reading.profileId !== undefined && reading.profileId !== ""
     ? `${reading.source}:${reading.profileId}`
     : reading.source;
 }
@@ -43,7 +43,9 @@ export function subscriptionDisplayName(
   reading: Pick<SubscriptionReading, "source" | "profileLabel">,
 ): string {
   const base = subscriptionNames[reading.source];
-  return reading.profileLabel ? `${base} · ${reading.profileLabel}` : base;
+  return reading.profileLabel !== undefined && reading.profileLabel !== ""
+    ? `${base} · ${reading.profileLabel}`
+    : base;
 }
 
 export interface SubscriptionHostEntry {
@@ -70,18 +72,32 @@ export interface SubscriptionContextInput {
 
 export function windowDuration(w: SubscriptionWindow): string {
   const ms = w.durationMs;
-  if (!ms) return w.label;
-  if (ms === 168 * hour) return uiText("subWeek");
-  if (ms % (24 * hour) === 0) return uiText("subDays", { n: ms / (24 * hour) });
-  if (ms % hour === 0) return uiText("subHours", { n: ms / hour });
+  if (ms === undefined || ms === 0) {
+    return w.label;
+  }
+  if (ms === 168 * hour) {
+    return uiText("subWeek");
+  }
+  if (ms % (24 * hour) === 0) {
+    return uiText("subDays", { n: ms / (24 * hour) });
+  }
+  if (ms % hour === 0) {
+    return uiText("subHours", { n: ms / hour });
+  }
   return uiText("subMinutes", { n: Math.round(ms / 60_000) });
 }
 
 export function poolName(pool: SubscriptionPool): string {
   const name = pool.name ?? "";
-  if (/^gemini( models)?$/i.test(name)) return "Gemini";
-  if (/claude.*gpt/i.test(name)) return "Claude/GPT";
-  if (name === "Cursor Models") return uiText("subCursor");
+  if (/^gemini( models)?$/iu.test(name)) {
+    return "Gemini";
+  }
+  if (/claude.*gpt/iu.test(name)) {
+    return "Claude/GPT";
+  }
+  if (name === "Cursor Models") {
+    return uiText("subCursor");
+  }
   return name;
 }
 
@@ -89,7 +105,9 @@ export function windowUsedRatio(
   w: SubscriptionWindow,
   now: number,
 ): number | undefined {
-  if (w.resetsAt !== undefined && w.resetsAt <= now) return undefined;
+  if (w.resetsAt !== undefined && w.resetsAt <= now) {
+    return undefined;
+  }
   return Number.isFinite(w.usedRatio) && w.usedRatio >= 0 && w.usedRatio <= 1
     ? w.usedRatio
     : undefined;
@@ -115,9 +133,13 @@ export function readingProblem(reading: SubscriptionReading): string {
     case "usage_unsupported":
     case "scope_missing":
       return uiText("subUnsupported");
-    default:
-      return uiText(reading.status === "error" ? "subFailed" : "subNoData");
+    case "provider_error":
+    case "unknown":
+    case "unreadable":
+    case undefined:
+      break;
   }
+  return uiText(reading.status === "error" ? "subFailed" : "subNoData");
 }
 
 export function windowName(
@@ -125,8 +147,12 @@ export function windowName(
   pool: SubscriptionPool,
   w: SubscriptionWindow,
 ): string {
-  if (source === "cursor") return uiText("subBilling");
-  if (source === "vibe") return `Vibe ${uiText("subBilling")}`;
+  if (source === "cursor") {
+    return uiText("subBilling");
+  }
+  if (source === "vibe") {
+    return `Vibe ${uiText("subBilling")}`;
+  }
   return pool.scope === "unknown" ? w.label : windowDuration(w);
 }
 
@@ -134,12 +160,14 @@ export function readingSummary(
   reading: SubscriptionReading,
   now: number,
 ): SubscriptionSummary | undefined {
-  let peak: number | undefined;
+  let peak: number | undefined = undefined;
   let label = "";
   for (const pool of reading.pools) {
     for (const w of pool.windows) {
       const used = windowUsedRatio(w, now);
-      if (used === undefined || (peak !== undefined && used <= peak)) continue;
+      if (used === undefined || (peak !== undefined && used <= peak)) {
+        continue;
+      }
       peak = used;
       label = [poolName(pool), windowName(reading.source, pool, w)]
         .filter(Boolean)
@@ -157,7 +185,9 @@ export function machineSummaries(
 ): SubscriptionSummary[] {
   const readings = subscription?.readings ?? [];
   const profileReadings = subscription?.profileReadings ?? [];
-  if (!readings.length && !profileReadings.length) return [];
+  if (readings.length === 0 && profileReadings.length === 0) {
+    return [];
+  }
   const base = SUBSCRIPTION_SOURCES.flatMap((source) => {
     const reading = readings.find((r) => r.source === source);
     if (
@@ -177,6 +207,19 @@ export function machineSummaries(
   });
   return [...base, ...profiles];
 }
+
+const rank = (entry: SubscriptionHostEntry): 1 | 3 | 2 | 0 => {
+  if (entry.machine.kind === "primary") {
+    return 0;
+  }
+  if (entry.online) {
+    return 1;
+  }
+  if (entry.pending) {
+    return 2;
+  }
+  return 3;
+};
 
 /**
  * Stable host ordering across both the bottom carousel and the all-hosts overview popover:
@@ -203,12 +246,6 @@ export function orderSubscriptionHosts(
     };
   });
   indexed.sort((a, b) => {
-    const rank = (entry: SubscriptionHostEntry) => {
-      if (entry.machine.kind === "primary") return 0;
-      if (entry.online) return 1;
-      if (entry.pending) return 2;
-      return 3;
-    };
     const diff = rank(a.entry) - rank(b.entry);
     return diff !== 0 ? diff : a.index - b.index;
   });
@@ -224,44 +261,74 @@ export function orderSubscriptionHosts(
 export function resolvePreferredSubscriptionMachine(
   input: SubscriptionContextInput,
 ): string | undefined {
-  const task = input.taskId
-    ? input.tasks.find((one) => one.id === input.taskId)
-    : undefined;
-  if (task?.machineId) return task.machineId;
+  const task =
+    input.taskId !== undefined && input.taskId !== null && input.taskId !== ""
+      ? input.tasks.find((one) => one.id === input.taskId)
+      : undefined;
+  if (
+    task?.machineId !== undefined &&
+    task.machineId !== null &&
+    task.machineId !== ""
+  ) {
+    return task.machineId;
+  }
   const taskExecutorId =
     task?.assigneeAgentId ??
     (task?.createdBy.kind === "agent" ? task.createdBy.agentId : null);
-  if (taskExecutorId) {
+  if (taskExecutorId !== null && taskExecutorId !== "") {
     const executor = input.agents.find((one) => one.id === taskExecutorId);
-    if (executor?.machineId) return executor.machineId;
+    if (
+      executor?.machineId !== undefined &&
+      executor.machineId !== null &&
+      executor.machineId !== ""
+    ) {
+      return executor.machineId;
+    }
   }
 
-  const conversation = input.conversationId
-    ? input.conversations.find((one) => one.id === input.conversationId)
-    : undefined;
-  if (conversation?.workspaceTask?.taskId) {
-    const wsTask = input.tasks.find(
-      (one) => one.id === conversation.workspaceTask?.taskId,
-    );
-    if (wsTask?.machineId) return wsTask.machineId;
+  const conversation =
+    input.conversationId !== undefined &&
+    input.conversationId !== null &&
+    input.conversationId !== ""
+      ? input.conversations.find((one) => one.id === input.conversationId)
+      : undefined;
+  const workspaceTaskId = conversation?.workspaceTask?.taskId;
+  if (workspaceTaskId !== undefined && workspaceTaskId !== "") {
+    const wsTask = input.tasks.find((one) => one.id === workspaceTaskId);
+    if (
+      wsTask?.machineId !== undefined &&
+      wsTask.machineId !== null &&
+      wsTask.machineId !== ""
+    ) {
+      return wsTask.machineId;
+    }
   }
   const convAgentId =
     conversation?.directAgentId ??
     conversation?.leaderId ??
     conversation?.stewardId ??
     conversation?.participants[0]?.agentId;
-  if (convAgentId) {
+  if (convAgentId !== undefined && convAgentId !== "") {
     const agent = input.agents.find((one) => one.id === convAgentId);
-    if (agent?.machineId) return agent.machineId;
+    if (
+      agent?.machineId !== undefined &&
+      agent.machineId !== null &&
+      agent.machineId !== ""
+    ) {
+      return agent.machineId;
+    }
   }
 
   const projectId =
     input.projectId ?? task?.projectId ?? conversation?.projectId;
-  const project = projectId
-    ? input.projects.find((one) => one.id === projectId)
-    : undefined;
+  const project =
+    projectId !== undefined && projectId !== ""
+      ? input.projects.find((one) => one.id === projectId)
+      : undefined;
   if (project) {
-    if (project.machineId) return project.machineId;
+    if (project.machineId !== null && project.machineId !== "") {
+      return project.machineId;
+    }
     const checkoutIds = collectGitProjectMachines(project);
     if (checkoutIds.length > 0) {
       const onlineIds = new Set(
@@ -283,25 +350,43 @@ export function resolvePreferredSubscriptionMachine(
         usedAt: lastUsed.get(id) ?? -1,
         primary: id === input.primaryId,
       }));
-      ranked.sort((a, b) => {
-        const tier = (item: (typeof ranked)[number]) => {
-          if (item.online && item.eligible) return 0;
-          if (item.online) return 1;
-          if (item.eligible) return 2;
-          return 3;
-        };
-        const tierDiff = tier(a) - tier(b);
-        if (tierDiff !== 0) return tierDiff;
-        if (a.usedAt !== b.usedAt) return b.usedAt - a.usedAt;
-        if (a.primary !== b.primary) return a.primary ? -1 : 1;
+      const sorted = ranked.toSorted((a, b) => {
+        const tierDiff = checkoutTier(a) - checkoutTier(b);
+        if (tierDiff !== 0) {
+          return tierDiff;
+        }
+        if (a.usedAt !== b.usedAt) {
+          return b.usedAt - a.usedAt;
+        }
+        if (a.primary !== b.primary) {
+          return a.primary ? -1 : 1;
+        }
         return a.index - b.index;
       });
-      const best = ranked[0];
-      if (best && (best.online || best.eligible)) return best.id;
+      const best = sorted.at(0);
+      if (best && (best.online || best.eligible)) {
+        return best.id;
+      }
     }
   }
 
   return input.primaryId;
+}
+
+function checkoutTier(item: {
+  online: boolean;
+  eligible: boolean;
+}): 0 | 1 | 2 | 3 {
+  if (item.online && item.eligible) {
+    return 0;
+  }
+  if (item.online) {
+    return 1;
+  }
+  if (item.eligible) {
+    return 2;
+  }
+  return 3;
 }
 
 function collectGitProjectMachines(project: ProjectView): string[] {
@@ -327,8 +412,15 @@ export function nextCarouselMachineId(
   eligibleIds: readonly string[],
   currentId: string | undefined,
 ): string | undefined {
-  if (eligibleIds.length === 0) return undefined;
-  if (eligibleIds.length === 1) return eligibleIds[0];
-  const index = currentId ? eligibleIds.indexOf(currentId) : -1;
+  if (eligibleIds.length === 0) {
+    return undefined;
+  }
+  if (eligibleIds.length === 1) {
+    return eligibleIds[0];
+  }
+  const index =
+    currentId !== undefined && currentId !== ""
+      ? eligibleIds.indexOf(currentId)
+      : -1;
   return eligibleIds[(index + 1) % eligibleIds.length];
 }

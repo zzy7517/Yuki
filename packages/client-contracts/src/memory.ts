@@ -3,7 +3,7 @@ import type {
   MemoryEventEvidence,
   MemoryProvider,
   MemorySearchHit,
-} from "./product";
+} from "./memory-settings";
 
 export interface MemoryScopeOverview {
   scope: string;

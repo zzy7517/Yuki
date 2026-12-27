@@ -1,4 +1,3 @@
-import { computed, signal, View, type JSX } from "nsh";
 import {
   ActionMenu,
   ActionItem,
@@ -6,8 +5,11 @@ import {
   Label,
   row,
   type Layout,
-} from "../components";
-import { control, space } from "../components/tokens";
+  control,
+  space,
+} from "../ui";
+import { computed, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../i18n";
 import { AddProjectDialog } from "../pages/projects/add/add-project-dialog";
 import { RuntimePicker } from "../pages/settings/agents/runtime";

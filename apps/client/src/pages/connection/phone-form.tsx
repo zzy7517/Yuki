@@ -1,4 +1,3 @@
-import { View } from "nsh";
 import {
   Button,
   colors,
@@ -7,8 +6,12 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { control, opacity, space } from "../../components/tokens";
+  control,
+  opacity,
+  space,
+} from "../../ui";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 import {
@@ -39,11 +42,11 @@ export function PhonePairingForm(props: {
   onPairingLink: (value: string) => void;
   onSubmitLink: () => void;
   onDismissScan: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const retryPrimary = () =>
+  const retryPrimary = (): boolean =>
     !props.pasteOpen && props.remoteFailure && props.canRetry;
-  const scanPrimary = () => !props.pasteOpen && !retryPrimary();
+  const scanPrimary = (): boolean => !props.pasteOpen && !retryPrimary();
   return (
     <SmoothScroll style={grow} contentStyle={{ flexGrow: 1 }}>
       <PhoneHero />
@@ -194,10 +197,10 @@ export function TabletPairingDialog(props: {
   onTogglePaste: () => void;
   onPairingLink: (value: string) => void;
   onSubmitLink: () => void;
-}) {
-  const retryPrimary = () =>
+}): JSX.Element {
+  const retryPrimary = (): boolean =>
     !props.pasteOpen && props.remoteFailure && props.canRetry;
-  const scanPrimary = () => !props.pasteOpen && !retryPrimary();
+  const scanPrimary = (): boolean => !props.pasteOpen && !retryPrimary();
   return (
     <ConnectionFormDialog
       title={

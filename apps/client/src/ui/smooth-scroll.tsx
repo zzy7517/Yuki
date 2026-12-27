@@ -1,5 +1,12 @@
-import type { ScrollProps, WheelEvent } from "nsh";
-import { Scroll, split, View } from "nsh";
+import {
+  type ScrollProps,
+  type WheelEvent,
+  Scroll,
+  split,
+  View,
+  type JSX,
+} from "nsh";
+
 import { glideScroll } from "./scroll-follow";
 
 /**
@@ -15,12 +22,16 @@ export function smoothScrollProps(
   glide: ScrollProps = glideScroll(),
 ): { scroll: ScrollProps; onWheel: (event: WheelEvent) => void } | undefined {
   const { ref, onWheel, onScroll } = glide;
-  if (typeof ref !== "function" || !onWheel || !onScroll) return undefined;
+  if (typeof ref !== "function" || !onWheel || !onScroll) {
+    return undefined;
+  }
   return {
     scroll: {
       ref: (node) => {
         ref(node);
-        if (typeof props.ref === "function") props.ref(node);
+        if (typeof props.ref === "function") {
+          props.ref(node);
+        }
       },
       onScroll: (event) => {
         onScroll(event);
@@ -41,7 +52,7 @@ export function smoothScrollProps(
  * `Scroll` elsewhere. Use it for every vertical scroll area; a horizontal one
  * stays a `Scroll`.
  */
-export function SmoothScroll(props: ScrollProps) {
+export function SmoothScroll(props: ScrollProps): JSX.Element {
   // `split`, not a destructure: the rest keeps the getters of `props`, so a
   // style that reads a signal (a menu's `maxHeight`, a layout's margin) is
   // followed as it changes rather than frozen at its first value.
@@ -49,12 +60,13 @@ export function SmoothScroll(props: ScrollProps) {
   // Read once: a second read of children would build them twice.
   const children = own.children;
   const smooth = smoothScrollProps(props);
-  if (!smooth)
+  if (!smooth) {
     return (
       <Scroll {...rest} onWheel={own.onWheel} contentStyle={own.contentStyle}>
         {children}
       </Scroll>
     );
+  }
   // The wheel view holds the content's own style (padding, gap, flex), so the
   // layout inside is the one the content container had; the container only
   // grows, as a `contentStyle` with `flexGrow` made it. Short

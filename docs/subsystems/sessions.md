@@ -4,6 +4,8 @@
 
 ## 职责与边界
 
+[聊天状态](../../apps/host/src/conversations/conversation-state.ts)持有聊天数据，[回复运行时](../../apps/host/src/conversations/reply-runtime.ts)组织[每轮回复](../../apps/host/src/conversations/reply-turns.ts)。底层会话的[启动](../../apps/host/src/sessions/opening.ts)、[运行时连接](../../apps/host/src/sessions/connections.ts)、[恢复](../../apps/host/src/sessions/recovery.ts)与[退出](../../apps/host/src/sessions/retirement.ts)共享会话的实例标识。
+
 会话引擎把一条聊天或一次任务运行变成 oar 上的一段 CLI 会话：开、喂、收回事件、停、主机重启后接着读。主机不写自己的 agent loop。模型看到的工具由主机挂上，运行时自己的工具由 oar 的适配器交给 CLI。
 
 不在这一页里的：任务什么时候排队（[任务](tasks.md)）、SSH 机器上进程是谁起的（[SSH 主机](ssh-hosts.md)）、oar 哪些能力有界面（[oar 接入](../oar-coverage.md)）。
@@ -24,6 +26,10 @@
 - [ReplyRuns](../../apps/host/src/conversations/reply-runs.ts)保存每个会话成员当前的执行实例。普通回复、任务、接回中的回复和原生排队回复按实例交接。启动通知已包含在 [Engine.turn](../../apps/host/src/conversations/engine.ts) 的异常处理内，通知失败也会[释放占用并结束待投递插话](../../apps/host/test/reply-runs.test.ts)。
 - [ReplyRecovery](../../apps/host/src/conversations/reply-recovery.ts)在启动事务中区分待排队、可接回和已中断的回复。事务提交后，同一机器上的回复共享上线结果，每条回复仍在各自的回合队列中等候。等待期间收到停止请求会阻止续跑。见[并发与接回测试](../../apps/host/test/conversation-concurrency.test.ts)。
 - [运行时选择](../../apps/host/src/conversations/runtimes.ts) 让命令查询使用聊天所在机器和目录。[ConversationQuestions](../../apps/host/src/conversations/questions.ts) 让聊天和收件箱共用一份待答记录。回答结束时核对请求 ID，保留等待期间出现的追问。见[并发回归](../../apps/host/test/conversation-concurrency.test.ts)。
+
+同一轮引导消息按接受顺序准备和投递。前一条仍在加载附件时，后到的纯文字也排队等待。停止、换轮和重连时仅处理属于当前执行实例的回执。见[引导投递复盘](../../postmortem/079-steer-order-and-receipts.md)。
+
+[插件激活](../../apps/host/src/plugins/manager.ts)为每次启用单独持有回调和释放函数。停用、卸载和部分启用失败时撤销资源并使旧上下文失效，再启用时不会接受前一次的迟到回调。见[生命周期测试](../../apps/host/test/plugin-lifetime.test.ts)。
 
 ## 主机装配与恢复
 
@@ -102,7 +108,7 @@
 
 [聊天时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)区分普通聊天和只读视图。普通聊天的写入权限随连接和会话状态变化。[子智能体](../../apps/client/src/pages/chat/center-subagent-tab.tsx)和[评审记录](../../apps/client/src/pages/tasks/bug-review.tsx)只读，仍可加载历史。子智能体视图保留提纲和文件跳转。只读入口不提供编辑、插入、重试或引用动作，缺少返回操作时也不显示返回按钮。
 
-普通聊天和任务聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[运行记录](../../apps/client/src/pages/chat/process-segments.ts)按插话、执行者进度汇报和任务提交的正式报告分段。等待答复时，当前段的普通说明随进度显示，停止和查看全部留在最新的执行段。早先被插话或汇报隔开的段落可以先收起。出现答复后，同段的普通说明与工具调用合为一条记录。没有工具的说明仍直接可见。中断或失败且没有答复时，保留说明。
+普通聊天和任务聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[单条消息](../../apps/client/src/pages/chat/message/model.ts)组织发送者身份、正文和[运行状态](../../apps/client/src/pages/chat/message/run.ts)，流式转终态时保留阅读者展开的步骤和预留高度。[普通气泡和插话](../../apps/client/src/pages/chat/message/bubble.ts)共用行宽与附件占位计算。[运行记录](../../apps/client/src/pages/chat/process-segments.ts)按插话、执行者进度汇报和任务提交的正式报告分段。等待答复时，当前段的普通说明随进度显示，停止和查看全部留在最新的执行段。早先被插话或汇报隔开的段落可以先收起。出现答复后，同段的普通说明与工具调用合为一条记录。没有工具的说明仍直接可见。中断或失败且没有答复时，保留说明。
 
 [工具摘要](../../apps/client/src/pages/chat/run/tool-line.ts)显示当前操作或分类计数，失败项数单独标红。展开后按原顺序显示说明与工具，思考内容仍需单独展开。合并前手动打开过的记录保持展开，收起时一起收起。切换对话再回来时从[当前客户端的会话记忆](../../apps/client/src/pages/chat/chat-view-memory.ts)恢复。工具结果、子智能体输出和内部提示不会当作公开说明。排版见[字阶](../DESIGN.md#5-字阶行高字重)。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)、[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)和[子智能体标签页](../../apps/client/test/center-subagent-tabs.test.tsx)。
 
@@ -178,7 +184,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 [SessionStore](../../apps/host/src/sessions/store.ts) 重开新守护进程流时重置 `remote_seq`，并在重接时自愈历史陈旧游标（`remote_seq > ringLastSeq`，同步落库清零 `remote_seq = NULL`）；`Live.#finish` 主动刷盘 `remote_seq`，`Live.prompt` 在发送新提示词前将上一轮已推进但未落库的内存游标安全落库；`session.attach` 通过 `rootTurnRunning(entry)` 仅上报根回合/待处理 Prompt 的真实运行态（排除后台子智能体与 60s 静默窗口），使裁剪窗口跳过 `turn_started` 时仍准确判定 `underWay` 且主回合结束后立即回到 `false`，并通过 `pendingRequests` 恢复早于 `skipBefore` 的未决 `toApp` 交互提问；[Engine](../../apps/host/src/conversations/engine.ts) 的 `#scheduleHeld` 在 `outcome.detached` 时不再误标为 `stopped`，[ReplyRecovery.#rejoin](../../apps/host/src/conversations/reply-recovery.ts) 按 `isSoloChat` 保留独立自由聊与 Leader 聊的 `hostQuestions`，当 `resumed === null` 且未写入 `runFrom`（Prompt 从未送达守护进程）时按中断诚实结算而不标为 `done` 也不误发续跑。
 
-主机升级或重启时只断开客户端连接而不终止 Broker；新主机启动经 `tryConnectExisting()` 自动探测同代、旧代及 Phase-2 单 socket 遗留 Broker：同代作为当前代接管，仍有活跃或未读会话的旧代作为排空代（draining legacy）继续托管存量会话直至完成，空载旧代立即经 `daemon.stop({ ifIdle: true })` 优雅退出并清理目录；所有新开会话及旧会话完成后的后续轮次自动路由到当前新代 Broker。由于本机已打开 `nativeId` 的任务与普通聊天均由 `SessionBroker` 托管，`product.interruptible()`（[product.ts](../../apps/host/src/product.ts)）与 `tasks.localRuns()`（[tasks/index.ts](../../apps/host/src/tasks/index.ts)）不再阻塞普通升级（仅保留尚未完成启动的 `starting` 窗口、本机定时任务及禁用 Broker 模式）。下次启动自动接回存活的本机任务运行（[TaskRunner](../../apps/host/src/tasks/runner.ts)）、进行中的普通聊天回复（[Engine.rejoinMachine](../../apps/host/src/conversations/engine.ts) + [Sessions.resumeChat](../../apps/host/src/sessions/index.ts)）与后台原生子智能体（`rejoinBackground`）。手动派发的子智能体元信息经[迁移 0061](../../apps/host/src/migrations/0061-manual-children.sql) 持久化至 `session_manual_child`，在 `Live.detach()` 时不终止远端/Broker 子进程。挂起的 `toApp` 交互提问由守护进程跟踪并随 `session.attach` 重放，[Live.watchAsk](../../apps/host/src/sessions/index.ts) 立即恢复等待态。`supervisor.mjs` 在主机非预期崩溃时按指数退避自动拉起并带滑动窗口熔断；`cursor-cli.ts` 通过 [guardProcessGroup](../../packages/runtimes/src/process.ts) 防止父进程异常终止后遗留孤儿进程。验证见 [agent-resilience.test.ts](../../apps/host/test/agent-resilience.test.ts)、[broker-reattach-fixes.test.ts](../../apps/host/test/broker-reattach-fixes.test.ts)、[offer.test.ts](../../packages/runtimes/test/offer.test.ts)、[native-children.test.ts](../../apps/host/test/native-children.test.ts) 与 [native-children-detail.test.ts](../../apps/host/test/native-children-detail.test.ts)。
+主机升级或重启时只断开客户端连接而不终止 Broker；新主机启动经 `tryConnectExisting()` 自动探测同代、旧代及 Phase-2 单 socket 遗留 Broker：同代作为当前代接管，仍有活跃或未读会话的旧代作为排空代（draining legacy）继续托管存量会话直至完成，空载旧代通过 `daemon.stop({ ifIdle: true })` 请求停机。[本机代理管理器](../../apps/host/src/local-daemon/index.ts)共用同一代的在途握手，主机停止后不再登记晚到的连接。旧代仅在确认已空闲停机后清理目录，断线或拒绝停机时保留接回所需的文件，见[复盘 099](../../postmortem/099-local-daemon-lifetime.md)；所有新开会话及旧会话完成后的后续轮次自动路由到当前新代 Broker。由于本机已打开 `nativeId` 的任务与普通聊天均由 `SessionBroker` 托管，`product.interruptible()`（[product.ts](../../apps/host/src/product.ts)）与 `tasks.localRuns()`（[tasks/index.ts](../../apps/host/src/tasks/index.ts)）不再阻塞普通升级（仅保留尚未完成启动的 `starting` 窗口、本机定时任务及禁用 Broker 模式）。下次启动自动接回存活的本机任务运行（[TaskRunner](../../apps/host/src/tasks/runner.ts)）、进行中的普通聊天回复（[Engine.rejoinMachine](../../apps/host/src/conversations/engine.ts) + [Sessions.resumeChat](../../apps/host/src/sessions/index.ts)）与后台原生子智能体（`rejoinBackground`）。手动派发的子智能体元信息经[迁移 0061](../../apps/host/src/migrations/0061-manual-children.sql) 持久化至 `session_manual_child`，在 `Live.detach()` 时不终止远端/Broker 子进程。挂起的 `toApp` 交互提问由守护进程跟踪并随 `session.attach` 重放，[Live.watchAsk](../../apps/host/src/sessions/index.ts) 立即恢复等待态。`supervisor.mjs` 在主机非预期崩溃时按指数退避自动拉起并带滑动窗口熔断；`cursor-cli.ts` 通过 [guardProcessGroup](../../packages/runtimes/src/process.ts) 防止父进程异常终止后遗留孤儿进程。验证见 [agent-resilience.test.ts](../../apps/host/test/agent-resilience.test.ts)、[broker-reattach-fixes.test.ts](../../apps/host/test/broker-reattach-fixes.test.ts)、[offer.test.ts](../../packages/runtimes/test/offer.test.ts)、[native-children.test.ts](../../apps/host/test/native-children.test.ts) 与 [native-children-detail.test.ts](../../apps/host/test/native-children-detail.test.ts)。
 
 ## 不可逆中断回合的单次安全自动续跑
 

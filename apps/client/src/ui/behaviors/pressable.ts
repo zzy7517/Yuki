@@ -1,5 +1,10 @@
-import type { AccessibilityRole, AccessibilityState, ViewStyle } from "nsh";
-import { signal } from "nsh";
+import {
+  type AccessibilityRole,
+  type AccessibilityState,
+  type ViewStyle,
+  signal,
+} from "nsh";
+
 import { canHover } from "../pointer";
 import { hoverFade, pressFade } from "../motion";
 import { colors, focusRing } from "../theme";
@@ -24,15 +29,22 @@ interface PressableOptions {
 }
 
 /**
+ * The fade of its ground and lines as the pointer comes on it and leaves it, and as it is
+ * pressed, for its own `style`; a pressed state says its own, longer duration.
+ */
+const fade = (): ViewStyle => hoverFade();
+
+/**
  * Atomic pressable interaction behavior: unifies hover tracking (respecting pointer capability),
  * keyboard focus rings, ARIA accessibility state, and disabled/busy press suppression.
  */
 export function createPressable(options: PressableOptions) {
   const c = colors();
   const hovered = signal(false);
-  const disabled = () => Boolean(options.disabled?.());
-  const busy = () => Boolean(options.busy?.());
-  const interactive = () => !disabled() && !busy() && Boolean(options.onPress);
+  const disabled = (): boolean => Boolean(options.disabled?.());
+  const busy = (): boolean => Boolean(options.busy?.());
+  const interactive = (): boolean =>
+    !disabled() && !busy() && Boolean(options.onPress);
 
   const accessibilityState = (): AccessibilityState => ({
     disabled: disabled(),
@@ -42,36 +54,42 @@ export function createPressable(options: PressableOptions) {
     checked: options.checked?.(),
   });
 
-  const press = () => {
-    if (interactive()) options.onPress?.();
+  const press = (): void => {
+    if (interactive()) {
+      options.onPress?.();
+    }
   };
-  const pressDown = () => {
-    if (interactive()) options.onPressDown?.();
+  const pressDown = (): void => {
+    if (interactive()) {
+      options.onPressDown?.();
+    }
   };
-  const pressUp = () => {
+  const pressUp = (): void => {
     options.onPressUp?.();
   };
 
   const hoverStyle = (): ViewStyle | undefined => {
-    if (!canHover || !interactive()) return undefined;
+    if (!canHover || !interactive()) {
+      return undefined;
+    }
     const bg = options.hoverBackground
       ? options.hoverBackground()
       : c().selected;
-    return bg ? { backgroundColor: bg } : undefined;
+    return bg !== undefined && bg !== "" ? { backgroundColor: bg } : undefined;
   };
 
-  const focusVisibleStyle = () =>
+  const focusVisibleStyle = (): ViewStyle =>
     focusRing(c(), options.focusRingKind ?? "ring");
-  const onMouseEnter = () => hovered.set(canHover);
-  const onMouseLeave = () => hovered.set(false);
-
-  /**
-   * The fade of its ground and lines as the pointer comes on it and leaves it, and as it is
-   * pressed, for its own `style`; a pressed state says its own, longer duration.
-   */
-  const fade = () => hoverFade();
+  const onMouseEnter = (): void => {
+    hovered.set(canHover);
+  };
+  const onMouseLeave = (): void => {
+    hovered.set(false);
+  };
   const pressedStyle = (): ViewStyle | undefined => {
-    if (!interactive()) return undefined;
+    if (!interactive()) {
+      return undefined;
+    }
     const style = options.pressedStyle?.();
     return style === undefined ? undefined : pressFade(style);
   };

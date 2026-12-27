@@ -10,11 +10,10 @@ import type {
   ProjectView,
   SkillRootsView,
   SkillView,
+  SkillPlacementView,
 } from "@yuki/client-contracts";
-import { effect, signal, untracked, View } from "nsh";
-import { colors, row } from "../../../components";
-import { StatusDot } from "../../../components/status-dot";
-import { control, space, weight } from "../../../components/tokens";
+import { effect, signal, untracked, View, type JSX } from "nsh";
+
 import { uiText, useText } from "../../../i18n";
 import { runtimeName } from "../../../services/machine-refusal";
 import { useHost } from "../../../services/host";
@@ -27,6 +26,12 @@ import {
   SettingCell,
   SettingGroup,
   WarningLine,
+  colors,
+  row,
+  StatusDot,
+  control,
+  space,
+  weight,
 } from "../../../ui";
 import {
   LibraryAgentRow,
@@ -49,6 +54,7 @@ import {
   sourceParts,
   sourceShort,
   tickBlocked,
+  type SkillMark,
 } from "./library";
 import { SkillMarks } from "./marks";
 import { SkillFiles } from "./skill-files";
@@ -82,26 +88,28 @@ export function SkillDetail(props: {
   onEdit: () => void;
   onRead: (path: string) => void;
   onRemoved: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const answered = signal<SkillView | undefined>(undefined);
+  const answered = signal<SkillView | undefined>();
   effect(() => {
     props.skill;
-    untracked(() => answered.set(undefined));
+    untracked(() => {
+      answered.set(undefined);
+    });
   });
-  const skill = () => answered() ?? props.skill;
+  const skill = (): SkillView => answered() ?? props.skill;
   const at = signal<At>("");
-  const working = () => at() !== "";
-  const failure = signal<SkillFailure | undefined>(undefined);
+  const working = (): boolean => at() !== "";
+  const failure = signal<SkillFailure | undefined>();
   const confirming = signal<"" | "update" | "remove">("");
-  const confirmFailure = signal<SkillFailure | undefined>(undefined);
+  const confirmFailure = signal<SkillFailure | undefined>();
 
   // Read SKILL.md preview for the selected skill when its folder exists.
-  const preview = signal<string | undefined>(undefined);
+  const preview = signal<string | undefined>();
   const previewLoading = signal(false);
-  const previewFailure = signal<SkillFailure | undefined>(undefined);
+  const previewFailure = signal<SkillFailure | undefined>();
   const previewRequest = createLatestRequest();
   let previewSkillId: string | undefined;
   effect(() => {
@@ -130,13 +138,17 @@ export function SkillDetail(props: {
     });
     void host.call("skills", "read", { id }).then(
       (result) => {
-        if (!previewRequest.isLatest(token)) return;
+        if (!previewRequest.isLatest(token)) {
+          return;
+        }
         preview.set(result.text);
         previewFailure.set(undefined);
         previewLoading.set(false);
       },
       (problem: unknown) => {
-        if (!previewRequest.isLatest(token)) return;
+        if (!previewRequest.isLatest(token)) {
+          return;
+        }
         previewFailure.set(skillFailure(problem));
         previewLoading.set(false);
       },
@@ -148,12 +160,16 @@ export function SkillDetail(props: {
     kind: At,
     work: () => Promise<{ skill?: SkillView }>,
   ): Promise<boolean> {
-    if (working()) return false;
+    if (working()) {
+      return false;
+    }
     at.set(kind);
     where.set(undefined);
     try {
       const result = await work();
-      if (result.skill) answered.set(result.skill);
+      if (result.skill) {
+        answered.set(result.skill);
+      }
       return true;
     } catch (problem) {
       where.set(skillFailure(problem));
@@ -163,8 +179,10 @@ export function SkillDetail(props: {
     }
   }
 
-  const setAgents = async (agents: string[]) => {
-    if (working()) return;
+  const setAgents = async (agents: string[]): Promise<void> => {
+    if (working()) {
+      return;
+    }
     at.set("agents");
     failure.set(undefined);
     try {
@@ -176,21 +194,32 @@ export function SkillDetail(props: {
     }
   };
 
-  const resolve = (where: string, choice: PlacementChoice) =>
-    attempt(failure, "resolve", () =>
-      host.call("skills", "resolve", {
+  async function resolve(
+    where: string,
+    choice: PlacementChoice,
+  ): Promise<boolean> {
+    const resolved = await attempt(failure, "resolve", async () => {
+      const result = await host.call("skills", "resolve", {
         id: skill().id,
         where,
         choice,
-      }),
-    );
+      });
+      return result;
+    });
+    return resolved;
+  }
 
-  const check = () =>
-    attempt(failure, "check", () =>
-      host.call("skills", "checkUpdate", { id: skill().id }),
-    );
+  async function check(): Promise<boolean> {
+    const checked = await attempt(failure, "check", async () => {
+      const result = await host.call("skills", "checkUpdate", {
+        id: skill().id,
+      });
+      return result;
+    });
+    return checked;
+  }
 
-  async function applyUpdate(replaceEdited: boolean) {
+  async function applyUpdate(replaceEdited: boolean): Promise<void> {
     const fromConfirm = confirming() === "update";
     const done = await attempt(
       fromConfirm ? confirmFailure : failure,
@@ -201,40 +230,50 @@ export function SkillDetail(props: {
           ...(replaceEdited ? { replaceEdited: true } : {}),
         }),
     );
-    if (done && fromConfirm) confirming.set("");
+    if (done && fromConfirm) {
+      confirming.set("");
+    }
   }
 
-  const pressUpdate = () => {
+  const pressUpdate = (): void => {
     if (skill().edited) {
       confirmFailure.set(undefined);
       confirming.set("update");
-    } else void applyUpdate(false);
+    } else {
+      void applyUpdate(false);
+    }
   };
 
-  async function remove() {
+  async function remove(): Promise<void> {
     const done = await attempt(confirmFailure, "remove", () =>
       host.call("skills", "remove", { id: skill().id }),
     );
-    if (done) props.onRemoved();
+    if (done) {
+      props.onRemoved();
+    }
   }
 
-  const agentName = (id: string) =>
+  const agentName = (id: string): string =>
     props.agents.find((agent) => assignedTo(agent, [id]))?.name ?? id;
-  const also = () =>
+  const also = (): LibraryTarget[] =>
     alsoReading(props.agents, props.ticked, props.roots, props.primaryId);
-  const projectSkills = () => host.section<Given>("skills", "projects") ?? {};
-  const marks = () =>
+  const projectSkills = (): Given =>
+    host.section<Given>("skills", "projects") ?? {};
+  const marks = (): SkillMark[] =>
     marksOf(skill(), projectSkills()).filter((mark) => mark.key !== "missing");
-  const userPlacements = () =>
+  const userPlacements = (): SkillPlacementView[] =>
     skill().placements.filter((one) => one.scope === "user");
-  const inProjects = () =>
+  const inProjects = (): {
+    projectId: string;
+    placements: SkillPlacementView[];
+  }[] =>
     skill().projects.map((projectId) => ({
       projectId,
       placements:
         projectSkills()[projectId]?.find((one) => one.skillId === skill().id)
           ?.placements ?? [],
     }));
-  const projectName = (id: string) =>
+  const projectName = (id: string): string =>
     props.projects.find((one) => one.id === id)?.name ?? id;
 
   const found = (): {
@@ -276,17 +315,21 @@ export function SkillDetail(props: {
         };
     }
   };
-  const note = () => found().note;
+  const note = (): string | undefined => found().note;
 
-  const isRuntimeMode = () =>
+  const isRuntimeMode = (): boolean =>
     props.agents.some((one) => one.id.startsWith("runtime:")) ||
     host.can("agents.library");
 
-  const isNative = () => skill().origin === "native";
+  const isNative = (): boolean => skill().origin === "native";
 
   const isTargetLocked = (runtime: string): "native" | "shared" | undefined => {
-    if (skill().nativeRuntimes?.includes(runtime) === true) return "native";
-    if (skill().sharedRuntimes?.includes(runtime) === true) return "shared";
+    if (skill().nativeRuntimes?.includes(runtime) === true) {
+      return "native";
+    }
+    if (skill().sharedRuntimes?.includes(runtime) === true) {
+      return "shared";
+    }
     return undefined;
   };
 
@@ -297,12 +340,14 @@ export function SkillDetail(props: {
     return isTargetLocked(rt) !== undefined || assignedTo(agent, props.ticked);
   };
 
-  const enabledCount = () =>
+  const enabledCount = (): number =>
     props.agents.filter((agent) => isTargetActive(agent)).length;
 
   const enabledSummary = (): string => {
     const count = enabledCount();
-    if (count === 0) return uiText("mcpUnenabled");
+    if (count === 0) {
+      return uiText("mcpUnenabled");
+    }
     if (isRuntimeMode()) {
       return uiText(
         count === 1 ? "mcpEnabledInRuntimeOne" : "mcpEnabledInRuntimeCount",
@@ -314,12 +359,12 @@ export function SkillDetail(props: {
     });
   };
 
-  const ableTargets = () =>
+  const ableTargets = (): LibraryTarget[] =>
     props.agents.filter(
       (agent) => tickBlocked(agent, props.roots, props.primaryId) === undefined,
     );
 
-  const editableTargets = () =>
+  const editableTargets = (): LibraryTarget[] =>
     ableTargets().filter((agent) => {
       const rt = agent.id.startsWith("runtime:")
         ? agent.id.slice(8)
@@ -327,12 +372,14 @@ export function SkillDetail(props: {
       return isTargetLocked(rt) === undefined;
     });
 
-  const everyone = () =>
+  const everyone = (): boolean =>
     ableTargets().length > 0 &&
     ableTargets().every((agent) => isTargetActive(agent));
 
   const toggleAll = (): void => {
-    if (!props.canWrite || working() || skill().missing) return;
+    if (!props.canWrite || working() || skill().missing) {
+      return;
+    }
     const managed = ableTargets();
     const preserved = preservedTargets(managed, props.ticked);
     const keptLocked = managed
@@ -374,7 +421,7 @@ export function SkillDetail(props: {
     if (props.runtimes !== undefined) {
       const targetById = new Map(props.agents.map((t) => [t.id, t]));
       return props.runtimes.filter(isInstalledRuntime).map((rt) => {
-        const key = "runtime:" + rt.id;
+        const key = `runtime:${rt.id}`;
         const target = targetById.get(key);
         const locked = isTargetLocked(rt.id);
         const checked =
@@ -527,12 +574,16 @@ export function SkillDetail(props: {
   };
 
   const dotColor = (): string => {
-    if (skill().missing) return c().red;
-    if (marks().some((m) => m.tone === "warning")) return c().warning;
+    if (skill().missing) {
+      return c().red;
+    }
+    if (marks().some((m) => m.tone === "warning")) {
+      return c().warning;
+    }
     return enabledCount() > 0 ? c().green : c().faint;
   };
 
-  const sourceDetail = () =>
+  const sourceDetail = (): string =>
     sourceParts(skill().source)
       .filter((part) => part !== "")
       .join(" · ");
@@ -758,7 +809,9 @@ export function SkillDetail(props: {
                 testID={`skill-chip-${skill().id}-${entry().key}`}
                 onToggle={(checked) => {
                   const target = entry().target;
-                  if (!target) return;
+                  if (!target) {
+                    return;
+                  }
                   const next = checked
                     ? assignedTo(target, props.ticked)
                       ? [...props.ticked]
@@ -891,7 +944,9 @@ export function SkillDetail(props: {
           busy={at() === "update"}
           error={confirmFailure()?.text}
           onConfirm={() => void applyUpdate(true)}
-          onClose={() => confirming.set("")}
+          onClose={() => {
+            confirming.set("");
+          }}
         />
       </If>
       <If when={confirming() === "remove"}>
@@ -906,7 +961,9 @@ export function SkillDetail(props: {
           busy={at() === "remove"}
           error={confirmFailure()?.text}
           onConfirm={() => void remove()}
-          onClose={() => confirming.set("")}
+          onClose={() => {
+            confirming.set("");
+          }}
         />
       </If>
     </View>

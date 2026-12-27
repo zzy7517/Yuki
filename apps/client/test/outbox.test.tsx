@@ -117,8 +117,9 @@ test("on a phone the failed message keeps Retry, Edit and Discard under it", asy
   await app.press("label:Fail sends");
   await send(app, "from the phone");
   await app.waitFor("label:Not sent: from the phone");
-  for (const action of ["Retry", "Edit", "Discard"])
+  for (const action of ["Retry", "Edit", "Discard"]) {
     expect(app.shows(`label:${action}`)).toBe(true);
+  }
 });
 
 test("a message sent while the connection is down goes once it is back", async () => {
@@ -135,7 +136,9 @@ test("a message refresh preserves the next draft", async () => {
   const app = await fixture();
   await app.press("label:Hold sends");
   await send(app, "first");
-  for (const key of "ac") await app.keyboard.press(key);
+  for (const key of "ac") {
+    await app.keyboard.press(key);
+  }
   await app.press("label:Someone speaks");
   await app.press("label:Answer");
   await app.waitUntil(() => !inTranscript(app, "first"));

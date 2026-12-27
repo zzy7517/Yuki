@@ -50,7 +50,7 @@ test("stripMarkdownPreview handles empty input, escapes, autolinks, and referenc
   expect(stripMarkdownPreview("   \n\n  ")).toBe("");
   expect(
     stripMarkdownPreview(
-      "Visit <https://yuki.dev> or [guide][1] with \\*literal\\* _italic_ text",
+      String.raw`Visit <https://yuki.dev> or [guide][1] with \*literal\* _italic_ text`,
     ),
   ).toBe("Visit https://yuki.dev or guide with *literal* italic text");
 });

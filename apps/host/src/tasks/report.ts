@@ -4,7 +4,7 @@ import {
   splitReply,
   taskMessageMeta,
 } from "@yuki/client-contracts";
-import { messageOf } from "../store";
+import { messageOf } from "@yuki/host-core/store";
 import type { TaskRecord } from "./store";
 
 /** What `finish_task` is told. */
@@ -60,7 +60,9 @@ function deliveryTextOf(
   isReport: boolean,
 ): string {
   const text = candidate.text.trim();
-  if (text !== "") return text;
+  if (text !== "") {
+    return text;
+  }
   return isReport ? trailingAnswerText(candidate) : "";
 }
 
@@ -97,12 +99,19 @@ export function selectCompletionDelivery(
       meta.taskRole === "leader" ||
       meta.taskRole === "reviewer" ||
       meta.taskRole === "worker"
-    )
+    ) {
       continue;
-    if (row.runAgentId !== null && row.runAgentId !== undefined) continue;
-    if (!meta.taskReport && meta.taskRunId === null) continue;
+    }
+    if (row.runAgentId !== null && row.runAgentId !== undefined) {
+      continue;
+    }
+    if (!meta.taskReport && meta.taskRunId === null) {
+      continue;
+    }
     const text = deliveryTextOf(row, meta.taskReport);
-    if (text === "") continue;
+    if (text === "") {
+      continue;
+    }
     primary.push({ row, isReport: meta.taskReport, text });
   }
 
@@ -126,23 +135,30 @@ export function selectCompletionDelivery(
       meta.taskRole === "leader" ||
       meta.taskRole === "reviewer" ||
       meta.taskRole === "worker"
-    )
+    ) {
       continue;
+    }
     if (
       meta.progressForRunId !== null ||
       meta.progressForReplyId !== null ||
       meta.taskQuestion
-    )
+    ) {
       continue;
+    }
     if (
       row.data.delivery !== undefined ||
       row.data.joined !== undefined ||
       row.data.woke !== undefined
-    )
+    ) {
       continue;
-    if (row.text.startsWith("[Worker #")) continue;
+    }
+    if (row.text.startsWith("[Worker #")) {
+      continue;
+    }
     const text = row.text.trim();
-    if (text === "") continue;
+    if (text === "") {
+      continue;
+    }
     return {
       agentId: row.agentId,
       summary: text,
@@ -182,10 +198,14 @@ export function deliverReport(
   executorId: string,
   { summary, status }: Submission,
   canReview: boolean,
-) {
+): { agentId: string; text: string } | undefined {
   const conversationId = task.originConversationId;
-  if (conversationId === null || !deps.isFreeChat(conversationId)) return;
-  if (deps.alreadyDelivered(conversationId, task.id)) return;
+  if (conversationId === null || !deps.isFreeChat(conversationId)) {
+    return;
+  }
+  if (deps.alreadyDelivered(conversationId, task.id)) {
+    return;
+  }
   try {
     deps.post({
       conversationId,
@@ -205,9 +225,12 @@ export function deliverReport(
     deps.reactToResults() !== true ||
     makerId === null ||
     makerId === executorId
-  )
+  ) {
     return;
-  if (deps.agents.get(makerId) === undefined) return;
+  }
+  if (deps.agents.get(makerId) === undefined) {
+    return;
+  }
   const executor = deps.agents.get(executorId)?.name;
   return {
     agentId: makerId,
@@ -243,15 +266,18 @@ export function deliverCompletion(
   },
 ): void {
   const conversationId = task.originConversationId;
-  if (conversationId === null) return;
+  if (conversationId === null) {
+    return;
+  }
   const trimmed = summary.trim();
   const body =
-    trimmed && options?.hasEarlierReport
+    trimmed && options?.hasEarlierReport === true
       ? `${trimmed}\n\n(Latest executor reply; an earlier formal report is also on #${task.number} — use get_task #${task.number} if you need it.)`
       : trimmed;
   const text = formatTaskResultText(task, body || undefined);
-  if (deps.alreadyDelivered(conversationId, task.id, text, options?.source))
+  if (deps.alreadyDelivered(conversationId, task.id, text, options?.source)) {
     return;
+  }
   try {
     deps.post({
       conversationId,

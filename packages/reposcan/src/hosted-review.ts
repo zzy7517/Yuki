@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { runCommand } from "./commands";
 import { devNull } from "node:os";
 import { gitEnv } from "./git";
 import {
@@ -15,95 +15,90 @@ import type {
   WorkspacePullRequestReply,
   WorkspacePullRequestDetailsRequest,
   WorkspacePullRequestDetailsReply,
-} from "./workspace-ops";
+} from "./workspace-types";
 
 /** Pin badge lookups to the checkout's remote host and project. Never pass URL credentials to a CLI. */
 export function reviewRepo(remote: string): string | undefined {
-  const scp = /^git@([\w.-]+):(.+)$/.exec(remote);
+  const scp = /^git@([\w.-]+):(.+)$/u.exec(remote);
   try {
     const url = new URL(scp ? `ssh://${scp[1]}/${scp[2]}` : remote);
     if (
       !["https:", "http:", "ssh:"].includes(url.protocol) ||
       url.search ||
       url.hash
-    )
+    ) {
       return;
-    const path = url.pathname.replace(/\/$/, "").replace(/\.git$/, "");
-    if (!/^(\/[\w.-]+){2,}$/.test(path)) return;
+    }
+    const path = url.pathname.replace(/\/$/u, "").replace(/\.git$/u, "");
+    if (!/^(\/[\w.-]+){2,}$/u.test(path)) {
+      return;
+    }
     return (url.protocol === "ssh:" ? url.hostname : url.host) + path;
   } catch {
     return;
   }
 }
 
-const PR_CLI_TIMEOUT_MS = 5_000;
+const PR_CLI_TIMEOUT_MS = 5000;
 const PR_CLI_MAX_BUFFER = 256 * 1024;
 
-export function defaultExec(
+export async function defaultExec(
   command: string,
   args: readonly string[],
   cwd: string,
   options: WorkspaceExecOptions = {},
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<WorkspaceExecResult> {
-  return new Promise((resolve) => {
-    const child = execFile(
-      command,
-      [...args],
-      {
-        cwd,
-        timeout: options.timeoutMs ?? PR_CLI_TIMEOUT_MS,
-        maxBuffer: options.maxBuffer ?? PR_CLI_MAX_BUFFER,
-        windowsHide: true,
-        env: {
-          ...gitEnv(environment),
-          GH_PROMPT_DISABLED: "1",
-          GLAB_NO_PROMPT: "1",
-          GIT_TERMINAL_PROMPT: "0",
-          ...(command === "git"
-            ? {
-                GIT_NO_LAZY_FETCH: "1",
-                GIT_ALLOW_PROTOCOL: "",
-                GIT_NO_REPLACE_OBJECTS: "1",
-              }
-            : {}),
-          ...(options.previewSource
-            ? {
-                GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(
-                  options.previewSource,
-                ),
-                GIT_CONFIG_NOSYSTEM: "1",
-                GIT_CONFIG_GLOBAL: devNull,
-                GIT_CONFIG_COUNT: "0",
-                GIT_CONFIG_PARAMETERS: "",
-                GIT_ATTR_NOSYSTEM: "1",
-              }
-            : {}),
-        },
+  try {
+    const { stdout } = await runCommand(command, args, {
+      cwd,
+      timeout: options.timeoutMs ?? PR_CLI_TIMEOUT_MS,
+      maxBuffer: options.maxBuffer ?? PR_CLI_MAX_BUFFER,
+      env: {
+        ...gitEnv(environment),
+        GH_PROMPT_DISABLED: "1",
+        GLAB_NO_PROMPT: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        ...(command === "git"
+          ? {
+              GIT_NO_LAZY_FETCH: "1",
+              GIT_ALLOW_PROTOCOL: "",
+              GIT_NO_REPLACE_OBJECTS: "1",
+            }
+          : {}),
+        ...(options.previewSource !== undefined && options.previewSource !== ""
+          ? {
+              GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(
+                options.previewSource,
+              ),
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: devNull,
+              GIT_CONFIG_COUNT: "0",
+              GIT_CONFIG_PARAMETERS: "",
+              GIT_ATTR_NOSYSTEM: "1",
+            }
+          : {}),
       },
-      (error, stdout) => {
-        // merge-tree exits 1 with a complete conflict list. Never parse a timeout or partial output.
-        if (
-          error &&
-          !(
-            options.previewSource &&
-            args[0] === "merge-tree" &&
-            error.code === 1 &&
-            !error.killed
-          )
-        ) {
-          resolve({ ok: false, stdout: "" });
-          return;
-        }
-        resolve({
-          ok: true,
-          stdout: typeof stdout === "string" ? stdout : String(stdout),
-        });
-      },
-    );
-    child.stdin?.on("error", () => {});
-    child.stdin?.end();
-  });
+    });
+    return { ok: true, stdout };
+  } catch (error) {
+    // merge-tree exits 1 with a complete conflict list. Never parse a timeout or partial output.
+    if (
+      options.previewSource !== undefined &&
+      options.previewSource !== "" &&
+      args[0] === "merge-tree" &&
+      error instanceof Error &&
+      "code" in error &&
+      error.code === 1 &&
+      "killed" in error &&
+      error.killed === false &&
+      "stdout" in error &&
+      typeof error.stdout === "string"
+    ) {
+      return { ok: true, stdout: error.stdout };
+    }
+    return { ok: false, stdout: "" };
+  }
 }
 
 /** Detect whether a Git remote URL points to GitLab or GitHub (default). */
@@ -112,8 +107,8 @@ export function detectPullRequestProvider(
 ): "github" | "gitlab" {
   const trimmed = remoteUrl.trim();
   let host = "";
-  const sshMatch = /^[^@\s]+@([^:/\s]+):/.exec(trimmed);
-  if (sshMatch?.[1]) {
+  const sshMatch = /^[^@\s]+@([^:/\s]+):/u.exec(trimmed);
+  if (sshMatch?.[1] !== undefined && sshMatch[1] !== "") {
     host = sshMatch[1].toLowerCase();
   } else {
     try {
@@ -141,26 +136,39 @@ function repoHost(repo: string): string {
   return (slash > 0 ? repo.slice(0, slash) : repo).toLowerCase();
 }
 
-function parseReviewUrl(url: string, lab: boolean) {
-  if (!isSafeHttpUrl(url)) return;
+function parseReviewUrl(
+  url: string,
+  lab: boolean,
+): { host: string; repo: string; number: number } | undefined {
+  if (!isSafeHttpUrl(url)) {
+    return;
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
     return;
   }
-  if (parsed.search || parsed.hash) return;
+  if (parsed.search || parsed.hash) {
+    return;
+  }
   const marker = lab ? "/-/merge_requests/" : "/pull/";
   const at = parsed.pathname.lastIndexOf(marker);
-  if (at <= 0) return;
+  if (at <= 0) {
+    return;
+  }
   const repoPath = parsed.pathname.slice(0, at);
   const id = parsed.pathname.slice(at + marker.length);
   const validPath = lab
-    ? /^(\/[\w.-]+){2,}$/.test(repoPath)
-    : /^\/[\w.-]+\/[\w.-]+$/.test(repoPath);
-  if (!validPath || !/^[1-9]\d*$/.test(id)) return;
+    ? /^(\/[\w.-]+){2,}$/u.test(repoPath)
+    : /^\/[\w.-]+\/[\w.-]+$/u.test(repoPath);
+  if (!validPath || !/^[1-9]\d*$/u.test(id)) {
+    return;
+  }
   const number = Number(id);
-  if (!Number.isSafeInteger(number)) return;
+  if (!Number.isSafeInteger(number)) {
+    return;
+  }
   return {
     host: parsed.host.toLowerCase(),
     repo: (parsed.host + repoPath).toLowerCase(),
@@ -168,14 +176,21 @@ function parseReviewUrl(url: string, lab: boolean) {
   };
 }
 
-function reviewNumber(url: string, repo: string, lab: boolean) {
+function reviewNumber(
+  url: string,
+  repo: string,
+  lab: boolean,
+): number | undefined {
   const parsed = parseReviewUrl(url, lab);
   return parsed?.repo === repo.toLowerCase() ? parsed.number : undefined;
 }
 
 function cachedGithubRepo(exec: Exec, repo: string): string | undefined {
   const entry = canonicalRepos.get(exec)?.get(repo.toLowerCase());
-  return entry && entry.expiresAt > Date.now() && entry.repo
+  return entry &&
+    entry.expiresAt > Date.now() &&
+    entry.repo !== null &&
+    entry.repo !== ""
     ? entry.repo
     : undefined;
 }
@@ -189,7 +204,9 @@ async function resolveGithubRepo(
   const key = repo.toLowerCase();
   let cache = canonicalRepos.get(exec);
   const cached = cache?.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.repo ?? undefined;
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.repo ?? undefined;
+  }
   const reply = await exec(
     "gh",
     ["repo", "view", repo, "--json", "url"],
@@ -207,7 +224,8 @@ async function resolveGithubRepo(
           ? reviewRepo(data.url)
           : undefined;
       if (
-        candidate &&
+        candidate !== undefined &&
+        candidate !== "" &&
         repoHost(candidate) === repoHost(repo) &&
         candidate.toLowerCase() !== key
       ) {
@@ -225,11 +243,16 @@ async function resolveGithubRepo(
   cache.set(key, {
     repo: resolved ?? null,
     expiresAt:
-      Date.now() + (resolved ? REPO_CACHE_TTL_MS : REPO_CACHE_MISS_TTL_MS),
+      Date.now() +
+      (resolved !== undefined && resolved !== ""
+        ? REPO_CACHE_TTL_MS
+        : REPO_CACHE_MISS_TTL_MS),
   });
   if (cache.size > REPO_CACHE_MAX) {
     const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
   }
   return resolved;
 }
@@ -238,13 +261,18 @@ function positive(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-function sameProject(row: Record<string, unknown>, lab: boolean) {
-  if (!lab)
+function sameProject(
+  row: Record<string, unknown>,
+  lab: boolean,
+): boolean | undefined {
+  if (!lab) {
     return typeof row.isCrossRepository === "boolean"
       ? !row.isCrossRepository
       : undefined;
-  if (positive(row.source_project_id) && positive(row.target_project_id))
+  }
+  if (positive(row.source_project_id) && positive(row.target_project_id)) {
     return row.source_project_id === row.target_project_id;
+  }
   return undefined;
 }
 
@@ -262,10 +290,16 @@ function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
   const expected = repo.toLowerCase();
   let otherSameHost = false;
   for (const row of rows) {
-    if (!record(row) || typeof row.url !== "string") continue;
+    if (!record(row) || typeof row.url !== "string") {
+      continue;
+    }
     const parsed = parseReviewUrl(row.url, false);
-    if (!parsed || parsed.host !== host) continue;
-    if (parsed.repo === expected) return false;
+    if (!parsed || parsed.host !== host) {
+      continue;
+    }
+    if (parsed.repo === expected) {
+      return false;
+    }
     otherSameHost = true;
   }
   return otherSameHost;
@@ -296,8 +330,9 @@ function parseReviewRows(
       if (
         same === false ||
         (typeof source === "string" && source !== target.branch)
-      )
+      ) {
         continue;
+      }
       if (
         same === undefined ||
         source !== target.branch ||
@@ -314,15 +349,19 @@ function parseReviewRows(
       const draft = lab
         ? row.draft === true || row.work_in_progress === true
         : row.isDraft === true;
-      if (!open || number > open.number)
+      if (!open || number > open.number) {
         open = { ...item, state: draft ? "draft" : "open" };
+      }
     } else if (state === "merged" || state === "closed") {
       if (
-        (state === "merged" || target?.details) &&
+        (state === "merged" || target?.details === true) &&
         (!past || number > past.number)
-      )
+      ) {
         past = { ...item, state };
-    } else invalid = true;
+      }
+    } else {
+      invalid = true;
+    }
   }
   return open ?? past ?? (invalid ? undefined : null);
 }
@@ -335,11 +374,15 @@ function parseReviews(
   return rows ? (parseReviewRows(rows, lab) ?? null) : null;
 }
 
-export function parseGhPullRequests(raw: string) {
+export function parseGhPullRequests(
+  raw: string,
+): WorkspacePullRequestView | null {
   return parseReviews(raw, false);
 }
 
-export function parseGlabMergeRequests(raw: string) {
+export function parseGlabMergeRequests(
+  raw: string,
+): WorkspacePullRequestView | null {
   return parseReviews(raw, true);
 }
 
@@ -358,7 +401,7 @@ async function listGhPullRequest(
     [
       "pr",
       "list",
-      "--head=" + branch,
+      `--head=${branch}`,
       "--state",
       "all",
       "--limit",
@@ -371,13 +414,17 @@ async function listGhPullRequest(
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS },
   );
-  if (!result.ok) return;
+  if (!result.ok) {
+    return;
+  }
   const rows = parseJsonRows(result.stdout);
-  if (!rows) return;
+  if (!rows) {
+    return;
+  }
   let pullRequest = parseReviewRows(rows, false, effective);
   if (!pullRequest && hasRedirectCandidate(rows, repo)) {
     const canonical = await resolveGithubRepo(root, repo, exec);
-    if (canonical) {
+    if (canonical !== undefined && canonical !== "") {
       pullRequest = parseReviewRows(rows, false, {
         ...effective,
         repo: canonical,
@@ -394,7 +441,7 @@ async function findReview(
   details = false,
 ): Promise<WorkspacePullRequestView | null | undefined> {
   const { root, remoteName } = req;
-  const git = async (...args: string[]) => {
+  const git = async (...args: string[]): Promise<string | undefined> => {
     const result = await deps.git(
       args,
       root,
@@ -403,26 +450,39 @@ async function findReview(
     );
     return result.ok ? result.stdout.trim() : undefined;
   };
-  const branch = req.branch?.trim() || (await git("branch", "--show-current"));
+  const branch =
+    (req.branch?.trim() ?? "") || (await git("branch", "--show-current"));
   if (
-    !branch ||
+    branch === undefined ||
+    branch === "" ||
     !isValidBranchRef(branch) ||
     (!details && (branch === "main" || branch === "master")) ||
     (remoteName !== undefined && !isValidBranchRef(remoteName))
-  )
+  ) {
     return null;
+  }
   let url = await git("remote", "get-url", remoteName ?? "origin");
   // Legacy callers with no selected remote can still use a single non-origin remote.
-  if (!url && remoteName === undefined) {
+  if ((url === undefined || url === "") && remoteName === undefined) {
     const only = await git("remote");
-    if (only === undefined) return;
-    if (only === "") return null;
-    if (isValidBranchRef(only)) url = await git("remote", "get-url", only);
+    if (only === "") {
+      return null;
+    }
+    if (only !== undefined && isValidBranchRef(only)) {
+      url = await git("remote", "get-url", only);
+    }
   }
-  if (!url) return;
-  const repo = reviewRepo(url);
-  if (!repo || (req.canonicalKey && canonicalRepoKey(url) !== req.canonicalKey))
-    return;
+  const repo = url === undefined || url === "" ? undefined : reviewRepo(url);
+  if (
+    url === undefined ||
+    repo === undefined ||
+    repo === "" ||
+    (req.canonicalKey !== undefined &&
+      req.canonicalKey !== "" &&
+      canonicalRepoKey(url) !== req.canonicalKey)
+  ) {
+    return undefined;
+  }
   const target = { root, repo, branch, details };
   const exec = deps.exec ?? defaultExec;
   if (detectPullRequestProvider(url) === "gitlab") {
@@ -431,14 +491,14 @@ async function findReview(
       [
         "mr",
         "list",
-        "--source-branch=" + branch,
+        `--source-branch=${branch}`,
         "--all",
         "--per-page",
         "5",
         "-F",
         "json",
         "--repo",
-        "https://" + repo,
+        `https://${repo}`,
       ],
       root,
       { timeoutMs: PR_CLI_TIMEOUT_MS },
@@ -471,14 +531,21 @@ export async function workspacePullRequestDetails(
       "checking the reviewed branch",
       { limitMs: 3000 },
     );
-    if (!current.ok) return unavailable;
-    if (current.stdout.trim() !== req.branch)
+    if (!current.ok) {
+      return unavailable;
+    }
+    if (current.stdout.trim() !== req.branch) {
       return { details: null, error: "branch_changed" };
+    }
     return undefined;
   };
   const before = await checkBranch();
-  if (before) return before;
-  if (!req.branch) return { details: null };
+  if (before) {
+    return before;
+  }
+  if (!req.branch) {
+    return { details: null };
+  }
   const reply = await readDetails(req, deps);
   return (await checkBranch()) ?? reply;
 }
@@ -492,38 +559,50 @@ async function readDetails(
 ): Promise<WorkspacePullRequestDetailsReply> {
   const { root, branch } = req;
   const review = await findReview(req, deps, true);
-  if (review === undefined) return unavailable;
-  if (review === null) return { details: null };
+  if (review === undefined) {
+    return unavailable;
+  }
+  if (review === null) {
+    return { details: null };
+  }
   const lab = detectPullRequestProvider(review.url) === "gitlab";
   const repo = parseReviewUrl(review.url, lab)?.repo;
-  if (!repo) return unavailable;
+  if (repo === undefined || repo === "") {
+    return unavailable;
+  }
   const exec = deps.exec ?? defaultExec;
   const number = String(review.number);
-  const fields =
-    badgeFields +
-    ",updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews";
+  const fields = `${
+    badgeFields
+  },updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews`;
   const result = await exec(
     lab ? "glab" : "gh",
     lab
-      ? ["mr", "view", number, "--output", "json", "--repo", "https://" + repo]
+      ? ["mr", "view", number, "--output", "json", "--repo", `https://${repo}`]
       : ["pr", "view", number, "--json", fields, "--repo", repo],
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
   );
-  if (!result.ok) return unavailable;
+  if (!result.ok) {
+    return unavailable;
+  }
   let row: unknown;
   try {
     row = JSON.parse(result.stdout);
   } catch {
     return unavailable;
   }
-  if (!record(row)) return unavailable;
+  if (!record(row)) {
+    return unavailable;
+  }
   const view = parseReviewRows([row], lab, {
     root,
     repo,
     branch,
     details: true,
   });
-  if (!view || view.number !== review.number) return unavailable;
+  if (!view || view.number !== review.number) {
+    return unavailable;
+  }
   return { details: await describeReview(view, row, lab, root, exec) };
 }

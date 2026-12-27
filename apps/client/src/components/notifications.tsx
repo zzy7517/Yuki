@@ -1,26 +1,15 @@
 import {
-  cleanup,
-  effect,
-  Overlay,
-  safeArea,
-  signal,
-  untracked,
-  View,
-  windowSize,
-} from "nsh";
-import { uiText } from "../i18n";
-import { ConnectMachineButton } from "./machine-link";
-import { Host } from "../services/host";
-import { Button } from "../ui/button";
-import { CopyButton } from "../ui/copy-button";
-import { Selectable } from "../ui/selectable";
-import { Regular } from "../ui/density";
-import { hasVisibleProgress, ProgressStack } from "./progress-notification";
-import { screenInsets } from "../ui/safe-area";
-import { Icon, Label } from "../ui/text";
-import { colors, fill, row, Screen } from "./theme";
-import { hasToasts, ToastStack } from "./toast";
-import {
+  Button,
+  CopyButton,
+  Selectable,
+  Regular,
+  screenInsets,
+  Icon,
+  Label,
+  colors,
+  fill,
+  row,
+  Screen,
   border,
   control,
   icon,
@@ -29,7 +18,25 @@ import {
   shadow,
   space,
   weight,
-} from "./tokens";
+} from "../ui";
+import {
+  cleanup,
+  effect,
+  Overlay,
+  safeArea,
+  signal,
+  untracked,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
+import { uiText } from "../i18n";
+import { ConnectMachineButton } from "./machine-link";
+import { Host } from "../services/host";
+
+import { hasVisibleProgress, ProgressStack } from "./progress-notification";
+
+import { hasToasts, ToastStack } from "./toast";
 
 const hostErrorMaxWidth = 480;
 const wideNotificationWidth = 1080;
@@ -65,7 +72,7 @@ let lastErrorKey = "";
 function HostErrorAlert(props: {
   host: NonNullable<ReturnType<typeof Host>>;
   phone: () => boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   effect(() => {
     const key = `${props.host.error()}\0${props.host.errorDetail()}`;
@@ -143,7 +150,9 @@ function HostErrorAlert(props: {
               hoverTone="ink"
               expanded={errorDetailsOpen()}
               style={{ alignSelf: "flex-start", paddingHorizontal: space[4] }}
-              onPress={() => errorDetailsOpen.set(!errorDetailsOpen())}
+              onPress={() => {
+                errorDetailsOpen.set(!errorDetailsOpen());
+              }}
             />
           </If>
         </View>
@@ -151,7 +160,9 @@ function HostErrorAlert(props: {
           {/* A machine not connected refused the action: connecting it is the way out, here. */}
           <ConnectMachineButton
             machineId={props.host.errorMachine()}
-            onConnect={() => props.host.error.set("")}
+            onConnect={() => {
+              props.host.error.set("");
+            }}
           />
           <If when={!props.phone() && props.host.errorDetail()}>
             <Button
@@ -166,7 +177,9 @@ function HostErrorAlert(props: {
               labelTone="muted"
               hoverTone="ink"
               expanded={errorDetailsOpen()}
-              onPress={() => errorDetailsOpen.set(!errorDetailsOpen())}
+              onPress={() => {
+                errorDetailsOpen.set(!errorDetailsOpen());
+              }}
             />
           </If>
           <Button
@@ -232,11 +245,16 @@ export function NotificationHost(props: {
   phone?: boolean;
   active?: boolean;
   depth?: number;
-}) {
+}): JSX.Element {
   // Read surface safe-area insets outside the `<Overlay>` it pads (safe-area.tsx), and preserve
   // window `safeArea()` inside native `<Dialog>` surfaces whose own `safeAreaInsets()` starts at 0.
   const surfaceInsets = screenInsets();
-  const insets = () => {
+  const insets = (): {
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+  } => {
     const root = safeArea();
     const surface = surfaceInsets();
     return {
@@ -257,7 +275,9 @@ export function NotificationHost(props: {
       if (active) {
         activeHosts.update((all) => {
           const existing = all.find((entry) => entry.id === id);
-          if (existing && existing.depth === depth) return all;
+          if (existing && existing.depth === depth) {
+            return all;
+          }
           return [
             ...all.filter((entry) => entry.id !== id),
             { id, depth, seq: ++nextHostSeq },
@@ -268,17 +288,18 @@ export function NotificationHost(props: {
       }
     });
   });
-  cleanup(() =>
-    activeHosts.update((all) => all.filter((entry) => entry.id !== id)),
-  );
+  cleanup(() => {
+    activeHosts.update((all) => all.filter((entry) => entry.id !== id));
+  });
 
-  const phone = () =>
+  const phone = (): boolean =>
     props.phone ?? (layout() === "phone" || windowSize().width < 600);
-  const isTop = () => topHostId(activeHosts()) === id;
-  const hasError = () => Boolean(host?.error());
-  const hasAny = () => hasToasts() || hasVisibleProgress() || hasError();
+  const isTop = (): boolean => topHostId(activeHosts()) === id;
+  const hasError = (): boolean => Boolean(host?.error());
+  const hasAny = (): boolean =>
+    hasToasts() || hasVisibleProgress() || hasError();
   // Top-center Toast (356) + top-right Progress (320) need >= 1080px usable width to clear horizontally.
-  const stackedTop = () =>
+  const stackedTop = (): boolean =>
     phone() ||
     (hasToasts() &&
       hasVisibleProgress() &&

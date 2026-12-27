@@ -1,13 +1,16 @@
-import type { JSX, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type ViewStyle, View } from "nsh";
+
 import { Tooltip as BaseTooltip } from "nsh/base";
 import { colors } from "./theme";
 import { radius, shadow, space } from "./tokens";
 import { Label } from "./text";
 
 /** A hover hint drawn as a small dark label (a bare string tooltip draws nothing on the web). */
-export function hint(text: string | undefined, c: ReturnType<typeof colors>) {
-  return text ? (
+export function hint(
+  text: string | undefined,
+  c: ReturnType<typeof colors>,
+): JSX.Element {
+  return text !== undefined && text !== "" ? (
     <View
       style={{
         paddingHorizontal: space[8],
@@ -34,7 +37,7 @@ export function Tooltip(props: {
   margin?: number;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <BaseTooltip

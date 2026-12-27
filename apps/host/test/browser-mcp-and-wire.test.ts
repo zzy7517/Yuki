@@ -10,6 +10,7 @@
  *    `result.effects` + upload `realpath` containment + real Wire JPEG screencast + HITL takeover
  *    & `secretTaint` blocking + client disconnect survival.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   defaultRuntimes,
   type McpServer,
@@ -163,7 +164,11 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       conversationId: projectChat.id,
       text: "ORDINARY_PROJECT_CHAT",
     });
-    await world.settled(projectChat.id, pSent.replies[0]!.id, "done");
+    await world.settled(
+      projectChat.id,
+      expectPresent(pSent.replies[0]).id,
+      "done",
+    );
     expect(observed.get("ORDINARY_PROJECT_CHAT")?.map((s) => s.name)).toEqual([
       YUKI_MCP_BRIDGE_NAME,
       YUKI_BROWSER_MCP_NAME,
@@ -178,7 +183,11 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       conversationId: freeChat.id,
       text: "ORDINARY_FREE_CHAT",
     });
-    await world.settled(freeChat.id, fSent.replies[0]!.id, "done");
+    await world.settled(
+      freeChat.id,
+      expectPresent(fSent.replies[0]).id,
+      "done",
+    );
     expect(observed.get("ORDINARY_FREE_CHAT")?.map((s) => s.name)).toEqual([
       YUKI_MCP_BRIDGE_NAME,
       YUKI_BROWSER_MCP_NAME,
@@ -217,7 +226,11 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       conversationId: claudeLeader.conversationId,
       text: "LEADER_CLAUDE",
     });
-    await world.settled(claudeLeader.conversationId, l1.replies[0]!.id, "done");
+    await world.settled(
+      claudeLeader.conversationId,
+      expectPresent(l1.replies[0]).id,
+      "done",
+    );
     expect(observed.get("LEADER_CLAUDE")?.map((s) => s.name)).toEqual([
       YUKI_MCP_BRIDGE_NAME,
     ]);
@@ -237,7 +250,11 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       conversationId: codexLeader.conversationId,
       text: "LEADER_CODEX",
     });
-    await world.settled(codexLeader.conversationId, l2.replies[0]!.id, "done");
+    await world.settled(
+      codexLeader.conversationId,
+      expectPresent(l2.replies[0]).id,
+      "done",
+    );
     expect(observed.get("LEADER_CODEX")?.map((s) => s.name)).toEqual([
       YUKI_MCP_BRIDGE_NAME,
     ]);
@@ -249,7 +266,9 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       owner: () => ({ conversationId: projectChat.id }),
       isLeader: () => becameLeader,
     });
-    const nodesTool = tools.find((t) => t.name === "browser_nodes")!;
+    const nodesTool = expectPresent(
+      tools.find((t) => t.name === "browser_nodes"),
+    );
     const okRes = await nodesTool.handler(
       {},
       { signal: new AbortController().signal },
@@ -274,7 +293,7 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       });
     expect(sharedBrowserServer).toBeDefined();
     try {
-      const httpServer = sharedBrowserServer!.server;
+      const httpServer = expectPresent(sharedBrowserServer).server;
       if (!("type" in httpServer) || httpServer.type !== "http") {
         throw new Error("Expected HTTP MCP server");
       }
@@ -331,7 +350,7 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
     const agy = await world.agent("AgyWorker", "antigravity");
     const free = await world.conversation(agy.homeProjectId, [agy.id]);
     const s1 = await world.send({ conversationId: free.id, text: "AGY_CHAT" });
-    await world.settled(free.id, s1.replies[0]!.id, "done");
+    await world.settled(free.id, expectPresent(s1.replies[0]).id, "done");
 
     const chatServers = seen.get("AGY_CHAT") ?? [];
     expect(chatServers.map((s) => s.name)).toEqual([
@@ -353,7 +372,11 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
       conversationId: globalLeader.conversationId,
       text: "AGY_LEADER",
     });
-    await world.settled(globalLeader.conversationId, s2.replies[0]!.id, "done");
+    await world.settled(
+      globalLeader.conversationId,
+      expectPresent(s2.replies[0]).id,
+      "done",
+    );
     expect(seen.get("AGY_LEADER")?.map((s) => s.name)).toEqual([
       YUKI_MCP_BRIDGE_NAME,
     ]);
@@ -449,7 +472,9 @@ describeWithChrome(
         res.end(FIXTURE_HTML);
       });
       await new Promise<void>((resolve) => {
-        httpServer!.listen(0, "127.0.0.1", () => resolve());
+        expectPresent(httpServer).listen(0, "127.0.0.1", () => {
+          resolve();
+        });
       });
       const addr = httpServer.address() as AddressInfo;
       baseUrl = `http://127.0.0.1:${String(addr.port)}`;
@@ -458,9 +483,11 @@ describeWithChrome(
     afterAll(async () => {
       await world?.stop();
       if (httpServer !== null) {
-        await new Promise<void>((resolve) =>
-          httpServer!.close(() => resolve()),
-        );
+        await new Promise<void>((resolve) => {
+          expectPresent(httpServer).close(() => {
+            resolve();
+          });
+        });
       }
       if (root !== "") {
         rmSync(root, { recursive: true, force: true });
@@ -491,7 +518,7 @@ describeWithChrome(
         runtimes: registryOf(runtime),
         browsers: {
           managedLaunch: {
-            executablePath: discoveredChrome.executablePath!,
+            executablePath: expectPresent(discoveredChrome.executablePath),
             noSandbox: true,
           },
         },
@@ -500,20 +527,20 @@ describeWithChrome(
       const { project } = await world.project(workDir);
       const agent = await world.agent("BrowserWorker", "claude");
       const chat = await world.workerChat(project.id, agent.id);
-      const dirId = project.directories![0]!.id;
+      const dirId = expectPresent(expectPresent(project.directories)[0]).id;
       const wireTarget = { conversationId: chat.id, directoryId: dirId };
 
       // Open session so host mounts `yuki-browser` MCP server for this workspace.
       const wake = await world.send({ conversationId: chat.id, text: "wake" });
-      await world.settled(chat.id, wake.replies[0]!.id, "done");
+      await world.settled(chat.id, expectPresent(wake.replies[0]).id, "done");
       expect(capturedServer).toBeDefined();
-      const mcp = capturedServer!;
+      const mcp = expectPresent(capturedServer);
 
       const callTool = async (
         name: string,
         args: Record<string, unknown>,
       ): Promise<McpCallResult> =>
-        await callHttpMcp<McpCallResult>(mcp, "tools/call", {
+        callHttpMcp<McpCallResult>(mcp, "tools/call", {
           name,
           arguments: args,
         });
@@ -539,9 +566,9 @@ describeWithChrome(
       const findRef = (label: string): string => {
         const line = snap.tree
           .split("\n")
-          .find((row) => row.includes(label) && /\[ref=@e\d+\b/.test(row));
-        const match = line?.match(/\[ref=(@e\d+)\b/);
-        if (!match?.[1]) {
+          .find((row) => row.includes(label) && /\[ref=@e\d+\b/u.test(row));
+        const match = line?.match(/\[ref=(@e\d+)\b/u);
+        if (match?.[1] === undefined || match[1] === "") {
           throw new Error(
             `Could not find ref for "${label}" in:\n${snap.tree}`,
           );
@@ -607,7 +634,7 @@ describeWithChrome(
         entries: expect.arrayContaining([
           expect.objectContaining({
             text: "host-e2e-synthetic-error",
-            url: baseUrl + "/",
+            url: `${baseUrl}/`,
           }),
         ]),
       });
@@ -712,13 +739,15 @@ describeWithChrome(
         "real JPEG screencast frame over wire",
         15_000,
       );
-      expect(fitsBrowserFrameData(frames[0]!.jpegBase64)).toBe(true);
-      expect(frames[0]!.viewerId).toBe("wire-viewer-1");
+      expect(fitsBrowserFrameData(expectPresent(frames[0]).jpegBase64)).toBe(
+        true,
+      );
+      expect(expectPresent(frames[0]).viewerId).toBe("wire-viewer-1");
       await world.call("taskWorkspace", "browserFrameAck", {
         ...wireTarget,
         browserId,
         viewerId: "wire-viewer-1",
-        seq: frames[0]!.seq,
+        seq: expectPresent(frames[0]).seq,
       });
 
       // A screencast frame can arrive before Chromium applies autofocus on page 2.
@@ -818,7 +847,7 @@ describeWithChrome(
         wireTarget,
       );
       expect(listAfterDetach.browsers).toHaveLength(1);
-      expect(listAfterDetach.browsers[0]!.viewerCount).toBe(0);
+      expect(expectPresent(listAfterDetach.browsers[0]).viewerCount).toBe(0);
 
       const closed = parseJson<{ closed: boolean }>(
         await callTool("browser_close", { browserId }),

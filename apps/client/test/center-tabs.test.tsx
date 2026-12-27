@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/center-tabs.tsx";
@@ -74,6 +75,11 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   // The host publishes the new chat before returning its draft to the menu.
   expect(sent(app)).not.toContain("conversations.discardDraft");
   await app.waitFor("id:temp-session-bar");
+  expect(
+    app.shows(
+      String.raw`id:temp-session-bar >> text:/^\/Users\/zhongyuanzhang\/test\/Setsuna$/`,
+    ),
+  ).toBe(true);
   await app.type(composerInput, "第一轮问题");
   await app.keyboard.press("enter");
   await app.waitFor(
@@ -287,7 +293,7 @@ test("one file tab follows Changes and Files while preserving edits, keyboard fo
   const app = await openAt(1440, "en-US");
   await app.waitFor(composerInput);
   await app.type(composerInput, "draft");
-  const add = app.layout("id:center-tab-add")!;
+  const add = expectPresent(app.layout("id:center-tab-add"));
   const path = "id:workspace-panel >> label:src/login.ts";
   await app.press("id:workspace-panel >> label:Files");
   await app.press(path);
@@ -304,7 +310,7 @@ test("one file tab follows Changes and Files while preserving edits, keyboard fo
   await app.press(path);
   await app.waitFor("label:File contents");
   expect(app.value("label:File contents")).toContain("edited");
-  expect(app.layout("id:center-tab-add")!.x).toBe(add.x);
+  expect(expectPresent(app.layout("id:center-tab-add")).x).toBe(add.x);
   await app.press("id:center-tab-main");
   expect(app.texts()).toContain("draft");
   await app.press("role:tab[login.ts]");
@@ -375,7 +381,9 @@ test("pressing a session tab gives the keyboard only to its visible composer", a
   await app.keyboard.press("x");
   expect(app.texts()).toContain("x");
   await app.press("id:center-tab-main");
-  for (const key of "abc") await app.keyboard.press(key);
+  for (const key of "abc") {
+    await app.keyboard.press(key);
+  }
   expect(app.texts()).toContain("abc");
   await app.press("id:center-tab-session:temp-t2-1");
   await app.keyboard.press("y");
@@ -397,8 +405,8 @@ const scenarioApp = (scenario: string) =>
 test("a wide saved workspace panel cannot cover the only task add button", async () => {
   const app = await scenarioApp("widePanes");
   await app.waitFor("id:workspace-panel");
-  const button = app.layout("id:center-tab-add")!;
-  const panel = app.layout("id:workspace-panel")!;
+  const button = expectPresent(app.layout("id:center-tab-add"));
+  const panel = expectPresent(app.layout("id:workspace-panel"));
   expect(button.x + button.width).toBeLessThanOrEqual(panel.x);
   expect(app.shows("id:center-tab-bar")).toBe(false);
   await app.press("id:center-tab-add");

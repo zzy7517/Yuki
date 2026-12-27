@@ -66,7 +66,9 @@ export function createZenLayoutState(sidebarCollapsedPref: SidebarPreference) {
   function registerRightPanel(panel: ZenRightPanel): () => void {
     rightPanel.set(panel);
     return () => {
-      if (rightPanel() === panel) rightPanel.set(null);
+      if (rightPanel() === panel) {
+        rightPanel.set(null);
+      }
     };
   }
 
@@ -79,7 +81,9 @@ export function createZenLayoutState(sidebarCollapsedPref: SidebarPreference) {
     if (leftCollapsed && !rightOpen) {
       zenMode.set(false);
       sidebarCollapsedPref.set(false);
-      if (hasAvailableRightPanel()) rightPanel()?.reveal();
+      if (hasAvailableRightPanel()) {
+        rightPanel()?.reveal();
+      }
       return;
     }
     zenMode.set(!zenMode());

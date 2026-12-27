@@ -15,20 +15,28 @@ interface DisclosureOptions {
  */
 export function createDisclosure(options: DisclosureOptions = {}) {
   const own = signal(options.defaultOpen ?? false);
-  const open = () => (options.open ? options.open() : own());
-  const animated = () => options.animated ?? true;
+  const open = (): boolean => (options.open ? options.open() : own());
+  const animated = (): boolean => options.animated ?? true;
 
-  function setOpen(next: boolean) {
-    if (next === open()) return;
-    if (animated()) foldNext();
-    if (!options.open) own.set(next);
+  function setOpen(next: boolean): void {
+    if (next === open()) {
+      return;
+    }
+    if (animated()) {
+      foldNext();
+    }
+    if (!options.open) {
+      own.set(next);
+    }
     options.onOpenChange?.(next);
   }
 
   return {
     open,
     setOpen,
-    toggle: () => setOpen(!open()),
+    toggle: (): void => {
+      setOpen(!open());
+    },
     triggerState: () => ({ expanded: open() }),
   };
 }

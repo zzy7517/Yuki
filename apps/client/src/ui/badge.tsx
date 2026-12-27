@@ -1,10 +1,17 @@
-import type { JSX, ViewStyle } from "nsh";
+import {
+  type JSX,
+  type ViewStyle,
+  effect,
+  reduceMotion,
+  untracked,
+  View,
+} from "nsh";
 import type { IconName } from "./icons";
-import type { light } from "./theme";
-import { effect, reduceMotion, untracked, View } from "nsh";
+import { type light, colors, row } from "./theme";
+
 import { motion, passing } from "./motion";
 import { RollingNumber } from "./rolling-number";
-import { colors, row } from "./theme";
+
 import { formatUnread, unreadCap } from "../services/unread";
 import { icon, radius, space } from "./tokens";
 import { Icon, Label } from "./text";
@@ -37,7 +44,7 @@ export function Badge(props: {
   icon?: IconName;
   leading?: JSX.Element;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const palette = () => badgeTones[props.tone ?? "neutral"];
   const textTone = () => props.textTone ?? palette().text;
   const mark = () =>
@@ -47,7 +54,9 @@ export function Badge(props: {
   // rest it has none to bind, and with less motion asked for it is simply there.
   const entering = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void entering.play(
       {
         keyframes: { opacity: [0, 1] },
@@ -115,9 +124,10 @@ export function UnreadPill(props: {
   label?: string;
   testID?: string;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const rolling = () => Boolean(props.roll) && props.count <= unreadCap;
+  const rolling = (): boolean =>
+    Boolean(props.roll) && props.count <= unreadCap;
   return (
     <View
       testID={props.testID}

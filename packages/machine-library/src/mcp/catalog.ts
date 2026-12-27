@@ -8,8 +8,15 @@ import type {
   McpServerView,
   McpTransport,
 } from "@yuki/client-contracts";
-import type { Row, Store } from "@yuki/host-core/store";
-import { newId } from "@yuki/host-core/store";
+import {
+  type Store,
+  newId,
+  sqlText,
+  sqlNumber,
+  sqlNullableText,
+  rowOf,
+} from "@yuki/host-core/store";
+
 import { jsonRecord, jsonStrings } from "@yuki/host-core/json-columns";
 import { clipWords } from "@yuki/host-core/text";
 
@@ -75,37 +82,42 @@ export interface McpDraft {
   about?: string | null;
 }
 
-interface SqlRow {
-  id: string;
-  name: string;
-  enabled: number;
-  direct: number;
-  transport: string;
-  command: string | null;
-  args: string;
-  env: string;
-  url: string | null;
-  headers: string;
-  agents: string;
-  disabled_tools: string;
-  auth_required: number;
-  auth: string | null;
-  about: string | null;
-  created_at: number;
-  updated_at: number;
-}
+const readSqlRow = rowOf({
+  id: sqlText,
+  name: sqlText,
+  enabled: sqlNumber,
+  direct: sqlNumber,
+  transport: sqlText,
+  command: sqlNullableText,
+  args: sqlText,
+  env: sqlText,
+  url: sqlNullableText,
+  headers: sqlText,
+  agents: sqlText,
+  disabled_tools: sqlText,
+  auth_required: sqlNumber,
+  auth: sqlNullableText,
+  about: sqlNullableText,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+});
+type SqlRow = ReturnType<typeof readSqlRow>;
 
 function parseAuth(text: string | null): OAuthTokens | null {
-  if (text === null || text === "") return null;
+  if (text === null || text === "") {
+    return null;
+  }
   try {
     const parsed = JSON.parse(text) as Partial<OAuthTokens>;
-    if (typeof parsed.accessToken !== "string" || parsed.accessToken === "")
+    if (typeof parsed.accessToken !== "string" || parsed.accessToken === "") {
       return null;
+    }
     if (
       typeof parsed.tokenEndpoint !== "string" ||
       typeof parsed.clientId !== "string"
-    )
+    ) {
       return null;
+    }
     return {
       accessToken: parsed.accessToken,
       ...(typeof parsed.refreshToken === "string"
@@ -194,7 +206,9 @@ export function viewOf(row: McpRow): McpRowView {
 export function scrubSecrets(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const secret of secrets) {
-    if (secret.length < 8) continue;
+    if (secret.length < 8) {
+      continue;
+    }
     out = out.split(secret).join("…");
   }
   return out;
@@ -203,24 +217,33 @@ export function scrubSecrets(text: string, secrets: readonly string[]): string {
 /** What a row keeps that must not be said back: its variables' and headers' values, and its tokens. */
 export function secretsOf(row: McpRow): string[] {
   const secrets: string[] = [];
-  for (const value of Object.values(row.env)) secrets.push(value);
-  for (const value of Object.values(row.headers)) secrets.push(value);
+  for (const value of Object.values(row.env)) {
+    secrets.push(value);
+  }
+  for (const value of Object.values(row.headers)) {
+    secrets.push(value);
+  }
   if (row.auth !== null) {
     secrets.push(row.auth.accessToken);
-    if (row.auth.refreshToken !== undefined)
+    if (row.auth.refreshToken !== undefined) {
       secrets.push(row.auth.refreshToken);
-    if (row.auth.clientSecret !== undefined)
+    }
+    if (row.auth.clientSecret !== undefined) {
       secrets.push(row.auth.clientSecret);
+    }
   }
   return secrets.filter((secret) => secret.length >= 8);
 }
 
 function checkName(name: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name))
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(name)) {
     throw new Error(
       "a server's name starts with a letter or a digit, and then only those, _ or -",
     );
-  if (RESERVED.has(name)) throw new Error(`${name} is reserved`);
+  }
+  if (RESERVED.has(name)) {
+    throw new Error(`${name} is reserved`);
+  }
 }
 
 function checkUrl(url: string): void {
@@ -230,14 +253,17 @@ function checkUrl(url: string): void {
   } catch {
     throw new Error("the URL is not one");
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("the URL must be http or https");
+  }
 }
 
 function defined<T extends object>(draft: T): Partial<T> {
   const out: Partial<T> = {};
-  for (const [key, value] of Object.entries(draft)) {
-    if (value !== undefined) (out as Record<string, unknown>)[key] = value;
+  for (const key in draft) {
+    if (Object.hasOwn(draft, key) && draft[key] !== undefined) {
+      out[key] = draft[key];
+    }
   }
   return out;
 }
@@ -253,29 +279,38 @@ function sorted(record: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of Object.keys(record).sort()) {
     const value = record[key];
-    if (value !== undefined) out[key] = value;
+    if (value !== undefined) {
+      out[key] = value;
+    }
   }
   return out;
 }
 
 /** A record as a write leaves it: one sent in place of the saved one, `null` standing for the saved value. */
-function merged(
+export function mergedFields(
   saved: Record<string, string>,
   sent: Record<string, string | null> | undefined,
   label: string,
   creating: boolean,
 ): Record<string, string> {
-  if (sent === undefined) return creating ? {} : saved;
+  if (sent === undefined) {
+    return creating ? {} : saved;
+  }
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(sent)) {
     if (value === null) {
-      if (creating)
+      if (creating) {
         throw new Error(
           `${label} ${key} must be a string when a server is added`,
         );
+      }
       const kept = saved[key];
-      if (kept !== undefined) out[key] = kept;
-    } else out[key] = value;
+      if (kept !== undefined) {
+        out[key] = kept;
+      }
+    } else {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -324,22 +359,25 @@ export class Catalog {
   }
 
   get(id: string): McpRow | undefined {
-    const row = this.store.get<Row>(
+    const row = this.store.readOne(
+      readSqlRow,
       "SELECT * FROM mcp_server WHERE id = ?",
       id,
-    ) as SqlRow | undefined;
+    );
     return row === undefined ? undefined : read(row);
   }
 
   require(id: string): McpRow {
     const row = this.get(id);
-    if (row === undefined) throw new Error("no such MCP server");
+    if (row === undefined) {
+      throw new Error("no such MCP server");
+    }
     return row;
   }
 
   private assigned(id: string) {
     const key = this.runtimeKey?.(id);
-    return (row: McpRow) =>
+    return (row: McpRow): boolean =>
       row.agents.includes(id) ||
       (key !== undefined && row.agents.includes(key));
   }
@@ -372,8 +410,12 @@ export class Catalog {
   /** Values that must not be repeated in an error a session can see. */
   secretsFor(agentId: string): string[] {
     const secrets: string[] = [];
-    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId)))
+    for (const row of [
+      ...this.sharedFor(agentId),
+      ...this.directFor(agentId),
+    ]) {
       secrets.push(...secretsOf(row));
+    }
     return secrets.filter((secret) => secret.length >= 8);
   }
 
@@ -402,8 +444,8 @@ export class Catalog {
     this.#insert({
       ...row,
       // `null` in a record sent whole stands for the value saved under that name.
-      env: merged(current.env, draft.env, "env", false),
-      headers: merged(current.headers, draft.headers, "headers", false),
+      env: mergedFields(current.env, draft.env, "env", false),
+      headers: mergedFields(current.headers, draft.headers, "headers", false),
       id,
       createdAt: current.createdAt,
       updatedAt: this.now(),
@@ -429,11 +471,9 @@ export class Catalog {
   }
 
   #rows(): McpRow[] {
-    return (
-      this.store.all<Row>(
-        "SELECT * FROM mcp_server ORDER BY created_at, name",
-      ) as unknown as SqlRow[]
-    ).map(read);
+    return this.store
+      .readAll(readSqlRow, "SELECT * FROM mcp_server ORDER BY created_at, name")
+      .map((row) => read(row));
   }
 
   #checked(
@@ -443,27 +483,33 @@ export class Catalog {
   ): Omit<McpRow, "id" | "createdAt" | "updatedAt" | "auth"> {
     const name = (draft.name ?? "").trim();
     checkName(name);
-    const taken = this.store.get<Row>(
+    const taken = this.store.readValue(
+      sqlText,
       "SELECT id FROM mcp_server WHERE name = ?",
       name,
-    ) as { id: string } | undefined;
-    if (taken !== undefined && taken.id !== id)
+    );
+    if (taken !== undefined && taken !== id) {
       throw new Error(`a server named ${name} is already in the catalog`);
+    }
     const transport = draft.transport ?? (creating ? undefined : "stdio");
-    if (transport !== "stdio" && transport !== "http" && transport !== "sse")
+    if (transport !== "stdio" && transport !== "http" && transport !== "sse") {
       throw new Error("the transport is stdio, http or sse");
-    const command = draft.command?.trim() || null;
-    const url = draft.url?.trim() || null;
+    }
+    const command = (draft.command?.trim() ?? "") || null;
+    const url = (draft.url?.trim() ?? "") || null;
     if (transport === "stdio") {
-      if (command === null) throw new Error("a command server needs a command");
+      if (command === null) {
+        throw new Error("a command server needs a command");
+      }
     } else if (url === null) {
       throw new Error("a URL server needs a URL");
     } else {
       checkUrl(url);
     }
     const direct = draft.direct === true;
-    if (direct && transport !== "stdio")
+    if (direct && transport !== "stdio") {
       throw new Error("only a command can be started in the project directory");
+    }
     return {
       name,
       enabled: draft.enabled !== false,
@@ -471,12 +517,15 @@ export class Catalog {
       transport,
       command: transport === "stdio" ? command : null,
       args: transport === "stdio" ? (draft.args ?? []) : [],
-      env: transport === "stdio" ? merged({}, draft.env, "env", creating) : {},
+      env:
+        transport === "stdio"
+          ? mergedFields({}, draft.env, "env", creating)
+          : {},
       url: transport === "stdio" ? null : url,
       headers:
         transport === "stdio"
           ? {}
-          : merged({}, draft.headers, "headers", creating),
+          : mergedFields({}, draft.headers, "headers", creating),
       agents: draft.agents ?? [],
       disabledTools: draft.disabledTools ?? [],
       authRequired: false,

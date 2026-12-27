@@ -36,6 +36,7 @@ export {
   PluginActionSlot,
   PluginReportModal,
   pluginActionLabel,
+  pluginActionIcon,
 } from "./slot";
 export {
   RETIRED_PLUGIN_IDS,

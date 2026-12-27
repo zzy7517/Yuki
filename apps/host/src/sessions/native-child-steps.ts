@@ -10,9 +10,9 @@ import { redactJsonValue, sanitizeSecretText } from "../redact";
 
 export const DEFAULT_STEP_LIMITS = {
   maxSteps: 200,
-  maxStepTextChars: 8_000,
-  maxToolInputChars: 4_000,
-  maxToolOutputChars: 4_000,
+  maxStepTextChars: 8000,
+  maxToolInputChars: 4000,
+  maxToolOutputChars: 4000,
   maxTotalBytes: 128 * 1024,
 };
 
@@ -22,7 +22,9 @@ function sanitizeToolInput(
   raw: string | undefined,
   maxChars: number,
 ): { value: unknown; truncated: boolean } | undefined {
-  if (raw === undefined || raw.trim() === "") return undefined;
+  if (raw === undefined || raw.trim() === "") {
+    return undefined;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     const cleaned = redactJsonValue(parsed, {
@@ -85,7 +87,9 @@ export class NativeChildSteps {
   }
 
   truncate(reason: NativeChildTruncationReason): boolean {
-    if (this.truncationReasons.has(reason)) return false;
+    if (this.truncationReasons.has(reason)) {
+      return false;
+    }
     this.truncationReasons.add(reason);
     this.seq += 1;
     return true;
@@ -139,15 +143,17 @@ export class NativeChildSteps {
       at,
       kind: "status",
       status,
-      ...(summary ? { summary } : {}),
-      ...(model ? { model } : {}),
+      ...(summary !== undefined && summary !== "" ? { summary } : {}),
+      ...(model !== undefined && model !== "" ? { model } : {}),
     };
     this.#tryPushStep(step);
   }
 
   lastText(): Extract<NativeChildStep, { kind: "text" }> | undefined {
     const last = this.steps[this.steps.length - 1];
-    if (last?.kind === "text" && last.round === this.rounds) return last;
+    if (last?.kind === "text" && last.round === this.rounds) {
+      return last;
+    }
     return undefined;
   }
 
@@ -267,7 +273,9 @@ export class NativeChildSteps {
     const pushed = this.#tryPushStep(
       stepFor(body, clippedByStep || clippedByBudget),
     );
-    if (pushed && clippedByBudget) this.truncate("size_limit");
+    if (pushed && clippedByBudget) {
+      this.truncate("size_limit");
+    }
   }
 
   #findToolStep(
@@ -461,7 +469,9 @@ export class NativeChildSteps {
         this.seq = nextSeq;
         existing.seq = nextSeq;
         this.#approxBytes = Math.max(0, baseBytes + utf8Bytes(existing));
-        if (hitTotalBudget) this.truncate("size_limit");
+        if (hitTotalBudget) {
+          this.truncate("size_limit");
+        }
         return;
       }
     }
@@ -519,6 +529,8 @@ export class NativeChildSteps {
     this.seq = nextSeq;
     step.seq = nextSeq;
     this.#approxBytes = Math.max(0, baseBytes + utf8Bytes(step));
-    if (hitTotalBudget) this.truncate("size_limit");
+    if (hitTotalBudget) {
+      this.truncate("size_limit");
+    }
   }
 }

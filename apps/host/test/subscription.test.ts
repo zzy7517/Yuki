@@ -4,6 +4,7 @@
  * themselves report — Antigravity's two model groups, Cursor's two pools, Codex's and Claude's
  * windows — and no reading is a real account's.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AccountUsageSnapshot,
   AccountUsageWindow,
@@ -78,7 +79,9 @@ function window(
     options.scope === undefined
       ? withDuration
       : { ...withDuration, scope: options.scope };
-  if (options.resetsAt === undefined) return withScope;
+  if (options.resetsAt === undefined) {
+    return withScope;
+  }
   return {
     ...withScope,
     resetsAt: options.resetsAt as NonNullable<AccountUsageWindow["resetsAt"]>,
@@ -134,8 +137,10 @@ function routeOf(
       read: async (machineId, source) => {
         asks.push({ machineId, source });
         const answer = answers[source];
-        if (answer === undefined) return { kind: "no_reader" };
-        return typeof answer === "function" ? await answer() : answer;
+        if (answer === undefined) {
+          return { kind: "no_reader" };
+        }
+        return typeof answer === "function" ? answer() : answer;
       },
     },
   };
@@ -146,7 +151,9 @@ function readingOf(
   source: SubscriptionSource,
 ): SubscriptionReading {
   const reading = machine.readings.find((one) => one.source === source);
-  if (reading === undefined) throw new Error(`no reading for ${source}`);
+  if (reading === undefined) {
+    throw new Error(`no reading for ${source}`);
+  }
   return reading;
 }
 
@@ -232,7 +239,7 @@ describe("a runtime's allowance, as the target states it", () => {
   });
 
   it("says why there is no reading, and never as a 0", () => {
-    const unavailable = (read: SourceAnswer, reason: string) =>
+    const unavailable = (read: SourceAnswer, reason: string) => {
       expect(subscriptionReadingOf("codex", read, NOW)).toEqual({
         source: "codex",
         status: "unavailable",
@@ -241,6 +248,7 @@ describe("a runtime's allowance, as the target states it", () => {
         rateLimited: false,
         reason,
       });
+    };
     unavailable({ kind: "not_installed" }, "not_installed");
     unavailable({ kind: "no_reader" }, "usage_unsupported");
     unavailable(
@@ -330,14 +338,14 @@ describe("the cache a machine's readings are kept in", () => {
     expect(readingOf(kept, "antigravity").sampledAt).toBe(NOW);
 
     // A person's click crosses that, and stops at the floor between two asks.
-    now += 1_000;
+    now += 1000;
     await usage.refresh({
       machineId: "this-machine",
       source: "antigravity",
       force: true,
     });
     expect(asks).toHaveLength(2);
-    now += 1_000;
+    now += 1000;
     await usage.refresh({
       machineId: "this-machine",
       source: "antigravity",
@@ -536,7 +544,9 @@ describe("the cache a machine's readings are kept in", () => {
 
   it("asks one source once while it is being asked, however many ask", async () => {
     let release: (read: AccountRead) => void = () => undefined;
-    const pending = new Promise<AccountRead>((resolve) => (release = resolve));
+    const pending = new Promise<AccountRead>((resolve) => {
+      release = resolve;
+    });
     const { route, asks } = routeOf({ cursor: () => pending });
     const usage = new SubscriptionUsage(route, { now: () => NOW });
     const first = usage.refresh({
@@ -577,9 +587,10 @@ describe("the cache a machine's readings are kept in", () => {
     await usage.refresh(args);
     release(available([window("Weekly", 0.9)]));
     await pending;
-    expect(
-      readingOf(usage.machines()[0]!, "codex").pools[0]?.windows[0]?.usedRatio,
-    ).toBe(0.1);
+    const current = expectPresent(usage.machines()[0]);
+    expect(readingOf(current, "codex").pools[0]?.windows[0]?.usedRatio).toBe(
+      0.1,
+    );
   });
 
   it("invalidating a profile drops its pending reading and keeps the machine card", async () => {
@@ -621,16 +632,23 @@ describe("the cache a machine's readings are kept in", () => {
     await usage.refresh({ machineId: "here", source: "antigravity" });
     const machines = usage.machines();
     expect(machines.map((one) => one.machineId)).toEqual(["here", "elsewhere"]);
-    expect(readingOf(machines[0]!, "antigravity").status).toBe("ok");
+    expect(readingOf(expectPresent(machines[0]), "antigravity").status).toBe(
+      "ok",
+    );
     // The other machine was not asked, and is not shown this one's allowance.
-    expect(readingOf(machines[1]!, "antigravity").status).toBe("idle");
+    expect(readingOf(expectPresent(machines[1]), "antigravity").status).toBe(
+      "idle",
+    );
     expect(asks.every((ask) => ask.machineId === "here")).toBe(true);
 
     await usage.refresh({ machineId: "elsewhere" });
-    expect(readingOf(usage.machines()[1]!, "claude").status).toBe(
+    const [localMachine, otherMachine] = usage.machines();
+    expect(readingOf(expectPresent(otherMachine), "claude").status).toBe(
       "unavailable",
     );
-    expect(readingOf(usage.machines()[0]!, "claude").status).toBe("idle");
+    expect(readingOf(expectPresent(localMachine), "claude").status).toBe(
+      "idle",
+    );
   });
 
   it("keeps the reading it had when an ask fails, and says how old it is", async () => {
@@ -638,7 +656,9 @@ describe("the cache a machine's readings are kept in", () => {
     let fail = false;
     const { route } = routeOf({
       codex: async () => {
-        if (fail) throw new SourceFailure("rate_limited");
+        if (fail) {
+          throw new SourceFailure("rate_limited");
+        }
         return available(
           [window("Weekly", 0.3, { id: "codex-weekly", durationMs: WEEK })],
           { plan: "pro" },
@@ -747,7 +767,7 @@ describe("the cache a machine's readings are kept in", () => {
 
   it("answers timeout for an ask that never comes back", async () => {
     const { route } = routeOf({
-      cursor: () => new Promise<AccountRead>(() => undefined),
+      cursor: async () => new Promise<AccountRead>(() => {}),
     });
     const usage = new SubscriptionUsage(route, {
       now: () => NOW,
@@ -764,7 +784,7 @@ describe("the cache a machine's readings are kept in", () => {
     const { route } = routeOf({}, ["this-machine"]);
     const usage = new SubscriptionUsage(route, { now: () => NOW });
     await expect(usage.refresh({ machineId: "elsewhere" })).rejects.toThrow(
-      /No such machine/,
+      /No such machine/u,
     );
   });
 });
@@ -844,7 +864,7 @@ describe("the subscription target on the wire", () => {
         "idle",
       ]);
 
-      const machineId = machines[0]!.machineId;
+      const machineId = expectPresent(machines[0]).machineId;
       const asked = await world.call<SubscriptionMachine>(
         "subscription",
         "refresh",
@@ -880,7 +900,9 @@ describe("the subscription target on the wire", () => {
       const published =
         section<SubscriptionMachine[]>(world.client, "subscription", "list") ??
         [];
-      expect(readingOf(published[0]!, "claude").status).toBe("ok");
+      expect(readingOf(expectPresent(published[0]), "claude").status).toBe(
+        "ok",
+      );
     } finally {
       world.client.close();
       await world.host.stop();
@@ -899,7 +921,7 @@ describe("the subscription target on the wire", () => {
         section<MachineView[]>(world.client, "machines", "list") ?? [];
       await world
         .call("subscription", "refresh", {
-          machineId: machines[0]!.id,
+          machineId: expectPresent(machines[0]).id,
           source: "gemini",
         })
         .then(
@@ -907,7 +929,7 @@ describe("the subscription target on the wire", () => {
             throw new Error("a source it does not have was accepted");
           },
           (error: unknown) => {
-            expect(String(error)).toMatch(/No such subscription source/);
+            expect(String(error)).toMatch(/No such subscription source/u);
           },
         );
     } finally {

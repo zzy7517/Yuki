@@ -5,10 +5,6 @@
  * suppresses emulator auto-answers during replay (`isReplayAnswer`), debounces resize, and
  * automatically re-attaches after a dropped host connection. Only an explicit close ends the host process.
  */
-import type { WorkspaceTerminalData } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import { cleanup, effect, signal, untracked, View } from "nsh";
-import { Terminal, type TerminalRef } from "nsh/base";
 import {
   Button,
   colors,
@@ -17,9 +13,16 @@ import {
   Label,
   monoFontFamily,
   row,
-} from "../../components";
+  control,
+  space,
+} from "../../ui";
+import type { WorkspaceTerminalData } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-transport";
+import { cleanup, effect, signal, untracked, View, type JSX } from "nsh";
+import { Terminal, type TerminalRef } from "nsh/base";
+
 import { EmptyState } from "../../components/empty-state";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { logProblem, problemText } from "../../services/problem-text";
@@ -39,13 +42,13 @@ export function CenterTerminalTabView(props: {
   tab: CenterTerminalTab;
   controller: CenterTabsController;
   active: () => boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const fonts = Fonts();
   const c = colors();
   const terminalId = props.tab.terminalId;
   const problem = signal("");
-  const ended = signal<TerminalEnded | undefined>(undefined);
+  const ended = signal<TerminalEnded | undefined>();
   const reopening = signal(false);
 
   let term: TerminalRef | undefined;
@@ -59,19 +62,25 @@ export function CenterTerminalTabView(props: {
   let replayedAt = Number.NEGATIVE_INFINITY;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const online = () => host.state().status === "open";
-  const supported = () => host.can("taskWorkspace.terminalAttach");
+  const online = (): boolean => host.state().status === "open";
+  const supported = (): boolean => host.can("taskWorkspace.terminalAttach");
 
-  const draw = (data: WorkspaceTerminalData) => {
+  const draw = (data: WorkspaceTerminalData): void => {
     const sliced = unseenSlice(data, shown);
-    if (!sliced) return;
+    if (!sliced) {
+      return;
+    }
     term?.write(sliced.text);
     shown = sliced.nextShown;
   };
 
-  const pushResize = () => {
-    if (cols < 1 || rows < 1) return;
-    if (cols === sentCols && rows === sentRows) return;
+  const pushResize = (): void => {
+    if (cols < 1 || rows < 1) {
+      return;
+    }
+    if (cols === sentCols && rows === sentRows) {
+      return;
+    }
     sentCols = cols;
     sentRows = rows;
     void host.call("taskWorkspace", "terminalResize", {
@@ -82,7 +91,7 @@ export function CenterTerminalTabView(props: {
     });
   };
 
-  const attach = () => {
+  const attach = (): void => {
     const mine = ++attaches;
     held ??= [];
     problem.set("");
@@ -92,16 +101,22 @@ export function CenterTerminalTabView(props: {
         terminalId,
       })
       .then((replay) => {
-        if (mine !== attaches) return;
+        if (mine !== attaches) {
+          return;
+        }
         const waiting = held ?? [];
         held = undefined;
         term?.reset();
         shown = 0;
         replayedAt = Date.now();
         draw({ text: replay.text, end: replay.end });
-        for (const chunk of waiting) draw(chunk);
+        for (const chunk of waiting) {
+          draw(chunk);
+        }
         // An exit event can arrive before an earlier attach reply.
-        if (!replay.open) ended.set({ reason: "exit", code: replay.code });
+        if (!replay.open) {
+          ended.set({ reason: "exit", code: replay.code });
+        }
         if (!ended() && untracked(props.active) && cols >= 1 && rows >= 1) {
           sentCols = 0;
           sentRows = 0;
@@ -109,7 +124,9 @@ export function CenterTerminalTabView(props: {
         }
       })
       .catch((error: unknown) => {
-        if (mine !== attaches) return;
+        if (mine !== attaches) {
+          return;
+        }
         held = undefined;
         const refused =
           error instanceof WireError ? error.problem?.code : undefined;
@@ -126,9 +143,14 @@ export function CenterTerminalTabView(props: {
   effect(() => {
     return host.onEvent(`taskWorkspace.terminals.${terminalId}`, (event) => {
       if (event.name === "data") {
-        if (!isTerminalData(event.data)) return;
-        if (held !== undefined) held.push(event.data);
-        else draw(event.data);
+        if (!isTerminalData(event.data)) {
+          return;
+        }
+        if (held !== undefined) {
+          held.push(event.data);
+        } else {
+          draw(event.data);
+        }
       } else if (event.name === "exit") {
         const code = (event.data as { code?: number | null } | null)?.code;
         ended.set({ reason: "exit", code: code ?? null });
@@ -142,22 +164,32 @@ export function CenterTerminalTabView(props: {
   let connected = false;
   effect(() => {
     const ready = online() && supported();
-    if (ready && !connected) untracked(() => attach());
+    if (ready && !connected) {
+      untracked(() => {
+        attach();
+      });
+    }
     connected = ready;
   });
 
   // Focus and sync resize when this tab becomes visible.
   effect(() => {
-    if (!props.active() || !online() || !supported()) return;
+    if (!props.active() || !online() || !supported()) {
+      return;
+    }
     term?.focus();
     if (untracked(ended) === undefined && cols >= 1 && rows >= 1) {
       pushResize();
     }
   });
 
-  function send(data: string) {
-    if (!online() || !supported() || untracked(ended) !== undefined) return;
-    if (isReplayAnswer(data, replayedAt)) return;
+  function send(data: string): void {
+    if (!online() || !supported() || untracked(ended) !== undefined) {
+      return;
+    }
+    if (isReplayAnswer(data, replayedAt)) {
+      return;
+    }
     void host.call("taskWorkspace", "terminalInput", {
       ...props.tab.target,
       terminalId,
@@ -165,31 +197,38 @@ export function CenterTerminalTabView(props: {
     });
   }
 
-  function resize(nextCols: number, nextRows: number) {
-    if (nextCols < 1 || nextRows < 1) return;
+  function resize(nextCols: number, nextRows: number): void {
+    if (nextCols < 1 || nextRows < 1) {
+      return;
+    }
     cols = nextCols;
     rows = nextRows;
-    if (resizeTimer !== undefined) clearTimeout(resizeTimer);
+    if (resizeTimer !== undefined) {
+      clearTimeout(resizeTimer);
+    }
     resizeTimer = setTimeout(() => {
       resizeTimer = undefined;
       if (
         !untracked(props.active) ||
         untracked(ended) !== undefined ||
         !untracked(online)
-      )
+      ) {
         return;
+      }
       pushResize();
     }, 100);
   }
 
-  async function reopen() {
+  async function reopen(): Promise<void> {
     const { controller, tab } = props;
     const { terminalActions } = controller.record;
-    if (terminalActions.has(tab.id)) return;
+    if (terminalActions.has(tab.id)) {
+      return;
+    }
     terminalActions.set(tab.id, "reopening");
     reopening.set(true);
     problem.set("");
-    const closeRequested = () =>
+    const closeRequested = (): boolean =>
       terminalActions.get(tab.id) === "closeAfterReopen";
     try {
       const opened = await host.call("taskWorkspace", "terminalOpen", {
@@ -208,12 +247,17 @@ export function CenterTerminalTabView(props: {
       );
       if (closeRequested()) {
         const next = controller.tabs().find((one) => one.id === id);
-        if (next?.kind === "terminal") void controller.closeTerminal(next);
+        if (next?.kind === "terminal") {
+          void controller.closeTerminal(next);
+        }
       }
     } catch (error) {
       logProblem(error);
-      if (closeRequested()) controller.remove(tab.id);
-      else problem.set(problemText(error));
+      if (closeRequested()) {
+        controller.remove(tab.id);
+      } else {
+        problem.set(problemText(error));
+      }
     } finally {
       terminalActions.delete(tab.id);
       reopening.set(false);
@@ -228,14 +272,20 @@ export function CenterTerminalTabView(props: {
   cleanup(() => {
     attaches += 1;
     held = undefined;
-    if (resizeTimer !== undefined) clearTimeout(resizeTimer);
+    if (resizeTimer !== undefined) {
+      clearTimeout(resizeTimer);
+    }
     props.controller.hooks.terminalEnded.delete(props.tab.id);
   });
 
-  const endedText = () => {
+  const endedText = (): string => {
     const end = ended();
-    if (end === undefined) return "";
-    if (end.reason === "gone") return uiText("terminalGone");
+    if (end === undefined) {
+      return "";
+    }
+    if (end.reason === "gone") {
+      return uiText("terminalGone");
+    }
     return end.code === null
       ? uiText("terminalExitedPlain")
       : uiText("terminalExited", { code: end.code });
@@ -299,10 +349,12 @@ export function CenterTerminalTabView(props: {
                     accessibilityLabel={uiText("terminalLabel")}
                     scrollback={5000}
                     cursorStyle={{ backgroundColor: c().ink }}
-                    onData={({ data }) => send(data)}
-                    onResize={({ cols: nextCols, rows: nextRows }) =>
-                      resize(nextCols, nextRows)
-                    }
+                    onData={({ data }) => {
+                      send(data);
+                    }}
+                    onResize={({ cols: nextCols, rows: nextRows }) => {
+                      resize(nextCols, nextRows);
+                    }}
                     style={grow}
                   />
                 </View>
@@ -352,7 +404,9 @@ export function CenterTerminalTabView(props: {
               error={{
                 title: uiText("terminalFailed"),
                 description: problem(),
-                retry: () => attach(),
+                retry: () => {
+                  attach();
+                },
               }}
               empty={{ title: uiText("terminalFailed") }}
             />

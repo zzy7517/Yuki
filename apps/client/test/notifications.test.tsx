@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/notifications.tsx";
@@ -13,10 +14,10 @@ async function assertAllNotificationsClickable(
   closedCounterKey: string,
   triggerPrefix?: string,
 ) {
-  if (triggerPrefix) {
+  if (triggerPrefix !== undefined && triggerPrefix !== "") {
     await app.press(`label:${triggerPrefix} All`);
   }
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
 
   expect(app.shows("id:toast")).toBe(true);
   expect(app.shows("id:progress-notification-job")).toBe(true);
@@ -49,7 +50,7 @@ async function assertAllNotificationsClickable(
   expect(counterValue(app, closedCounterKey)).toBe(0);
 
   // 4. Also verify pressing a toast body itself dismisses it without closing the dialog.
-  if (triggerPrefix) {
+  if (triggerPrefix !== undefined && triggerPrefix !== "") {
     await app.press(`label:${triggerPrefix} Toast`);
     expect(app.shows("id:toast")).toBe(true);
     await app.press("id:toast");
@@ -67,7 +68,7 @@ test("toast, progress, and host.error render and are clickable above non-modalFo
     clock: {},
   });
   await app.press("label:Open overlay modal");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
   await assertAllNotificationsClickable(app, "ModalClosed", "OverlayModal");
   expect(app.shows("text:Non-modalFocus overlay dialog.")).toBe(true);
 });
@@ -81,7 +82,7 @@ test("toast, progress, and host.error render and are clickable above modalFocus 
     clock: {},
   });
   await app.press("label:Open focused modal");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
   await assertAllNotificationsClickable(app, "FocusedClosed", "FocusedModal");
   expect(app.shows("text:Settings")).toBe(true);
 });
@@ -95,11 +96,11 @@ test("nested Modal (overlay and modalFocus) inside Settings keeps notifications 
     clock: {},
   });
   await app.press("label:Open focused modal");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
 
   // Nested overlay modal inside modalFocus modal
   await app.press("label:Open nested overlay modal");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
   await assertAllNotificationsClickable(
     app,
     "NestedOverlayClosed",
@@ -109,7 +110,7 @@ test("nested Modal (overlay and modalFocus) inside Settings keeps notifications 
 
   // Close nested overlay modal and verify notifications immediately work on outer modal even mid-leave
   await app.press("label:NestedOverlay All");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   await app.press("label:Close >> nth=1");
   // Leaving animation takes 180ms; ownership must already be back on Settings at 0ms.
   expect(app.shows("id:toast")).toBe(true);
@@ -117,13 +118,13 @@ test("nested Modal (overlay and modalFocus) inside Settings keeps notifications 
   await app.press("id:toast >> label:Undo");
   await app.press("id:host-error-banner >> label:Dismiss error");
   await app.press("id:progress-notification-job >> label:Cancel");
-  await app.clock!.runFor(250);
+  await expectPresent(app.clock).runFor(250);
   expect(counterValue(app, "NestedOverlayClosed")).toBe(1);
   expect(counterValue(app, "FocusedClosed")).toBe(0);
 
   // Nested modalFocus modal inside modalFocus modal
   await app.press("label:Open nested focused modal");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
   await assertAllNotificationsClickable(
     app,
     "NestedFocusedClosed",
@@ -143,15 +144,15 @@ test("direct NativeDialog surfaces (InviteAgents, Lightbox) keep notifications c
   });
   await membersApp.press("label:Schedule notifications");
   await membersApp.press("label:Open InviteAgents");
-  await membersApp.clock!.runFor(400);
+  await expectPresent(membersApp.clock).runFor(400);
   expect(membersApp.shows("text:Invite agents")).toBe(true);
   const tabletToastBox = membersApp.layout("id:toast");
   const tabletProgressBox = membersApp.layout("id:progress-notification-job");
   expect(tabletToastBox).toBeTruthy();
   expect(tabletProgressBox).toBeTruthy();
-  expect(tabletToastBox!.y + tabletToastBox!.height).toBeLessThanOrEqual(
-    tabletProgressBox!.y,
-  );
+  expect(
+    expectPresent(tabletToastBox).y + expectPresent(tabletToastBox).height,
+  ).toBeLessThanOrEqual(expectPresent(tabletProgressBox).y);
   await assertAllNotificationsClickable(membersApp, "MembersClosed");
 
   // 3. Lightbox (<NativeDialog>)
@@ -164,7 +165,7 @@ test("direct NativeDialog surfaces (InviteAgents, Lightbox) keep notifications c
   });
   await lightboxApp.press("label:Schedule notifications");
   await lightboxApp.press("label:Open Lightbox");
-  await lightboxApp.clock!.runFor(400);
+  await expectPresent(lightboxApp.clock).runFor(400);
   expect(lightboxApp.shows("id:picture-stage")).toBe(true);
   await assertAllNotificationsClickable(lightboxApp, "LightboxClosed");
 });
@@ -180,7 +181,7 @@ test("opening and closing dialogs does not flicker ProgressNotification or reset
 
   // Case A: revealed running progress stays visible immediately across dialog open & close and completes without dropping
   await app.press("label:Root Progress");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   expect(app.shows("id:progress-notification-job")).toBe(true);
 
   await app.press("label:Open focused modal");
@@ -196,28 +197,28 @@ test("opening and closing dialogs does not flicker ProgressNotification or reset
 
   // Close focused modal for next checks.
   await app.press("label:Close");
-  await app.clock!.runFor(250);
+  await expectPresent(app.clock).runFor(250);
 
   // Case B: mid-reveal timer does not reset 300ms delay when opening a dialog.
   // Use the padded dialog (animation="none") so opening does not advance the manual clock by 240ms.
   await app.press("label:Root Progress");
-  await app.clock!.runFor(200);
+  await expectPresent(app.clock).runFor(200);
   expect(app.shows("id:progress-notification-job")).toBe(false);
   await app.press("label:Open padded dialog");
   expect(app.shows("id:progress-notification-job")).toBe(false);
-  await app.clock!.runFor(120);
+  await expectPresent(app.clock).runFor(120);
   expect(app.shows("id:progress-notification-job")).toBe(true);
   await app.press("id:progress-notification-job >> label:Cancel");
   await app.press("label:Close");
 
   // Case C: 10s slow timer continues across dialog open/close without resetting
   await app.press("label:Root Indeterminate");
-  await app.clock!.runFor(6000);
+  await expectPresent(app.clock).runFor(6000);
   expect(app.texts()).not.toContain("Taking longer than usual…");
   await app.press("label:Open padded dialog");
-  await app.clock!.runFor(3800);
+  await expectPresent(app.clock).runFor(3800);
   expect(app.texts()).not.toContain("Taking longer than usual…");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
   expect(app.texts()).toContain("Taking longer than usual…");
   await app.press("id:progress-notification-indet >> label:Cancel");
 });
@@ -236,12 +237,14 @@ test("phone width (390px) stacks simultaneous Toast and Progress Notification wi
     const progressBox = app.layout("id:progress-notification-job");
     expect(toastBox).toBeTruthy();
     expect(progressBox).toBeTruthy();
-    expect(toastBox!.y + toastBox!.height).toBeLessThanOrEqual(progressBox!.y);
+    expect(
+      expectPresent(toastBox).y + expectPresent(toastBox).height,
+    ).toBeLessThanOrEqual(expectPresent(progressBox).y);
   };
 
   // Root phone layout
   await app.press("label:Root All");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   assertNoOverlap();
   await app.press("id:toast >> label:Undo");
   await app.press("id:progress-notification-job >> label:Cancel");
@@ -249,19 +252,19 @@ test("phone width (390px) stacks simultaneous Toast and Progress Notification wi
 
   // Over phone sheet Modal (overPhoneNavigation: true)
   await app.press("label:Open overlay modal");
-  await app.clock!.runFor(400);
+  await expectPresent(app.clock).runFor(400);
   await app.press("label:OverlayModal All");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   assertNoOverlap();
   await assertAllNotificationsClickable(app, "ModalClosed");
   await app.press("label:Close");
-  await app.clock!.runFor(300);
+  await expectPresent(app.clock).runFor(300);
 
   // Over non-overlay phone Modal (overPhoneNavigation: false)
   await app.press("label:Open phone inline modal");
-  await app.clock!.runFor(400);
+  await expectPresent(app.clock).runFor(400);
   await app.press("label:PhoneInline All");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   assertNoOverlap();
   await assertAllNotificationsClickable(app, "PhoneInlineClosed");
 });
@@ -277,18 +280,22 @@ test("safe-area insets are applied once, not doubled inside Modal or padded Nati
     clock: {},
   });
   await phoneApp.press("label:Root All");
-  await phoneApp.clock!.runFor(350);
+  await expectPresent(phoneApp.clock).runFor(350);
   const rootPhoneToast = phoneApp.layout("id:toast");
   const rootPhoneError = phoneApp.layout("id:host-error-banner");
   expect(rootPhoneToast?.y).toBe(67); // space[8] + 59
-  expect(rootPhoneError!.y + rootPhoneError!.height).toBe(852 - (12 + 34));
+  expect(
+    expectPresent(rootPhoneError).y + expectPresent(rootPhoneError).height,
+  ).toBe(852 - (12 + 34));
 
   await phoneApp.press("label:Open overlay modal");
-  await phoneApp.clock!.runFor(400);
+  await expectPresent(phoneApp.clock).runFor(400);
   const modalPhoneToast = phoneApp.layout("id:toast");
   const modalPhoneError = phoneApp.layout("id:host-error-banner");
   expect(modalPhoneToast?.y).toBe(67); // Not 126 (double safe area)!
-  expect(modalPhoneError!.y + modalPhoneError!.height).toBe(852 - (12 + 34));
+  expect(
+    expectPresent(modalPhoneError).y + expectPresent(modalPhoneError).height,
+  ).toBe(852 - (12 + 34));
 
   // Desktop/tablet safe area: top 40, bottom 20
   const deskApp = await open(fixture, {
@@ -300,29 +307,29 @@ test("safe-area insets are applied once, not doubled inside Modal or padded Nati
     clock: {},
   });
   await deskApp.press("label:Root All");
-  await deskApp.clock!.runFor(350);
+  await expectPresent(deskApp.clock).runFor(350);
   expect(deskApp.layout("id:toast")?.y).toBe(56); // space[16] + 40
   expect(
-    deskApp.layout("id:host-error-banner")!.y +
-      deskApp.layout("id:host-error-banner")!.height,
+    expectPresent(deskApp.layout("id:host-error-banner")).y +
+      expectPresent(deskApp.layout("id:host-error-banner")).height,
   ).toBe(800 - (16 + 20));
 
   await deskApp.press("label:Open overlay modal");
-  await deskApp.clock!.runFor(300);
+  await expectPresent(deskApp.clock).runFor(300);
   expect(deskApp.layout("id:toast")?.y).toBe(56);
   await deskApp.press("label:Close");
-  await deskApp.clock!.runFor(250);
+  await expectPresent(deskApp.clock).runFor(250);
 
   await deskApp.press("label:Open focused modal");
-  await deskApp.clock!.runFor(300);
+  await expectPresent(deskApp.clock).runFor(300);
   expect(deskApp.layout("id:toast")?.y).toBe(56);
   await deskApp.press("label:Close");
-  await deskApp.clock!.runFor(250);
+  await expectPresent(deskApp.clock).runFor(250);
 
   // The test NativeDialog has 56px of top padding.
   // NotificationHost <Overlay> must stay at top: space[16] + 40 = 56, not offset by dialog padding.
   await deskApp.press("label:Open padded dialog");
-  await deskApp.clock!.runFor(300);
+  await expectPresent(deskApp.clock).runFor(300);
   expect(deskApp.layout("id:toast")?.y).toBe(56);
 });
 
@@ -335,7 +342,7 @@ test("initially mounted NativeDialog keeps NotificationHost priority over later-
     storage: { scene: "desktop-scene", theme: "light" },
     clock: {},
   });
-  await app.clock!.runFor(1400);
+  await expectPresent(app.clock).runFor(1400);
   expect(app.shows("text:Settings")).toBe(true);
   await app.press("id:host-error-banner >> label:Details");
   expect(
@@ -378,12 +385,13 @@ test("toast status dot vertically centers on the title's first line across deskt
     expect(titleOnlyLabel).toBeTruthy();
     expect(
       Math.abs(
-        titleOnlyDot!.y +
-          titleOnlyDot!.height / 2 -
-          (titleOnlyLabel!.y + titleOnlyLabel!.height / 2),
+        expectPresent(titleOnlyDot).y +
+          expectPresent(titleOnlyDot).height / 2 -
+          (expectPresent(titleOnlyLabel).y +
+            expectPresent(titleOnlyLabel).height / 2),
       ),
     ).toBeLessThanOrEqual(1);
-    const singleLineHeight = titleOnlyLabel!.height;
+    const singleLineHeight = expectPresent(titleOnlyLabel).height;
     await app.press("id:toast");
     expect(app.shows("id:toast")).toBe(false);
 
@@ -397,16 +405,24 @@ test("toast status dot vertically centers on the title's first line across deskt
     expect(bodyToastDot).toBeTruthy();
     expect(bodyToastTitle).toBeTruthy();
     expect(bodyToastBody).toBeTruthy();
-    expect(bodyToastBody!.y).toBeGreaterThanOrEqual(
-      bodyToastTitle!.y + bodyToastTitle!.height,
+    expect(expectPresent(bodyToastBody).y).toBeGreaterThanOrEqual(
+      expectPresent(bodyToastTitle).y + expectPresent(bodyToastTitle).height,
     );
-    const bodyDotCenter = bodyToastDot!.y + bodyToastDot!.height / 2;
-    const bodyTitleCenter = bodyToastTitle!.y + bodyToastTitle!.height / 2;
+    const bodyDotCenter =
+      expectPresent(bodyToastDot).y + expectPresent(bodyToastDot).height / 2;
+    const bodyTitleCenter =
+      expectPresent(bodyToastTitle).y +
+      expectPresent(bodyToastTitle).height / 2;
     const combinedCenter =
-      (bodyToastTitle!.y + bodyToastBody!.y + bodyToastBody!.height) / 2;
+      (expectPresent(bodyToastTitle).y +
+        expectPresent(bodyToastBody).y +
+        expectPresent(bodyToastBody).height) /
+      2;
     expect(Math.abs(bodyDotCenter - bodyTitleCenter)).toBeLessThanOrEqual(1);
-    expect(bodyToastDot!.y + bodyToastDot!.height).toBeLessThan(
-      bodyToastTitle!.y + bodyToastTitle!.height,
+    expect(
+      expectPresent(bodyToastDot).y + expectPresent(bodyToastDot).height,
+    ).toBeLessThan(
+      expectPresent(bodyToastTitle).y + expectPresent(bodyToastTitle).height,
     );
     expect(bodyDotCenter).toBeLessThan(combinedCenter);
     await app.press("id:toast");
@@ -419,12 +435,16 @@ test("toast status dot vertically centers on the title's first line across deskt
     const wrappedTitle = app.layout(`text:${wrappingTitle}`);
     expect(wrappedDot).toBeTruthy();
     expect(wrappedTitle).toBeTruthy();
-    expect(wrappedTitle!.height).toBeGreaterThan(singleLineHeight * 1.5);
-    const wrappedDotCenter = wrappedDot!.y + wrappedDot!.height / 2;
-    const firstLineCenter = wrappedTitle!.y + singleLineHeight / 2;
+    expect(expectPresent(wrappedTitle).height).toBeGreaterThan(
+      singleLineHeight * 1.5,
+    );
+    const wrappedDotCenter =
+      expectPresent(wrappedDot).y + expectPresent(wrappedDot).height / 2;
+    const firstLineCenter =
+      expectPresent(wrappedTitle).y + singleLineHeight / 2;
     expect(Math.abs(wrappedDotCenter - firstLineCenter)).toBeLessThanOrEqual(1);
     expect(wrappedDotCenter).toBeLessThan(
-      wrappedTitle!.y + wrappedTitle!.height / 2,
+      expectPresent(wrappedTitle).y + expectPresent(wrappedTitle).height / 2,
     );
     await app.press("id:toast");
     expect(app.shows("id:toast")).toBe(false);

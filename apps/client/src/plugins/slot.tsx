@@ -1,3 +1,20 @@
+import {
+  Badge,
+  Button,
+  Modal,
+  dialogWidth,
+  SmoothScroll,
+  Icon,
+  Label,
+  colors,
+  row,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../ui";
 import type {
   CodeReviewReport,
   PluginActionContext,
@@ -14,25 +31,15 @@ import {
   isCodeReviewReport,
   pluginActionsOf,
 } from "./triggers";
-import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
-import { Modal, dialogWidth } from "../ui/dialog";
-import { iconPaths, type IconName } from "../ui/icons";
-import { SmoothScroll } from "../ui/smooth-scroll";
-import { Icon, Label } from "../ui/text";
-import { colors, row } from "../components/theme";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  space,
-  weight,
-} from "../components/tokens";
 
-function safeIcon(name: string | undefined): IconName {
-  if (name && Object.hasOwn(iconPaths, name)) return name as IconName;
-  return "plugins";
+import { iconPaths, type IconName } from "../ui/icons";
+
+function isIcon(name: string): name is IconName {
+  return Object.hasOwn(iconPaths, name);
+}
+
+export function pluginActionIcon(name: string | undefined): IconName {
+  return name !== undefined && isIcon(name) ? name : "plugins";
 }
 
 export function pluginActionLabel(action: PluginActionView): string {
@@ -61,13 +68,13 @@ export function PluginActionSlot(props: {
   labelFor?: (action: PluginActionView) => string | undefined;
   /** Custom handler; when omitted, opens the shared read-only `PluginReportModal`. */
   onResult?: (result: PluginActionResult, action: PluginActionView) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   const runningId = signal<string | null>(null);
 
-  const actions = () =>
+  const actions = (): PluginActionView[] =>
     pluginActionsOf(host).filter(
       (action) =>
         action.slots.includes(props.slot) &&
@@ -75,8 +82,10 @@ export function PluginActionSlot(props: {
           props.onlyActionIds.includes(action.id)),
     );
 
-  async function trigger(action: PluginActionView) {
-    if (runningId() !== null) return;
+  async function trigger(action: PluginActionView): Promise<void> {
+    if (runningId() !== null) {
+      return;
+    }
     runningId.set(action.id);
     try {
       const result = await invokePluginAction(
@@ -109,9 +118,10 @@ export function PluginActionSlot(props: {
       >
         <Each of={actions()} key={(item) => item.id}>
           {(item) => {
-            const busy = () => runningId() === item().id;
-            const pill = () => Boolean(props.compact && item().compact);
-            const label = () =>
+            const busy = (): boolean => runningId() === item().id;
+            const pill = (): boolean =>
+              props.compact === true && item().compact === true;
+            const label = (): string =>
               props.labelFor?.(item()) ?? pluginActionLabel(item());
             return (
               <View
@@ -131,9 +141,9 @@ export function PluginActionSlot(props: {
                 <Button
                   label={label()}
                   tooltip={item().description ?? label()}
-                  icon={safeIcon(item().icon)}
+                  icon={pluginActionIcon(item().icon)}
                   tone={props.tone ?? (pill() ? "ghost" : "plain")}
-                  size={props.compact ? control.sm : control.md}
+                  size={props.compact === true ? control.sm : control.md}
                   iconSize={icon.sm}
                   labelVariant="caption"
                   busy={busy()}
@@ -149,7 +159,9 @@ export function PluginActionSlot(props: {
   );
 }
 
-function CodeReviewReportBody(props: { report: CodeReviewReport }) {
+function CodeReviewReportBody(props: {
+  report: CodeReviewReport;
+}): JSX.Element {
   const c = colors();
   return (
     <View testID="plugin-review-report" style={{ gap: space[12] }}>
@@ -157,7 +169,7 @@ function CodeReviewReportBody(props: { report: CodeReviewReport }) {
         {props.report.summary}
       </Label>
       <Label variant="caption" tone="muted" mono>
-        {`${props.report.reviewerLabel}${props.report.reviewerModel ? ` · ${props.report.reviewerModel}` : ""} · ${props.report.baseRef}..${props.report.headSha.slice(0, 12)}`}
+        {`${props.report.reviewerLabel}${props.report.reviewerModel !== null && props.report.reviewerModel !== "" ? ` · ${props.report.reviewerModel}` : ""} · ${props.report.baseRef}..${props.report.headSha.slice(0, 12)}`}
       </Label>
       <If when={props.report.findings.length > 0}>
         <View style={{ gap: space[8] }}>

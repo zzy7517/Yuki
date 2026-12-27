@@ -62,9 +62,14 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       .tasks()
       .filter(
         (t) =>
-          !t.archivedAt &&
+          (t.archivedAt === undefined ||
+            t.archivedAt === null ||
+            (t.archivedAt ?? 0) === 0) &&
           t.status !== "cancelled" &&
-          (!t.projectId || projects.has(t.projectId)),
+          (t.projectId === undefined ||
+            t.projectId === null ||
+            t.projectId === "" ||
+            projects.has(t.projectId)),
       )
       .map((t) => [t.id, t]),
   );
@@ -84,18 +89,27 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
   const reports: Need[] = [];
   let expiresAt = Infinity;
   for (const q of host.pending()) {
-    const task = q.taskId ? tasks.get(q.taskId) : undefined;
-    const chat = q.conversationId ? chats.get(q.conversationId) : undefined;
+    const task =
+      q.taskId !== undefined && q.taskId !== ""
+        ? tasks.get(q.taskId)
+        : undefined;
+    const chat =
+      q.conversationId !== null && q.conversationId !== ""
+        ? chats.get(q.conversationId)
+        : undefined;
     if (
-      q.taskId &&
+      q.taskId !== undefined &&
+      q.taskId !== "" &&
       (!task || task.status === "done" || task.status === "later")
     ) {
       continue;
     }
     if (
       q.ask
-        ? !q.replyId ||
-          !q.conversationId ||
+        ? q.replyId === null ||
+          q.replyId === "" ||
+          q.conversationId === null ||
+          q.conversationId === "" ||
           !host.can("conversations.answerAsk")
         : !host.can("inbox.answer")
     ) {
@@ -114,7 +128,9 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
         ...decision,
         origin: [projects.get(chat.projectId)?.name, chat.name].join(" · "),
         conversationId: chat.id,
-        ...(q.replyId ? { messageId: q.replyId } : {}),
+        ...(q.replyId !== null && q.replyId !== ""
+          ? { messageId: q.replyId }
+          : {}),
       });
     }
   }
@@ -137,8 +153,9 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
     const { id, at, conversationId, messageId, draft } = item;
     if (
       item.unread &&
-      item.report &&
-      item.taskId &&
+      item.report === true &&
+      item.taskId !== null &&
+      item.taskId !== "" &&
       host.can("inbox.markRead")
     ) {
       const task = tasks.get(item.taskId);
@@ -149,7 +166,11 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
           at,
           body: item.detail,
           ...source(task),
-          ...(conversationId && chats.has(conversationId) && messageId
+          ...(conversationId !== null &&
+          conversationId !== "" &&
+          chats.has(conversationId) &&
+          messageId !== null &&
+          messageId !== ""
             ? { conversationId, messageId }
             : {}),
         });
@@ -158,16 +179,24 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
     if (
       item.kind !== "draft" ||
       !draft ||
-      !conversationId ||
-      !messageId ||
+      conversationId === null ||
+      conversationId === "" ||
+      messageId === null ||
+      messageId === "" ||
       !host.can("tasks.confirmDraft") ||
       !host.can("tasks.discardDraft")
     ) {
       continue;
     }
-    const parent = draft.parentId ? tasks.get(draft.parentId) : undefined;
+    const parent =
+      draft.parentId !== undefined && draft.parentId !== ""
+        ? tasks.get(draft.parentId)
+        : undefined;
     const chat = chats.get(conversationId);
-    const owner = item.draftTaskId ? tasks.get(item.draftTaskId) : undefined;
+    const owner =
+      item.draftTaskId !== undefined && item.draftTaskId !== ""
+        ? tasks.get(item.draftTaskId)
+        : undefined;
     const target = projects.get(
       draft.projectId ??
         parent?.projectId ??
@@ -180,8 +209,10 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       !executor ||
       !target ||
       target.kind !== "project" ||
-      (draft.parentId && !parent) ||
-      (item.draftTaskId ? !owner : !chat)
+      (draft.parentId !== undefined && draft.parentId !== "" && !parent) ||
+      (item.draftTaskId !== undefined && item.draftTaskId !== ""
+        ? !owner
+        : !chat)
     ) {
       continue;
     }
@@ -207,7 +238,8 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
         !agent ||
         !channel.enabled ||
         channel.status !== "connected" ||
-        !pair?.senderId ||
+        pair?.senderId === undefined ||
+        pair.senderId === "" ||
         pair.expiresAt <= now ||
         channel.allowedSenders.includes(pair.senderId)
       ) {

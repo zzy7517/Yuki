@@ -28,6 +28,7 @@
  */
 import type {
   MachinePlaceOp,
+  MachinePlaceResults,
   MachinePlaceReply,
   MachineResourcesView,
   MachineView,
@@ -73,6 +74,8 @@ import {
   type ReplyOf,
   type WorktreeMethod,
 } from "@yuki/remote-protocol";
+import { isRecord } from "@yuki/json";
+import { isPlaceRef, placeResult } from "../place-result";
 import { DEPS_INSTALL_TIMEOUT_MS } from "@yuki/reposcan";
 import {
   closeSync,
@@ -87,13 +90,14 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
 import { isValidMachineResources } from "./machine-resources";
 import { lookupSessionOwner } from "../sessions/owner";
-import type { Row, Store } from "../store";
-import { newId } from "../store";
-import { op, publish, Refusal } from "../wire";
+import { type Row, type Store, newId, sqlNumber } from "@yuki/host-core/store";
+
+import { hasControlCharacters } from "./shell-output";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import { Askpass, type Channel, type Word } from "./askpass";
 import { type SshConfigHost } from "./config";
 import {
@@ -115,7 +119,12 @@ import {
 import { SshRefused, UNREADABLE } from "./failure";
 import { KnownHosts } from "./knownhosts";
 import type { NodeOptions } from "./node-runtime";
-import { RemoteProgram, RemoteRefusal, type RemoteOptions } from "./remote";
+import {
+  type RemoteProgram,
+  RemoteRefusal,
+  type RemoteOptions,
+} from "./remote";
+
 import {
   CONNECTION_FAILED,
   controlSocket,
@@ -127,7 +136,7 @@ import {
   type SshOptions,
   type SshRoute,
   type SshRun,
-  type SshRunError,
+  isSshRunError,
   RUN_MS,
   runSsh,
   sshArgs,
@@ -180,17 +189,17 @@ type SshHostsOptions = SshOptions & {
  */
 const LIVING = new Set<SshHosts>();
 process.once("exit", () => {
-  for (const one of LIVING) one.halt();
+  for (const one of LIVING) {
+    one.halt();
+  }
 });
 
 /** The most a name may be long. */
 const MAX_LABEL = 200;
 /** How long a host that could not be reached is not asked again by a call that only passes by it. */
-const FAILED_MS = 5_000;
+const FAILED_MS = 5000;
 /** What is waited for `worktree.create` beyond the install it may do: the copy of what it installed, on a disk without copy-on-write. */
 const WORKTREE_CREATE_MARGIN_MS = 5 * 60 * 1000;
-/** What a name of the user's may not hold: not a space, and not a control character either (each goes to ssh as one argument). */
-const CONTROL = /[\s\u0000-\u001f\u007f]/;
 /** The most a host's Details keep, in lines and in characters, the oldest line going first. */
 const MAX_KEPT = 300;
 const MAX_KEPT_CHARS = 64 * 1024;
@@ -256,7 +265,7 @@ export class SshHosts {
   /** Latest low-frequency CPU / memory / disk snapshot pushed by each connected SSH daemon, by host id. */
   readonly #resources = new Map<string, MachineResourcesView>();
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
-  readonly #moved = new Set<(machineId: string) => void>();
+  readonly #moved = new Set<(machineId: string, removed?: boolean) => void>();
   /** Told before a session is ended from the page (`stopSession`), by the machine's id of it: the run that works in it is stopped as the user stopped it. */
   readonly #stoppers = new Set<(sessionId: string) => void>();
   /** How long things wait (`connection.ts`'s `Timings`), a test shortening them. */
@@ -320,22 +329,28 @@ export class SshHosts {
         // The machine's runtimes speak over this client from now on, before the sessions are
         // attached again: the first record replayed is fed to the mirrors too.
         const record = this.get(hostId);
-        if (record !== undefined)
+        if (record !== undefined) {
           this.runtimes(record.machineId).joinedBy(program);
+        }
         // What the client says for the Details is kept with the host's own lines: among them, that
         // a record too large for the connection was left out on the machine.
-        if (record !== undefined)
-          program.on("host.note", (params) =>
-            this.#note(record, String(params.line)),
-          );
+        if (record !== undefined) {
+          program.on("host.note", (params) => {
+            this.#note(record, String(params.line));
+          });
+        }
         if (record !== undefined) {
           this.#activePrograms.set(record.id, program);
           if (isValidMachineResources(program.hello.resources)) {
             this.#resources.set(record.id, program.hello.resources);
           }
           program.on("machine.resources", (params) => {
-            if (this.#activePrograms.get(record.id) !== program) return;
-            if (!isValidMachineResources(params)) return;
+            if (this.#activePrograms.get(record.id) !== program) {
+              return;
+            }
+            if (!isValidMachineResources(params)) {
+              return;
+            }
             this.#resources.set(record.id, params);
             this.#wire.push("sshHosts");
             this.#wire.push("machines");
@@ -364,7 +379,7 @@ export class SshHosts {
           "browser.download",
           "browser.closed",
           "browser.opened",
-        ])
+        ]) {
           program.on(method, (params) => {
             if (
               (method === SCHEDULE_RUN_DISCARDED ||
@@ -376,6 +391,7 @@ export class SshHosts {
             for (const watcher of this.#watchers.get(hostId) ?? [])
               watcher(method, params);
           });
+        }
       },
     });
     this.#links = new Links({
@@ -384,7 +400,7 @@ export class SshHosts {
       options,
       socketDir: () => this.#socketDirectory(),
       known: this.#known,
-      open: async (record) => await this.#open(record),
+      open: this.#open.bind(this),
       now: this.#now,
       timings: this.#timings,
       probe: async (record, run) => {
@@ -393,12 +409,15 @@ export class SshHosts {
         const asked = this.#askFacts(record, run);
         this.#facts.set(record.id, asked);
         asked.catch(() => {
-          if (this.#facts.get(record.id) === asked)
+          if (this.#facts.get(record.id) === asked) {
             this.#facts.delete(record.id);
+          }
         });
         const facts = await asked;
         const machine = this.#machines.get(record.id);
-        if (machine === undefined) throw new SshRefused(UNREADABLE, false);
+        if (machine === undefined) {
+          throw new SshRefused(UNREADABLE, false);
+        }
         void facts;
         return machine;
       },
@@ -413,19 +432,25 @@ export class SshHosts {
       moved: (record) => {
         this.#wire.pushNow("sshHosts");
         this.#wire.pushNow("machines");
-        // A handler must not take the link down: what it had to say is for the log.
-        for (const handler of [...this.#moved])
-          try {
-            handler(record.machineId);
-          } catch (error) {
-            this.#warn(
-              `[ssh] told of a host moving, a reader failed: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
+        this.#notifyChange(record.machineId);
       },
-      note: (record, line) => this.#note(record, line),
+      note: this.#note.bind(this),
       warn: options.warn,
     });
+  }
+
+  #notifyChange(machineId: string, removed = false): void {
+    // A handler must not take the link down: what it had to say is for the log.
+    const handlers = [...this.#moved];
+    for (const handler of handlers) {
+      try {
+        handler(machineId, removed);
+      } catch (error) {
+        this.#warn(
+          `[ssh] told of a host moving, a reader failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
 
   /* ---------------------------------------------------------------- records */
@@ -433,14 +458,14 @@ export class SshHosts {
   /** The hosts that are not forgotten, the oldest first. */
   list(): SshHostRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM ssh_host WHERE removed_at IS NULL ORDER BY created_at`,
       )
       .map(recordOf);
   }
 
   get(id: string): SshHostRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM ssh_host WHERE id = ? AND removed_at IS NULL`,
       id,
     );
@@ -450,7 +475,7 @@ export class SshHosts {
   require(id: string): SshHostRecord {
     const record = this.get(id);
     // No id in the sentence: it is shown as it is, and a row of letters says nothing to a person.
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal(
         "unknown_host",
         "no SSH host of that id is registered",
@@ -458,6 +483,7 @@ export class SshHosts {
           hostId: id,
         },
       );
+    }
     return record;
   }
 
@@ -472,7 +498,7 @@ export class SshHosts {
 
   /** The host a machine is: `machineId` names one wherever places and projects do. */
   byMachine(machineId: string): SshHostRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM ssh_host WHERE machine_id = ? AND removed_at IS NULL`,
       machineId,
     );
@@ -482,7 +508,7 @@ export class SshHosts {
   /** The host a machine is; `unknown_machine` when it is not one of these. */
   requireMachine(machineId: string): SshHostRecord {
     const record = this.byMachine(machineId);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal(
         "unknown_machine",
         `no SSH host is the machine ${machineId}`,
@@ -490,6 +516,7 @@ export class SshHosts {
           machineId,
         },
       );
+    }
     return record;
   }
 
@@ -528,7 +555,9 @@ export class SshHosts {
       });
       this.#runtimes.set(machineId, runtimes);
       const program = this.program(machineId);
-      if (program !== null) runtimes.joinedBy(program);
+      if (program !== null) {
+        runtimes.joinedBy(program);
+      }
     }
     return runtimes;
   }
@@ -552,8 +581,12 @@ export class SshHosts {
    */
   standing(machineId: string): "online" | "trying" | "down" {
     const record = this.byMachine(machineId);
-    if (record === undefined) return "down";
-    if (this.#joined(record) !== null) return "online";
+    if (record === undefined) {
+      return "down";
+    }
+    if (this.#joined(record) !== null) {
+      return "online";
+    }
     const status = this.#links.get(record).status;
     return status === "connecting" ||
       status === "reconnecting" ||
@@ -571,7 +604,9 @@ export class SshHosts {
   }
 
   /** Told whenever how a host stands moved (it came up, went, or is being made); what it returns stops that. */
-  onChange(handler: (machineId: string) => void): () => void {
+  onChange(
+    handler: (machineId: string, removed?: boolean) => void,
+  ): () => void {
     this.#moved.add(handler);
     return () => {
       this.#moved.delete(handler);
@@ -586,7 +621,9 @@ export class SshHosts {
   resume(): void {
     for (const hostId of this.#links.keptAtStart) {
       const record = this.get(hostId);
-      if (record === undefined) continue;
+      if (record === undefined) {
+        continue;
+      }
       this.#note(record, "brought up again: the host was asked to keep it up");
       try {
         this.connect(hostId);
@@ -606,7 +643,7 @@ export class SshHosts {
   }
 
   machineView(record: SshHostRecord): MachineView {
-    const machine = this.#store.get<Row>(
+    const machine = this.#store.get(
       "SELECT name, fingerprint, home, os, created_at, last_seen_at FROM machine WHERE id = ?",
       record.machineId,
     );
@@ -653,14 +690,18 @@ export class SshHosts {
   /** Latest cached machine resource snapshot for an online SSH machine, if any. */
   cachedResources(machineId: string): MachineResourcesView | undefined {
     const record = this.byMachine(machineId);
-    if (record === undefined || this.#joined(record) === null) return undefined;
+    if (record === undefined || this.#joined(record) === null) {
+      return undefined;
+    }
     return this.#resources.get(record.id);
   }
 
   /** Update cached presence resources after an on-demand `machine.resources` probe. */
   updateResources(machineId: string, snapshot: MachineResourcesView): void {
     const record = this.byMachine(machineId);
-    if (record === undefined || this.#joined(record) === null) return;
+    if (record === undefined || this.#joined(record) === null) {
+      return;
+    }
     this.#resources.set(record.id, snapshot);
     this.#wire.push("sshHosts");
     this.#wire.push("machines");
@@ -677,7 +718,13 @@ export class SshHosts {
     const root = posix.join(home, REMOTE_ROOT_NAME);
     const make = async (parent: string, name: string): Promise<PlaceRef> => {
       const made = await this.serve(machineId, { op: "mkdir", parent, name });
-      if (made.ok) return made.value as PlaceRef;
+      if (made.ok) {
+        const { value } = made;
+        if (!isPlaceRef(value)) {
+          throw new SshRefused(UNREADABLE, false);
+        }
+        return { path: value.path, display: value.display };
+      }
       throw new Refusal(
         "create_directory_failed",
         `${posix.join(parent, name)} could not be made on the host`,
@@ -701,7 +748,7 @@ export class SshHosts {
         { path: agents, detail: had.failure.detail ?? had.failure.code },
       );
     }
-    return await make(agents, agentId);
+    return make(agents, agentId);
   }
 
   /** The client of the remote program joined over a machine's connection (`ssh/remote.ts`); null when none is: not connected, or a machine that cannot run it. */
@@ -723,19 +770,22 @@ export class SshHosts {
   requireProgram(machineId: string): RemoteProgram {
     const record = this.requireMachine(machineId);
     const program = this.#joined(record);
-    if (program !== null) return program;
+    if (program !== null) {
+      return program;
+    }
     throw this.#noProgram(record);
   }
 
   /** The refusal for a machine whose program there is none to ask, as `requireProgram` gives it. */
   #noProgram(record: SshHostRecord): Refusal {
     const link = this.#links.get(record);
-    if (link.status !== "connected")
+    if (link.status !== "connected") {
       return new Refusal(
         "not_connected",
         "that SSH host is not connected, so nothing can be asked of it",
         { machineId: record.machineId },
       );
+    }
     const failure = link.deployed?.failure ?? null;
     return new Refusal(
       "unsupported",
@@ -757,7 +807,7 @@ export class SshHosts {
    */
   async serve(
     machineId: string,
-    op: MachinePlaceOp,
+    operation: MachinePlaceOp,
     hooks: {
       emit?: ((event: unknown) => void) | undefined;
       signal?: AbortSignal | undefined;
@@ -770,13 +820,21 @@ export class SshHosts {
       emit === undefined
         ? () => undefined
         : program.on("places.event", (params) => {
-            if (params.callId === callId) emit(params.event);
+            if (params.callId === callId) {
+              emit(params.event);
+            }
           });
-    const cancel = (): void => program.notify("places.cancel", { callId });
+    const cancel = (): void => {
+      program.notify("places.cancel", { callId });
+    };
     hooks.signal?.addEventListener("abort", cancel);
     try {
       // A clone may take its minutes.
-      return await program.request("places.serve", { callId, op }, 10 * 60_000);
+      return await program.request(
+        "places.serve",
+        { callId, op: operation },
+        10 * 60_000,
+      );
     } catch (error) {
       throw this.#unreached(error);
     } finally {
@@ -790,44 +848,44 @@ export class SshHosts {
    * the ops that do not stream. How the machine is asked is decided here, and nowhere else: by
    * its remote program where one runs (the same `@yuki/places` as this machine's,
    * `places.serve`), and where none can, by `sh -c` alone for what a script can answer
-   * (`#walked`); an op that needs the program is refused as `requireProgram` refuses it. What a
+   * (`walkShellPlace`); an op that needs the program is refused as `requireProgram` refuses it. What a
    * machine answers is the machine's own, as the contracts have it (`places.ts` adds what is the
    * host's).
    */
-  async place(machineId: string, op: MachinePlaceOp): Promise<unknown> {
+  async place<Op extends MachinePlaceOp>(
+    machineId: string,
+    operation: Op,
+  ): Promise<MachinePlaceResults[Op["op"]]> {
     const record = this.requireMachine(machineId);
     const program = this.#joined(record);
-    return program !== null
-      ? await this.#place(program, op)
-      : await this.#walked(record, op);
-  }
-
-  /**
-   * A machine that cannot run the program, asked with `sh -c` alone as its folders were walked
-   * before there was one: what it can do, a path, and a folder's listing. Anything else needs
-   * the program, and is refused as that is (`#noProgram`).
-   */
-  async #walked(record: SshHostRecord, op: MachinePlaceOp): Promise<unknown> {
-    return await walkShellPlace(op, {
+    if (program !== null) {
+      return placeResult<Op["op"]>(
+        operation.op,
+        await this.#place(program, operation),
+      );
+    }
+    const result = await walkShellPlace(operation, {
       facts: () => this.facts(record),
       rules: () => this.rules(record),
       run: (script) => this.run(record, script),
-      command: (script) => this.command(record, script),
       onUnsupported: () => {
         throw this.#noProgram(record);
       },
     });
+    return placeResult<Op["op"]>(operation.op, result);
   }
 
   /** A machine's answer of its own (`ok: false` being its failure), turned into the refusal this machine's would throw. */
   #place(
     program: RemoteProgram,
-    op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
+    operation: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
   ): Promise<unknown> {
     return program
-      .request("places.serve", { callId: newId(), op })
+      .request("places.serve", { callId: newId(), op: operation })
       .then((reply) => {
-        if (reply.ok) return reply.value;
+        if (reply.ok) {
+          return reply.value;
+        }
         throw placeRefusal(reply.failure);
       })
       .catch((error: unknown) => {
@@ -866,10 +924,13 @@ export class SshHosts {
   }
 
   /** Run the entire version check and write on the host that owns the file. */
-  async workspace(machineId: string, op: WorkspaceOp): Promise<WorkspaceReply> {
+  async workspace(
+    machineId: string,
+    operation: WorkspaceOp,
+  ): Promise<WorkspaceReply> {
     return (await this.#place(
       this.requireProgram(machineId),
-      op,
+      operation,
     )) as WorkspaceReply;
   }
 
@@ -880,8 +941,9 @@ export class SshHosts {
     timeoutMs?: number,
   ): Promise<ArtifactPullChunkReply | undefined> {
     const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("artifact.pullChunk"))
+    if (!program.hello.capabilities.includes("artifact.pullChunk")) {
       return undefined;
+    }
     try {
       return await program.request("artifact.pullChunk", req, timeoutMs);
     } catch (error) {
@@ -925,13 +987,14 @@ export class SshHosts {
     req: WorkspaceStatusRequest,
   ): Promise<WorkspaceStatusReply | undefined> {
     const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("workspace.status"))
+    if (!program.hello.capabilities.includes("workspace.status")) {
       return undefined;
+    }
     try {
       return await program.request(
         "workspace.status",
         req,
-        req.refreshRemote ? 75_000 : undefined,
+        req.refreshRemote === true ? 75_000 : undefined,
       );
     } catch (error) {
       throw this.#unreached(error);
@@ -944,8 +1007,9 @@ export class SshHosts {
     req: WorkspaceDiffRequest,
   ): Promise<WorkspaceDiffReply | undefined> {
     const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("workspace.diff"))
+    if (!program.hello.capabilities.includes("workspace.diff")) {
       return undefined;
+    }
     try {
       return await program.request("workspace.diff", req);
     } catch (error) {
@@ -959,8 +1023,9 @@ export class SshHosts {
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply | undefined> {
     const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("workspace.diffBatch"))
+    if (!program.hello.capabilities.includes("workspace.diffBatch")) {
       return undefined;
+    }
     try {
       return await program.request("workspace.diffBatch", req);
     } catch (error) {
@@ -975,9 +1040,10 @@ export class SshHosts {
   ): Promise<WorkspacePullRequestReply | undefined> {
     try {
       const program = this.requireProgram(machineId);
-      if (!program.hello.capabilities.includes("workspace.pullRequest"))
+      if (!program.hello.capabilities.includes("workspace.pullRequest")) {
         return undefined;
-      return await program.request("workspace.pullRequest", req, 8_000);
+      }
+      return await program.request("workspace.pullRequest", req, 8000);
     } catch {
       return { pullRequest: null };
     }
@@ -988,8 +1054,9 @@ export class SshHosts {
     req: WorkspacePullRequestDetailsRequest,
   ): Promise<WorkspacePullRequestDetailsReply | undefined> {
     const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("workspace.pullRequestDetails"))
+    if (!program.hello.capabilities.includes("workspace.pullRequestDetails")) {
       return undefined;
+    }
     return program.request("workspace.pullRequestDetails", req, 20_000);
   }
 
@@ -1015,12 +1082,13 @@ export class SshHosts {
     try {
       return await program.request("repos.scan", { path });
     } catch (error) {
-      if (error instanceof RemoteRefusal && error.remoteCode !== -1)
+      if (error instanceof RemoteRefusal && error.remoteCode !== -1) {
         throw new Refusal(
           "other",
           "the folders on that SSH host could not be looked through",
           { detail: error.message.slice(0, 200) },
         );
+      }
       throw this.#unreached(error);
     }
   }
@@ -1053,12 +1121,15 @@ export class SshHosts {
         error instanceof RemoteRefusal &&
         error.remoteCode === ErrorCode.runtime_error
       ) {
-        // What the program said apart from its sentence (git's words of a worktree, `apps/remote`).
-        const data = error.data as { said?: unknown } | undefined;
-        throw new Refusal("other", error.message, {
+        // Only the explicit marker identifies a user-facing WorktreeFailure.
+        // Older daemons may put raw Git diagnostics in a runtime error.
+        const data = isRecord(error.data) ? error.data : undefined;
+        const code =
+          data?.code === "worktree_failed" ? "worktree_failed" : "other";
+        throw new Refusal(code, error.message, {
           detail:
             typeof data?.said === "string"
-              ? data.said.slice(0, 2_000)
+              ? data.said.slice(0, 2000)
               : JSON.stringify(error.data ?? {}).slice(0, 300),
         });
       }
@@ -1069,7 +1140,9 @@ export class SshHosts {
   /** A line for the Details of the SSH host a machine is, as the host's own dealings write there (`tasks/runner.ts`: what git said of a worktree). A machine no host is is nothing to write of. */
   noteMachine(machineId: string, line: string): void {
     const record = this.byMachine(machineId);
-    if (record !== undefined) this.#note(record, line);
+    if (record !== undefined) {
+      this.#note(record, line);
+    }
   }
 
   /**
@@ -1077,8 +1150,9 @@ export class SshHosts {
    * under the call, or it did not answer. Anything else is thrown as it was.
    */
   #unreached(error: unknown): unknown {
-    if (!(error instanceof RemoteRefusal) || error.remoteCode !== -1)
+    if (!(error instanceof RemoteRefusal) || error.remoteCode !== -1) {
       return error;
+    }
     return new Refusal(
       "offline",
       "the connection to that SSH host went before its remote program answered",
@@ -1095,7 +1169,9 @@ export class SshHosts {
     record: SshHostRecord,
     program: RemoteProgram | null,
   ): Promise<void> {
-    if (program === null) return;
+    if (program === null) {
+      return;
+    }
     const stopped = await program
       .request("daemon.stop", {}, 10_000)
       .then(() => true)
@@ -1110,7 +1186,7 @@ export class SshHosts {
   }
 
   view(record: SshHostRecord): SshHostView {
-    const machine = this.#store.get<Row>(
+    const machine = this.#store.get(
       "SELECT home, os FROM machine WHERE id = ?",
       record.machineId,
     );
@@ -1182,17 +1258,23 @@ export class SshHosts {
     const had = (await runtimes.sessionsOf()).find(
       (one) => one.sessionId === sessionId,
     );
-    if (had === undefined)
+    if (had === undefined) {
       throw new Refusal(
         "unknown_session",
         "no session of that id is on the machine",
         { sessionId },
       );
+    }
     // One that is over there already is nothing to end.
-    if (!had.live) return;
+    if (!had.live) {
+      return;
+    }
     // Whoever works in the session is told first: a run stops its turn by its own word, and ends
     // as interrupted.
-    for (const tell of [...this.#stoppers]) tell(sessionId);
+    const stoppers = [...this.#stoppers];
+    for (const tell of stoppers) {
+      tell(sessionId);
+    }
     await runtimes.stop(sessionId);
     this.#note(
       record,
@@ -1265,14 +1347,18 @@ export class SshHosts {
     const fields = this.#described(input, input.configHost === undefined);
     // Described by hand, both ways in are given to ssh; an import's are the config's own, read
     // by ssh itself when the host is dialed by its alias.
-    if (input.configHost === undefined) this.#oneWayIn(fields);
+    if (input.configHost === undefined) {
+      this.#oneWayIn(fields);
+    }
     const source = input.configHost === undefined ? "manual" : "ssh-config";
     const configHost =
       input.configHost ??
       (aliasIsKnownInConfig(fields.host, config) ? fields.host : null);
     const now = this.#now();
     const existing = this.#endpoint(fields, false);
-    if (existing !== undefined) return { record: existing, existed: true };
+    if (existing !== undefined) {
+      return { record: existing, existed: true };
+    }
     const forgotten = this.#endpoint(fields, true);
     const label = (input.label ?? "").trim().slice(0, MAX_LABEL);
     if (forgotten !== undefined) {
@@ -1406,14 +1492,17 @@ export class SshHosts {
     const moved = !sameRoute(this.routeOf(current), fields);
     // A host that stays as its alias describes it keeps what the config says of the way in (ssh
     // reads the config itself); one described by hand, or one become so now, has it given to ssh.
-    if (moved || current.source !== "ssh-config") this.#oneWayIn(fields);
+    if (moved || current.source !== "ssh-config") {
+      this.#oneWayIn(fields);
+    }
     const other = this.#endpoint(fields, false);
-    if (other !== undefined && other.id !== id)
+    if (other !== undefined && other.id !== id) {
       throw new Refusal(
         "host_exists",
         "another SSH host reaches that computer, port and user already",
         { hostId: other.id },
       );
+    }
     const configHost = moved
       ? aliasIsKnownInConfig(fields.host, this.#config())
         ? fields.host
@@ -1457,7 +1546,8 @@ export class SshHosts {
   remove(id: string): { hostId: string; machineId: string; projects: number } {
     const record = this.require(id);
     const projects =
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT COUNT(*) FROM project WHERE machine_id = ? AND archived = 0 AND deleted_at IS NULL",
         record.machineId,
       ) ?? 0;
@@ -1478,6 +1568,7 @@ export class SshHosts {
     this.#watchers.delete(id);
     this.#runtimes.get(record.machineId)?.dispose();
     this.#runtimes.delete(record.machineId);
+    this.#notifyChange(record.machineId, true);
     return { hostId: id, machineId: record.machineId, projects };
   }
 
@@ -1493,23 +1584,30 @@ export class SshHosts {
     try {
       await this.facts(record, true);
     } catch (error) {
-      if (!(error instanceof SshRefused)) throw error;
+      if (!(error instanceof SshRefused)) {
+        throw error;
+      }
       failure = error.failure;
     }
     // The connection was made to the host as it was when the call came (which may be a while
     // ago, and another client may have changed it since): if it was forgotten, there is no host
     // to say it of; if how it is reached changed, what came of that is not said of this one.
     const now = this.get(id);
-    if (now === undefined)
+    if (now === undefined) {
       throw new Refusal(
         "unknown_host",
         "that SSH host was forgotten while it was being tested",
         { hostId: id },
       );
-    if (!sameRoute(this.routeOf(now), this.routeOf(record))) return now;
+    }
+    if (!sameRoute(this.routeOf(now), this.routeOf(record))) {
+      return now;
+    }
     // Another client's test may have been answered meanwhile: what is kept is the result of the
     // test begun last, not of the one that answered last.
-    if (now.lastTest !== null && now.lastTest.at > at) return now;
+    if (now.lastTest !== null && now.lastTest.at > at) {
+      return now;
+    }
     this.#store.run(
       `UPDATE ssh_host SET last_test_at = ?, last_test_ok = ?, ${failure === null ? "last_test_kind = NULL, last_test_text = NULL, last_test_next = NULL" : "last_test_kind = ?, last_test_text = ?, last_test_next = ?"}, updated_at = ? WHERE id = ?`,
       at,
@@ -1539,7 +1637,7 @@ export class SshHosts {
     hosts: SshConfigHostView[];
     configPath: string | null;
   }> {
-    return await listSshConfigHosts({
+    return listSshConfigHosts({
       ...this.#configEnv(),
       store: this.#store,
       existing: this.list(),
@@ -1548,7 +1646,7 @@ export class SshHosts {
 
   /** An alias as `ssh -G` resolves it: everything effective, Includes and `Match` included. */
   async resolveConfigHost(raw: string): Promise<SshConfigHostResolved> {
-    return await resolveSshConfigHost(raw, this.#configEnv());
+    return resolveSshConfigHost(raw, this.#configEnv());
   }
 
   async importConfig(aliases: readonly string[]): Promise<{
@@ -1556,7 +1654,7 @@ export class SshHosts {
     added: number;
     existed: number;
   }> {
-    return await importSshConfigHosts(aliases, {
+    return importSshConfigHosts(aliases, {
       ...this.#configEnv(),
       store: this.#store,
       list: () => this.list(),
@@ -1577,35 +1675,43 @@ export class SshHosts {
   facts(record: SshHostRecord, insist = false): Promise<RemoteFacts> {
     if (!insist) {
       const kept = this.#facts.get(record.id);
-      if (kept !== undefined) return kept;
+      if (kept !== undefined) {
+        return kept;
+      }
       const failed = this.#failed.get(record.id);
       if (
         failed !== undefined &&
         sameRoute(failed.route, this.routeOf(record)) &&
         this.#now() - failed.at < FAILED_MS
-      )
+      ) {
         return Promise.reject(failed.failure);
+      }
     }
     const asked: Promise<RemoteFacts> = this.#askFacts(record)
       .then((facts) => {
         // Any connection to the host as it is now clears a failure remembered of it, this
         // asking's or another's: a browse's slow connection may answer after a test's quick one
         // failed, and the host has answered since.
-        if (this.#stillThis(record)) this.#failed.delete(record.id);
+        if (this.#stillThis(record)) {
+          this.#failed.delete(record.id);
+        }
         return facts;
       })
       .catch((error: unknown) => {
         // Only what is kept is this asking's: the record may have been changed meanwhile, and
         // another asking for it be under way.
-        if (this.#facts.get(record.id) === asked) this.#facts.delete(record.id);
+        if (this.#facts.get(record.id) === asked) {
+          this.#facts.delete(record.id);
+        }
         // A failure is remembered of the host as it is now, as `#askFacts` writes of it: asked
         // of a host that was changed or forgotten meanwhile, it is not said of it.
-        if (error instanceof SshRefused && this.#stillThis(record))
+        if (error instanceof SshRefused && this.#stillThis(record)) {
           this.#failed.set(record.id, {
             route: this.routeOf(record),
             at: this.#now(),
             failure: error,
           });
+        }
         throw error;
       });
     this.#facts.set(record.id, asked);
@@ -1640,7 +1746,10 @@ export class SshHosts {
     // Asked of the host as it was when the call came. If the record was forgotten or changed
     // meanwhile, what came of it is not said of the machine.
     const now = this.get(record.id);
-    if (now !== undefined && sameRoute(this.routeOf(now), this.routeOf(record)))
+    if (
+      now !== undefined &&
+      sameRoute(this.routeOf(now), this.routeOf(record))
+    ) {
       this.#store.run(
         "UPDATE machine SET home = ?, os = ?, last_seen_at = ? WHERE id = ?",
         facts.home,
@@ -1648,6 +1757,7 @@ export class SshHosts {
         this.#now(),
         record.machineId,
       );
+    }
     return facts;
   }
 
@@ -1661,7 +1771,7 @@ export class SshHosts {
     return this.place(machineId, {
       op: "resolve",
       path: raw,
-    }) as Promise<PlaceResolved>;
+    });
   }
 
   /** One level of a directory on the host, its home when none is named: `place` of a `list` op. */
@@ -1674,7 +1784,7 @@ export class SshHosts {
       op: "list",
       ...(raw === undefined ? {} : { path: raw }),
       files,
-    }) as Promise<PlaceListing>;
+    });
   }
 
   /**
@@ -1691,11 +1801,12 @@ export class SshHosts {
       // The machine reads its own markers and its own git (`repos.root`, `@yuki/reposcan` there).
       const rules = await this.rules(record);
       const resolved = rules.resolve(raw);
-      if (!resolved.ok)
+      if (!resolved.ok) {
         throw new Refusal(
           resolved.failure.code,
           "that is not a path on the host",
         );
+      }
       try {
         const found = await program.request("repos.root", {
           path: resolved.path,
@@ -1709,8 +1820,10 @@ export class SshHosts {
         throw this.#unreached(error);
       }
     }
-    return await probeShellRepository(await this.rules(record), raw, (script) =>
-      this.command(record, script),
+    return probeShellRepository(
+      await this.rules(record),
+      raw,
+      this.run.bind(this, record),
     );
   }
 
@@ -1725,7 +1838,7 @@ export class SshHosts {
    */
   async run(record: SshHostRecord, script: string): Promise<SshRun> {
     const link = this.#links.get(record);
-    return await link.run({
+    return link.run({
       over: () => this.#told(record, link.command(script)),
       once: () => this.#once(record, script),
     });
@@ -1767,43 +1880,23 @@ export class SshHosts {
   async #told(record: SshHostRecord, run: Promise<SshRun>): Promise<SshRun> {
     try {
       const answered = await run;
-      if (answered.code === CONNECTION_FAILED)
+      if (answered.code === CONNECTION_FAILED) {
         throw this.#refused(
           record,
           failureOfRun(answered, this.#known.own),
           answered.stderr,
         );
+      }
       return answered;
     } catch (error) {
-      if (error instanceof SshRefused) throw error;
-      if ((error as SshRunError).kind === undefined) throw error;
-      throw this.#refused(
-        record,
-        failureOfRun(error as SshRunError, this.#known.own),
-        "",
-      );
+      if (error instanceof SshRefused) {
+        throw error;
+      }
+      if (!isSshRunError(error)) {
+        throw error;
+      }
+      throw this.#refused(record, failureOfRun(error, this.#known.own), "");
     }
-  }
-
-  /** The same, with the statuses the scripts end in (3 nothing there, 4 not a directory, 5 not to be entered) said as the places say them. */
-  async command(record: SshHostRecord, script: string): Promise<SshRun> {
-    const run = await this.run(record, script);
-    if (run.code === 3)
-      throw new Refusal(
-        "not_found",
-        "there is nothing at that path on the host",
-      );
-    if (run.code === 4)
-      throw new Refusal(
-        "not_directory",
-        "that path on the host is not a directory",
-      );
-    if (run.code === 5)
-      throw new Refusal(
-        "denied",
-        "the host would not let that directory be read",
-      );
-    return run;
   }
 
   #program(): string {
@@ -1830,12 +1923,15 @@ export class SshHosts {
         !stat.isDirectory() ||
         stat.uid !== uid ||
         (stat.mode & 0o77) !== 0
-      )
+      ) {
         return undefined;
+      }
       // The host's own `known_hosts` is there before ssh writes a key to it: the user's alone to
       // read, as a file of the host's is (ssh would make it as anyone's).
       const known = this.#known.own;
-      if (!existsSync(known)) closeSync(openSync(known, "wx", 0o600));
+      if (!existsSync(known)) {
+        closeSync(openSync(known, "wx", 0o600));
+      }
       return this.#socketDir;
     } catch {
       // Not made, or not to be read: without the directory no connection is shared.
@@ -1866,11 +1962,12 @@ export class SshHosts {
   connect(id: string): SshHostRecord {
     const record = this.require(id);
     const link = this.#links.get(record);
-    if (!link.supported)
+    if (!link.supported) {
       throw new Refusal(
         "unsupported",
         "a connection cannot be kept to that SSH host from here: there is no directory of the user's own to keep it in",
       );
+    }
     link.connect();
     return record;
   }
@@ -1899,20 +1996,26 @@ export class SshHosts {
   /** A channel for a ssh of this host that may ask a word; nothing can be asked where there is none. */
   async #open(record: SshHostRecord): Promise<Channel | undefined> {
     const channel = await this.#askpass.open();
-    if (channel === undefined) return undefined;
-    channel.onAsk = (word) => {
+    if (channel === undefined) {
+      return undefined;
+    }
+    channel.onAsk = (word): void => {
       this.#note(record, `ssh asked for a ${word.kind} (${word.detail})`);
       this.#queue.push({ record, channel, word, prompt: null });
       this.#show();
     };
     // The ssh that asked is gone: a word of its waiting is nothing now.
-    channel.onClose = () => this.#forgotten(channel);
+    channel.onClose = (): void => {
+      this.#forgotten(channel);
+    };
     return channel;
   }
 
   /** The word to ask of the user now, one at a time: the next ssh is waiting for. */
   #show(): void {
-    if (this.#shown !== null) return;
+    if (this.#shown !== null) {
+      return;
+    }
     const next = this.#queue.shift();
     if (next === undefined) {
       // The last one ended.
@@ -1944,11 +2047,12 @@ export class SshHosts {
    * ends that attempt as a refused sign-in. A word that is not being waited for is refused.
    */
   submit(promptId: string, value: string | null | undefined): void {
-    if (this.#shown === null || this.#shown.prompt.id !== promptId)
+    if (this.#shown === null || this.#shown.prompt.id !== promptId) {
       throw new Refusal(
         "unknown_prompt",
         "that word is not being waited for: it was answered, or its time ran out",
       );
+    }
     // An empty word is no word: declined.
     this.#settle(
       value === null || value === undefined || value === "" ? null : value,
@@ -1957,7 +2061,9 @@ export class SshHosts {
 
   #settle(value: string | null): void {
     const shown = this.#shown;
-    if (shown === null) return;
+    if (shown === null) {
+      return;
+    }
     this.#shown = null;
     clearTimeout(shown.timer);
     this.#note(shown.record, value === null ? "declined" : "answered");
@@ -1967,9 +2073,12 @@ export class SshHosts {
   }
 
   #forgotten(channel: Channel): void {
-    for (let at = this.#queue.length - 1; at >= 0; at -= 1)
+    for (let at = this.#queue.length - 1; at >= 0; at -= 1) {
       if (this.#queue[at]!.channel === channel) this.#queue.splice(at, 1);
-    if (this.#shown === null || this.#shown.channel !== channel) return;
+    }
+    if (this.#shown === null || this.#shown.channel !== channel) {
+      return;
+    }
     const shown = this.#shown;
     this.#shown = null;
     clearTimeout(shown.timer);
@@ -1983,8 +2092,12 @@ export class SshHosts {
     const kept = this.#kept.get(record.id) ?? [];
     kept.push(`${clockTime(this.#now())} ${line}`);
     let size = kept.reduce((sum, one) => sum + one.length, 0);
-    while (kept.length > 1 && (kept.length > MAX_KEPT || size > MAX_KEPT_CHARS))
+    while (
+      kept.length > 1 &&
+      (kept.length > MAX_KEPT || size > MAX_KEPT_CHARS)
+    ) {
       size -= kept.shift()!.length;
+    }
     this.#kept.set(record.id, kept);
   }
 
@@ -2037,7 +2150,9 @@ export class SshHosts {
     for (const name of names) {
       const path = join(this.#socketDir, name);
       if (!name.startsWith(MASTER)) {
-        if (/^ask-.*\.sock$/.test(name)) this.#remove(path);
+        if (/^ask-.*\.sock$/u.test(name)) {
+          this.#remove(path);
+        }
         continue;
       }
       // Asked to go over its socket: one that is not there says so, and goes anyway.
@@ -2169,7 +2284,7 @@ export class SshHosts {
         },
         { unordered: true },
       ),
-      op(this.#wire, "sshHosts", "configHosts", () => this.configHosts(), {
+      op(this.#wire, "sshHosts", "configHosts", this.configHosts.bind(this), {
         unordered: true,
       }),
       op(
@@ -2188,7 +2303,9 @@ export class SshHosts {
       }),
     ];
     return () => {
-      for (const off of offs) off();
+      for (const off of offs) {
+        off();
+      }
       // The host is stopping: nothing it holds is kept.
       this.dispose();
     };
@@ -2198,7 +2315,7 @@ export class SshHosts {
 
   /** The host at an endpoint, the forgotten one when `forgotten` is asked for. */
   #endpoint(fields: Fields, forgotten: boolean): SshHostRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM ssh_host
        WHERE host = ? COLLATE NOCASE AND port = ? AND username = ? COLLATE NOCASE AND removed_at IS ${forgotten ? "NOT " : ""}NULL`,
       fields.host,
@@ -2232,29 +2349,35 @@ export class SshHosts {
     lookForIdentity = true,
   ): Fields {
     const parsed = parseSshHostInput(input.host);
-    if (parsed === null)
+    if (parsed === null) {
       throw new Refusal("host_required", "an SSH host needs a host");
-    if (parsed.invalidPort === true)
+    }
+    if (parsed.invalidPort === true) {
       throw new Refusal("port_invalid", "the port is a number from 1 to 65535");
+    }
     const host = hostOf(parsed.host);
     const port = input.port ?? parsed.port ?? DEFAULT_PORT;
-    if (!isValidPort(port))
+    if (!isValidPort(port)) {
       throw new Refusal("port_invalid", "the port is a number from 1 to 65535");
-    const username = (input.username ?? "").trim() || parsed.username || "";
-    if (CONTROL.test(username))
+    }
+    const username =
+      (input.username ?? "").trim() || (parsed.username ?? "") || "";
+    if (/\s/u.test(username) || hasControlCharacters(username)) {
       throw new Refusal(
         "host_invalid",
         "the user name has no space or control character in it",
       );
+    }
     const typedFile = (input.identityFile ?? "").trim();
     let identityFile = "";
     if (typedFile !== "") {
-      const at = typedFile.replace(/^~(?=$|\/)/, homedir());
-      if (!isAbsolute(at))
+      const at = typedFile.replace(/^~(?=$|\/)/u, homedir());
+      if (!isAbsolute(at)) {
         throw new Refusal(
           "identity_invalid",
           "the identity file is an absolute path",
         );
+      }
       let there: boolean;
       try {
         // Looked for, never read: whether there is a file is all the host knows of a key.
@@ -2263,26 +2386,29 @@ export class SshHosts {
       } catch {
         there = false;
       }
-      if (!there && lookForIdentity)
+      if (!there && lookForIdentity) {
         throw new Refusal("identity_missing", "there is no file at that path", {
           path: at,
         });
+      }
       identityFile = at;
     }
     const proxyCommand = (input.proxyCommand ?? "").trim();
     const jumpHost = (input.jumpHost ?? "").trim();
     // Each goes to ssh as one argument: a control character in it is never meant, and a newline
     // would be another command in a proxy command.
-    if (/[\u0000-\u001f\u007f]/.test(proxyCommand))
+    if (hasControlCharacters(proxyCommand)) {
       throw new Refusal(
         "host_invalid",
         "the proxy command has no control character in it",
       );
-    if (CONTROL.test(jumpHost))
+    }
+    if (/\s/u.test(jumpHost) || hasControlCharacters(jumpHost)) {
       throw new Refusal(
         "host_invalid",
         "the jump host has no space or control character in it",
       );
+    }
     return {
       host,
       port,
@@ -2298,11 +2424,12 @@ export class SshHosts {
    * in, and given both it refuses, or silently drops the proxy command (OpenSSH 9.9).
    */
   #oneWayIn(fields: Fields): void {
-    if (fields.proxyCommand !== "" && fields.jumpHost !== "")
+    if (fields.proxyCommand !== "" && fields.jumpHost !== "") {
       throw new Refusal(
         "host_invalid",
         "a host is reached through a jump host or through a proxy command, not both",
       );
+    }
   }
 
   #nameMachine(record: SshHostRecord): void {
@@ -2426,7 +2553,7 @@ export function gitSubcommandOf(args: readonly string[]): string | undefined {
 function lastLines(text: string): string {
   return text
     .trim()
-    .split(/\r?\n/)
+    .split(/\r?\n/u)
     .filter(Boolean)
     .slice(-3)
     .join(" | ")

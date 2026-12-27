@@ -1,24 +1,27 @@
 import { RuntimeButton } from "../settings/agents/runtime";
 import type { AgentView } from "@yuki/client-contracts";
-import type { ViewRef } from "nsh";
-import type { Layout } from "../../components";
-import { effect, signal, untracked, View } from "nsh";
+import { type ViewRef, effect, signal, untracked, View, type JSX } from "nsh";
+
+import { LeaderSelect } from "../../components/leader-select";
+
+import { localizedText, uiText, useText } from "../../i18n";
+import { RailButton } from "../../navigation/rail-controls";
+import { useHost } from "../../services/host";
+import { leaderRefusal } from "../../services/leader-refusal";
+import { problemText } from "../../services/problem-text";
 import {
+  WarningLine,
+  type Layout,
   Button,
   colors,
   dialogWidth,
   grow,
   Header,
   Label,
-} from "../../components";
-import { LeaderSelect } from "../../components/leader-select";
-import { control, icon, space } from "../../components/tokens";
-import { localizedText, uiText, useText } from "../../i18n";
-import { RailButton } from "../../navigation/rail-controls";
-import { useHost } from "../../services/host";
-import { leaderRefusal } from "../../services/leader-refusal";
-import { problemText } from "../../services/problem-text";
-import { WarningLine } from "../../ui";
+  control,
+  icon,
+  space,
+} from "../../ui";
 
 /** The host decides whether it can pick a local Leader. The conversations subscription
  * opens the resulting chat only while this page is still selected, even on another device. */
@@ -28,7 +31,7 @@ export function GlobalLeaderHome(props: {
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
   onCreateAgent: (choose: (id: string) => void) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   const c = colors();
@@ -39,31 +42,35 @@ export function GlobalLeaderHome(props: {
    * takes no restriction. Said here, under what the page already offers to choose or make one;
    * nothing is chosen in its place.
    */
-  const passedOver = signal<AgentView | undefined>(undefined);
-  const runtime = () => host.can("agents.resolveRuntime");
+  const passedOver = signal<AgentView | undefined>();
+  const runtime = (): boolean => host.can("agents.resolveRuntime");
   const choose = signal(false);
-  const ready = () =>
+  const ready = (): boolean =>
     host.state().status === "open" && !!host.state().targets.agents;
-  async function ensure(agentId?: string) {
-    if (busy()) return;
+  async function ensure(agentId?: string): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     failure.set("");
     try {
       await host.call(
         "conversations",
         "ensureGlobalLeader",
-        agentId ? { agentId } : {},
+        agentId !== undefined && agentId !== "" ? { agentId } : {},
       );
       passedOver.set(undefined);
     } catch (problem) {
       const refused = leaderRefusal(problem);
-      if (refused?.code === "global_leader_required")
+      if (refused?.code === "global_leader_required") {
         passedOver.set(
           refused.agentId === undefined
             ? undefined
             : host.agent(refused.agentId),
         );
-      else failure.set(problemText(problem, host.names));
+      } else {
+        failure.set(problemText(problem, host.names));
+      }
       choose.set(true);
     } finally {
       busy.set(false);
@@ -71,11 +78,13 @@ export function GlobalLeaderHome(props: {
   }
   let attempted = false;
   effect(() => {
-    if (runtime() || attempted || !ready() || !host.people().length) return;
+    if (runtime() || attempted || !ready() || host.people().length === 0) {
+      return;
+    }
     attempted = true;
     untracked(() => void ensure());
   });
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header

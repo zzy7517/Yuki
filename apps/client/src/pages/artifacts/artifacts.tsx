@@ -9,9 +9,21 @@ import {
   type ArtifactTemplate,
   type ArtifactSummary,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
+
+import { computed, signal, View, type JSX } from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+import { showToast, undoMs } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
+import { relativeTime, useHost } from "../../services/host";
+import { fileSize } from "../../services/pictures";
+import { problemText } from "../../services/problem-text";
 import {
+  LayoutSelect,
+  SearchField,
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -20,16 +32,11 @@ import {
   Header,
   row,
   SmoothScroll,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { showToast, undoMs } from "../../components/toast";
-import { border, control, icon, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
-import { relativeTime, useHost } from "../../services/host";
-import { fileSize } from "../../services/pictures";
-import { problemText } from "../../services/problem-text";
-import { LayoutSelect, SearchField } from "../../ui";
+  border,
+  control,
+  icon,
+  space,
+} from "../../ui";
 import { ArtifactViewer } from "../chat/center-artifact-tab";
 import {
   ArtifactSharingActions,
@@ -53,22 +60,27 @@ type KindFilter = "all" | ArtifactKind;
 const listColumnWidth = 340;
 const rowMinHeight = 56;
 
-export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
+export function ArtifactsPage(props: {
+  layout: Layout;
+  onBack?: () => void;
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const list = useArtifactsList(host);
 
   const query = signal("");
   const kindFilter = signal<KindFilter>("all");
   const pinnedOnly = signal(false);
   const projectFilter = signal("");
-  const selectedId = signal<string | undefined>(undefined);
+  const selectedId = signal<string | undefined>();
 
-  const sharing = signal<string | undefined>(undefined);
+  const sharing = signal<string | undefined>();
   const creating = signal(false);
-  async function createStarter(type: ArtifactTemplate) {
-    if (creating() || !host.can("artifacts.createFromTemplate")) return;
+  async function createStarter(type: ArtifactTemplate): Promise<void> {
+    if (creating() || !host.can("artifacts.createFromTemplate")) {
+      return;
+    }
     creating.set(true);
     try {
       const projectId = projectFilter();
@@ -79,7 +91,9 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
       });
       clearFilters();
       selectedId.set(artifact.id);
-      if (list.liveList() === undefined) await list.refresh();
+      if (list.liveList() === undefined) {
+        await list.refresh();
+      }
     } catch (error) {
       showToast({
         title: uiText("artifactSaveFailed"),
@@ -98,13 +112,21 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
     const pin = pinnedOnly();
     const proj = projectFilter();
     return allArtifacts().filter((item) => {
-      if (kf !== "all" && item.kind !== kf) return false;
-      if (pin && !item.pinned) return false;
-      if (proj && item.projectId !== proj) return false;
+      if (kf !== "all" && item.kind !== kf) {
+        return false;
+      }
+      if (pin && !item.pinned) {
+        return false;
+      }
+      if (proj && item.projectId !== proj) {
+        return false;
+      }
       if (q) {
         const hay =
           `${item.title} ${item.filename} ${item.summary}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) {
+          return false;
+        }
       }
       return true;
     });
@@ -118,14 +140,14 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
       projectFilter() !== "",
   );
 
-  const clearFilters = () => {
+  const clearFilters = (): void => {
     query.set("");
     kindFilter.set("all");
     pinnedOnly.set(false);
     projectFilter.set("");
   };
 
-  const kindItems = computed(() => [
+  const kindItems = computed((): { value: KindFilter; title: string }[] => [
     { value: "all", title: uiText("artifactKindAll") },
     { value: "markdown", title: uiText("artifactKindMarkdown") },
     { value: "html", title: uiText("artifactKindHtml") },
@@ -145,18 +167,24 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
 
   const selectedArtifact = computed(() => {
     const id = selectedId();
-    if (!id) return undefined;
+    if (id === undefined || id === "") {
+      return;
+    }
     return allArtifacts().find((item) => item.id === id);
   });
 
-  async function togglePin(item: ArtifactSummary) {
-    if (!host.can("artifacts.updateMeta")) return;
+  async function togglePin(item: ArtifactSummary): Promise<void> {
+    if (!host.can("artifacts.updateMeta")) {
+      return;
+    }
     try {
       await host.call("artifacts", "updateMeta", {
         artifactId: item.id,
         pinned: !item.pinned,
       });
-      if (list.liveList() === undefined) void list.refresh();
+      if (list.liveList() === undefined) {
+        void list.refresh();
+      }
     } catch (error) {
       showToast({
         title: uiText("saveFailed"),
@@ -166,11 +194,15 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
     }
   }
 
-  async function removeArtifact(item: ArtifactSummary) {
-    if (!host.can("artifacts.delete")) return;
+  async function removeArtifact(item: ArtifactSummary): Promise<void> {
+    if (!host.can("artifacts.delete")) {
+      return;
+    }
     try {
       await host.call("artifacts", "delete", { artifactId: item.id });
-      if (selectedId() === item.id) selectedId.set(undefined);
+      if (selectedId() === item.id) {
+        selectedId.set(undefined);
+      }
       showToast({
         title: uiText("artifactDeletedToast", { title: item.title }),
         duration: undoMs,
@@ -181,14 +213,18 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                 void host
                   .call("artifacts", "restore", { artifactId: item.id })
                   .then(() => {
-                    if (list.liveList() === undefined) void list.refresh();
+                    if (list.liveList() === undefined) {
+                      void list.refresh();
+                    }
                   })
                   .catch(() => {});
               },
             }
           : undefined,
       });
-      if (list.liveList() === undefined) void list.refresh();
+      if (list.liveList() === undefined) {
+        void list.refresh();
+      }
     } catch (error) {
       showToast({
         title: uiText("saveFailed"),
@@ -198,8 +234,10 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
     }
   }
 
-  const projectNameOf = (projectId: string | null) => {
-    if (!projectId) return "";
+  const projectNameOf = (projectId: string | null): string => {
+    if (projectId === null || projectId === "") {
+      return "";
+    }
     return (
       host.projects().find((p) => p.id === projectId)?.name ??
       host.deletedProject(projectId)?.name ??
@@ -207,7 +245,8 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
     );
   };
 
-  const showingPhoneDetail = () => phone() && selectedArtifact() !== undefined;
+  const showingPhoneDetail = (): boolean =>
+    phone() && selectedArtifact() !== undefined;
 
   return (
     <View
@@ -217,7 +256,9 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
       <If when={sharing() !== undefined && host.can("artifacts.lan")}>
         <ArtifactShareDialog
           artifactId={sharing()!}
-          onClose={() => sharing.set(undefined)}
+          onClose={() => {
+            sharing.set(undefined);
+          }}
         />
       </If>
       <If when={!showingPhoneDetail()}>
@@ -302,23 +343,30 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                     accessibilityLabel={uiText("artifactKindFilter")}
                     items={kindItems()}
                     value={kindFilter()}
-                    onChange={({ value }) =>
-                      kindFilter.set((value as KindFilter | undefined) ?? "all")
-                    }
+                    onChange={({ value }) => {
+                      kindFilter.set(
+                        kindItems().find((item) => item.value === value)
+                          ?.value ?? "all",
+                      );
+                    }}
                   />
                   <Button
                     label={uiText("artifactFilterPinned")}
                     tone={pinnedOnly() ? "plain" : "ghost"}
                     size={phone() ? control.touch : control.sm}
                     labelVariant="caption"
-                    onPress={() => pinnedOnly.update((was) => !was)}
+                    onPress={() => {
+                      pinnedOnly.update((was) => !was);
+                    }}
                   />
                   <If when={projectItems().length > 1}>
                     <LayoutSelect
                       accessibilityLabel={uiText("artifactProjectFilter")}
                       items={projectItems()}
                       value={projectFilter()}
-                      onChange={({ value }) => projectFilter.set(value ?? "")}
+                      onChange={({ value }) => {
+                        projectFilter.set(value ?? "");
+                      }}
                     />
                   </If>
                 </View>
@@ -368,8 +416,9 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                 <SmoothScroll style={grow}>
                   <Each of={filtered()} key={(item) => item.id}>
                     {(item, index) => {
-                      const selected = () => selectedId() === item().id;
-                      const meta = () =>
+                      const selected = (): boolean =>
+                        selectedId() === item().id;
+                      const meta = (): string =>
                         [
                           artifactKindLabel(item().kind),
                           projectNameOf(item().projectId),
@@ -387,7 +436,9 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                           meta={meta()}
                           minHeight={rowMinHeight}
                           showPinnedBadge
-                          onPress={() => selectedId.set(item().id)}
+                          onPress={() => {
+                            selectedId.set(item().id);
+                          }}
                           trailing={
                             <ActionMenu label={uiText("artifactMoreActions")}>
                               <If when={item().kind === "html"}>
@@ -435,7 +486,9 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                       taskId={item().taskId ?? undefined}
                       onDeleted={() => {
                         selectedId.set(undefined);
-                        if (list.liveList() === undefined) void list.refresh();
+                        if (list.liveList() === undefined) {
+                          void list.refresh();
+                        }
                       }}
                     />
                   )}
@@ -452,10 +505,14 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
               initialTitle={item().title}
               conversationId={item().conversationId ?? undefined}
               taskId={item().taskId ?? undefined}
-              onBack={() => selectedId.set(undefined)}
+              onBack={() => {
+                selectedId.set(undefined);
+              }}
               onDeleted={() => {
                 selectedId.set(undefined);
-                if (list.liveList() === undefined) void list.refresh();
+                if (list.liveList() === undefined) {
+                  void list.refresh();
+                }
               }}
             />
           )}

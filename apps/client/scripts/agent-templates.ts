@@ -22,10 +22,14 @@ const out = resolve(
 async function get(url: string, tries = 3): Promise<Response> {
   try {
     const response = await fetch(url);
-    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+    if (!response.ok) {
+      throw new Error(`${url}: ${response.status}`);
+    }
     return response;
   } catch (cause) {
-    if (tries <= 1) throw cause;
+    if (tries <= 1) {
+      throw cause;
+    }
     await Bun.sleep(1000);
     return get(url, tries - 1);
   }

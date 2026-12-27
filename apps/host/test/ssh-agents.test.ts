@@ -7,6 +7,8 @@
  * `ssh-agents-restart.test.ts`, `ssh-agents-streams.test.ts`, and `ssh-agents-worktrees.test.ts`
  * so Vitest runs them in parallel.
  */
+import { sqlText, rowOf, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -136,7 +138,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       assert.isDefined(sent.replies[0]);
       await world.settled(chat.id, sent.replies[0].id, "done");
       expect(readFileSync(log, "utf8")).toMatch(
-        /append-system-prompt .*i-have-adhd/,
+        /append-system-prompt .*i-have-adhd/u,
       );
     } finally {
       await lab.close();
@@ -179,7 +181,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       });
       const reply = await world.settled(
         globalLeader.conversationId,
-        sent.replies[0]!.id,
+        expectPresent(sent.replies[0]).id,
         "failed",
       );
       expect(reply.text).toContain("Leader read-only sandbox");
@@ -266,7 +268,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         conversationId: chat.id,
         text: "Plan this remotely",
       });
-      await world.settled(chat.id, sent.replies[0]!.id, "done");
+      await world.settled(chat.id, expectPresent(sent.replies[0]).id, "done");
       const session = await world.session(chat.id, local.id);
       expect(world.core(session)?.cwd).toBe(local.home);
       expect(world.core(session)?.cwd).not.toBe(project.path);
@@ -346,7 +348,11 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         text: "Say something from over there.",
       });
       expect(replies).toHaveLength(1);
-      const row = await world.settled(conversation.id, replies[0]!.id, "done");
+      const row = await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       expect(row.text).toContain("piece 8/8");
       const session = await world.session(conversation.id, far.id);
       expect(world.core(session)).toMatchObject({ cwd: project.path });
@@ -356,7 +362,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       ]);
       // The machine's session, as the page lists them: the host's own, by its record, which
       // says too whose it is (the agent's) and what it is for (the conversation's).
-      const native = world.host.store.value<string>(
+      const native = world.host.store.readValue(
+        sqlNullableText,
         "SELECT native_id FROM session WHERE id = ?",
         session,
       );
@@ -386,42 +393,47 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       const run = await runIs(world, task.id, "completed");
       expect(run).toMatchObject({ error: null, reported: 1 });
       expect(run.session_id).not.toBeNull();
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
         "the task to be in review",
       );
-      const worktree = world.host.store.value<string>(
+      const worktree = world.host.store.readValue(
+        sqlNullableText,
         "SELECT worktree_path FROM task WHERE id = ?",
         task.id,
       );
       expect(worktree).toBe(
         join(lab.home, ".yuki-remote", "worktrees", "task-1"),
       );
-      expect(existsSync(worktree!)).toBe(true);
-      await world.follow(`sessions.${run.session_id!}`);
+      expect(existsSync(expectPresent(worktree))).toBe(true);
+      await world.follow(`sessions.${expectPresent(run.session_id)}`);
       await until(
-        () => pieces(world, run.session_id!).length === 8,
+        () => pieces(world, expectPresent(run.session_id)).length === 8,
         "the whole turn on the page",
         10_000,
       );
-      expect(pieces(world, run.session_id!)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-      expect(textOf(world, run.session_id!)).toContain(
+      expect(pieces(world, expectPresent(run.session_id))).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8,
+      ]);
+      expect(textOf(world, expectPresent(run.session_id))).toContain(
         "Task #1 is now [in_review]",
       );
       // The conversation's session and the task's are both on the machine, and each says
       // whose it is and what it is for: the task's run is the task's.
       const after = await sessionsOf(world, host.id);
       expect(after).toHaveLength(2);
-      expect(after.map((one) => one.hostId).sort()).toEqual(
-        [session, run.session_id!].sort(),
+      const sessionIds = after.map((one) => expectPresent(one.hostId));
+      expect(sessionIds.toSorted()).toEqual(
+        [session, expectPresent(run.session_id)].toSorted(),
       );
       expect(
         after.map((one) => [one.agentId, one.taskId, one.conversationId]),
@@ -456,28 +468,35 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 3,
         "the first pieces",
         20_000,
       );
-      const native = world.host.store.value<string>(
-        "SELECT native_id FROM session WHERE id = ?",
-        sessionId,
-      )!;
+      const native = expectPresent(
+        world.host.store.readValue(
+          sqlNullableText,
+          "SELECT native_id FROM session WHERE id = ?",
+          sessionId,
+        ),
+      );
 
       // Taken down by the user: the program keeps running there, the turn goes on, and the run is
       // still a run.
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
       expect(runOf(world, task.id)?.status).toBe("running");
       // Connected again, the session is there to be seen, and the transcript has what was said
       // meanwhile, without a gap.
@@ -508,7 +527,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const run = await runIs(world, task.id, "interrupted");
       expect(run.session_id).toBe(sessionId);
       expect(run.error).toBe("The session was ended from the SSH host's page.");
-      expect(reads(run.error!)).toBe(true);
+      expect(reads(expectPresent(run.error))).toBe(true);
       expect((await lab.details(host.id)).log).toContain(
         `the session ${native.slice(0, 8)} on the machine was ended from here`,
       );
@@ -560,7 +579,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         conversationId: main.id,
         text: "Take your time over there.",
       });
-      const reply = working.replies[0]!;
+      const reply = expectPresent(working.replies[0]);
       await world.settled(main.id, reply.id, "working");
       const session = await world.session(main.id, far.id);
       await until(
@@ -598,7 +617,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         text: "From the side.",
       });
       expect(next.replies).toHaveLength(1);
-      const taken = next.replies[0]!;
+      const taken = expectPresent(next.replies[0]);
       await until(
         () => world.row(side.id, taken.id)?.status === "working",
         `the other chat's turn to begin (it reads ${world.row(side.id, taken.id)?.status})`,
@@ -649,7 +668,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       });
       const row = await world.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "stopped",
       );
       expect(row.text ?? "").toContain("piece 1/160");
@@ -665,12 +684,14 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const runSession = runOf(world, task.id)!.session_id!;
+      const runSession = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${runSession}`);
       await until(
         () => pieces(world, runSession).length >= 3,
@@ -806,9 +827,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       const run = await runIs(world, task.id, "completed");
-      const session = run.session_id!;
+      const session = expectPresent(run.session_id);
       const target = `sessions.${session}`;
       const children = () =>
         section<{ status: string }[]>(world.client, target, "nativeChildren");
@@ -833,7 +854,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await until(
         () => children()?.[0]?.status === "completed",
         "the child's terminal event",
-        10000,
+        10_000,
       );
       expect(nativeOf(world, session)).toBe(original);
     } finally {
@@ -873,12 +894,14 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       // The host stops under the run four times, a few pieces apart, and starts again on the same
       // directory each time: the connection comes back, and the run is taken up where the
@@ -904,7 +927,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       /** What the store holds of the session: the pieces it says, in the order they were written. */
       const saidPieces = (): number[] =>
         world.host.store
-          .all<{ message: string }>(
+          .readAll(
+            rowOf({ message: sqlText }),
             "SELECT message FROM session_entry WHERE session_id = ? ORDER BY seq",
             sessionId,
           )
@@ -919,7 +943,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
               : [],
           )
           .join("")
-          .match(/piece (\d+)\/60/g)
+          .match(/piece (\d+)\/60/gu)
           ?.map((one) => Number(one.slice(6, -3))) ?? [];
       await until(
         () => saidPieces().length === 60,
@@ -933,7 +957,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // what it says after that is folded all the same, to the turn's end.
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
@@ -942,7 +967,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await until(
         () =>
           world.host.store
-            .all<{ message: string }>(
+            .readAll(
+              rowOf({ message: sqlText }),
               "SELECT message FROM session_entry WHERE session_id = ? ORDER BY seq",
               sessionId,
             )

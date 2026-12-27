@@ -1,3 +1,4 @@
+import { Button, Palette, row } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -6,7 +7,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
-import { Button, palette, Palette, row } from "../../src/components";
+import { palette } from "../../src/components";
 import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { createHost, Host } from "../../src/services/host";
@@ -32,7 +33,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -184,7 +185,7 @@ function Fixture() {
   const collapsed = signal(false);
   const taskId = signal("");
 
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -214,6 +215,7 @@ function Fixture() {
         tasks: list(work()),
       },
     }));
+  };
   sync();
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
@@ -282,12 +284,12 @@ function Fixture() {
   };
   const many = () => {
     const crowd = Array.from({ length: 24 }, (_, i) =>
-      agent("worker-" + i, "Worker " + i),
+      agent(`worker-${i}`, `Worker ${i}`),
     );
     people.set(crowd);
     work.set(
       crowd.map((person, i) =>
-        task("job-" + i, 200 + i, "Job", {
+        task(`job-${i}`, 200 + i, "Job", {
           status: "in_progress",
           runStatus: "running",
           assigneeAgentId: person.id,
@@ -314,11 +316,15 @@ function Fixture() {
               page.set("chat");
               opened.set(id);
             }}
-            onCreate={() => opened.set("created")}
+            onCreate={() => {
+              opened.set("created");
+            }}
             onArchived={() => {}}
             onPalette={() => {}}
             collapsed={collapsed()}
-            onToggle={() => collapsed.set(!collapsed())}
+            onToggle={() => {
+              collapsed.set(!collapsed());
+            }}
             taskId={taskId()}
             onOpenInboxTask={() => {}}
             taskLinks={createTaskLinks(host, (id) => {
@@ -330,9 +336,16 @@ function Fixture() {
           <View style={{ flex: 1, alignItems: "flex-start" }}>
             <Button
               label="Reassign Codex task"
-              onPress={() => reassign("mira")}
+              onPress={() => {
+                reassign("mira");
+              }}
             />
-            <Button label="Assign to Rex" onPress={() => reassign("rex")} />
+            <Button
+              label="Assign to Rex"
+              onPress={() => {
+                reassign("rex");
+              }}
+            />
             <Button label="Drop agents" onPress={dropAgents} />
             <Button label="Start work" onPress={start} />
             <Button label="Stop work" onPress={stop} />

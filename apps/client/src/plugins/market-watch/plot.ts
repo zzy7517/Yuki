@@ -17,7 +17,7 @@ export function candlePlot(
   const peak = Math.max(...visible.map((c) => c.volume));
   const priceHeight = height - volumeBand;
   const scale = priceHeight - 2 * edge;
-  const y = (value: number) =>
+  const y = (value: number): number =>
     high === low
       ? priceHeight / 2
       : edge + ((high - value) / (high - low)) * scale;

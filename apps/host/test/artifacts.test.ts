@@ -10,24 +10,24 @@
  *
  * Uses temp directories only — never reads or writes `~/.yuki`.
  */
-import type {
-  AgentMessage,
-  ArtifactDetail,
-  ArtifactDiffResult,
-  ArtifactExportToWorkspaceResult,
-  ArtifactKvGetResult,
-  ArtifactKvListResult,
-  ArtifactKvSetResult,
-  ArtifactReadTextResult,
-  ArtifactSummary,
-  TaskArtifactEntry,
-} from "@yuki/client-contracts";
+import { expectPresent } from "../../../test/expect-present";
 import {
+  type AgentMessage,
+  type ArtifactDetail,
+  type ArtifactDiffResult,
+  type ArtifactExportToWorkspaceResult,
+  type ArtifactKvGetResult,
+  type ArtifactKvListResult,
+  type ArtifactKvSetResult,
+  type ArtifactReadTextResult,
+  type ArtifactSummary,
+  type TaskArtifactEntry,
   MAX_ARTIFACT_KV_BYTES,
   MAX_ARTIFACT_KV_VALUE_BYTES,
   MAX_BINARY_ARTIFACT_BYTES,
   messageArtifactsOf,
 } from "@yuki/client-contracts";
+
 import {
   existsSync,
   mkdirSync,
@@ -55,13 +55,13 @@ import { Views } from "../src/conversations/views";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { createSite } from "../src/http";
 import type { Machine } from "../src/machine-work";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { Projects, type ProjectRecord } from "../src/projects";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { TaskBoard } from "../src/tasks/board";
 import { TaskRunStore } from "../src/tasks/runs";
 import { TaskStore } from "../src/tasks/store";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
 import { projectRows } from "./project-rows";
 
 const NOW = 1_800_000_000_000;
@@ -288,7 +288,7 @@ function createHarness(): Harness {
 
 afterEach(() => {
   while (harnesses.length > 0) {
-    harnesses.pop()!.close();
+    expectPresent(harnesses.pop()).close();
   }
 });
 
@@ -387,10 +387,10 @@ describe("Artifacts storage, versioning, optimistic lock, dedup, softDelete & sw
     mkdirSync(stagingDir, { recursive: true });
     const stalePart = join(stagingDir, "abandoned.part");
     writeFileSync(stalePart, "partial");
-    const oldTime = new Date(NOW - 10 * 24 * 60 * 60 * 1_000);
+    const oldTime = new Date(NOW - 10 * 24 * 60 * 60 * 1000);
     utimesSync(stalePart, oldTime, oldTime);
 
-    h.setNow(NOW + 8 * 24 * 60 * 60 * 1_000);
+    h.setNow(NOW + 8 * 24 * 60 * 60 * 1000);
     const cleaned = await h.artifacts.sweep();
     expect(cleaned).toBe(1);
     expect(existsSync(join(h.artifactsDir, v1.artifact.id))).toBe(false);
@@ -411,7 +411,7 @@ describe("TaskBoard.recordArtifact, detail.artifacts & #joinedActivities preserv
       { kind: "user", agentId: null },
     );
     expect(task).toBeDefined();
-    const taskId = task!.id;
+    const taskId = expectPresent(task).id;
 
     const written = await h.artifacts.write({
       title: "Architecture Spec",
@@ -436,7 +436,7 @@ describe("TaskBoard.recordArtifact, detail.artifacts & #joinedActivities preserv
       entry,
     );
 
-    const detail = h.board.detail(taskId)!;
+    const detail = expectPresent(h.board.detail(taskId));
     expect(detail.artifacts).toEqual([
       expect.objectContaining({
         artifactId: written.artifact.id,
@@ -449,7 +449,7 @@ describe("TaskBoard.recordArtifact, detail.artifacts & #joinedActivities preserv
     const activities = h.board.activity(taskId);
     const artifactAct = activities.find((a) => a.kind === "artifact");
     expect(artifactAct).toBeDefined();
-    expect(artifactAct!.data).toEqual(
+    expect(expectPresent(artifactAct).data).toEqual(
       expect.objectContaining({
         artifactId: written.artifact.id,
         title: "Architecture Spec",
@@ -472,12 +472,12 @@ describe("TaskBoard.recordArtifact, detail.artifacts & #joinedActivities preserv
     h.store.run(
       "UPDATE task_activity SET message_id = ? WHERE id = ?",
       msg.id,
-      artifactAct!.id,
+      expectPresent(artifactAct).id,
     );
     const afterJoin = h.board
       .activity(taskId)
-      .find((a) => a.id === artifactAct!.id);
-    expect(afterJoin!.data).toEqual(
+      .find((a) => a.id === expectPresent(artifactAct).id);
+    expect(expectPresent(afterJoin).data).toEqual(
       expect.objectContaining({
         artifactId: written.artifact.id,
         title: "Architecture Spec",
@@ -592,7 +592,7 @@ describe("HTTP /artifacts/<id>/v<N>/<name> security headers", () => {
       expect(res?.headers.get("content-security-policy")).toBe(
         "default-src 'none'; sandbox",
       );
-      expect(res?.headers.get("content-disposition")).toMatch(/^attachment; /);
+      expect(res?.headers.get("content-disposition")).toMatch(/^attachment; /u);
       expect(res?.headers.get("cross-origin-resource-policy")).toBe(
         "same-origin",
       );
@@ -726,7 +726,9 @@ describe("Artifact version diff", () => {
 
 describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & permission matrix", () => {
   function toolText(result: unknown): { text: string; isError: boolean } {
-    if (typeof result === "string") return { text: result, isError: false };
+    if (typeof result === "string") {
+      return { text: result, isError: false };
+    }
     const obj = result as {
       content: { type: string; text: string }[];
       isError?: boolean;
@@ -761,7 +763,7 @@ describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & perm
     // Create task chat and an active reply message so write_artifact attaches MessageArtifactRef.
     h.store.run(
       "INSERT INTO conversation (id, scope, task_id, project_id, kind, name, created_at, updated_at) VALUES ('c-t1', 'task', ?, 'p-1', 'group', 'Task 1', ?, ?)",
-      task1!.id,
+      expectPresent(task1).id,
       NOW,
       NOW,
     );
@@ -821,16 +823,16 @@ describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & perm
     const makeRoleTools = (ctx: ArtifactToolContext) => {
       const list = artifactTools(baseDeps, ctx);
       return {
-        write: list.find((t) => t.name === "write_artifact")!,
-        read: list.find((t) => t.name === "read_artifact")!,
-        list: list.find((t) => t.name === "list_artifacts")!,
+        write: expectPresent(list.find((t) => t.name === "write_artifact")),
+        read: expectPresent(list.find((t) => t.name === "read_artifact")),
+        list: expectPresent(list.find((t) => t.name === "list_artifacts")),
       };
     };
 
     const worker1 = makeRoleTools({
       role: "worker",
       agentId: "a-worker",
-      taskId: task1!.id,
+      taskId: expectPresent(task1).id,
       conversationId: () => "c-t1",
       project: () => projectsMap.get("p-1"),
       replyMessageId: () => activeReply.id,
@@ -855,12 +857,12 @@ describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & perm
     expect(createdRes.isError).toBe(false);
     expect(createdRes.text).toContain("recorded on task timeline");
 
-    const task1Arts = h.artifacts.ofTask(task1!.id);
+    const task1Arts = h.artifacts.ofTask(expectPresent(task1).id);
     expect(task1Arts).toHaveLength(1);
-    const artId = task1Arts[0]!.artifactId;
+    const artId = expectPresent(task1Arts[0]).artifactId;
 
     // Reply message has compact MessageArtifactRef attached.
-    const replyRow = h.timeline.get(activeReply.id)!;
+    const replyRow = expectPresent(h.timeline.get(activeReply.id));
     expect(messageArtifactsOf(replyRow.data)).toEqual([
       expect.objectContaining({
         artifactId: artId,
@@ -898,16 +900,18 @@ describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & perm
       ),
     );
     expect(imgRes.isError).toBe(false);
-    const imgArt = h.artifacts
-      .ofTask(task1!.id)
-      .find((a) => a.kind === "image")!;
+    const imgArt = expectPresent(
+      h.artifacts
+        .ofTask(expectPresent(task1).id)
+        .find((a) => a.kind === "image"),
+    );
     expect(imgArt).toBeDefined();
 
     // 4. Reviewer on task1 reads Worker's artifact -> wrapped in anti-injection data fence!
     const reviewer = makeRoleTools({
       role: "reviewer",
       agentId: "a-reviewer",
-      taskId: task1!.id,
+      taskId: expectPresent(task1).id,
       conversationId: () => "c-t1",
       project: () => projectsMap.get("p-1"),
       replyMessageId: () => undefined,
@@ -965,7 +969,7 @@ describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & perm
     const worker2 = makeRoleTools({
       role: "worker",
       agentId: "a-worker",
-      taskId: task2!.id,
+      taskId: expectPresent(task2).id,
       conversationId: () => null,
       project: () => projectsMap.get("p-1"),
       replyMessageId: () => undefined,
@@ -1101,8 +1105,9 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
         machine: {} as Machine,
         warn: () => undefined,
       }),
-      recordTaskArtifact: (taskId, actor, entry) =>
-        h.board.recordArtifact(taskId, actor, entry),
+      recordTaskArtifact: (taskId, actor, entry) => {
+        h.board.recordArtifact(taskId, actor, entry);
+      },
     });
 
     const call = async <T>(
@@ -1159,9 +1164,8 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
         artifactId: fromWidget.artifact.id,
       });
       expect(readHtml.text).toBe("<html><body><h1>Latency</h1></body></html>");
-      expect(
-        messageArtifactsOf(h.timeline.get(widgetMsg.id)!.data),
-      ).toHaveLength(1);
+      const storedWidget = expectPresent(h.timeline.get(widgetMsg.id));
+      expect(messageArtifactsOf(storedWidget.data)).toHaveLength(1);
 
       // Fallback code works when block is not in persisted activity or transcript.
       const fromFallback = await call<{ artifact: ArtifactDetail }>(
@@ -1211,7 +1215,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
           target: { conversationId: "c-1" },
           path: "exported/latency.html",
         }),
-      ).rejects.toThrow(/already exists/i);
+      ).rejects.toThrow(/already exists/iu);
 
       // Overwrite succeeds when overwrite: true.
       await call("exportToWorkspace", {
@@ -1235,7 +1239,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
           path: "link.html",
           overwrite: true,
         }),
-      ).rejects.toThrow(/symbolic link|symlink/i);
+      ).rejects.toThrow(/symbolic link|symlink/iu);
       expect(readFileSync(outside, "utf8")).toBe("untouched");
 
       // State targets `artifacts` and `artifacts.<id>` are published and populated.
@@ -1280,7 +1284,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
 
   it("preserves show_widget details.widget_code in replyOf() and message.data.artifacts in foldTaskProcess()", () => {
     const h = createHarness();
-    const bigHtml = `<html><body>${"x".repeat(2_000)}</body></html>`;
+    const bigHtml = `<html><body>${"x".repeat(2000)}</body></html>`;
     const zeroUsage = {
       input: 0,
       output: 0,
@@ -1334,7 +1338,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     ];
     const kept = replyOf(rows);
     expect(kept.activity).toHaveLength(1);
-    expect(kept.activity[0]!.details).toEqual({
+    expect(expectPresent(kept.activity[0]).details).toEqual({
       title: "Big Widget",
       widget_code: bigHtml,
       exitCode: 0,
@@ -1352,7 +1356,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     );
     h.store.run(
       "INSERT INTO conversation (id, scope, task_id, project_id, kind, name, created_at, updated_at) VALUES ('c-fold', 'task', ?, 'p-1', 'group', 'Fold', ?, ?)",
-      task!.id,
+      expectPresent(task).id,
       NOW,
       NOW,
     );
@@ -1396,7 +1400,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     });
     const history = views.history("c-fold", {});
     expect(history.messages).toHaveLength(1);
-    const folded = history.messages[0]!;
+    const folded = expectPresent(history.messages[0]);
     expect(folded.data.processDeferred).toBe(true);
     expect(messageArtifactsOf(folded.data)).toEqual([
       expect.objectContaining({
@@ -1409,7 +1413,7 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
       name: string;
       details?: Record<string, unknown>;
     }>;
-    expect(foldedActivity[0]!.details).toEqual({
+    expect(expectPresent(foldedActivity[0]).details).toEqual({
       title: "Big Widget",
       widget_code: bigHtml,
       exitCode: 0,
@@ -1482,9 +1486,9 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     const rejected = settled.filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect((rejected[0]!.reason as Refusal).problem.code).toBe(
-      "version_conflict",
-    );
+    expect(expectPresent(rejected[0]).reason).toMatchObject({
+      problem: { code: "version_conflict" },
+    });
 
     // The winning v2 bytes on disk must survive intact (not deleted by the losing writer).
     const v2Text = await h.artifacts.readText(initial.artifact.id, 2);
@@ -1503,7 +1507,9 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
 
 describe("Backend hardening regressions", () => {
   function toolText(result: unknown): { text: string; isError: boolean } {
-    if (typeof result === "string") return { text: result, isError: false };
+    if (typeof result === "string") {
+      return { text: result, isError: false };
+    }
     const obj = result as {
       content: { type: string; text: string }[];
       isError?: boolean;
@@ -1541,7 +1547,7 @@ describe("Backend hardening regressions", () => {
     ).toHaveLength(1);
 
     // Advance past 7d retention; start sweep() and immediately restore B before sweep deletes B.
-    h.setNow(NOW + 8 * 24 * 60 * 60 * 1_000);
+    h.setNow(NOW + 8 * 24 * 60 * 60 * 1000);
     const sweepPromise = h.artifacts.sweep();
     h.artifacts.restore(b.artifact.id);
     const cleaned = await sweepPromise;
@@ -1565,14 +1571,14 @@ describe("Backend hardening regressions", () => {
     const originalUpdatedAt = created.artifact.updatedAt;
 
     // Seed 25 keys directly on the store to exceed the 20/sec rate limit if deleted one-by-one.
-    h.setNow(NOW + 5_000);
+    h.setNow(NOW + 5000);
     for (let i = 0; i < 25; i++) {
       await h.artifacts.kvSet(created.artifact.id, `k${i}`, i);
     }
     expect(
       (await h.artifacts.kvList(created.artifact.id)).entries,
     ).toHaveProperty("k24", 24);
-    expect(h.artifacts.get(created.artifact.id)!.updatedAt).toBe(
+    expect(expectPresent(h.artifacts.get(created.artifact.id)).updatedAt).toBe(
       originalUpdatedAt,
     );
 
@@ -1580,7 +1586,7 @@ describe("Backend hardening regressions", () => {
     const origPushNow = h.wire.pushNow.bind(h.wire);
     h.wire.pushNow = (target: string) => {
       pushedTargets.push(target);
-      return origPushNow(target);
+      origPushNow(target);
     };
 
     const off = registerArtifactsWire({
@@ -1614,9 +1620,9 @@ describe("Backend hardening regressions", () => {
       expect((await h.artifacts.kvList(created.artifact.id)).entries).toEqual(
         {},
       );
-      expect(h.artifacts.get(created.artifact.id)!.updatedAt).toBe(
-        originalUpdatedAt,
-      );
+      expect(
+        expectPresent(h.artifacts.get(created.artifact.id)).updatedAt,
+      ).toBe(originalUpdatedAt);
       expect(pushedTargets).toEqual([`artifacts.${created.artifact.id}`]);
       expect(pushedTargets).not.toContain("artifacts");
     } finally {
@@ -1642,7 +1648,7 @@ describe("Backend hardening regressions", () => {
       bytes: Buffer.from("worker draft v1"),
       actor: { kind: "agent", agentId: "a-worker" },
       projectId: "p-1",
-      taskId: task!.id,
+      taskId: expectPresent(task).id,
     });
     // User publishes v2 with untrusted prompt injection payload.
     await h.artifacts.write({
@@ -1666,7 +1672,7 @@ describe("Backend hardening regressions", () => {
       {
         role: "worker",
         agentId: "a-worker",
-        taskId: task!.id,
+        taskId: expectPresent(task).id,
         conversationId: () => null,
         project: () => projects.get("p-1"),
         replyMessageId: () => undefined,
@@ -1674,7 +1680,7 @@ describe("Backend hardening regressions", () => {
         agentMachineId: () => "m-1",
       },
     );
-    const read = tools.find((t) => t.name === "read_artifact")!;
+    const read = expectPresent(tools.find((t) => t.name === "read_artifact"));
 
     // Reading own v1 is unfenced; reading user-authored v2 MUST be fenced!
     const readV1 = toolText(
@@ -1724,7 +1730,7 @@ describe("Backend hardening regressions", () => {
     // that would previously saturate LIMIT 200 before JS filtering.
     let lastPrivateId = "";
     for (let i = 0; i < 205; i++) {
-      h.setNow(NOW + 1_000 + i);
+      h.setNow(NOW + 1000 + i);
       const priv = await h.artifacts.write({
         title: `Private ${i}`,
         kind: "markdown",
@@ -1758,8 +1764,12 @@ describe("Backend hardening regressions", () => {
         agentMachineId: () => "m-1",
       },
     );
-    const list = leaderTools.find((t) => t.name === "list_artifacts")!;
-    const read = leaderTools.find((t) => t.name === "read_artifact")!;
+    const list = expectPresent(
+      leaderTools.find((t) => t.name === "list_artifacts"),
+    );
+    const read = expectPresent(
+      leaderTools.find((t) => t.name === "read_artifact"),
+    );
 
     const listed = toolText(await list.handler({ scope: "all" }, {} as never));
     expect(listed.isError).toBe(false);
@@ -1828,7 +1838,7 @@ describe("Backend hardening regressions", () => {
       "default-src 'none'; sandbox",
     );
     expect(spoofRes?.headers.get("content-disposition")).toMatch(
-      /^attachment; /,
+      /^attachment; /u,
     );
 
     // Filename mismatch -> 404.
@@ -1866,7 +1876,9 @@ describe("Backend hardening regressions", () => {
     expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const rejected = race.filter((r) => r.status === "rejected");
     expect(rejected).toHaveLength(1);
-    expect((rejected[0]!.reason as Refusal).problem.code).toBe("file_exists");
+    expect(expectPresent(rejected[0]).reason).toMatchObject({
+      problem: { code: "file_exists" },
+    });
 
     // 2. Oversized Base64 pre-check and FK violation -> not_found in artifacts.create.
     const workspaceCalls: {
@@ -1894,8 +1906,9 @@ describe("Backend hardening regressions", () => {
           warn: () => undefined,
         };
       },
-      recordTaskArtifact: (taskId, actor, entry) =>
-        h.board.recordArtifact(taskId, actor, entry),
+      recordTaskArtifact: (taskId, actor, entry) => {
+        h.board.recordArtifact(taskId, actor, entry);
+      },
     });
 
     try {
@@ -1951,7 +1964,7 @@ describe("Backend hardening regressions", () => {
       );
       h.store.run(
         "INSERT INTO conversation (id, scope, workspace_task_id, workspace_directory_id, project_id, kind, name, created_at, updated_at) VALUES ('c-tw', 'free', ?, 'p-1', 'p-1', 'group', 'Task WS', ?, ?)",
-        task!.id,
+        expectPresent(task).id,
         NOW,
         NOW,
       );
@@ -1962,7 +1975,7 @@ describe("Backend hardening regressions", () => {
         bytes: Buffer.from("中".repeat(15_000), "utf8"),
         actor: user,
         projectId: "p-1",
-        taskId: task!.id,
+        taskId: expectPresent(task).id,
       });
 
       await h.wire.dispatch(
@@ -1978,11 +1991,13 @@ describe("Backend hardening regressions", () => {
         },
         { reply: () => undefined },
       );
-      expect(workspaceCalls).toEqual([{ owner: task!.id, directoryId: "p-1" }]);
+      expect(workspaceCalls).toEqual([
+        { owner: expectPresent(task).id, directoryId: "p-1" },
+      ]);
 
       // 4. restoreVersion of identical current version does not record duplicate task activity.
       const beforeCount = h.board
-        .activity(task!.id)
+        .activity(expectPresent(task).id)
         .filter((a) => a.kind === "artifact").length;
       await h.wire.dispatch(
         {
@@ -1994,7 +2009,7 @@ describe("Backend hardening regressions", () => {
         { reply: () => undefined },
       );
       const afterCount = h.board
-        .activity(task!.id)
+        .activity(expectPresent(task).id)
         .filter((a) => a.kind === "artifact").length;
       expect(afterCount).toBe(beforeCount);
 
@@ -2014,7 +2029,7 @@ describe("Backend hardening regressions", () => {
         {
           role: "worker",
           agentId: "a-worker",
-          taskId: task!.id,
+          taskId: expectPresent(task).id,
           conversationId: () => null,
           project: () => projects.get("p-1"),
           replyMessageId: () => undefined,
@@ -2022,7 +2037,7 @@ describe("Backend hardening regressions", () => {
           agentMachineId: () => "m-1",
         },
       );
-      const read = tools.find((t) => t.name === "read_artifact")!;
+      const read = expectPresent(tools.find((t) => t.name === "read_artifact"));
       const sliced = toolText(
         await read.handler({ artifact_id: art.artifact.id }, {} as never),
       );
@@ -2059,7 +2074,7 @@ describe("Backend hardening regressions", () => {
     try {
       // `artifacts` is an eager target included in `hello`, so an unsubscribed socket holds
       // only the initial snapshot and receives no pushes until it calls `subscribe("artifacts")`.
-      expect(h.wire.registry.eagerTargets()).toContain("artifacts");
+      expect(h.wire.eagerTargets()).toContain("artifacts");
 
       const createdWhileUnsubscribed = await h.artifacts.write({
         title: "Created Before Subscribe",
@@ -2133,7 +2148,7 @@ describe("Interactive HTML integration", () => {
     const h = createHarness();
     const site = createSite({ version: "test", artifacts: h.artifacts });
     const get = async (path: string, method = "GET") =>
-      site(new Request("http://unit.test/artifacts/" + path, { method }));
+      site(new Request(`http://unit.test/artifacts/${path}`, { method }));
     const library = await get("_libs/react.js");
     expect(library?.status).toBe(200);
     expect(library?.headers.get("content-type")).toContain("javascript");
@@ -2153,7 +2168,7 @@ describe("Interactive HTML integration", () => {
       contentType: "text/plain",
       contentBase64: Buffer.from("hello").toString("base64"),
     });
-    const path = "_blob/" + asset?.id;
+    const path = `_blob/${asset?.id}`;
     const answer = await get(path);
     expect(answer?.headers.get("content-security-policy")).toContain("sandbox");
     expect(answer?.headers.get("content-disposition")).toContain("attachment");
@@ -2161,9 +2176,12 @@ describe("Interactive HTML integration", () => {
     const meta = await get(path, "HEAD");
     expect(meta?.headers.get("content-length")).toBe("5");
     expect(await meta?.text()).toBe("");
-    expect(
-      (await h.artifacts.blob(artifact.id, asset!.id, true)).bytes.length,
-    ).toBe(0);
+    const assetBlob = await h.artifacts.blob(
+      artifact.id,
+      expectPresent(asset).id,
+      true,
+    );
+    expect(assetBlob.bytes.length).toBe(0);
     h.artifacts.softDelete(artifact.id);
     expect((await get(path))?.status).toBe(404);
   });
@@ -2221,8 +2239,9 @@ describe("Interactive HTML integration", () => {
         typeof result !== "object" ||
         !("data" in result) ||
         typeof result.data !== "string"
-      )
+      ) {
         throw new Error("Missing resource chunk");
+      }
       expect(Buffer.from(result.data, "base64").toString()).toContain(
         "createElement",
       );
@@ -2273,21 +2292,23 @@ it("scopes the one-use inspection URL to one immutable file set, without parent 
     expect(policy).toContain("frame-ancestors 'none'");
     expect(policy).not.toContain("allow-same-origin");
     const html = await res.text();
-    expect(html).toContain(inspection.url + "_libs/react.js");
+    expect(html).toContain(`${inspection.url}_libs/react.js`);
     expect(html).not.toMatch(
-      /allow-same-origin|access-token|yuki_session|ShellToken/,
+      /allow-same-origin|access-token|yuki_session|ShellToken/u,
     );
     expect((await get("")).status).toBe(404);
-    expect((await get("_blob/" + asset?.id)).status).toBe(404);
+    const response = await get(`_blob/${asset?.id}`);
+    expect(response.status).toBe(404);
     expect((await get("state.json")).status).toBe(404);
     expect((await get("%2e%2e%2fmeta.json")).status).toBe(404);
     expect((await get("_libs/react.js")).status).toBe(200);
     const js = await get("demo.ts");
     expect(js.headers.get("content-type")).toContain("javascript");
     expect(await js.text()).toContain("window.demo");
-    expect(
-      (await fetch(inspection.url + "demo.ts", { method: "POST" })).status,
-    ).toBe(404);
+    const postResponse = await fetch(`${inspection.url}demo.ts`, {
+      method: "POST",
+    });
+    expect(postResponse.status).toBe(404);
   } finally {
     await inspection.close();
   }
@@ -2351,8 +2372,9 @@ describe("Version-bound artifact page RPC", () => {
         typeof compiled !== "object" ||
         !("data" in compiled) ||
         typeof compiled.data !== "string"
-      )
+      ) {
         throw new Error("Missing compiled script");
+      }
       expect(Buffer.from(compiled.data, "base64").toString()).toContain(
         "helper value",
       );
@@ -2431,6 +2453,9 @@ describe("Version-bound artifact page RPC", () => {
           request: { action: "list" },
         }),
       ).toMatchObject({ documents: [] });
+      await expect(
+        h.call("page", { ...target, call: { capability: "assets" } }),
+      ).rejects.toMatchObject({ problem: { code: "bad_args" } });
       const uploaded = await page("assets", {
         action: "put",
         filename: "a.txt",

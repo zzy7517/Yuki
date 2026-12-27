@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import type { RunBlock, ToolBlock } from "@yuki/client-contracts";
 import { shapeOf } from "@yuki/client-contracts/tool-shape";
 import { uiText } from "../../../i18n";
@@ -23,47 +24,53 @@ type Verb =
   | "toolRan"
   | "toolPlanned";
 
-const readTools = /^(?:read|readfile|view|cat|notebookread)$/;
-const searchTools = /^(?:grep|glob|find|ls|list|search|codesearch|websearch)$/;
-const fetchTools = /^(?:webfetch|fetch|httpget|curl)$/;
+const readTools = /^(?:read|readfile|view|cat|notebookread)$/u;
+const searchTools = /^(?:grep|glob|find|ls|list|search|codesearch|websearch)$/u;
+const fetchTools = /^(?:webfetch|fetch|httpget|curl)$/u;
 
 function keyOf(name: string): string {
-  return name.toLowerCase().replace(/[^a-z]/g, "");
+  return name.toLowerCase().replaceAll(/[^a-z]/gu, "");
 }
 
 /** The last stretch of a path: what a reader knows a file by. */
 export function fileName(path: string): string {
-  const trimmed = path.trim().replace(/[\\/]+$/, "");
-  const last = trimmed.split(/[\\/]/).at(-1) ?? trimmed;
+  const trimmed = path.trim().replace(/[\\/]+$/u, "");
+  const last = trimmed.split(/[\\/]/u).at(-1) ?? trimmed;
   return last || trimmed;
 }
 
-const cut = (text: string) => {
-  const squashed = text.trim().replace(/\s+/g, " ");
+const cut = (text: string): string => {
+  const squashed = text.trim().replaceAll(/\s+/gu, " ");
   return squashed.length <= objectLimit
     ? squashed
     : `${squashed.slice(0, objectLimit)}…`;
 };
 
 function field(input: unknown, keys: string[]): string | undefined {
-  if (!input || typeof input !== "object") return undefined;
-  const fields = input as Record<string, unknown>;
+  if (!isRecord(input)) {
+    return undefined;
+  }
   for (const key of keys) {
-    const value = fields[key];
-    if (typeof value === "string" && value.trim()) return value;
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
   }
   return undefined;
 }
+
+const say = (verb: Verb, object: string): { verb: string; object: string } => ({
+  verb: uiText(verb),
+  object,
+});
 
 /** A call as a verb and its object; a call nothing is known of keeps its own name as both. */
 export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   const shape = shapeOf(tool);
   const input = tool.input;
-  const say = (verb: Verb, object: string) => ({
-    verb: uiText(verb),
-    object,
-  });
-  if (shape.kind === "command") return say("toolRan", cut(shape.command));
+  if (shape.kind === "command") {
+    return say("toolRan", cut(shape.command));
+  }
   if (shape.kind === "patch") {
     const first = shape.files[0]?.path ?? "";
     return say(
@@ -72,13 +79,17 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
         (shape.files.length > 1 ? ` +${shape.files.length - 1}` : ""),
     );
   }
-  if (shape.kind === "write")
+  if (shape.kind === "write") {
     return say("toolWrote", cut(fileName(shape.path)));
-  if (shape.kind === "plan") return say("toolPlanned", "");
+  }
+  if (shape.kind === "plan") {
+    return say("toolPlanned", "");
+  }
   const key = keyOf(tool.name.split("__").at(-1) ?? tool.name);
   const path = field(input, ["file_path", "path", "file"]);
-  if (readTools.test(key) && path !== undefined)
+  if (readTools.test(key) && path !== undefined) {
     return say("toolRead", cut(fileName(path)));
+  }
   if (searchTools.test(key)) {
     const what =
       field(input, ["pattern", "query", "glob"]) ??
@@ -93,9 +104,12 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   if (
     path !== undefined &&
     field(input, ["old_string", "oldText", "content"]) !== undefined
-  )
+  ) {
     return say("toolEdited", cut(fileName(path)));
-  if (path !== undefined) return say("toolRead", cut(fileName(path)));
+  }
+  if (path !== undefined) {
+    return say("toolRead", cut(fileName(path)));
+  }
   // The run inspector may summarize arbitrary arguments. A collapsed
   // timeline label must never echo a report, a comment or a private field.
   const detail =
@@ -104,7 +118,10 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
       : key === "askuser"
         ? field(input, ["question"])
         : undefined;
-  return { verb: tool.name, object: detail ? cut(detail) : "" };
+  return {
+    verb: tool.name,
+    object: detail !== undefined && detail !== "" ? cut(detail) : "",
+  };
 }
 
 /** `Read config.json`: the verb and the object, or the verb alone. */
@@ -124,20 +141,35 @@ export type ToolCategory =
 /** Classify a tool call into a semantic bucket for process summary lines. */
 export function toolCategory(tool: ToolBlock): ToolCategory {
   const shape = shapeOf(tool);
-  if (shape.kind === "command") return "command";
-  if (shape.kind === "patch" || shape.kind === "write") return "edit";
-  if (shape.kind === "plan") return "plan";
+  if (shape.kind === "command") {
+    return "command";
+  }
+  if (shape.kind === "patch" || shape.kind === "write") {
+    return "edit";
+  }
+  if (shape.kind === "plan") {
+    return "plan";
+  }
   const key = keyOf(tool.name.split("__").at(-1) ?? tool.name);
   const path = field(tool.input, ["file_path", "path", "file"]);
-  if (readTools.test(key) && path !== undefined) return "read";
-  if (searchTools.test(key)) return "search";
-  if (fetchTools.test(key)) return "fetch";
+  if (readTools.test(key) && path !== undefined) {
+    return "read";
+  }
+  if (searchTools.test(key)) {
+    return "search";
+  }
+  if (fetchTools.test(key)) {
+    return "fetch";
+  }
   if (
     path !== undefined &&
     field(tool.input, ["old_string", "oldText", "content"]) !== undefined
-  )
+  ) {
     return "edit";
-  if (path !== undefined) return "read";
+  }
+  if (path !== undefined) {
+    return "read";
+  }
   return "other";
 }
 
@@ -209,7 +241,9 @@ function categorySummaryText(category: ToolCategory, count: number): string {
 export function processFailureCount(blocks: readonly RunBlock[]): number {
   let count = 0;
   for (const block of blocks) {
-    if (block.type === "tool" && block.status === "failed") count += 1;
+    if (block.type === "tool" && block.status === "failed") {
+      count += 1;
+    }
   }
   return count;
 }
@@ -239,7 +273,9 @@ export function processSummary(
   if (live) {
     for (let index = tools.length - 1; index >= 0; index--) {
       const tool = tools[index]!;
-      if (tool.status === "running") return runningToolText(tool);
+      if (tool.status === "running") {
+        return runningToolText(tool);
+      }
     }
   }
   if (tools.length === 0) {
@@ -269,13 +305,22 @@ export function callsLine(blocks: readonly RunBlock[]): string | undefined {
   const lines: string[] = [];
   let more = 0;
   for (const block of blocks) {
-    if (block.type !== "tool") continue;
+    if (block.type !== "tool") {
+      continue;
+    }
     const text = toolText(toolLine(block));
-    if (lines.at(-1) === text) continue;
-    if (lines.length >= spelledOut) more += 1;
-    else lines.push(text);
+    if (lines.at(-1) === text) {
+      continue;
+    }
+    if (lines.length >= spelledOut) {
+      more += 1;
+    } else {
+      lines.push(text);
+    }
   }
-  if (!lines.length) return undefined;
+  if (lines.length === 0) {
+    return undefined;
+  }
   const parts = more ? [...lines, uiText("toolMore", { count: more })] : lines;
   return parts.join(uiText("stepSeparator"));
 }

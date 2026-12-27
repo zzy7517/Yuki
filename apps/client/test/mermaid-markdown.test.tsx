@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
 import {
@@ -19,14 +20,16 @@ const fixture = "./fixtures/mermaid-markdown.tsx";
 test("parser and layout handle both real #196 sequence diagrams without truncation or syntax drops", () => {
   const orca = parseMermaid(TASK_196_ORCA_MERMAID);
   expect(orca.ok).toBe(true);
-  if (!orca.ok) return;
+  if (!orca.ok) {
+    return;
+  }
   expect(orca.diagram.participants.map((p) => p.id)).toEqual([
     "User",
     "Coord",
     "RT",
     "W",
   ]);
-  expect(orca.diagram.participants[0]!.kind).toBe("actor");
+  expect(expectPresent(orca.diagram.participants[0]).kind).toBe("actor");
   const orcaLayout = layoutSequenceDiagram(orca.diagram);
   // Every participant label is preserved completely without ellipsis truncation.
   expect(orcaLayout.participants.map((p) => p.lines.join(" "))).toEqual([
@@ -58,7 +61,9 @@ test("parser and layout handle both real #196 sequence diagrams without truncati
 
   const loomr = parseMermaid(TASK_196_LOOMR_MERMAID);
   expect(loomr.ok).toBe(true);
-  if (!loomr.ok) return;
+  if (!loomr.ok) {
+    return;
+  }
   expect(loomr.diagram.participants.map((p) => p.id)).toEqual([
     "User",
     "Lead",
@@ -69,7 +74,7 @@ test("parser and layout handle both real #196 sequence diagrams without truncati
   const loomrLayout = layoutSequenceDiagram(loomr.diagram);
   expect(
     loomrLayout.participants.map((p) =>
-      p.lines.join("\n").replace(/\/\n/g, "/").replace(/\n/g, " "),
+      p.lines.join("\n").replaceAll("/\n", "/").replaceAll("\n", " "),
     ),
   ).toEqual([
     "用户 [人工]",
@@ -115,7 +120,9 @@ test("resolveMermaidDiagram dispatches through pluggable renderers in order", ()
   const custom = {
     name: "custom-flowchart",
     prepare(code: string) {
-      if (!code.trim().startsWith("flowchart")) return undefined;
+      if (!code.trim().startsWith("flowchart")) {
+        return undefined;
+      }
       return {
         kind: "diagram" as const,
         width: 320,
@@ -158,7 +165,7 @@ test("task #196 message renders both diagrams by default, supports source toggle
   expect(app.count("id:mermaid-fallback")).toBe(0);
 
   const joined = () => app.texts().join("\n");
-  const normalized = () => joined().replace(/\s+/g, " ");
+  const normalized = () => joined().replaceAll(/\s+/gu, " ");
   expect(normalized()).toContain("用户 [人工]");
   expect(normalized()).toContain("Coordinator / Bot [模型]");
   expect(normalized()).toContain("Orca Runtime + SQLite [代码]");
@@ -244,7 +251,7 @@ test("execution transcript detail view (<Markdown>) renders #196 mermaid diagram
   await app.press("label:Tab Transcript");
   await app.waitFor("id:transcript-pane >> id:mermaid-card");
   expect(app.count("id:transcript-pane >> id:mermaid-card")).toBe(1);
-  expect(app.texts().join("\n").replace(/\s+/g, " ")).toContain(
+  expect(app.texts().join("\n").replaceAll(/\s+/gu, " ")).toContain(
     "Orca Runtime + SQLite [代码]",
   );
   expect(app.texts().join("\n")).toContain("<runId>");

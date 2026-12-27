@@ -25,11 +25,15 @@ async function yukiUp() {
     const up = await fetch(`${origin}/up`, {
       signal: AbortSignal.timeout(1500),
     });
-    if (!up.ok) return false;
+    if (!up.ok) {
+      return false;
+    }
     const version = await fetch(`${origin}/version`, {
       signal: AbortSignal.timeout(1500),
     });
-    if (!version.ok) return false;
+    if (!version.ok) {
+      return false;
+    }
     const body = await version.json();
     return body?.name === "yuki";
   } catch {
@@ -39,8 +43,7 @@ async function yukiUp() {
 
 function token() {
   const file = join(dataDir, "access-token");
-  if (!existsSync(file)) return undefined;
-  const value = readFileSync(file, "utf8").trim();
+  const value = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
   return value || undefined;
 }
 
@@ -82,11 +85,17 @@ if (await yukiUp()) {
       up = true;
       break;
     }
-    if (ended) break;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (ended) {
+      break;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
   }
   if (!up) {
-    if (!ended) child.kill();
+    if (!ended) {
+      child.kill();
+    }
     say({
       failure: "start",
       detail: [ended ?? `Timed out waiting for ${origin}.`, detail.trim()]

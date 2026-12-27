@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ConversationInfo,
   MemberView,
@@ -65,7 +66,11 @@ function textDoc(text: string): DocNode {
   };
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = async (ms: number) => {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+};
 
 test("editing composer draft doc triggers 0 recomputations in conversation-state timeline computeds", async () => {
   let conv!: ReturnType<typeof createConversationState>;
@@ -179,7 +184,9 @@ test("single RichEditor revision shares one session.getJSON() call across serial
     limits = limit(50);
     const out = serialize();
     const draftPlugin = draft({
-      save: (doc) => savedDocs.push(doc),
+      save: (doc) => {
+        savedDocs.push(doc);
+      },
     });
     editor = chatText.createEditor({
       plugins: [draftPlugin, limits, out],
@@ -267,7 +274,7 @@ test("composer draft debounces doc-only Storage.setItem by 300ms and flushes imm
     // Explicit flush writes immediately.
     await store.flushed();
     expect(matching().length).toBe(1);
-    expect(matching()[0]!.value).toContain("burst-9");
+    expect(expectPresent(matching()[0]).value).toContain("burst-9");
 
     // Debounced write lands after 300ms idle.
     store.edit({ doc: textDoc("after-idle") });
@@ -275,7 +282,7 @@ test("composer draft debounces doc-only Storage.setItem by 300ms and flushes imm
     await wait(380);
     await store.flushed();
     expect(matching().length).toBe(2);
-    expect(matching()[1]!.value).toContain("after-idle");
+    expect(expectPresent(matching()[1]).value).toContain("after-idle");
   } finally {
     dispose();
     Storage.setItem = originalSetItem;
@@ -651,7 +658,7 @@ test("chat-cache avoids flushing during active streaming and flushes on settleme
     });
     await wait(20);
     expect(matching().length).toBe(1);
-    expect(matching()[0]!.value).toContain("final answer");
+    expect(expectPresent(matching()[0]).value).toContain("final answer");
 
     // Non-streaming update stays debounced past 500ms, flushes on conversation switch,
     // and otherwise flushes after 2000ms idle.
@@ -674,8 +681,8 @@ test("chat-cache avoids flushing during active streaming and flushes on settleme
     });
     await wait(20);
     expect(matching().length).toBe(2);
-    expect(matching()[1]!.value).toContain('"offset":42');
-    expect(matching()[1]!.value).toContain("chat two");
+    expect(expectPresent(matching()[1]).value).toContain('"offset":42');
+    expect(expectPresent(matching()[1]).value).toContain("chat two");
 
     // Verify 2000ms idle flush works on its own.
     cache.rememberPosition("chat-2", { id: "reply-2", offset: 99 });
@@ -683,7 +690,7 @@ test("chat-cache avoids flushing during active streaming and flushes on settleme
     expect(matching().length).toBe(2);
     await wait(1600);
     expect(matching().length).toBe(3);
-    expect(matching()[2]!.value).toContain('"offset":99');
+    expect(expectPresent(matching()[2]).value).toContain('"offset":99');
   } finally {
     Storage.setItem = originalSetItem;
   }

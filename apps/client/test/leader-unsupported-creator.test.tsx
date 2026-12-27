@@ -1,5 +1,4 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 // The creator the workspace opens where the global Leader is to be had (the home's chooser)
 // makes an agent that is seated as the Leader: its form is a Leader's. On

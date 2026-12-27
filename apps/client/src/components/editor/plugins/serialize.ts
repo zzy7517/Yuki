@@ -1,12 +1,13 @@
 import type { AttachmentView } from "@yuki/client-contracts";
-import type {
-  DocNode,
-  SerializedDraft,
+import {
+  type DocNode,
+  type SerializedDraft,
+  serializeDoc,
 } from "@yuki/client-contracts/composer-doc";
-import type { EditorHandle } from "../editor";
-import type { TextPlugin } from "../plugin";
+
+import type { TextPlugin, EditorHandle } from "../plugin";
 import type { Uploads } from "./attachment";
-import { serializeDoc } from "@yuki/client-contracts/composer-doc";
+
 import { docToMarkdown } from "@yuki/client-contracts/composer-markdown";
 import { signal, untracked } from "nsh";
 import { docToStoredMarkdown } from "../markdown";
@@ -41,22 +42,29 @@ export function serialize(uploads?: Uploads): TextPlugin & {
   let cachedDoc: DocNode | undefined;
   let cachedQuick: { text: string; files: string[] } | undefined;
   /** What goes, cheaply: Markdown as written, unchecked (the words and files, not their escaping). */
-  const quick = (handle: EditorHandle) => {
+  const quick = (handle: EditorHandle): { text: string; files: string[] } => {
     const doc = handle.doc();
-    if (doc === cachedDoc && cachedQuick !== undefined) return cachedQuick;
+    if (doc === cachedDoc && cachedQuick !== undefined) {
+      return cachedQuick;
+    }
     cachedDoc = doc;
     cachedQuick = handle.rich ? docToMarkdown(doc) : serializeDoc(doc);
     return cachedQuick;
   };
-  function measure() {
-    if (!editor) return;
+  function measure(): void {
+    if (!editor) {
+      return;
+    }
     const sent = quick(editor);
     let uploading = 0;
     let failed = 0;
     for (const id of sent.files) {
       const upload = uploads?.state(id);
-      if (upload?.state === "uploading") uploading++;
-      else if (upload?.state !== "done") failed++;
+      if (upload?.state === "uploading") {
+        uploading++;
+      } else if (upload?.state !== "done") {
+        failed++;
+      }
     }
     const next = {
       blank: !sent.text && !sent.files.length,
@@ -93,7 +101,9 @@ export function serialize(uploads?: Uploads): TextPlugin & {
       const attachments: AttachmentView[] = [];
       for (const id of sent.files) {
         const upload = uploads?.state(id);
-        if (upload?.state === "done") attachments.push(upload.attachment);
+        if (upload?.state === "done") {
+          attachments.push(upload.attachment);
+        }
       }
       return {
         text: sent.text,

@@ -2,8 +2,8 @@ import { mentionedMembers } from "@yuki/client-contracts/composer-target";
 import { routeMessage } from "@yuki/client-contracts/routing";
 import { agentOtherMachine, type ProjectRecord } from "../projects";
 import { offline } from "../ssh/runtimes";
-import { Refusal } from "../wire";
-import type { EngineDeps } from "./engine";
+import { Refusal } from "@yuki/host-core/wire";
+import type { EngineDeps } from "./dependencies";
 import type { ConversationSchedule } from "./execution";
 import { describeConversation, directRecipient } from "./scope";
 import type { ConversationRecord, Conversations, MessageRecord } from "./store";
@@ -43,14 +43,16 @@ export class ConversationRecipients {
     if (
       input.expectedAgentId !== undefined &&
       ((inProject &&
-        conversation.directAgentId &&
+        conversation.directAgentId !== undefined &&
+        conversation.directAgentId !== "" &&
         input.expectedAgentId !== directRecipient(conversation)) ||
         (scheduler && input.expectedAgentId !== conversation.stewardId))
-    )
+    ) {
       throw new Refusal(
         "leader_changed",
         "The recipient changed. Check the agent and send again.",
       );
+    }
     return inProject
       ? this.#routeInProject(conversation, project, input.mentions)
       : this.#routeFree(conversation, scheduler, members, input.mentions);
@@ -86,8 +88,9 @@ export class ConversationRecipients {
           mentions,
           steward: conversation.stewardId,
         });
-    if (!inProject)
+    if (!inProject) {
       for (const id of routing.targets) this.deps.agents.require(id);
+    }
     return routing;
   }
 
@@ -99,19 +102,29 @@ export class ConversationRecipients {
    */
   wakeThere(conversation: ConversationRecord): void {
     const machines = this.deps.machines;
-    if (machines === undefined) return;
+    if (machines === undefined) {
+      return;
+    }
     const project = this.deps.projects.get(conversation.projectId);
-    if (project === undefined) return;
+    if (project === undefined) {
+      return;
+    }
     const recipient =
-      conversation.directAgentId && conversation.main
+      conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== "" &&
+      conversation.main
         ? directRecipient(conversation)
         : null;
-    const target = recipient ? this.deps.agents.get(recipient) : undefined;
+    const target =
+      recipient !== null && recipient !== ""
+        ? this.deps.agents.get(recipient)
+        : undefined;
     const machineId = target
       ? (target.machineId ?? machines.primaryId)
       : (project.machineId ?? machines.primaryId);
-    if (machineId !== machines.primaryId && !machines.online(machineId))
+    if (machineId !== machines.primaryId && !machines.online(machineId)) {
       throw offline(machineId);
+    }
   }
 
   /** The agents a project's chats may name: those that run on the project's machine, as `addressableIn` allows. */
@@ -120,7 +133,9 @@ export class ConversationRecipients {
     return this.deps.agents
       .list()
       .filter((one) => {
-        if (machines === undefined) return true;
+        if (machines === undefined) {
+          return true;
+        }
         const m = one.machineId ?? machines.primaryId;
         if (project.mode === "git") {
           return project.checkouts.some((c) => c.machineId === m);
@@ -138,25 +153,31 @@ export class ConversationRecipients {
    */
   addressableIn(project: ProjectRecord, agentId: string): void {
     const agent = this.deps.agents.get(agentId);
-    if (agent === undefined)
+    if (agent === undefined) {
       throw new Refusal("unknown_mention", `no agent is ${agentId}`, {
         agentId,
       });
+    }
     const machines = this.deps.machines;
-    if (machines === undefined) return;
-    const machineId = agent.machineId ?? machines.primaryId;
-    if (project.mode === "git") {
-      if (machineId !== machines.primaryId && !machines.online(machineId))
-        throw offline(machineId);
+    if (machines === undefined) {
       return;
     }
-    if (machineId !== project.machineId)
+    const machineId = agent.machineId ?? machines.primaryId;
+    if (project.mode === "git") {
+      if (machineId !== machines.primaryId && !machines.online(machineId)) {
+        throw offline(machineId);
+      }
+      return;
+    }
+    if (machineId !== project.machineId) {
       throw agentOtherMachine(agent, project.machineId);
+    }
     if (
       project.machineId !== machines.primaryId &&
       !machines.online(project.machineId)
-    )
+    ) {
       throw offline(project.machineId);
+    }
   }
 
   /**
@@ -171,27 +192,39 @@ export class ConversationRecipients {
     const named = [...new Set(mentions ?? [])].filter((id) => id !== "");
     if (conversation.directAgentId !== undefined) {
       const target = directRecipient(conversation);
-      if (!target || this.deps.agents.get(target) === undefined)
+      if (
+        target === null ||
+        target === "" ||
+        this.deps.agents.get(target) === undefined
+      ) {
         throw new Refusal(
           "unknown_agent",
           "This chat’s agent is gone.",
-          ...(target ? [{ id: target }] : []),
+          ...(target !== null && target !== "" ? [{ id: target }] : []),
         );
+      }
       const other = named.find((id) => id !== target);
-      if (other)
+      if (other !== undefined && other !== "") {
         throw new Refusal(
           "not_addressable_here",
           "This conversation has one recipient.",
           { agentId: other },
         );
+      }
       // Historical main chats of the Leader version could target the home Leader across machines;
       // no other direct recipient can cross a machine boundary.
-      if (!conversation.main || this.deps.globalLeader?.()?.agentId !== target)
+      if (
+        !conversation.main ||
+        this.deps.globalLeader?.()?.agentId !== target
+      ) {
         this.addressableIn(project, target);
+      }
       return { targets: [target], named };
     }
     if (named.length > 0) {
-      for (const id of named) this.addressableIn(project, id);
+      for (const id of named) {
+        this.addressableIn(project, id);
+      }
       return { targets: named, named };
     }
     if (
@@ -226,18 +259,20 @@ export class ConversationRecipients {
       steward: conversation.stewardId,
     });
     if (scheduler === undefined) {
-      for (const id of asked)
+      for (const id of asked) {
         if (!members.includes(id))
           throw new Refusal(
             "not_addressable_here",
             `${id} cannot be written to in this chat`,
             { agentId: id },
           );
-      for (const id of routing.targets)
+      }
+      for (const id of routing.targets) {
         if (this.deps.agents.get(id) === undefined)
           throw new Refusal("unknown_agent", "This chat’s agent is gone.", {
             id,
           });
+      }
     }
     return routing;
   }

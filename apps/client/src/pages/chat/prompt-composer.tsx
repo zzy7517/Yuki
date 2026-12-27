@@ -1,11 +1,11 @@
-import type { GenerationRate } from "@yuki/client-contracts";
-import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
-import { colors, Label, row } from "../../components";
-import { hint } from "../../ui/tooltip";
-import type { EditorHandle } from "../../components/editor/editor";
+import type { EditorHandle } from "../../components/editor/plugin";
+import { colors, Label, row, hint, space } from "../../ui";
+import { type GenerationRate, MAX_ATTACHMENTS } from "@yuki/client-contracts";
+
+import { signal, View, type JSX } from "nsh";
+
 import { RollingNumber } from "../../ui/rolling-number";
-import { space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import {
@@ -18,7 +18,7 @@ import { QuickSubtask, type SubtaskTarget } from "./quick-subtask";
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
   state: { files: number; uploading: number; failed: number };
-}) {
+}): JSX.Element {
   return (
     <If when={props.state.files > 0}>
       <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
@@ -54,20 +54,24 @@ export function ComposerStatusBar(props: {
   narrow: boolean;
   expandedDetail: SessionPillKind | null;
   onToggleDetail: (kind: SessionPillKind) => void;
-}) {
+}): JSX.Element {
   const details = props.details;
   const host = useHost();
   const c = colors();
   const actionWidth = signal(0);
   // Avoid issuing a second `sessions.resync` when rate and context share the same session.
   followSession(() =>
-    props.rateSessionId && props.rateSessionId !== details.session()
+    props.rateSessionId !== undefined &&
+    props.rateSessionId !== "" &&
+    props.rateSessionId !== details.session()
       ? props.rateSessionId
       : undefined,
   );
-  const validRate = () => {
+  const validRate = (): GenerationRate | undefined => {
     const id = props.rateSessionId;
-    if (!id) return undefined;
+    if (id === undefined || id === "") {
+      return undefined;
+    }
     const current = host.section<GenerationRate | null>(
       `sessions.${id}`,
       "rate",
@@ -82,7 +86,7 @@ export function ComposerStatusBar(props: {
     return current;
   };
 
-  const visible = () =>
+  const visible = (): boolean | GenerationRate =>
     props.subtask !== undefined ||
     validRate() ||
     details.available("usage") ||

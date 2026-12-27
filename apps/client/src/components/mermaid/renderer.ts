@@ -31,7 +31,9 @@ export function resolveMermaidDiagram(
 ): PreparedMermaidDiagram | undefined {
   for (const renderer of renderers) {
     const prepared = renderer.prepare(code);
-    if (prepared) return prepared;
+    if (prepared) {
+      return prepared;
+    }
   }
   return undefined;
 }

@@ -25,6 +25,7 @@
   "dependencies": {
     "@yuki/client-contracts": "*",
     "@yuki/client-wire-proto": "*",
+    "@yuki/json": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*"
   }

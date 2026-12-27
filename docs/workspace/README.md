@@ -51,7 +51,7 @@
 
 点聊天中的图片文件引用，或从「文件」打开 PNG、JPEG、静态 GIF 和 WebP，可以等比查看。点图片进入大图，再点切换到原始大小，可以滚动查看细节。即使 Git 列出了改动，「文件」也先显示当前图片。「更改」仍显示原有的二进制差异提示。
 
-[工作区面板](../../apps/client/src/pages/chat/workspace-state.ts)只在打开这类文件时向 `taskWorkspace.file` 请求图片。[主机](../../apps/host/src/tasks/task-workspace.ts)按当前任务或会话解析目录，本机和 SSH 守护进程都通过 [workspaceFile](../../apps/remote/src/workspace-file.ts) 只读同一份快照。[格式检查](../../apps/remote/src/workspace-image.ts)要求扩展名与文件内容相符，文件最多 2 MiB，单边最多 8192 像素，面积最多 16,777,216 像素。文件树、保存和差异都不传图片。
+[工作区面板](../../apps/client/src/pages/chat/workspace-state.ts)只在打开这类文件时向 `taskWorkspace.file` 请求图片。[主机](../../apps/host/src/tasks/task-workspace.ts)按当前任务或会话解析目录，本机和 SSH 守护进程都通过 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 只读同一份快照。[格式检查](../../packages/reposcan/src/workspace-image.ts)要求扩展名与文件内容相符，文件最多 2 MiB，单边最多 8192 像素，面积最多 16,777,216 像素。文件树、保存和差异都不传图片。
 
 [文件契约](../../packages/client-contracts/src/task-workspace.ts)在二进制结果里可选地携带图片，不给编辑凭证。旧主机、旧远端程序或图片未通过检查时沿用原有的文件预览。客户端只保留当前打开的图片，切换文件或任务时丢弃过期的读取结果。
 
@@ -77,7 +77,7 @@
 
 ## 和远端分支比较
 
-「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)与[远端工作区服务](../../apps/remote/src/workspace-ops.ts)共用 `selectAutomaticComparisonTarget` 决定自动比较基准。显式指定的 Git 基线分支优先，其次用项目配置的默认分支。即使基线名与任务前缀重合（如 `release/stable` 和 `release`），也保留显式选择。`#N` 依赖和历史 `yuki/task-N` 引用继续按项目规则选择比较目标，改前缀不会把依赖变成显式比较基线。没有该分支的远端跟踪引用时提示刷新。没有配置时按远端 `HEAD`、`main`、`master` 等候选项选择。Git 项目只在该机绑定的远端自动选择，本地项目优先使用 `origin`。用选中分支的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。分支比较只有手动点「刷新远端」才访问网络。
+「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)与[远端工作区服务](../../packages/reposcan/src/workspace-ops.ts)共用 `selectAutomaticComparisonTarget` 决定自动比较基准。显式指定的 Git 基线分支优先，其次用项目配置的默认分支。即使基线名与任务前缀重合（如 `release/stable` 和 `release`），也保留显式选择。`#N` 依赖和历史 `yuki/task-N` 引用继续按项目规则选择比较目标，改前缀不会把依赖变成显式比较基线。没有该分支的远端跟踪引用时提示刷新。没有配置时按远端 `HEAD`、`main`、`master` 等候选项选择。Git 项目只在该机绑定的远端自动选择，本地项目优先使用 `origin`。用选中分支的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。分支比较只有手动点「刷新远端」才访问网络。
 
 工作区面板在「文件」页签头部保留紧凑的手动刷新按钮，并继续随面板打开、切回前台（`lifecycle() === "active"`）、重连恢复、智能体运行或工具步骤结束、保存文件、提交与刷新远端自动刷新。
 

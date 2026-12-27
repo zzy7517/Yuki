@@ -41,11 +41,16 @@ Tip: use --model <id>
 
 function parse(output: string): CursorListedModel[] {
   const models: CursorListedModel[] = [];
-  for (const raw of output.split(/\r?\n/)) {
+  for (const raw of output.split(/\r?\n/u)) {
     const line = raw.trim();
-    if (line === "" || /^available models$/i.test(line) || /^tip:/i.test(line))
+    if (
+      line === "" ||
+      /^available models$/iu.test(line) ||
+      /^tip:/iu.test(line)
+    ) {
       continue;
-    const marker = line.match(/\s+\(([^)]+)\)$/);
+    }
+    const marker = /\s+\(([^)]+)\)$/u.exec(line);
     const marks =
       marker?.[1]?.split(",").map((part) => part.trim().toLowerCase()) ?? [];
     let text = line;
@@ -55,12 +60,14 @@ function parse(output: string): CursorListedModel[] {
     ) {
       text = text.slice(0, marker?.index ?? text.length).trim();
     }
-    const match = text.match(/^(\S+)(?:\s+-\s+(.+))?$/);
+    const match = /^(\S+)(?:\s+-\s+(.+))?$/u.exec(text);
     const id = match?.[1]?.trim();
-    if (id === undefined) continue;
-    const name = (match?.[2]?.trim() || id)
-      .replace(/\u200b/g, "")
-      .split(/\s+/)
+    if (id === undefined) {
+      continue;
+    }
+    const name = ((match?.[2]?.trim() ?? "") || id)
+      .replaceAll("​", "")
+      .split(/\s+/u)
       .filter(Boolean)
       .join(" ");
     models.push({
@@ -149,7 +156,7 @@ describe("Cursor model families", () => {
       "composer-2.5",
     );
     expect(() => resolveCursorModelId(raw, "grok-4.7", "ludicrous")).toThrow(
-      /ludicrous/,
+      /ludicrous/u,
     );
   });
 

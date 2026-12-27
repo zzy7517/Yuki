@@ -8,6 +8,7 @@
  * events, and automatically unregisters + terminates managed Chromium on toggle-off, disconnect,
  * host switch, or app exit.
  */
+import { isRecord } from "@yuki/json";
 import {
   BROWSER_HOST_COMMAND_EVENT_NAME,
   isValidLoopbackPort,
@@ -20,8 +21,12 @@ import {
   type WorkspaceBrowserEvent,
 } from "@yuki/client-contracts";
 import type { DesktopHostCommand } from "@yuki/client-contracts/host-launcher";
-import type { ChildProcess, SpawnOptions } from "process";
-import { spawn as spawnChild } from "process";
+import {
+  type ChildProcess,
+  type SpawnOptions,
+  spawn as spawnChild,
+} from "process";
+
 import {
   cleanup,
   context,
@@ -43,7 +48,7 @@ const STORAGE_KEY = "yuki.desktopBrowserNode";
 const DEFAULT_HOST_KEY = "__default__";
 const DROP_ACK_CMD_PREFIX = "__bridge_drop_ack_";
 const DEFAULT_ATTACH_PORT = 9222;
-const SHUTDOWN_KILL_GRACE_MS = 1_500;
+const SHUTDOWN_KILL_GRACE_MS = 1500;
 const STARTUP_TIMEOUT_MS = 20_000;
 
 export type DesktopBrowserNodeStatus =
@@ -85,17 +90,17 @@ const DEFAULT_PERSISTED_STATE: PersistedDesktopBrowserNodeState = {
   label: "",
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function parsePersistedDesktopBrowserNodeState(
   raw: string | null | undefined,
 ): PersistedDesktopBrowserNodeState {
-  if (!raw) return DEFAULT_PERSISTED_STATE;
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_PERSISTED_STATE;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return DEFAULT_PERSISTED_STATE;
+    if (!isRecord(parsed)) {
+      return DEFAULT_PERSISTED_STATE;
+    }
     const enabledHosts = Array.isArray(parsed.enabledHosts)
       ? [
           ...new Set(
@@ -166,14 +171,18 @@ type CompanionFrame =
 
 function parseCompanionFrame(line: string): CompanionFrame | null {
   const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || typeof parsed.type !== "string") return null;
+  if (!isRecord(parsed) || typeof parsed.type !== "string") {
+    return null;
+  }
   if (parsed.type === "ready" && isRecord(parsed.registration)) {
     return parsed as unknown as CompanionFrame;
   }
@@ -216,22 +225,29 @@ export function createBrowserHostBridge(
   const canRun = options.canRun ?? (isDesktop && !isFlatpak);
   const resolveCommand = options.command ?? packagedBrowserAgentCommand;
   const spawnProc = options.spawnProcess ?? spawnChild;
-  const loadStored = options.loadStored ?? (() => readStored(STORAGE_KEY));
+  const loadStored =
+    options.loadStored ?? readStored.bind(undefined, STORAGE_KEY);
   const saveStored =
     options.saveStored ??
-    ((raw: string) => Storage.setItem(STORAGE_KEY, raw).catch(() => {}));
+    (async (raw: string): Promise<void> => {
+      try {
+        await Storage.setItem(STORAGE_KEY, raw);
+      } catch {
+        // A missing local preference store cannot prevent this node from running.
+      }
+    });
 
   const persisted = signal<PersistedDesktopBrowserNodeState>(
     DEFAULT_PERSISTED_STATE,
   );
   const status = signal<DesktopBrowserNodeStatus>("off");
-  const nodeId = signal<string | undefined>(undefined);
-  const browserVersion = signal<string | undefined>(undefined);
+  const nodeId = signal<string | undefined>();
+  const browserVersion = signal<string | undefined>();
   const diagnostics = signal<readonly BrowserDiagnostic[]>([]);
   const error = signal("");
   const revision = signal(0);
 
-  const currentHostKey = () =>
+  const currentHostKey = (): string =>
     hostIdentity(host.address?.()) ?? DEFAULT_HOST_KEY;
   const config = (): DesktopBrowserNodeConfig => {
     const state = persisted();
@@ -254,21 +270,21 @@ export function createBrowserHostBridge(
   let lastSessionKey: string | null = null;
   let lastWire: ReturnType<typeof host.subscriptionWire> = undefined;
 
-  const canEnable = () => canRun && host.can("browserHost.register");
+  const canEnable = (): boolean => canRun && host.can("browserHost.register");
 
-  function saveState(next: PersistedDesktopBrowserNodeState) {
+  function saveState(next: PersistedDesktopBrowserNodeState): void {
     persisted.set(next);
     void saveStored(JSON.stringify(next));
   }
 
-  function clearStartupTimer() {
+  function clearStartupTimer(): void {
     if (startupTimer !== undefined) {
       clearTimeout(startupTimer);
       startupTimer = undefined;
     }
   }
 
-  function stopSession(notifyUnregister: boolean, immediateKill = false) {
+  function stopSession(notifyUnregister: boolean, immediateKill = false): void {
     sessionSeq += 1;
     clearStartupTimer();
     const unregId = activeNodeId;
@@ -283,7 +299,8 @@ export function createBrowserHostBridge(
 
     if (
       notifyUnregister &&
-      unregId &&
+      unregId !== undefined &&
+      unregId !== "" &&
       untracked(() => host.state().status === "open") &&
       untracked(() => host.can("browserHost.unregister"))
     ) {
@@ -318,12 +335,14 @@ export function createBrowserHostBridge(
             // Ignore already exited child.
           }
         }, SHUTDOWN_KILL_GRACE_MS);
-        child.on("exit", () => clearTimeout(killTimer));
+        child.on("exit", () => {
+          clearTimeout(killTimer);
+        });
       }
     }
   }
 
-  function startSession(cfg: DesktopBrowserNodeConfig) {
+  function startSession(cfg: DesktopBrowserNodeConfig): void {
     stopSession(true);
     const mine = ++sessionSeq;
     error.set("");
@@ -364,7 +383,9 @@ export function createBrowserHostBridge(
     activeChild = child;
     let stderrTail = "";
     startupTimer = setTimeout(() => {
-      if (disposed || mine !== sessionSeq) return;
+      if (disposed || mine !== sessionSeq) {
+        return;
+      }
       stopSession(false);
       status.set("error");
       error.set(stderrTail || uiText("desktopBrowserStartTimeout"));
@@ -372,19 +393,25 @@ export function createBrowserHostBridge(
 
     child.on("stderr", (line) => {
       const trimmed = line.trim();
-      if (trimmed) stderrTail = trimmed.slice(0, 200);
+      if (trimmed) {
+        stderrTail = trimmed.slice(0, 200);
+      }
     });
 
     child.on("exit", (res) => {
-      if (disposed || mine !== sessionSeq) return;
+      if (disposed || mine !== sessionSeq) {
+        return;
+      }
       const wasActive = activeChild === child;
-      if (!wasActive) return;
+      if (!wasActive) {
+        return;
+      }
       activeChild = undefined;
       stopSession(true);
       status.set("error");
       error.set(
         stderrTail ||
-          res.error ||
+          (res.error ?? "") ||
           uiText("desktopBrowserCompanionExited", {
             code: res.code ?? res.signal ?? "?",
           }),
@@ -392,9 +419,13 @@ export function createBrowserHostBridge(
     });
 
     child.on("stdout", (line) => {
-      if (disposed || mine !== sessionSeq) return;
+      if (disposed || mine !== sessionSeq) {
+        return;
+      }
       const frame = parseCompanionFrame(line);
-      if (!frame) return;
+      if (!frame) {
+        return;
+      }
 
       if (frame.type === "fatal") {
         stopSession(false);
@@ -461,7 +492,9 @@ export function createBrowserHostBridge(
             status.set("registered");
           })
           .catch((cause) => {
-            if (disposed || mine !== sessionSeq) return;
+            if (disposed || mine !== sessionSeq) {
+              return;
+            }
             logProblem(cause);
             stopSession(false);
             status.set("error");
@@ -471,7 +504,9 @@ export function createBrowserHostBridge(
       }
 
       const currentNodeId = activeNodeId;
-      if (!currentNodeId) return;
+      if (currentNodeId === undefined || currentNodeId === "") {
+        return;
+      }
 
       if (frame.type === "result") {
         if (frame.commandId.startsWith(DROP_ACK_CMD_PREFIX)) {
@@ -497,7 +532,7 @@ export function createBrowserHostBridge(
       }
 
       if (frame.type === "event") {
-        const sendCompensatingAck = () => {
+        const sendCompensatingAck = (): void => {
           if (
             disposed ||
             mine !== sessionSeq ||
@@ -545,7 +580,9 @@ export function createBrowserHostBridge(
   if (canRun) {
     void loadStored()
       .then((raw) => {
-        if (disposed || hydrated) return;
+        if (disposed || hydrated) {
+          return;
+        }
         hydrated = true;
         persisted.set(parsePersistedDesktopBrowserNodeState(raw));
       })
@@ -601,7 +638,9 @@ export function createBrowserHostBridge(
     }
     lastSessionKey = nextKey;
     lastWire = wire;
-    untracked(() => startSession(cfg));
+    untracked(() => {
+      startSession(cfg);
+    });
   });
 
   cleanup(() => {
@@ -624,7 +663,7 @@ export function createBrowserHostBridge(
     browserVersion: () => browserVersion(),
     diagnostics: () => diagnostics(),
     error: () => error(),
-    setEnabled(enabled: boolean) {
+    setEnabled(enabled: boolean): void {
       hydrated = true;
       const prev = untracked(persisted);
       const hostKey = untracked(currentHostKey);
@@ -640,7 +679,7 @@ export function createBrowserHostBridge(
       patch: Partial<
         Pick<DesktopBrowserNodeConfig, "mode" | "attachPort" | "label">
       >,
-    ) {
+    ): void {
       hydrated = true;
       const prev = untracked(persisted);
       const nextPort =
@@ -658,7 +697,7 @@ export function createBrowserHostBridge(
         label: nextLabel,
       });
     },
-    restart() {
+    restart(): void {
       revision.update((n) => n + 1);
     },
   };

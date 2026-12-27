@@ -62,9 +62,13 @@ function writeRemoteDist(root: string): {
 
 function setReadOnlyRecursive(rootDir: string, readOnly: boolean): void {
   const walk = (dir: string): void => {
-    if (!readOnly) chmodSync(dir, 0o755);
+    if (!readOnly) {
+      chmodSync(dir, 0o755);
+    }
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
@@ -72,7 +76,9 @@ function setReadOnlyRecursive(rootDir: string, readOnly: boolean): void {
         chmodSync(full, readOnly ? 0o444 : 0o644);
       }
     }
-    if (readOnly) chmodSync(dir, 0o555);
+    if (readOnly) {
+      chmodSync(dir, 0o555);
+    }
   };
   walk(rootDir);
 }

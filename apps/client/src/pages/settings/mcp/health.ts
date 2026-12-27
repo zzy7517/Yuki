@@ -53,23 +53,30 @@ function whyWords(health: Failed): string {
 
 /** What the row says of its server now. */
 export function statusOf(server: McpServerView): Status {
-  if (server.checking)
+  if (server.checking) {
     return { label: uiText("mcpChecking"), tone: "neutral", busy: true };
-  if (!server.enabled) return { label: uiText("mcpOff"), tone: "neutral" };
-  if (server.signIn?.state === "waiting")
+  }
+  if (!server.enabled) {
+    return { label: uiText("mcpOff"), tone: "neutral" };
+  }
+  if (server.signIn?.state === "waiting") {
     return { label: uiText("mcpSigningIn"), tone: "neutral", busy: true };
+  }
   const health = server.health;
-  if (health?.state === "ok")
+  if (health?.state === "ok") {
     return {
       label: uiText(health.tools === 1 ? "mcpOneTool" : "mcpToolCount", {
         count: health.tools,
       }),
       tone: "ok",
     };
-  if (health?.state === "auth" || server.auth === "needs_login")
+  }
+  if (health?.state === "auth" || server.auth === "needs_login") {
     return { label: uiText("mcpNeedsSignIn"), tone: "warning" };
-  if (health?.state === "error")
+  }
+  if (health?.state === "error") {
     return { label: whyWords(health), tone: "red" };
+  }
   return { label: uiText("mcpCheck"), tone: "neutral" };
 }
 
@@ -79,9 +86,15 @@ export function statusOf(server: McpServerView): Status {
  */
 export function detailOf(server: McpServerView): string | undefined {
   const health = server.health;
-  if (health === null) return undefined;
-  if (health.state === "auth") return health.detail;
-  if (health.state === "error") return health.detail;
+  if (health === null) {
+    return undefined;
+  }
+  if (health.state === "auth") {
+    return health.detail;
+  }
+  if (health.state === "error") {
+    return health.detail;
+  }
   return [
     health.name ?? server.name,
     health.version === null ? "" : health.version,

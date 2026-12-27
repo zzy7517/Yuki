@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/ssh-hosts.tsx";
@@ -70,7 +71,9 @@ test("tablet log tabs show connection status before selection and have full touc
     urlScheme: "yuki://fixture/initial-logs",
   });
   await app.waitFor("role:tab[lab]");
-  expect(app.layout("role:tab[lab]")!.height).toBeGreaterThanOrEqual(44);
+  expect(
+    expectPresent(app.layout("role:tab[lab]")).height,
+  ).toBeGreaterThanOrEqual(44);
   expect(app.shows("role:tab[box] >> text:Disconnected")).toBe(true);
   expect(count(app, "sshHosts.details")).toBe(0);
   app.dispose();
@@ -146,7 +149,7 @@ test("Logs displays, switches, refreshes, copies, and expands host logs without 
   await app.press("role:tab[vault]");
   await app.waitUntil(() => count(app, "sshHosts.details") === 3);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
-  await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
+  await app.waitFor(String.raw`text:/ssh-keygen -R vault\.internal/`);
   expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();
 });
@@ -156,7 +159,7 @@ test("Logs discards stale responses when switching hosts mid-flight", async () =
   await app.waitFor("label:Choose SSH host");
   await app.waitFor("label:vault");
   await app.press("role:tab[vault]");
-  await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
+  await app.waitFor(String.raw`text:/ssh-keygen -R vault\.internal/`);
   // Wait past the 180ms slow response from lab and verify vault's log stays intact.
   await app.wait(260);
   const shown = app.texts().join("\n");
@@ -228,7 +231,7 @@ for (const width of [1440, 834, 390]) {
     expect(app.layout("label:Copy log")?.clipped).toBe(false);
     await app.waitFor("label:vault");
     await app.press("role:tab[vault]");
-    await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
+    await app.waitFor(String.raw`text:/ssh-keygen -R vault\.internal/`);
     if (width < 600) {
       await app.press("label:Back");
       await app.waitFor("label:SSH logs");
@@ -247,8 +250,9 @@ test("Logs renders complete Chinese copy", async () => {
     "刷新日志",
     "主机",
     "lab 日志",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   await app.waitFor("label:vault");
   await app.press("role:tab[vault]");
   await app.waitFor("text:vault 日志");

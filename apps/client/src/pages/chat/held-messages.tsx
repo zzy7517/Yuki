@@ -1,15 +1,27 @@
+import {
+  Button,
+  colors,
+  Icon,
+  Label,
+  row,
+  StatusDot,
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+} from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
 import type { Delivery, Outgoing } from "./outbox";
-import { effect, keymap, signal, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
-import { StatusDot } from "../../components/status-dot";
-import { control, icon, opacity, radius, space } from "../../components/tokens";
+import { effect, keymap, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { DeliveryLine } from "./composer-delivery";
 import {
   createHeldQueueController,
   type HeldQueueController,
+  type HeldBusyKind,
 } from "./composer-outbox-controller";
 import { isQueuedMessageEditing } from "./queued-message-edit";
 
@@ -29,7 +41,9 @@ function waitingNames(
   const ids = Array.isArray(message.data.woke)
     ? (message.data.woke as string[])
     : [];
-  if (ids.length === 0 || ids.length > MAX_NAMES) return uiText("queueThem");
+  if (ids.length === 0 || ids.length > MAX_NAMES) {
+    return uiText("queueThem");
+  }
   return ids.map(nameOf).join(uiText("queueSeparator"));
 }
 
@@ -63,20 +77,25 @@ export function HeldMessages(props: {
   onSettled: () => void;
   /** Shared queue recall controller when driven alongside empty-composer `Esc`/`↑` pull-back. */
   controller?: HeldQueueController;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const fallbackQueue = createHeldQueueController({
     host,
     conversationId: () => props.conversationId,
     held: () => props.messages,
-    onPullBack: (text) => props.onPullBack(text),
-    onSettled: () => props.onSettled(),
+    onPullBack: (text) => {
+      props.onPullBack(text);
+    },
+    onSettled: () => {
+      props.onSettled();
+    },
   });
-  const queue = () => props.controller ?? fallbackQueue;
-  const nameOf = (agentId: string) => host.agent(agentId)?.name ?? agentId;
-  const rowHeight = () => (props.phone ? control.touch : control.lg);
-  const actionSize = () => (props.phone ? control.lg : control.sm);
+  const queue = (): HeldQueueController => props.controller ?? fallbackQueue;
+  const nameOf = (agentId: string): string =>
+    host.agent(agentId)?.name ?? agentId;
+  const rowHeight = (): 32 | 44 => (props.phone ? control.touch : control.lg);
+  const actionSize = (): 24 | 32 => (props.phone ? control.lg : control.sm);
 
   return (
     <If
@@ -100,33 +119,43 @@ export function HeldMessages(props: {
           {(message, index) => {
             const id = message().id;
             const focused = signal(false);
-            const mine = () => queue().busyKind(id);
-            const editing = () =>
+            const mine = (): HeldBusyKind | undefined => queue().busyKind(id);
+            const editing = (): boolean =>
               isQueuedMessageEditing(message(), queue().editingId());
-            const inPlace = () => queue().supportsInPlaceEdit();
-            const names = () => waitingNames(message(), nameOf);
+            const inPlace = (): boolean => queue().supportsInPlaceEdit();
+            const names = (): string => waitingNames(message(), nameOf);
             effect(() => {
-              if (!focused()) return;
+              if (!focused()) {
+                return;
+              }
               return keymap.bind(
                 {
                   e: () => {
-                    if (editing()) queue().focusEditor();
-                    else if (inPlace()) void queue().startEdit(message());
-                    else void queue().take(message(), "pull");
+                    if (editing()) {
+                      queue().focusEditor();
+                    } else if (inPlace()) {
+                      void queue().startEdit(message());
+                    } else {
+                      void queue().take(message(), "pull");
+                    }
                   },
                   delete: () => {
-                    if (!editing()) void queue().take(message(), "drop");
+                    if (!editing()) {
+                      void queue().take(message(), "drop");
+                    }
                   },
                 },
                 { when: "always" },
               );
             });
-            const detail = () =>
+            const detail = (): string =>
               index() === 0
                 ? uiText("queueWaitsFor", { names: names() })
                 : uiText("queueAfterPrevious");
-            const head = () => {
-              if (editing()) return uiText("queueEditing");
+            const head = (): string => {
+              if (editing()) {
+                return uiText("queueEditing");
+              }
               const kind = mine();
               const doing =
                 kind === "pull"
@@ -142,9 +171,19 @@ export function HeldMessages(props: {
               <View
                 testID={editing() ? "queued-row-editing" : undefined}
                 focusable
-                onFocus={() => focused.set(true)}
-                onBlur={() => focused.set(false)}
-                onPress={editing() ? () => queue().focusEditor() : undefined}
+                onFocus={() => {
+                  focused.set(true);
+                }}
+                onBlur={() => {
+                  focused.set(false);
+                }}
+                onPress={
+                  editing()
+                    ? (): void => {
+                        queue().focusEditor();
+                      }
+                    : undefined
+                }
                 accessibilityLabel={uiText("queueLabel", {
                   text: message().text,
                 })}
@@ -237,9 +276,14 @@ export function HeldMessages(props: {
                       size={actionSize()}
                       disabled={!!mine()}
                       onPress={() => {
-                        if (mine()) return;
-                        if (inPlace()) void queue().startEdit(message());
-                        else void queue().take(message(), "pull");
+                        if (mine()) {
+                          return;
+                        }
+                        if (inPlace()) {
+                          void queue().startEdit(message());
+                        } else {
+                          void queue().take(message(), "pull");
+                        }
                       }}
                     />
                     <Button
@@ -257,7 +301,9 @@ export function HeldMessages(props: {
                       size={actionSize()}
                       disabled={!!mine()}
                       onPress={() => {
-                        if (!mine()) void queue().take(message(), "drop");
+                        if (!mine()) {
+                          void queue().take(message(), "drop");
+                        }
                       }}
                     />
                   </View>
@@ -268,14 +314,14 @@ export function HeldMessages(props: {
         </Each>
         <Each of={props.sending} key={(entry) => entry.message.id}>
           {(entry) => {
-            const names = () => {
+            const names = (): string => {
               const ids = entry().waitsFor;
               return ids.length > MAX_NAMES
                 ? uiText("queueThem")
                 : ids.map(nameOf).join(uiText("queueSeparator"));
             };
             // Taken by the host: queued as any other, until its row comes.
-            const head = () =>
+            const head = (): string =>
               props.phone
                 ? uiText(entry().landed ? "queueQueued" : "sendingQueued")
                 : entry().landed
@@ -284,7 +330,7 @@ export function HeldMessages(props: {
             return (
               <View
                 accessibilityLabel={uiText(
-                  entry().failure
+                  (entry().failure ?? "") !== ""
                     ? "sendFailedLabel"
                     : entry().landed
                       ? "queueLabel"
@@ -294,7 +340,8 @@ export function HeldMessages(props: {
                 style={{
                   borderWidth: 1,
                   borderRadius: radius.md,
-                  borderColor: entry().failure ? c().red : c().border,
+                  borderColor:
+                    (entry().failure ?? "") !== "" ? c().red : c().border,
                   backgroundColor: c().surface,
                 }}
               >
@@ -326,7 +373,9 @@ export function HeldMessages(props: {
                       flex: 1,
                       minWidth: 0,
                       opacity:
-                        entry().failure || entry().landed ? 1 : opacity.muted,
+                        (entry().failure ?? "") !== "" || entry().landed
+                          ? 1
+                          : opacity.muted,
                     }}
                   >
                     <Label variant="small" lines={1}>
@@ -350,9 +399,15 @@ export function HeldMessages(props: {
                       failure={entry().failure}
                       phone={props.phone}
                       align="start"
-                      onRetry={() => props.onRetry(entry().message.id)}
-                      onEdit={() => props.onEdit(entry().message)}
-                      onDiscard={() => props.onDiscard(entry().message.id)}
+                      onRetry={() => {
+                        props.onRetry(entry().message.id);
+                      }}
+                      onEdit={() => {
+                        props.onEdit(entry().message);
+                      }}
+                      onDiscard={() => {
+                        props.onDiscard(entry().message.id);
+                      }}
                     />
                   </View>
                 </If>

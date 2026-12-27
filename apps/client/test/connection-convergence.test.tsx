@@ -64,10 +64,9 @@ test("desktop local-only mode hides remote host selection and offers only local 
 });
 
 test("desktop bootstrap diagnostics keep the module error and retry reachable on short windows", async () => {
-  const detail =
-    "Error [ERR_MODULE_NOT_FOUND]: Cannot find module " +
-    "/long/path".repeat(80) +
-    "/host/src/store";
+  const detail = `Error [ERR_MODULE_NOT_FOUND]: Cannot find module ${"/long/path".repeat(
+    80,
+  )}/host/src/store`;
   const app = await open(fixture, {
     width: 860,
     height: 440,
@@ -155,10 +154,10 @@ test("mobile phone opens directly to QR scan pairing without manual address or t
   await app.clear("label:Pairing link");
   await app.type("label:Pairing link", encodePairingOffer(offer));
   await app.press("label:Connect");
-  await app.waitFor("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/");
-  expect(app.shows("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/")).toBe(
-    true,
-  );
+  await app.waitFor(String.raw`text:/relay:wss:\/\/relay\.example\.com\/yuki/`);
+  expect(
+    app.shows(String.raw`text:/relay:wss:\/\/relay\.example\.com\/yuki/`),
+  ).toBe(true);
 });
 
 test("mobile tablet pairs via QR scan or pairing link without manual address or token fields", async () => {
@@ -180,10 +179,10 @@ test("mobile tablet pairs via QR scan or pairing link without manual address or 
   await app.waitFor("label:Pairing link");
   await app.type("label:Pairing link", encodePairingOffer(offer));
   await app.press("label:Connect");
-  await app.waitFor("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/");
-  expect(app.shows("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/")).toBe(
-    true,
-  );
+  await app.waitFor(String.raw`text:/relay:wss:\/\/relay\.example\.com\/yuki/`);
+  expect(
+    app.shows(String.raw`text:/relay:wss:\/\/relay\.example\.com\/yuki/`),
+  ).toBe(true);
 });
 
 test("mobile lost connection returns to direct QR scan screen on Scan another host", async () => {
@@ -259,7 +258,7 @@ test("Web retries its site without a host picker or manual credentials", async (
     platform: "web",
     storage: { initial: JSON.stringify({ origin }), preFailed: "1" },
     network: {
-      [origin + "/up"]: () => ({ error: "network unreachable" }),
+      [`${origin}/up`]: () => ({ error: "network unreachable" }),
     },
   });
   await app.waitFor("text:Can't reach this address");
@@ -279,8 +278,8 @@ test("Web keeps the original site for retry after a 401 clears the socket", asyn
     platform: "web",
     storage: { initial: JSON.stringify({ origin }), preFailed: "1" },
     network: {
-      [origin + "/up"]: () => ({ status: 200, body: "ok" }),
-      [origin + "/ws"]: () => ({ status: 401, body: "" }),
+      [`${origin}/up`]: () => ({ status: 200, body: "ok" }),
+      [`${origin}/ws`]: () => ({ status: 401, body: "" }),
     },
   });
   await app.waitFor("text:This site requires authorization");
@@ -291,4 +290,21 @@ test("Web keeps the original site for retry after a 401 clears the socket", asyn
   expect(app.shows("label:Host token")).toBe(false);
   await app.press("label:Retry");
   await app.waitFor(`text:connected:${origin}|relay:none`);
+});
+
+test("the mobile app can pair after reading a malformed saved relay without replacing it", async () => {
+  const damaged = JSON.stringify({
+    origin: "https://missing.relay.yuki.invalid",
+    relay: { resumeBundle: null },
+  });
+  const app = await open("../App.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    storage: { "yuki.host": damaged },
+  });
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.shows("id:app-safe-area")).toBe(true);
+  expect(app.storage()["yuki.host"]).toBe(damaged);
 });

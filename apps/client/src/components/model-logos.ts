@@ -10,26 +10,28 @@ export function logoSource(
   color: string,
   options?: { monochrome?: boolean },
 ): string | ImageAsset {
-  if (typeof logo !== "string" || logo.startsWith("data:")) return logo;
+  if (typeof logo !== "string" || logo.startsWith("data:")) {
+    return logo;
+  }
   let drawn = logo.replaceAll("currentColor", color);
-  if (options?.monochrome) {
+  if (options?.monochrome === true) {
     // Inverted badge SVGs (black box + white glyph, e.g. droid) drop the solid backing
     // and tint the foreground glyph instead of collapsing into a filled square.
     if (
-      /\bfill="#000(?:000)?"/i.test(drawn) &&
-      /\bfill="#fff(?:fff)?"/i.test(drawn)
+      /\bfill="#000(?:000)?"/iu.test(drawn) &&
+      /\bfill="#fff(?:fff)?"/iu.test(drawn)
     ) {
       drawn = drawn
-        .replace(/\bfill="#000(?:000)?"/gi, 'fill="none"')
-        .replace(/\bfill="#fff(?:fff)?"/gi, `fill="${color}"`);
+        .replaceAll(/\bfill="#000(?:000)?"/giu, 'fill="none"')
+        .replaceAll(/\bfill="#fff(?:fff)?"/giu, `fill="${color}"`);
     } else {
       drawn = drawn
-        .replace(/\bfill="(?!none\b)[^"]*"/gi, `fill="${color}"`)
-        .replace(/\bstroke="(?!none\b)[^"]*"/gi, `stroke="${color}"`);
+        .replaceAll(/\bfill="(?!none\b)[^"]*"/giu, `fill="${color}"`)
+        .replaceAll(/\bstroke="(?!none\b)[^"]*"/giu, `stroke="${color}"`);
     }
   }
-  drawn = drawn.replace(/<svg\b([^>]*)>/, (tag, attributes: string) =>
-    /\sfill\s*=/.test(attributes) ? tag : `<svg fill="${color}"${attributes}>`,
+  drawn = drawn.replace(/<svg\b([^>]*)>/u, (tag, attributes: string) =>
+    /\sfill\s*=/u.test(attributes) ? tag : `<svg fill="${color}"${attributes}>`,
   );
   return `data:image/svg+xml,${encodeURIComponent(drawn)}`;
 }

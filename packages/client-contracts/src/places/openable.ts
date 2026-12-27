@@ -11,11 +11,15 @@ import type { PathFlavor } from "./types";
 /** POSIX absolute, `~`, a drive (`C:\`, `C:/`) or UNC (`\\server\share`), by the machine's rules. */
 export function isOpenablePath(query: string, flavor: PathFlavor): boolean {
   const typed = query.trim();
-  if (typed === "~" || typed.startsWith("~/")) return true;
-  if (flavor === "posix") return typed.startsWith("/");
+  if (typed === "~" || typed.startsWith("~/")) {
+    return true;
+  }
+  if (flavor === "posix") {
+    return typed.startsWith("/");
+  }
   return (
     typed.startsWith("~\\") ||
-    /^[a-z]:[\\/]/i.test(typed) ||
-    /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/.test(typed)
+    /^[a-z]:[\\/]/iu.test(typed) ||
+    /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/u.test(typed)
   );
 }

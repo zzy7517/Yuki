@@ -1,6 +1,6 @@
 import { type RustAccelerationService } from "./rust-acceleration";
-import { op, Refusal } from "./wire";
-import { type Wire } from "./pipe/wire-service";
+import { op, Refusal } from "@yuki/host-core/wire";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 
 interface RustAccelerationOpsDeps {
   offs: (() => void)[];
@@ -12,7 +12,7 @@ export function registerRustAccelerationOps({
   offs,
   deps,
   wire,
-}: RustAccelerationOpsDeps) {
+}: RustAccelerationOpsDeps): void {
   offs.push(deps.rustAcceleration.register());
   offs.push(
     op(
@@ -71,7 +71,7 @@ export function registerRustAccelerationOps({
       "rustAcceleration",
       "update",
       async (args) =>
-        await deps.rustAcceleration.update(
+        deps.rustAcceleration.update(
           args.nullableString("machineId"),
           args.optionalString("version"),
         ),

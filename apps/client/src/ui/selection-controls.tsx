@@ -1,5 +1,5 @@
-import type { JSX, ViewStyle } from "nsh";
-import { reduceMotion, View } from "nsh";
+import { type JSX, type ViewStyle, reduceMotion, View } from "nsh";
+
 import { Checkbox as BaseCheckbox, Switch as BaseSwitch } from "nsh/base";
 import { curve, motion } from "./motion";
 import { colors, focusRing, row } from "./theme";
@@ -15,7 +15,9 @@ const trackWidth = { compact: 28, regular: 36 } as const;
 
 /** A state change over `motion.check`, for the properties it changes. */
 function checkFade(properties: string): ViewStyle {
-  if (reduceMotion()) return {};
+  if (reduceMotion()) {
+    return {};
+  }
   return {
     transitionProperty: properties,
     transitionDuration: motion.check,
@@ -25,7 +27,7 @@ function checkFade(properties: string): ViewStyle {
 
 /** How far a switch's knob crosses: the track's inside (its box less its line and its inset on
  * each side), less the knob itself. */
-function knobTravel(compact: boolean, knob: number) {
+function knobTravel(compact: boolean, knob: number): number {
   const track = compact ? trackWidth.compact : trackWidth.regular;
   return track - 2 * space[1] - 2 * space[2] - knob;
 }
@@ -43,15 +45,23 @@ export function CheckControl(props: {
   hoverStyle?: ViewStyle;
   onChange: (checked: boolean) => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
+  const resolveBackgroundColor = (): string => {
+    if (props.outlineOnly === true) {
+      return "transparent";
+    }
+    return props.checked ? c().ink : c().canvas;
+  };
   return (
     <BaseCheckbox
       accessibilityLabel={props.label}
       checked={props.checked}
       role={props.role ?? "checkbox"}
       disabled={props.disabled}
-      onChange={({ checked }) => props.onChange(checked)}
+      onChange={({ checked }) => {
+        props.onChange(checked);
+      }}
       style={props.style}
       hoverStyle={props.hoverStyle}
       focusVisibleStyle={focusRing(c(), "inset")}
@@ -64,11 +74,7 @@ export function CheckControl(props: {
         borderWidth: 1,
         borderColor: c().strong,
         borderRadius: props.role === "radio" ? radius.pill : radius.sm,
-        backgroundColor: props.outlineOnly
-          ? "transparent"
-          : props.checked
-            ? c().ink
-            : c().canvas,
+        backgroundColor: resolveBackgroundColor(),
         alignItems: "center",
         justifyContent: "center",
         ...checkFade("background-color, border-color"),
@@ -87,7 +93,7 @@ export function CheckControl(props: {
           <Icon
             name="check"
             size={props.markSize ?? icon.sm}
-            tone={props.outlineOnly ? "ink" : "buttonInk"}
+            tone={props.outlineOnly === true ? "ink" : "buttonInk"}
           />
         </View>
       }
@@ -104,23 +110,34 @@ export function ToggleSwitch(props: {
   compact?: boolean;
   testID?: string | undefined;
   onChange: (checked: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const thumbSize = () => (props.compact ? 10 : 14);
+  const thumbSize = (): 10 | 14 => (props.compact === true ? 10 : 14);
+  const getBackgroundColor = (): string => {
+    if (props.checked) {
+      return c().buttonInk;
+    }
+    return props.compact === true ? c().muted : c().strong;
+  };
   return (
     <BaseSwitch
       testID={props.testID}
       accessibilityLabel={props.label}
       checked={props.checked}
       disabled={props.disabled}
-      onChange={({ checked }) => props.onChange(checked)}
-      style={{ flexShrink: 0, cursor: props.disabled ? "default" : "pointer" }}
+      onChange={({ checked }) => {
+        props.onChange(checked);
+      }}
+      style={{
+        flexShrink: 0,
+        cursor: props.disabled === true ? "default" : "pointer",
+      }}
       disabledStyle={{ opacity: opacity.disabled }}
       focusVisibleStyle={focusRing(c())}
       trackStyle={{
         ...row,
-        width: props.compact ? trackWidth.compact : trackWidth.regular,
-        height: props.compact ? space[16] : space[20],
+        width: props.compact === true ? trackWidth.compact : trackWidth.regular,
+        height: props.compact === true ? space[16] : space[20],
         paddingHorizontal: space[2],
         // The knob is laid out at the track's start and crosses by `knobTravel`, so it can be
         // drawn on its way across rather than landing at the far end.
@@ -135,11 +152,7 @@ export function ToggleSwitch(props: {
         width: thumbSize(),
         height: thumbSize(),
         borderRadius: radius.pill,
-        backgroundColor: props.checked
-          ? c().buttonInk
-          : props.compact
-            ? c().muted
-            : c().strong,
+        backgroundColor: getBackgroundColor(),
         transform: [
           {
             translateX: props.checked

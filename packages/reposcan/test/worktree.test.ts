@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  type WorktreeFailure,
   branchNames,
   branchOf,
   type Build,
@@ -34,7 +35,6 @@ import {
   projectMark,
   removeWorktree,
   taskNumberIn,
-  WorktreeFailure,
 } from "../src";
 
 const run = promisify(execFile);
@@ -42,8 +42,9 @@ const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A scratch directory, gone after the test. */
@@ -84,6 +85,7 @@ function runnerOf(
           killed?: boolean;
         };
         const words = (failure.stderr ?? "").trim();
+        const refused = failure.killed === true ? "timeout" : "refused";
         return {
           ok: false,
           ...(error instanceof Error &&
@@ -91,12 +93,7 @@ function runnerOf(
           typeof error.code === "number"
             ? { exitCode: error.code }
             : {}),
-          why:
-            failure.code === "ENOENT"
-              ? "missing"
-              : failure.killed
-                ? "timeout"
-                : "refused",
+          why: failure.code === "ENOENT" ? "missing" : refused,
           said:
             failure.code === "ENOENT"
               ? "git could not be run"
@@ -111,7 +108,7 @@ function runnerOf(
 
 /** What the call failed with, as a `WorktreeFailure`; the call's answer is not one. */
 async function failureOf(call: Promise<unknown>): Promise<WorktreeFailure> {
-  return await call.then(
+  return call.then(
     (answer) => {
       throw new Error(`it was answered: ${JSON.stringify(answer)}`);
     },
@@ -189,8 +186,9 @@ describe("a task's branch", () => {
     // The reading of that name, as the board reads a base that is a task's number.
     expect(taskNumberIn("yuki/task-12")).toBe(12);
     expect(taskNumberIn(" yuki/task-12 ")).toBe(12);
-    for (const other of ["yuki/task-12-x", "main", "#12", "yuki/task-"])
+    for (const other of ["yuki/task-12-x", "main", "#12", "yuki/task-"]) {
       expect(taskNumberIn(other)).toBeUndefined();
+    }
   });
 });
 
@@ -527,7 +525,7 @@ describe("a task's worktree", () => {
     expect(taken.message).toBe(
       "The branch yuki/task-7 is checked out in another worktree of the repository, so this task's could not be made on it. Git's own words are in the SSH host's Details.",
     );
-    expect(taken.said).toMatch(/is already used by worktree at/);
+    expect(taken.said).toMatch(/is already used by worktree at/u);
     // A base the repository has not: said so, naming it.
     const noBase = await failureOf(
       prepareWorktree(runner, {
@@ -540,10 +538,11 @@ describe("a task's worktree", () => {
     expect(noBase.message).toBe(
       "The worktree could not be made: what it starts at, no-such, is not in the repository. Git's own words are in the SSH host's Details.",
     );
-    expect(noBase.said).toMatch(/invalid reference: no-such/);
+    expect(noBase.said).toMatch(/invalid reference: no-such/u);
     // Every name the branch could take is another's: the first of them is named.
-    for (const name of branchNames(9, "p1"))
+    for (const name of branchNames(9, "p1")) {
       execFileSync("git", ["-C", project, "branch", name]);
+    }
     expect(
       await sentenceOf(
         prepareWorktree(runner, { ...input, projectId: "p1", number: 9 }),
@@ -670,7 +669,7 @@ describe("a task's worktree", () => {
           base: "feature/gone",
         }),
       ),
-    ).toMatch(/what it starts at, feature\/gone, is not in the repository/);
+    ).toMatch(/what it starts at, feature\/gone, is not in the repository/u);
     // The task's own branch there (its worktree made again on it): no base is asked of, and
     // nothing is said of one.
     expect(
@@ -755,8 +754,9 @@ describe("a task's worktree", () => {
       ),
     ).toBe("Git did not answer in time.");
     // Every name taken: the first of them is named.
-    for (const name of branchNames(9, "p1"))
+    for (const name of branchNames(9, "p1")) {
       execFileSync("git", ["-C", project, "branch", name]);
+    }
     expect(
       await sentenceOf(
         prepareWorktree(host, { ...input, projectId: "p1", number: 9 }),
@@ -773,10 +773,11 @@ describe("a task's worktree", () => {
       number: 3,
       projectPath: join(project, ".git"),
     };
-    for (const build of ["host", "remote"] as const)
+    for (const build of ["host", "remote"] as const) {
       expect(await sentenceOf(prepareWorktree(runnerOf(build), inside))).toBe(
         "The project is not a git repository, so its tasks can only run in local mode.",
       );
+    }
     expect(worktreesOf(project)).toEqual([project]);
   });
 
@@ -1448,7 +1449,7 @@ exec "${realGit}" "$@"
           root,
           defaultBranch,
         }),
-      ).rejects.toThrow("Could not sync origin/" + defaultBranch);
+      ).rejects.toThrow(`Could not sync origin/${defaultBranch}`);
       expect(gitOut(project, "branch", "--list", "yuki/task-255")).toBe("");
     }
 

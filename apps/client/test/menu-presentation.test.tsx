@@ -1,5 +1,5 @@
-import type { Platform } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type Platform, expect, open, test } from "nsh/test";
+
 import { menuEngine, menuPresentation } from "../src/ui/menu-frame";
 import { touchSlop } from "../src/ui/pointer";
 

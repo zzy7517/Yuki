@@ -19,6 +19,20 @@ export interface WorkSection {
   tasks: BoardTaskView[];
 }
 
+function fold(ids: string[], close: boolean): void {
+  const next = new Set(foldedTasks.get());
+  for (const id of ids) {
+    if (close) {
+      next.add(id);
+    } else {
+      next.delete(id);
+    }
+  }
+  if (next.size !== foldedTasks.get().length) {
+    foldedTasks.set([...next]);
+  }
+}
+
 export function createWorkList(
   desktop: () => boolean,
   selected: () => string | undefined,
@@ -27,8 +41,9 @@ export function createWorkList(
 ) {
   const host = useHost();
   const features = useFeatures();
-  const available = () => desktop() && singleLeader(host) && features.tasks();
-  const byTask = () => available() && sidebarMode.get() === "tasks";
+  const available = (): boolean =>
+    desktop() && singleLeader(host) && features.tasks();
+  const byTask = (): boolean => available() && sidebarMode.get() === "tasks";
   const history = signal(false);
   const backlog = signal(false);
   const labels = computed(() =>
@@ -49,15 +64,7 @@ export function createWorkList(
     }),
   );
   const folded = computed(() => new Set(foldedTasks.get()));
-  function fold(ids: string[], close: boolean) {
-    const next = new Set(foldedTasks.get());
-    for (const id of ids) {
-      if (close) next.add(id);
-      else next.delete(id);
-    }
-    if (next.size !== foldedTasks.get().length) foldedTasks.set([...next]);
-  }
-  const canFold = () =>
+  const canFold = (): boolean =>
     tree().branches.some((node) => !folded().has(node.task.id));
   const layout = computed(() =>
     byTask()
@@ -65,13 +72,16 @@ export function createWorkList(
           nodes: tree().nodes,
           folded: folded(),
           labels: labels(),
-          toggle: (id: string) => fold([id], !folded().has(id)),
+          toggle: (id: string): void => {
+            fold([id], !folded().has(id));
+          },
         }
       : undefined,
   );
   const sections = computed<WorkSection[]>(() => {
-    if (byTask())
+    if (byTask()) {
       return [{ key: "tasks", tasks: expandedTasks(tree().roots, folded()) }];
+    }
     const tasks = byProject();
     return folders().map((folder) => ({
       key: `project:${folder.id}`,
@@ -85,16 +95,22 @@ export function createWorkList(
   let last = "";
   effect(() => {
     const id = selected();
-    if (!available() || !id) {
+    if (!available() || id === undefined || id === "") {
       last = "";
       return;
     }
     const task = host.tasks().find((item) => item.id === id);
-    if (!task) return;
+    if (!task) {
+      return;
+    }
     const mode = sidebarMode.get();
     const key = mode + id;
-    if (key === last || !sidebarMode.loaded()) return;
-    if (byTask() ? !foldedTasks.loaded() : !expandedContacts.loaded()) return;
+    if (key === last || !sidebarMode.loaded()) {
+      return;
+    }
+    if (byTask() ? !foldedTasks.loaded() : !expandedContacts.loaded()) {
+      return;
+    }
     last = key;
     untracked(() => {
       if (byTask()) {
@@ -106,7 +122,9 @@ export function createWorkList(
         }
         fold(ancestors, false);
       } else if (
-        task.projectId &&
+        task.projectId !== undefined &&
+        task.projectId !== null &&
+        task.projectId !== "" &&
         !expandedContacts.get().includes(task.projectId)
       ) {
         foldProjects([task.projectId], false, true);
@@ -120,12 +138,13 @@ export function createWorkList(
     layout,
     history,
     backlog,
-    hasBranches: () => tree().branches.length > 0,
+    hasBranches: (): boolean => tree().branches.length > 0,
     canFold,
-    toggleAll: () =>
+    toggleAll: (): void => {
       fold(
         tree().branches.map((node) => node.task.id),
         canFold(),
-      ),
+      );
+    },
   };
 }

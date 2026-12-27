@@ -4,6 +4,8 @@
  * local projects, read-only fetch baseline without touching the main checkout, and dispatch
  * validation.
  */
+import { sqlNullableText, rowOf, sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import {
   canonicalRepoKey,
   remoteUrlForProtocol,
@@ -76,7 +78,7 @@ function makeRepoWithRemote(
 
 afterEach(() => {
   while (dirs.length > 0) {
-    rmSync(dirs.pop()!, { recursive: true, force: true });
+    rmSync(expectPresent(dirs.pop()), { recursive: true, force: true });
   }
 });
 
@@ -381,8 +383,12 @@ describe("Git projects host operations", () => {
       expect(project.machineId).toBeNull();
       expect(project.name).toBe("yuki");
       expect(project.repos).toHaveLength(1);
-      expect(project.repos![0]!.canonicalKey).toBe("github.com/org/yuki");
-      expect(project.repos![0]!.defaultBranch).toBe("main");
+      expect(expectPresent(expectPresent(project.repos)[0]).canonicalKey).toBe(
+        "github.com/org/yuki",
+      );
+      expect(expectPresent(expectPresent(project.repos)[0]).defaultBranch).toBe(
+        "main",
+      );
       expect(project.checkouts).toEqual([]);
 
       // Credentialed URL is refused
@@ -402,7 +408,7 @@ describe("Git projects host operations", () => {
         "machine_checkout_missing",
       );
 
-      const repoId = project.repos![0]!.id;
+      const repoId = expectPresent(expectPresent(project.repos)[0]).id;
 
       // 3. Binding a mismatched remote or plain folder is rejected
       await refused(
@@ -474,8 +480,10 @@ describe("Git projects host operations", () => {
           tasks: [{ title: "Run on bound checkout", assignee: agent.id }],
         },
       );
-      expect(createdTask.tasks[0]!.projectId).toBe(project.id);
-      expect(createdTask.tasks[0]!.machineId).toBe(bound.checkout.machineId);
+      expect(expectPresent(createdTask.tasks[0]).projectId).toBe(project.id);
+      expect(expectPresent(createdTask.tasks[0]).machineId).toBe(
+        bound.checkout.machineId,
+      );
 
       await refused(
         world.call("projects", "unbindCheckout", {
@@ -487,7 +495,7 @@ describe("Git projects host operations", () => {
 
       // Once task is cancelled, unbinding succeeds
       await world.call("tasks", "update", {
-        taskId: createdTask.tasks[0]!.id,
+        taskId: expectPresent(createdTask.tasks[0]).id,
         status: "cancelled",
       });
       const unbound = await world.call<ProjectResults["unbindCheckout"]>(
@@ -525,7 +533,7 @@ describe("Git projects host operations", () => {
       expect(local.mode).toBe("local");
       await world.call("projects", "setDirectoryDefaultBranch", {
         projectId: local.id,
-        directoryId: local.primaryDirectoryId!,
+        directoryId: expectPresent(local.primaryDirectoryId),
         defaultBranch: "develop",
       });
       const taskBefore = await world.call<TaskResults["create"]>(
@@ -545,23 +553,27 @@ describe("Git projects host operations", () => {
       expect(converted.repos?.[0]?.defaultBranch).toBe("develop");
       expect(converted.mode).toBe("git");
       expect(
-        world.host.store.get<{ default_branch: string | null }>(
+        world.host.store.readOne(
+          rowOf({ default_branch: sqlNullableText }),
           "SELECT default_branch FROM project_directory WHERE project_id = ? AND directory_id = ?",
           local.id,
-          local.primaryDirectoryId!,
+          expectPresent(local.primaryDirectoryId),
         )?.default_branch,
       ).toBeNull();
       expect(
-        world.host.store.get<{ git_default_branch: string }>(
+        world.host.store.readOne(
+          rowOf({ git_default_branch: sqlText }),
           "SELECT git_default_branch FROM directory WHERE id = ?",
-          local.primaryDirectoryId!,
+          expectPresent(local.primaryDirectoryId),
         )?.git_default_branch,
       ).toBe("main");
       expect(converted.machineId).toBeNull();
       expect(converted.repos?.[0]?.canonicalKey).toBe("github.com/org/app");
       expect(converted.checkouts?.[0]?.directory.path).toBe(repoDir);
       expect(
-        world.host.product.tasks.board.find(taskBefore.tasks[0]!.id)?.projectId,
+        world.host.product.tasks.board.find(
+          expectPresent(taskBefore.tasks[0]).id,
+        )?.projectId,
       ).toBe(local.id);
 
       // Plain folder cannot be converted
@@ -708,7 +720,9 @@ function makeBareWithBranches(
   git(seed, "remote", "add", "origin", bare);
   git(seed, "push", "--quiet", "origin", defaultBranch);
   for (const branch of branches) {
-    if (branch === defaultBranch) continue;
+    if (branch === defaultBranch) {
+      continue;
+    }
     git(seed, "checkout", "--quiet", "-b", branch, defaultBranch);
     writeFileSync(
       join(seed, `${branch.replaceAll("/", "-")}.txt`),
@@ -842,7 +856,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
   it("falls back from HTTPS auth failure to SSH URL on the same machine, but stops early on timeout", async () => {
     const seenTargets: string[] = [];
     const authFallbackGit = async (args: readonly string[]) => {
-      const target = args[args.indexOf("--") + 1]!;
+      const target = expectPresent(args[args.indexOf("--") + 1]);
       seenTargets.push(target);
       if (target.startsWith("https://")) {
         return {
@@ -874,7 +888,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
 
     const timeoutTargets: string[] = [];
     const timeoutGit = async (args: readonly string[]) => {
-      timeoutTargets.push(args[args.indexOf("--") + 1]!);
+      timeoutTargets.push(expectPresent(args[args.indexOf("--") + 1]));
       return {
         ok: false as const,
         why: "timeout" as const,
@@ -887,8 +901,9 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
       checkout: { path: "/tmp/repo", remoteName: "origin" },
     });
     expect(timedOut.ok).toBe(false);
-    if (!timedOut.ok)
+    if (!timedOut.ok) {
       expect(timedOut.failure.code).toBe("remote_branch_timeout");
+    }
     expect(timeoutTargets).toEqual(["origin"]);
   });
 
@@ -914,7 +929,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
         "createGit",
         { repos: [{ remoteUrl }] },
       );
-      const repoId = project.repos![0]!.id;
+      const repoId = expectPresent(expectPresent(project.repos)[0]).id;
       await world.call<ProjectResults["bindCheckout"]>(
         "projects",
         "bindCheckout",
@@ -991,7 +1006,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
         "createGit",
         { repos: [{ remoteUrl }] },
       );
-      const repoId = project.repos![0]!.id;
+      const repoId = expectPresent(expectPresent(project.repos)[0]).id;
 
       // Bind checkout ONLY on remote SSH machine `dev` (primary remains unbound!)
       const remoteRepo = join(lab.home, "intl-moderation");
@@ -1074,7 +1089,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
         "createGit",
         { repos: [{ remoteUrl: "git@127.0.0.1:org/secret.git" }] },
       );
-      const repoId = project.repos![0]!.id;
+      const repoId = expectPresent(expectPresent(project.repos)[0]).id;
       await expect(
         world.call("projects", "listRemoteBranches", {
           projectId: project.id,

@@ -1,29 +1,38 @@
 import { holdHostWhile } from "../host-switch";
 import type { McpServerView } from "@yuki/client-contracts";
-import { effect, openUrl, signal, untracked, View } from "nsh";
-import { Fonts, monoFontFamily, row, Screen } from "../../../components/theme";
-import { space } from "../../../components/tokens";
+import { effect, openUrl, signal, untracked, View, type JSX } from "nsh";
+
 import { useLibraryEffects } from "../library/controller";
 import { uiText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { useHost } from "../../../services/host";
-import { Button, ConfirmDialog, Field, Label } from "../../../ui";
+import {
+  Button,
+  ConfirmDialog,
+  Field,
+  Label,
+  Fonts,
+  monoFontFamily,
+  row,
+  Screen,
+  space,
+} from "../../../ui";
 
 /** How long the host's own wait for the browser is given to show on the row before the box
  * gives up on it (the host's wait itself is minutes). */
-const GRACE_MS = 4_000;
+const GRACE_MS = 4000;
 
 /**
  * The sign-in of a server that asks for one: a button that opens the provider's page, a wait
  * that ends by itself when the browser comes back to this host, and the address pasted by hand
  * where it does not (docs/DESIGN.md §17).
  */
-export function SignInBox(props: { id: string }) {
+export function SignInBox(props: { id: string }): JSX.Element {
   const host = useHost();
   const { notify, current, online } = useLibraryEffects();
   const layout = Screen();
   const fonts = Fonts();
-  const server = () =>
+  const server = (): McpServerView | undefined =>
     host.list<McpServerView>("mcp").find((one) => one.id === props.id);
   const waiting = signal(server()?.signIn?.state === "waiting");
   const pasting = signal(false);
@@ -36,13 +45,20 @@ export function SignInBox(props: { id: string }) {
   // The browser came back, or the host stopped waiting.
   effect(() => {
     const one = server();
-    if (!waiting()) return;
-    if (one === undefined || one.auth === "signed_in") {
-      untracked(() => reset());
+    if (!waiting()) {
       return;
     }
-    if (one.signIn === null && Date.now() - since > GRACE_MS)
-      untracked(() => reset());
+    if (one === undefined || one.auth === "signed_in") {
+      untracked(() => {
+        reset();
+      });
+      return;
+    }
+    if (one.signIn === null && Date.now() - since > GRACE_MS) {
+      untracked(() => {
+        reset();
+      });
+    }
   });
 
   function reset(): void {
@@ -53,11 +69,15 @@ export function SignInBox(props: { id: string }) {
 
   async function signIn(): Promise<void> {
     const id = server()?.id;
-    if (id === undefined || busy()) return;
+    if (id === undefined || busy()) {
+      return;
+    }
     busy.set(true);
     try {
       const started = await host.call("mcp", "login", { id });
-      if (!current()) return;
+      if (!current()) {
+        return;
+      }
       since = Date.now();
       waiting.set(true);
       openUrl(started.authorizationUrl);
@@ -71,7 +91,9 @@ export function SignInBox(props: { id: string }) {
   async function finish(): Promise<void> {
     const id = server()?.id;
     const text = callback().trim();
-    if (id === undefined || !online() || text === "" || busy()) return;
+    if (id === undefined || !online() || text === "" || busy()) {
+      return;
+    }
     busy.set(true);
     try {
       await host.call("mcp", "completeLogin", { id, callback: text });
@@ -85,7 +107,9 @@ export function SignInBox(props: { id: string }) {
 
   async function signOut(): Promise<void> {
     const id = server()?.id;
-    if (id === undefined) return;
+    if (id === undefined) {
+      return;
+    }
     confirming.set(false);
     try {
       await host.call("mcp", "logout", { id });
@@ -94,9 +118,9 @@ export function SignInBox(props: { id: string }) {
     }
   }
 
-  const phone = () => layout() === "phone";
-  const signedIn = () => server()?.auth === "signed_in";
-  const refused = () => server()?.signIn?.state === "failed";
+  const phone = (): boolean => layout() === "phone";
+  const signedIn = (): boolean => server()?.auth === "signed_in";
+  const refused = (): boolean => server()?.signIn?.state === "failed";
   return (
     <View style={{ gap: space[8] }}>
       <If
@@ -123,7 +147,9 @@ export function SignInBox(props: { id: string }) {
                     value={callback()}
                     placeholder="http://127.0.0.1:…/callback?code=…"
                     style={{ fontFamily: monoFontFamily(fonts()) }}
-                    onChange={(value) => callback.set(value)}
+                    onChange={(value) => {
+                      callback.set(value);
+                    }}
                     onSubmit={() => void finish()}
                   />
                 </If>
@@ -134,9 +160,13 @@ export function SignInBox(props: { id: string }) {
                     )}
                     busy={busy()}
                     disabled={!online()}
-                    onPress={() =>
-                      pasting() ? void finish() : pasting.set(true)
-                    }
+                    onPress={() => {
+                      if (pasting()) {
+                        void finish();
+                      } else {
+                        pasting.set(true);
+                      }
+                    }}
                   />
                   <Button
                     label={uiText("cancel")}
@@ -165,7 +195,9 @@ export function SignInBox(props: { id: string }) {
           </Label>
           <Button
             label={uiText("signOut")}
-            onPress={() => confirming.set(true)}
+            onPress={() => {
+              confirming.set(true);
+            }}
           />
         </View>
       </If>
@@ -181,7 +213,9 @@ export function SignInBox(props: { id: string }) {
           tone="danger"
           phone={phone()}
           onConfirm={() => void signOut()}
-          onClose={() => confirming.set(false)}
+          onClose={() => {
+            confirming.set(false);
+          }}
         />
       </If>
     </View>

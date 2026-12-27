@@ -11,9 +11,9 @@ import {
   type PromptShortcutUpdateInput,
   type PromptShortcutView,
 } from "@yuki/client-contracts";
-import type { Wire } from "./pipe/wire-service";
-import { newId, type Row, type Store } from "./store";
-import { op, publish, Refusal } from "./wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { newId, type Row, type Store } from "@yuki/host-core/store";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 
 const COLUMNS =
   "id, name, slug, description, prompt, project_id, machine_id, runtime, created_at, updated_at";
@@ -58,9 +58,13 @@ function validateOptional(
   code: string,
   label: string,
 ): string | null {
-  if (raw === undefined || raw === null) return null;
+  if (raw === undefined || raw === null) {
+    return null;
+  }
   const trimmed = raw.trim();
-  if (trimmed === "") return null;
+  if (trimmed === "") {
+    return null;
+  }
   if (trimmed.length > max) {
     throw new Refusal(
       code,
@@ -89,7 +93,7 @@ function runWithUniqueSlug(slug: string, write: () => void): void {
   } catch (error: unknown) {
     if (
       error instanceof Error &&
-      /UNIQUE constraint failed:\s*prompt_shortcut\.slug/i.test(error.message)
+      /UNIQUE constraint failed:\s*prompt_shortcut\.slug/iu.test(error.message)
     ) {
       throw new Refusal(
         "prompt_slug_conflict",
@@ -120,14 +124,14 @@ export class PromptShortcuts {
 
   list(): PromptShortcutView[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM prompt_shortcut ORDER BY slug ASC, created_at ASC`,
       )
       .map(viewOf);
   }
 
   get(id: string): PromptShortcutView | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM prompt_shortcut WHERE id = ?`,
       id,
     );
@@ -263,7 +267,9 @@ export class PromptShortcuts {
       Number(
         this.#store.run("DELETE FROM prompt_shortcut WHERE id = ?", id).changes,
       ) > 0;
-    if (deleted) this.#wire.pushNow("prompts");
+    if (deleted) {
+      this.#wire.pushNow("prompts");
+    }
     return deleted;
   }
 
@@ -303,7 +309,9 @@ export class PromptShortcuts {
       })),
     ];
     return () => {
-      for (const off of offs) off();
+      for (const off of offs) {
+        off();
+      }
     };
   }
 }

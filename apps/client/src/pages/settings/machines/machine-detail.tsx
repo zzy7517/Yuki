@@ -1,11 +1,23 @@
-import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
-import type {
-  BoardTaskDetail,
-  BoardTaskView,
-  MachineView,
-} from "@yuki/client-contracts";
-import { signal, View } from "nsh";
 import {
+  executorOf,
+  isExecutingRunStatus,
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type MachineView,
+} from "@yuki/client-contracts";
+
+import { signal, View, type JSX } from "nsh";
+
+import { EmptyState } from "../../../components/empty-state";
+
+import { uiText } from "../../../i18n";
+import { follow, relativeTime, useHost } from "../../../services/host";
+import { problemText } from "../../../services/problem-text";
+import { TaskGlyph } from "../../tasks/status";
+import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
+import {
+  Icon,
+  ListRow,
   Button,
   colors,
   Field,
@@ -15,16 +27,12 @@ import {
   row,
   Selectable,
   SmoothScroll,
-} from "../../../components";
-import { EmptyState } from "../../../components/empty-state";
-import { StatusDot } from "../../../components/status-dot";
-import { control, icon, space, weight } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
-import { follow, relativeTime, useHost } from "../../../services/host";
-import { problemText } from "../../../services/problem-text";
-import { TaskGlyph } from "../../tasks/status";
-import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
-import { Icon, ListRow } from "../../../ui";
+  StatusDot,
+  control,
+  icon,
+  space,
+  weight,
+} from "../../../ui";
 import { RemoveMachine } from "./machine-dialogs";
 import { MachineResourcePanel } from "./machine-resources";
 
@@ -36,17 +44,18 @@ export function MachineDetail(props: {
   phone: boolean;
   onTask: (id: string, returnToPage?: boolean) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const fingerprint = signal("");
   const removing = signal(false);
-  const pending = () => props.item.status === "pending";
-  const candidates = () =>
+  const pending = (): boolean => props.item.status === "pending";
+  const candidates = (): BoardTaskView[] =>
     host.tasks().filter((item) => item.status === "in_progress");
-  const statusTone = () => machineStatusTone(props.item);
-  const statusLabel = () => machineStatus(props.item);
-  const active = () =>
+  const statusTone = (): "muted" | "green" | "warning" =>
+    machineStatusTone(props.item);
+  const statusLabel = (): string => machineStatus(props.item);
+  const active = (): BoardTaskView[] =>
     candidates().filter((item) =>
       host
         .section<BoardTaskDetail>(`tasks.${item.id}`, "task")
@@ -56,7 +65,7 @@ export function MachineDetail(props: {
         ),
     );
   /** "#12 · Bo · 8m": the task, who runs it here, and for how long. */
-  const runMeta = (task: BoardTaskView) => {
+  const runMeta = (task: BoardTaskView): string => {
     const run = host
       .section<BoardTaskDetail>(`tasks.${task.id}`, "task")
       ?.runs.filter(
@@ -69,7 +78,11 @@ export function MachineDetail(props: {
     return [
       `#${task.number}`,
       host.people().find((agent) => agent.id === agentId)?.name,
-      run?.startedAt ? relativeTime(run.startedAt) : undefined,
+      run?.startedAt !== undefined &&
+      run.startedAt !== null &&
+      Boolean(run.startedAt)
+        ? relativeTime(run.startedAt)
+        : undefined,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -211,7 +224,9 @@ export function MachineDetail(props: {
                         detail={uiText("workingWithCount", {
                           number: item().number,
                         })}
-                        onPress={() => props.onTask(item().id)}
+                        onPress={() => {
+                          props.onTask(item().id);
+                        }}
                       />
                     }
                   >
@@ -228,7 +243,9 @@ export function MachineDetail(props: {
                         color: c().blue,
                       }}
                       meta={runMeta(item())}
-                      onPress={() => props.onTask(item().id)}
+                      onPress={() => {
+                        props.onTask(item().id);
+                      }}
                     />
                   </If>
                 )}
@@ -270,7 +287,9 @@ export function MachineDetail(props: {
               label={uiText("remove2")}
               size={props.phone ? control.md : undefined}
               style={props.phone ? { paddingHorizontal: space[12] } : undefined}
-              onPress={() => removing.set(true)}
+              onPress={() => {
+                removing.set(true);
+              }}
             />
           </View>
         </If>
@@ -286,7 +305,9 @@ export function MachineDetail(props: {
         <RemoveMachine
           item={props.item}
           phone={props.phone}
-          onClose={() => removing.set(false)}
+          onClose={() => {
+            removing.set(false);
+          }}
           onRemoved={props.onClose}
         />
       </If>
@@ -294,11 +315,19 @@ export function MachineDetail(props: {
   );
 }
 
-export function machineStatus(item: MachineView) {
-  if (item.status === "pending") return uiText("machinePending");
-  if (item.status === "offline") return uiText("machineOffline");
-  if (item.build === "outdated") return uiText("machineNeedsUpdate");
-  if (item.build === "updating") return uiText("updating");
+export function machineStatus(item: MachineView): string {
+  if (item.status === "pending") {
+    return uiText("machinePending");
+  }
+  if (item.status === "offline") {
+    return uiText("machineOffline");
+  }
+  if (item.build === "outdated") {
+    return uiText("machineNeedsUpdate");
+  }
+  if (item.build === "updating") {
+    return uiText("updating");
+  }
   return uiText("machineOnline");
 }
 
@@ -306,24 +335,33 @@ export function machineStatus(item: MachineView) {
 export function machineStatusTone(
   item: MachineView,
 ): "green" | "warning" | "muted" {
-  if (item.status === "offline") return "muted";
+  if (item.status === "offline") {
+    return "muted";
+  }
   if (
     item.status === "pending" ||
     item.build === "outdated" ||
     item.build === "updating"
-  )
+  ) {
     return "warning";
+  }
   return "green";
 }
 
-export function machineSystem(os: string | null) {
-  if (os === "darwin") return "macOS";
-  if (os === "linux") return "Linux";
-  if (os === "win32" || os === "windows") return "Windows";
+export function machineSystem(os: string | null): string | null {
+  if (os === "darwin") {
+    return "macOS";
+  }
+  if (os === "linux") {
+    return "Linux";
+  }
+  if (os === "win32" || os === "windows") {
+    return "Windows";
+  }
   return os;
 }
 
-function MachineTaskSubscription(props: { id: string }) {
+function MachineTaskSubscription(props: { id: string }): null {
   follow(() => `tasks.${props.id}`);
   return null;
 }

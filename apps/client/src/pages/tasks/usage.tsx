@@ -1,13 +1,11 @@
+import { type TextVariant, Label, row, space } from "../../ui";
 import type {
   BoardTaskView,
   TaskTokenTotals,
   TaskUsageBrief,
 } from "@yuki/client-contracts";
-import type { TextStyle, ViewStyle } from "nsh";
-import type { TextVariant } from "../../components";
-import { View } from "nsh";
-import { colors, Label, row } from "../../components";
-import { space, weight } from "../../components/tokens";
+import { type TextStyle, type ViewStyle, View, type JSX } from "nsh";
+
 import { formatLocale, uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import { createStoredSignal } from "../../services/stored";
@@ -53,15 +51,16 @@ export function runsText(count: number): string {
 /** "in 1.2M · out 98.1k · cache 1.1M", or the exact counts. */
 export function breakdown(totals: TaskTokenTotals, exact = false): string {
   const locale = formatLocale();
-  const say = (count: number) =>
+  const say = (count: number): string =>
     exact ? exactTokens(count, locale) : tokens(count);
-  if (exact)
+  if (exact) {
     return uiText("usageExactSplit", {
       input: say(totals.input),
       read: say(totals.cacheRead),
       write: say(totals.cacheWrite),
       output: say(totals.output),
     });
+  }
   return uiText("usageBreakdown", {
     input: say(totals.input),
     output: say(totals.output),
@@ -76,8 +75,9 @@ export function breakdown(totals: TaskTokenTotals, exact = false): string {
 export function cardUsage(
   task: BoardTaskView,
 ): { brief: TaskUsageBrief; withSubtasks: boolean } | undefined {
-  if (task.subtasks?.total && task.usageWithSubtasks)
+  if ((task.subtasks?.total ?? 0) !== 0 && task.usageWithSubtasks) {
     return { brief: task.usageWithSubtasks, withSubtasks: true };
+  }
   return task.usage ? { brief: task.usage, withSubtasks: false } : undefined;
 }
 
@@ -89,14 +89,18 @@ export function cardUsage(
 export function useLiveRate(session: () => string | null | undefined) {
   const host = useHost();
   followSession(() => session() ?? undefined);
-  return () => {
+  return (): number | undefined => {
     const id = session();
-    if (!id) return undefined;
+    if (id === undefined || id === null || id === "") {
+      return undefined;
+    }
     const rate = host.section<{ tokensPerSec?: number }>(
       `sessions.${id}`,
       "metrics",
     )?.tokensPerSec;
-    if (!rate || !Number.isFinite(rate)) return undefined;
+    if (rate === undefined || rate === 0 || !Number.isFinite(rate)) {
+      return undefined;
+    }
     return Math.round(rate * 10) / 10;
   };
 }
@@ -116,7 +120,9 @@ function runsSummary(
 
 /** The lines of a usage hover: exact total and runs, cost & cache hit, the split, the models. */
 function usageHint(brief: TaskUsageBrief): string[] {
-  if (!brief.tokens) return [uiText("usageNoData"), runsText(brief.runs)];
+  if (!brief.tokens) {
+    return [uiText("usageNoData"), runsText(brief.runs)];
+  }
   const locale = formatLocale();
   const cost = brief.tokens.cost;
   const unpriced = brief.tokens.unpriced ?? 0;
@@ -137,7 +143,7 @@ function usageHint(brief: TaskUsageBrief): string[] {
     `${uiText("usageExact", { count: exactTokens(brief.tokens.total, locale) })} · ${runsSummary(brief)}`,
     ...(meta.length > 0 ? [meta.join(" · ")] : []),
     breakdown(brief.tokens, true),
-    ...(brief.model
+    ...(brief.model !== null && brief.model !== ""
       ? [brief.models > 1 ? `${brief.model} +${brief.models - 1}` : brief.model]
       : []),
   ];
@@ -149,18 +155,25 @@ export function usageText(
   options: { model?: boolean; short?: boolean } = {},
 ): string {
   const { brief, withSubtasks } = usage;
-  if (!brief.tokens)
-    return uiText(options.short ? "usageNoDataShort" : "usageNoData");
+  if (!brief.tokens) {
+    return uiText(options.short === true ? "usageNoDataShort" : "usageNoData");
+  }
   const parts = [uiText("usageTok", { count: tokens(brief.tokens.total) })];
   const cost = brief.tokens.cost;
   if (cost !== null && cost !== undefined && cost > 0) {
     parts.push(formatCost(cost, brief.tokens.unpriced ?? 0, formatLocale()));
   }
-  if (withSubtasks) parts.push(uiText("usageWithSubtasks"));
-  else if (options.model && brief.model)
+  if (withSubtasks) {
+    parts.push(uiText("usageWithSubtasks"));
+  } else if (
+    options.model === true &&
+    brief.model !== null &&
+    brief.model !== ""
+  ) {
     parts.push(
       brief.models > 1 ? `${brief.model} +${brief.models - 1}` : brief.model,
     );
+  }
   return parts.join(" · ");
 }
 
@@ -182,13 +195,16 @@ export function UsageLine(props: {
   tone?: "muted" | "mutedInk" | "ink";
   style?: ViewStyle;
   textStyle?: TextStyle;
-}) {
-  const usage = () => (usageShown() ? cardUsage(props.task) : undefined);
-  const rate = useLiveRate(() =>
-    props.rate && usage() && !usage()!.withSubtasks
-      ? usage()!.brief.liveSessionId
-      : undefined,
-  );
+}): JSX.Element {
+  const usage = ():
+    | { brief: TaskUsageBrief; withSubtasks: boolean }
+    | undefined => (usageShown() ? cardUsage(props.task) : undefined);
+  const rate = useLiveRate(() => {
+    const current = props.rate === true ? usage() : undefined;
+    return current?.withSubtasks === false
+      ? current.brief.liveSessionId
+      : undefined;
+  });
   return (
     <If when={usage()}>
       {(current) => (

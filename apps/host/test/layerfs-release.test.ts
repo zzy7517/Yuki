@@ -1,3 +1,4 @@
+import { sqlText } from "@yuki/host-core/store";
 import { layerArchive } from "../../../packages/reposcan/test/fixtures/layerfs-package";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -20,14 +21,15 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))(
     const world = await World.start({ runtimes: registryOf(CLAUDE) });
     try {
       const target = {
-        machineId: world.host.store.value<string>(
+        machineId: world.host.store.readValue(
+          sqlText,
           "SELECT id FROM machine WHERE kind = 'primary'",
         ),
       };
       const bytes = layerArchive(world.dataDir);
       const url = "https://packages.example.invalid/native";
       Object.assign(release, {
-        [process.platform + "-" + process.arch]: {
+        [`${process.platform}-${process.arch}`]: {
           url,
           sha256: createHash("sha256").update(bytes).digest("hex"),
         },
@@ -36,7 +38,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))(
       vi.stubGlobal("fetch", fetcher);
       vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
       vi.stubEnv("YUKI_LAYERFS_PACKAGES", undefined);
-      vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+      vi.stubEnv("PATH", `${dirname(process.execPath)}:/usr/bin:/bin`);
       const dir = join(world.dataDir, "tools/layerfs");
       expect(await world.call("layerfs", "guide", target)).toMatchObject({
         status: "installable",
@@ -60,5 +62,5 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))(
       await world.stop();
     }
   },
-  30000,
+  30_000,
 );

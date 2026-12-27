@@ -1,5 +1,13 @@
-import type { BoardTaskDetail, BoardTaskStatus } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { scriptedCall } from "./scripted-call";
+import type { Layout } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
+import { isOneOf, isRecord } from "@yuki/json";
+import {
+  type BoardTaskDetail,
+  type BoardTaskStatus,
+  TASK_STATUSES,
+} from "@yuki/client-contracts";
+
 import { mount, signal, Storage, Text, View, windowSize } from "nsh";
 import { PanelTask } from "../../src/pages/chat/panel-task";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
@@ -54,7 +62,7 @@ function Fixture(props: { surface: string }) {
   host.address.set({ origin: "http://example.invalid" });
   const sent = signal<string[]>([]);
   let answer: ((ok: boolean) => void) | undefined;
-  const setStatus = (status: BoardTaskStatus) =>
+  const setStatus = (status: BoardTaskStatus) => {
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -77,17 +85,18 @@ function Fixture(props: { surface: string }) {
           },
         },
         "tasks.t2": {
-          ...state.targets["tasks.t2"]!,
+          ...expectPresent(state.targets["tasks.t2"]),
           sections: {
-            ...state.targets["tasks.t2"]!.sections,
+            ...expectPresent(state.targets["tasks.t2"]).sections,
             task: {
-              ...(state.targets["tasks.t2"]!.sections.task as object),
+              ...task,
               status,
             },
           },
         },
       },
     }));
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -145,24 +154,35 @@ function Fixture(props: { surface: string }) {
       },
     },
   }));
-  host.call = (async (target: string, action: string, args: unknown) => {
-    if ((args as { status?: string }).status === "cancelled")
-      sent.set([
-        JSON.stringify(
-          (args as { expectedCancelledIds?: string[] }).expectedCancelledIds,
-        ) ?? "missing",
-      ]);
-    const status = (args as { status?: BoardTaskStatus }).status;
+  async function replyToHost(
+    target: string,
+    action: string,
+    args: unknown,
+  ): Promise<unknown> {
+    const input = isRecord(args) ? args : {};
+    const { status } = input;
+    if (status !== undefined && !isOneOf(status, TASK_STATUSES)) {
+      throw new Error("Invalid task status");
+    }
+    if (status === "cancelled") {
+      const ids = input.expectedCancelledIds;
+      sent.set([ids === undefined ? "missing" : JSON.stringify(ids)]);
+    }
     sent.set([...sent(), `${target}.${action} ${status ?? ""}`.trim()]);
-    if (!status) return undefined;
+    if (!status) {
+      return undefined;
+    }
     const ok = await new Promise<boolean>((resolve) => {
       answer = resolve;
     });
     answer = undefined;
-    if (!ok) throw new Error("the host is busy");
+    if (!ok) {
+      throw new Error("the host is busy");
+    }
     setStatus(status);
     return undefined;
-  }) as typeof host.call;
+  }
+  host.call = scriptedCall(replyToHost);
   const noop = () => {};
   const layout = () => layoutOf(windowSize().width);
   return (

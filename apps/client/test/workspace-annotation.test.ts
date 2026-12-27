@@ -1,9 +1,10 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   formatComparisonSnapshot,
   type WorkspaceDiffView,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import {
   annotationBlockedText,
@@ -68,63 +69,75 @@ const workingStatus: WorkspaceStatusView = {
 
 test("added, deleted, and context lines resolve accurate before/after sides and 1-based line numbers", () => {
   // Context row 0 in hunk 0: old 10, new 14
-  const unifiedCtx = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 0, side: "auto" },
-    { hunk: 0, row: 0, side: "auto" },
-    workingStatus,
-  )!;
+  const unifiedCtx = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 0, side: "auto" },
+      { hunk: 0, row: 0, side: "auto" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(unifiedCtx)).toBe(
     "Context · after, line 14 (before, line 10)",
   );
 
   // Split left context row 0: anchored to before (old 10)
-  const splitOldCtx = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 0, side: "old" },
-    { hunk: 0, row: 0, side: "old" },
-    workingStatus,
-  )!;
+  const splitOldCtx = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 0, side: "old" },
+      { hunk: 0, row: 0, side: "old" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(splitOldCtx)).toBe(
     "Context · before, line 10 (after, line 14)",
   );
 
   // Deleted row 1 in hunk 0: old 11, new null
-  const deleted = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 1, side: "auto" },
-    { hunk: 0, row: 1, side: "auto" },
-    workingStatus,
-  )!;
+  const deleted = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 1, side: "auto" },
+      { hunk: 0, row: 1, side: "auto" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(deleted)).toBe("Before, line 11");
   expect(isRowInSelection(deleted, 0, 1, "-", "old")).toBe(true);
   expect(isRowInSelection(deleted, 0, 1, "-", "new")).toBe(false);
 
   // Added row 2 in hunk 0: old null, new 15
-  const added = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 2, side: "new" },
-    { hunk: 0, row: 3, side: "new" },
-    workingStatus,
-  )!;
+  const added = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 2, side: "new" },
+      { hunk: 0, row: 3, side: "new" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(added)).toBe("After, lines 15-16");
 
   // Second hunk added row 1: new 46
-  const secondHunkAdd = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 1, row: 1, side: "auto" },
-    { hunk: 1, row: 1, side: "auto" },
-    workingStatus,
-  )!;
+  const secondHunkAdd = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 1, row: 1, side: "auto" },
+      { hunk: 1, row: 1, side: "auto" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(secondHunkAdd)).toBe("After, line 46");
 
   // Unified mixed range across del + add (rows 1..3)
-  const mixed = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 1, side: "auto" },
-    { hunk: 0, row: 3, side: "auto" },
-    workingStatus,
-  )!;
+  const mixed = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 1, side: "auto" },
+      { hunk: 0, row: 3, side: "auto" },
+      workingStatus,
+    ),
+  );
   expect(describeSelectionSideAndLines(mixed)).toBe(
     "Before, line 11 / after, lines 15-16",
   );
@@ -132,12 +145,14 @@ test("added, deleted, and context lines resolve accurate before/after sides and 
 
 test("split range selection filters out lines from the opposite side", () => {
   // Selecting rows 0..3 on the right ("new") column skips row 1 (del)
-  const splitNewRange = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 0, side: "new" },
-    { hunk: 0, row: 3, side: "new" },
-    workingStatus,
-  )!;
+  const splitNewRange = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 0, side: "new" },
+      { hunk: 0, row: 3, side: "new" },
+      workingStatus,
+    ),
+  );
   expect(splitNewRange.selectedRows.map((r) => r.new)).toEqual([14, 15, 16]);
   expect(splitNewRange.selectedRows.some((r) => r.sign === "-")).toBe(false);
   expect(describeSelectionSideAndLines(splitNewRange)).toBe(
@@ -168,12 +183,14 @@ test("context snippet keeps only immediate neighbors, marks selected lines, and 
       },
     ],
   };
-  const selection = resolveDiffSelection(
-    longHunkDiff,
-    { hunk: 0, row: 20, side: "auto" },
-    { hunk: 0, row: 20, side: "auto" },
-    workingStatus,
-  )!;
+  const selection = expectPresent(
+    resolveDiffSelection(
+      longHunkDiff,
+      { hunk: 0, row: 20, side: "auto" },
+      { hunk: 0, row: 20, side: "auto" },
+      workingStatus,
+    ),
+  );
   // Only rows 18..22 (selected row 20 ± 2 context rows), never the whole 40-line hunk.
   expect(selection.contextRows).toHaveLength(5);
   const formatted = formatDiffAnnotation({
@@ -228,15 +245,15 @@ test("baseline description distinguishes uncommitted branches, detached HEAD, an
   const sha256Snapshot = formatComparisonSnapshot({
     target: "origin/main",
     oid: "a".repeat(64),
-    base: "1234abcd" + "b".repeat(56),
-    head: "9f8e7d6c" + "c".repeat(56),
+    base: `1234abcd${"b".repeat(56)}`,
+    head: `9f8e7d6c${"c".repeat(56)}`,
   });
   expect(
     describeDiffBaseline(
       {
         ...workingStatus,
         comparison: {
-          ...withComparison.comparison!,
+          ...expectPresent(withComparison.comparison),
           committed: {
             snapshot: sha256Snapshot,
             changes: [],
@@ -253,12 +270,14 @@ test("baseline description distinguishes uncommitted branches, detached HEAD, an
 });
 
 test("staleness check detects line edits, shifted line numbers, baseline changes, and diff load failures", () => {
-  const selection = resolveDiffSelection(
-    sampleDiff,
-    { hunk: 0, row: 2, side: "auto" },
-    { hunk: 0, row: 2, side: "auto" },
-    workingStatus,
-  )!;
+  const selection = expectPresent(
+    resolveDiffSelection(
+      sampleDiff,
+      { hunk: 0, row: 2, side: "auto" },
+      { hunk: 0, row: 2, side: "auto" },
+      workingStatus,
+    ),
+  );
   expect(
     isSelectionStale(selection, sampleDiff, workingStatus, undefined, false),
   ).toBe(false);
@@ -285,7 +304,7 @@ test("staleness check detects line edits, shifted line numbers, baseline changes
     ...sampleDiff,
     hunks: [
       {
-        ...sampleDiff.hunks[0]!,
+        ...expectPresent(sampleDiff.hunks[0]),
         newStart: 20,
       },
     ],
@@ -297,9 +316,9 @@ test("staleness check detects line edits, shifted line numbers, baseline changes
   const hunk1Edited: WorkspaceDiffView = {
     ...sampleDiff,
     hunks: [
-      sampleDiff.hunks[0]!,
+      expectPresent(sampleDiff.hunks[0]),
       {
-        ...sampleDiff.hunks[1]!,
+        ...expectPresent(sampleDiff.hunks[1]),
         lines: [{ kind: "add", text: "  return edited();" }],
       },
     ],
@@ -457,7 +476,7 @@ test("changed HEAD invalidates a working-tree comment even when its selected lin
       state: "ahead",
       targetOid: "5b3f1d09aa11",
       committed: {
-        snapshot: "origin/main:5b3f1d09aa11:1234abcd9900:" + head,
+        snapshot: `origin/main:5b3f1d09aa11:1234abcd9900:${head}`,
         changes: [],
         truncated: false,
       },
@@ -468,7 +487,10 @@ test("changed HEAD invalidates a working-tree comment even when its selected lin
     after = status("123456789abc");
   expect(describeDiffBaseline(before)).not.toBe(describeDiffBaseline(after));
   const selected = resolveDiffSelection(sampleDiff, point, point, before);
-  if (!selected) return expect(selected).toBeDefined();
+  if (!selected) {
+    expect(selected).toBeDefined();
+    return;
+  }
   expect(isSelectionStale(selected, sampleDiff, after, undefined, false)).toBe(
     true,
   );

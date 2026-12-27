@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
 import { test as asyncTest } from "./async-test";
@@ -53,7 +54,7 @@ test("changing chat width in Settings resizes an open task conversation", async 
     await app.waitFor(messages);
     // The preference is on, but this task has fewer than four prompts.
     expect(app.count("id:task-chat >> id:conversation-outline")).toBe(0);
-    expect(app.layout(messages)!.width).toBe(width);
+    expect(expectPresent(app.layout(messages)).width).toBe(width);
   }
   app.dispose();
 });
@@ -224,20 +225,20 @@ for (const colorScheme of ["light", "dark"] as const) {
       expect(app.viewStyle("id:task-page")?.backgroundColor).toBe(
         `${palette(colorScheme, "default").canvas}ff`,
       );
-      const first = app.layout("id:overview-row-t-182")!;
-      const second = app.layout("id:overview-row-t-192")!;
+      const first = expectPresent(app.layout("id:overview-row-t-182"));
+      const second = expectPresent(app.layout("id:overview-row-t-192"));
       expect(first.y + first.height).toBeLessThanOrEqual(second.y);
       expect(first.height).toBeGreaterThanOrEqual(44);
       expect(first.x + first.width).toBeLessThanOrEqual(width);
-      const input = app.layout("label:Search tasks")!;
-      const status = app.layout("label:All statuses")!;
+      const input = expectPresent(app.layout("label:Search tasks"));
+      const status = expectPresent(app.layout("label:All statuses"));
       expect(input.width).toBeGreaterThan(100);
       expect(input.x + input.width).toBeLessThanOrEqual(status.x);
       expect(status.x + status.width).toBeLessThanOrEqual(width);
       expect(app.shows("id:overview-hours")).toBe(width >= 600);
       if (width >= 600) {
-        const heading = app.layout("text:Done today")!;
-        const start = app.layout("text:00")!;
+        const heading = expectPresent(app.layout("text:Done today"));
+        const start = expectPresent(app.layout("text:00"));
         expect(heading.x + heading.width).toBeLessThanOrEqual(start.x);
       }
       await app.type("label:Search tasks", "layerfs #191");
@@ -281,8 +282,8 @@ test("task statistics are part of the overview and keep search and navigation", 
   expect(app.shows("id:timing-rank-kai")).toBe(true);
   expect(app.shows("id:timing-longest-t-180")).toBe(true);
   expect(app.shows("id:timing-runs >> text:24 min")).toBe(true);
-  const run = app.layout("id:timing-run-t-182")!;
-  const wait = app.layout("id:timing-wait-t-182")!;
+  const run = expectPresent(app.layout("id:timing-run-t-182"));
+  const wait = expectPresent(app.layout("id:timing-wait-t-182"));
   expect(run.width).toBeGreaterThan(0);
   expect(run.x + run.width).toBeLessThanOrEqual(wait.x + 1);
   expect(wait.width).toBeGreaterThan(run.width);
@@ -348,10 +349,12 @@ test("statistics prioritize accumulated review time even when a delivery just re
   await app.waitFor("id:timing-pending >> text:3");
   expect(app.shows("id:timing-row-t-205 >> text:33 min")).toBe(true);
   expect(app.shows("id:timing-row-t-205 >> text:15 min")).toBe(true);
-  const kai = app.layout("id:timing-rank-kai")!;
-  const mira = app.layout("id:timing-rank-mira")!;
+  const kai = expectPresent(app.layout("id:timing-rank-kai"));
+  const mira = expectPresent(app.layout("id:timing-rank-mira"));
   expect(kai.y).toBeLessThan(mira.y);
-  expect(mira.y).toBeLessThan(app.layout("id:timing-rank-ada")!.y);
+  expect(mira.y).toBeLessThan(
+    expectPresent(app.layout("id:timing-rank-ada")).y,
+  );
   await app.press("id:needs-hero-approve");
   await app.waitFor("id:timing-pending >> text:2");
   expect(app.shows("id:timing-rank-kai")).toBe(false);
@@ -440,11 +443,13 @@ for (const width of [320, 600]) {
     await app.press("id:overview-statistics");
     await app.waitFor("id:timing-wait-t-182");
     expect(app.shows("id:timing-pending >> text:审核中")).toBe(true);
-    const track = app.layout("id:timing-wait-t-182")!;
+    const track = expectPresent(app.layout("id:timing-wait-t-182"));
     expect(track.width).toBeGreaterThan(0);
     expect(track.x + track.width).toBeLessThanOrEqual(width);
-    expect(app.layout("id:timing-list")!.height).toBeGreaterThan(100);
-    expect(app.layout("id:timing-later")!.clipped).toBe(false);
+    expect(expectPresent(app.layout("id:timing-list")).height).toBeGreaterThan(
+      100,
+    );
+    expect(expectPresent(app.layout("id:timing-later")).clipped).toBe(false);
     await app.press("label:验收交付");
     await app.waitFor("id:needs-hero-open");
     await app.press("id:needs-hero-open");

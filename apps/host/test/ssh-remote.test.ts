@@ -12,12 +12,12 @@
  * under the scratch home, so the daemon is a daemon, its files are files, and its sessions run
  * the scripted CLI (`apps/remote/test/fixtures/`), never a real one.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -25,7 +25,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   AgentResults,
@@ -45,16 +44,22 @@ import type {
 } from "@yuki/client-contracts";
 import { section, until } from "./world";
 import { reads } from "./sentence";
-import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
-import { bundleOf, Deployer, type LinkAccess } from "../src/ssh/deploy";
+import {
+  anotherBuild,
+  checkoutBundle,
+  checkoutWhoseBuildFailsFirst,
+  scratchDirectory,
+  FENCE,
+  repository,
+  usual,
+  yard,
+} from "./sshyard";
 import { sha256Of } from "../src/ssh/node-runtime";
-import { spawnSshStream } from "../src/ssh/run";
 import { beforeAll, describe, expect, it } from "vitest";
 
-const repoRoot = join(import.meta.dirname, "..", "..", "..");
 beforeAll(async () => {
   // Ensure `apps/remote/dist` exists even when Vitest sharding runs this file first in a fresh checkout.
-  await bundleOf(repoRoot)();
+  await checkoutBundle();
 }, 120_000);
 
 /** The build the host sends, as its build says of it. */
@@ -83,7 +88,9 @@ type Refused = {
 
 const mode = (path: string): number => lstatSync(path).mode & 0o777;
 const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 /** The status and stage of a host's connection as they moved, until it is connected. */
 async function stages(
@@ -94,17 +101,29 @@ async function stages(
   for (;;) {
     const connection: SshConnection | undefined = lab.connection(hostId);
     const key = `${connection?.status}:${connection?.stage ?? "-"}`;
-    if (seen.at(-1) !== key) seen.push(key);
+    if (seen.at(-1) !== key) {
+      seen.push(key);
+    }
     // How the program stands is said of a connection that is up, and of no other.
-    if (connection?.program !== undefined && connection.status !== "connected")
+    if (
+      connection?.program !== undefined &&
+      connection.status !== "connected"
+    ) {
       throw new Error(
         `the connection is ${key} and already says of its program: ${JSON.stringify(connection.program)}`,
       );
-    if (connection?.status === "connected") return seen;
-    if (connection?.status === "error" || connection?.status === "auth-failed")
+    }
+    if (connection?.status === "connected") {
+      return seen;
+    }
+    if (
+      connection?.status === "error" ||
+      connection?.status === "auth-failed"
+    ) {
       throw new Error(
         `the connection ended as ${key}: ${(await lab.details(hostId)).log}`,
       );
+    }
     await sleep(5);
   }
 }
@@ -120,6 +139,13 @@ type Seen = {
     };
   };
 };
+function readyEvent(records: readonly Seen[]): Record<string, unknown> {
+  const ready = records.find(
+    (one) => one.record.body?.native?.path0 !== undefined,
+  );
+  return expectPresent(ready?.record.body?.native, "CLI ready event");
+}
+
 const eventsOf = (
   records: Seen[],
   sessionId: string,
@@ -130,7 +156,7 @@ const eventsOf = (
 
 /** What the probe says of a machine that cannot run the program. */
 const saysOf = (home: string, lines: string[]): string =>
-  [FENCE, `home=${home}`, "os=Linux", "git=yes", ...lines].join("\n") + "\n";
+  `${[FENCE, `home=${home}`, "os=Linux", "git=yes", ...lines].join("\n")}\n`;
 
 /**
  * A "host" with the tools the deploy needs and no node on the PATH of a command, and the login
@@ -145,7 +171,7 @@ const saysOf = (home: string, lines: string[]): string =>
  * (`-ilc`), as the probe writes them.
  */
 function machineWithoutNode() {
-  const fixture = mkdtempSync(join(tmpdir(), "yuki-node-fixture-"));
+  const fixture = scratchDirectory("yuki-node-fixture-");
   const tools = join(fixture, "tools");
   mkdirSync(tools);
   for (const tool of [
@@ -160,6 +186,7 @@ function machineWithoutNode() {
     "cat",
     "mv",
     "mkdir",
+    "rmdir",
     "chmod",
     "ls",
     "tr",
@@ -176,13 +203,14 @@ function machineWithoutNode() {
     "cp",
     "tail",
     "gzip",
-  ])
+  ]) {
     symlinkSync(
       execFileSync("sh", ["-c", `command -v ${tool}`], {
         encoding: "utf8",
       }).trim(),
       join(tools, tool),
     );
+  }
   const shell = (name: string, body: string): string => {
     const path = join(fixture, name);
     writeFileSync(
@@ -195,7 +223,7 @@ function machineWithoutNode() {
         '  -l) shift; exec /bin/sh "$@" ;;',
         "  -il|-li) shift; interactive=-i ;;",
         '  -ilc|-lic) interactive=-i; set -- -c "$2" ;;',
-        '  *) printf "the login shell was asked as %s\\n" "$1" >&2; exit 2 ;;',
+        String.raw`  *) printf "the login shell was asked as %s\n" "$1" >&2; exit 2 ;;`,
         "esac",
         `${body}exec /bin/sh $interactive "$@"`,
         "",
@@ -273,60 +301,19 @@ ${
         },
       },
     }),
-    close: () => rmSync(fixture, { recursive: true, force: true }),
-  };
-}
-
-/**
- * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
- * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
- * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
- * (naming the files from the checkout's root).
- */
-function checkoutWhoseBuildFailsFirst() {
-  const root = mkdtempSync(join(tmpdir(), "yuki-build-root-"));
-  mkdirSync(join(root, "scripts"), { recursive: true });
-  writeFileSync(join(root, "no-room"), "");
-  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
-  writeFileSync(
-    join(root, "scripts", "remote.mjs"),
-    `import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-if (existsSync(join(root, "no-room"))) {
-  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
-  process.exit(1);
-}
-const from = ${JSON.stringify(built)};
-const dist = join(root, "apps", "remote", "dist");
-mkdirSync(dist, { recursive: true });
-const put = (name) => {
-  copyFileSync(join(from, name), join(dist, name));
-  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
-};
-const program = put("yuki-remote.cjs");
-const relay = put("yuki-remote-relay.cjs");
-writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ inputs: { "scripts/remote.mjs": createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex") }, file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
-console.log(program.file + ": sha256 " + program.sha256);
-`,
-  );
-  return {
-    root,
-    /** Room is made on this computer: the build goes from now on. */
-    roomMade: () => rmSync(join(root, "no-room")),
-    close: () => rmSync(root, { recursive: true, force: true }),
+    close: () => {
+      rmSync(fixture, { recursive: true, force: true });
+    },
   };
 }
 
 /**
  * A "host" whose `cat` waits before it takes anything, as a machine on a slow or a busy disk
- * would have it: a file being put there is under way, its `.part` on the disk and still empty,
+ * would have it: a file being put there is under way, its temporary file on disk and still empty,
  * for that long. Every other tool is this machine's.
  */
 function hostWhoseCatWaits(ms: number): { path: string; close(): void } {
-  const fixture = mkdtempSync(join(tmpdir(), "yuki-slow-cat-"));
+  const fixture = scratchDirectory("yuki-slow-cat-");
   const tools = join(fixture, "tools");
   mkdirSync(tools);
   writeFileSync(
@@ -336,7 +323,9 @@ function hostWhoseCatWaits(ms: number): { path: string; close(): void } {
   );
   return {
     path: `${tools}:${process.env.PATH}`,
-    close: () => rmSync(fixture, { recursive: true, force: true }),
+    close: () => {
+      rmSync(fixture, { recursive: true, force: true });
+    },
   };
 }
 
@@ -345,7 +334,7 @@ describe("the program on an SSH host, built from this checkout", {
 }, () => {
   it("is built again at the next connection after a build did not go, as that failure's step says", async () => {
     const one = checkoutWhoseBuildFailsFirst();
-    const lab = await yard({ bundle: bundleOf(one.root) }, usual);
+    const lab = await yard({ bundle: one.bundle }, usual);
     try {
       const { host } = await lab.lab();
       await lab.connect(host.id);
@@ -377,75 +366,6 @@ describe("the program on an SSH host, built from this checkout", {
   });
 });
 
-describe("the program put on a machine over a connection", () => {
-  it("waits no longer than a transfer's time for a machine that stops taking the file: the program is not put there, and said so", async () => {
-    // An ssh whose machine stopped taking the file (a disk or a channel stuck): its stream never
-    // ends until it is stopped.
-    const standing = spawnSshStream(process.execPath, [
-      "-e",
-      "setInterval(() => undefined, 1000)",
-    ]);
-    const notes: string[] = [];
-    const link: LinkAccess = {
-      async command(script) {
-        // Asked of nothing but taking away what a transfer cut short left, before anything is put.
-        expect(script).toContain('rm -rf "$HOME/.yuki-remote/versions"/*.part');
-        return { code: 0, stdout: "", stderr: "" };
-      },
-      stream: () => Promise.resolve(standing),
-      deploying: () => undefined,
-      note: (line) => notes.push(line),
-      // The fifteen minutes a transfer has, short for the test.
-      transferMs: 50,
-    };
-    try {
-      const dist = join(import.meta.dirname, "..", "..", "remote", "dist");
-      const deployer = new Deployer({
-        bundle: async () => ({
-          program: join(dist, "yuki-remote.cjs"),
-          relay: join(dist, "yuki-remote-relay.cjs"),
-          sha256: built().sha256,
-          relaySha256: sha256Of(join(dist, "yuki-remote-relay.cjs")),
-        }),
-        // Never asked: the machine has a Node of its own.
-        node: { dir: join(tmpdir(), "yuki-node-never-asked") },
-      });
-      const machine = Deployer.machine([
-        "arch=x86_64",
-        "libc=glibc",
-        "node=/usr/bin/node",
-        "nodeversion=v24.1.0",
-        "have=sha256sum",
-        "daemon=none",
-        "socket=no",
-      ]);
-      const deployed = await Promise.race([
-        deployer.bringUp("host-1", link, machine),
-        sleep(2_000).then(() => "still uploading" as const),
-      ]);
-      const text =
-        "Yuki's remote program could not be put on the machine, or what arrived was not what was sent.";
-      const next =
-        "Check that there is room in the home directory on the machine and that it can be written to, then connect again.";
-      expect(deployed, notes.join("\n")).toEqual({
-        program: null,
-        failure: { kind: "other", text, next },
-        update: false,
-      });
-      // Said in the Details as a transfer that did not go, not as one that arrived wrong. The
-      // relay is sent first, named as the build names it (by the program's hash).
-      const said = notes.join("\n");
-      expect(said).toContain(
-        `sending ${built().sha256}.relay.cjs did not go (-1)`,
-      );
-      expect(said).not.toContain("wrong");
-      expect(standing.ended()).toBe(true);
-    } finally {
-      if (!standing.ended()) standing.kill();
-    }
-  });
-});
-
 describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
   it("is put on the machine by a connection, stage by stage, and joined", async () => {
     const lab = await yard({}, usual);
@@ -468,19 +388,19 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         at("deploying:uploading"),
       );
       expect(order.at(-1)).toBe("connected:-");
-      const up = lab.connection(host.id)!;
+      const up = expectPresent(lab.connection(host.id));
       expect(up).toMatchObject({
         stage: null,
         failure: null,
         attempts: 0,
         remote: {
           version: sha256,
-          nodeVersion: expect.stringMatching(/^v\d+\.\d+/),
           platform: "linux",
         },
         // How the program stands, for a page: running.
         program: { status: "running", failure: null },
       });
+      expect(up.remote?.nodeVersion).toMatch(/^v\d+\.\d+/u);
       // On the machine: the two files under the root, named by the build, and the daemon's own
       // files, each the user's alone.
       const root = join(lab.home, ".yuki-remote");
@@ -502,11 +422,17 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       // The remote command as ssh was given it: `sh -c` and the script in one word, its quotes doubled.
       const scripts = lab.ssh
         .over()
-        .map((one) => one.at(-1)!.replaceAll("'\\''", "'"));
-      const sent = scripts.filter((one) => one.includes('cat > "$f.part"'));
+        .map((one) =>
+          expectPresent(one.at(-1)).replaceAll(String.raw`'\''`, "'"),
+        );
+      const sent = scripts.filter((one) => one.includes('cat > "$stage/file"'));
       expect(sent).toHaveLength(2);
-      for (const one of sent) expect(one).toContain("sha256sum");
-      const start = scripts.find((one) => one.includes("'daemon'"))!;
+      for (const one of sent) {
+        expect(one).toContain("sha256sum");
+      }
+      const start = expectPresent(
+        scripts.find((one) => one.includes("'daemon'")),
+      );
       expect(start).toContain("trap '' HUP");
       expect(start).toContain("setsid");
       expect(start).toContain("env -i");
@@ -553,7 +479,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       lab.ssh.plan({ banner: "Welcome to the lab, lab.\n" });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
-      const up = lab.connection(host.id)!;
+      const up = expectPresent(lab.connection(host.id));
       expect(up, (await lab.details(host.id)).log).toMatchObject({
         stage: null,
         failure: null,
@@ -585,11 +511,13 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       const pidFile = join(run, "agent-1.pid");
       const stranger = spawn("sleep", ["300"], { stdio: "ignore" });
       outsider = stranger;
-      const daemon = Number(readFileSync(pidFile, "utf8").split(" ")[0]!);
+      const daemon = Number(
+        expectPresent(readFileSync(pidFile, "utf8").split(" ")[0]),
+      );
       process.kill(daemon, "SIGKILL");
       writeFileSync(pidFile, `${stranger.pid} 1 ${built().sha256}\n`);
       const named = (): number =>
-        Number(readFileSync(pidFile, "utf8").split(" ")[0]!);
+        Number(expectPresent(readFileSync(pidFile, "utf8").split(" ")[0]));
       // Where before, the connection ended as a fault of the host's own, to stay so.
       await until(
         () => existsSync(pidFile) && named() !== stranger.pid,
@@ -803,7 +731,9 @@ esac
           ),
         "the clone to end",
       );
-      const ended = clones().find((one) => one.id === started.clone.id)!;
+      const ended = expectPresent(
+        clones().find((one) => one.id === started.clone.id),
+      );
       expect(ended.status).toBe("done");
       expect(ended.failure).toBeNull();
       expect(
@@ -1033,7 +963,7 @@ esac
     } finally {
       await lab.close();
     }
-  }, 30000);
+  }, 30_000);
 
   it("runs git there and makes a task's worktree, as the host does here", async () => {
     const lab = await yard({}, usual);
@@ -1120,9 +1050,12 @@ esac
       const records: Seen[] = [];
       const closed: string[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
-        if (method === "session.closed") closed.push(String(params.sessionId));
+        }
+        if (method === "session.closed") {
+          closed.push(String(params.sessionId));
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1151,9 +1084,7 @@ esac
           records.some((one) => one.record.body?.native?.path0 !== undefined),
         "the CLI's ready",
       );
-      const ready = records.find(
-        (one) => one.record.body?.native?.path0 !== undefined,
-      )!.record.body!.native!;
+      const ready = readyEvent(records);
       expect(ready.sshClient).toBeNull();
       expect(ready.probe).toEqual([]);
       expect(
@@ -1171,7 +1102,7 @@ esac
         "the first pieces",
       );
       // The connection goes, as a lost one does: the session is the daemon's, and goes on.
-      const missed = records.at(-1)!.seq;
+      const missed = expectPresent(records.at(-1)).seq;
       lab.ssh.drop();
       await lab.standing(host.id, "reconnecting");
       await lab.standing(host.id, "connected");
@@ -1267,8 +1198,9 @@ esac
       // The session is read on from where the host left off, to the end of its turn.
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await again.attach(sessionId);
       await until(
@@ -1363,7 +1295,7 @@ esac
       const log = (await lab.details(host.id)).log;
       expect(up.failure).toBeNull();
       expect(up.program, log).toEqual({ status: "running", failure: null });
-      expect(up.remote?.nodeVersion).toMatch(/^v\d+\.\d+/);
+      expect(up.remote?.nodeVersion).toMatch(/^v\d+\.\d+/u);
       expect(log).toContain(
         "no Node.js 24 or later on the machine: bringing nodejs.org's tar.gz build for linux-x64",
       );
@@ -1384,10 +1316,12 @@ esac
         true,
       );
       // The daemon was started with the Node brought, not with one of the machine's.
-      const start = lab.ssh
-        .over()
-        .map((one) => one.at(-1)!)
-        .find((one) => one.includes("'daemon'"))!;
+      const start = expectPresent(
+        lab.ssh
+          .over()
+          .map((one) => expectPresent(one.at(-1)))
+          .find((one) => one.includes("'daemon'")),
+      );
       expect(start).toContain(`node-${sum}/bin/node`);
       // A second connection sends nothing again: the archive is there under its name. The Node
       // unpacked from it is broken meanwhile, as an unpacking cut short would leave it: it is
@@ -1400,6 +1334,9 @@ esac
       );
       const brought = join(runtimes, `node-${sum}`, "bin", "node");
       writeFileSync(brought, "#!/bin/sh\nexit 1\n");
+      const other = join(runtimes, `node-${sum}.part`);
+      mkdirSync(other);
+      writeFileSync(join(other, "owned"), "another transfer");
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       expect(
@@ -1410,16 +1347,20 @@ esac
       // (Said of both connections: the first unpacking and this one.)
       expect(log2.split("is unpacked there")).toHaveLength(3);
       expect(readFileSync(brought, "utf8")).toContain(process.execPath);
-      expect(existsSync(join(runtimes, `node-${sum}.part`))).toBe(false);
+      expect(readFileSync(join(other, "owned"), "utf8")).toBe(
+        "another transfer",
+      );
       expect(
         lab.ssh
           .over()
           .slice(before)
-          .filter((one) => one.at(-1)!.includes('cat > "$f.part"')),
+          .filter((one) =>
+            expectPresent(one.at(-1)).includes('cat > "$stage/file"'),
+          ),
       ).toHaveLength(0);
       expect(
         world.host.ssh.requireProgram(host.machineId).remote.nodeVersion,
-      ).toMatch(/^v\d+\.\d+/);
+      ).toMatch(/^v\d+\.\d+/u);
       await lab.disconnect(host.id);
     } finally {
       await lab.close();
@@ -1461,10 +1402,12 @@ esac
         [],
       );
       // The daemon is started with that Node, by where the login shell has it.
-      const start = lab.ssh
-        .over()
-        .map((one) => one.at(-1)!)
-        .find((one) => one.includes("'daemon'"))!;
+      const start = expectPresent(
+        lab.ssh
+          .over()
+          .map((one) => expectPresent(one.at(-1)))
+          .find((one) => one.includes("'daemon'")),
+      );
       expect(start).toContain(`'${node}'`);
       const hello = await world.host.ssh
         .requireProgram(host.machineId)
@@ -1504,7 +1447,7 @@ esac
       expect(reads(text)).toBe(true);
       expect(reads(next)).toBe(true);
       // A sentence names no program, status or path: what the fetch said is the Details' alone.
-      expect(`${text} ${next}`).not.toMatch(/curl|\(|\/tmp/);
+      expect(`${text} ${next}`).not.toMatch(/curl|\(|\/tmp/u);
       const log = (await lab.details(host.id)).log;
       expect(log).toContain(
         `the remote program could not be put there: ${text} (${fetch.program} ended with status 23: curl: (23) Failure writing output to destination.)`,
@@ -1528,7 +1471,7 @@ esac
       expect(error.message).toBe(text);
       expect(error.problem.params?.detail).toBe(next);
       expect(reads(error.message)).toBe(true);
-      expect(reads(error.problem.params!.detail!)).toBe(true);
+      expect(reads(expectPresent(error.problem.params?.detail))).toBe(true);
       expect(() => world.host.ssh.requireProgram(host.machineId)).toThrow(text);
       // Its folders can still be walked, by a command of their own over the connection, as in the
       // second phase: nothing is asked of a program there.
@@ -1663,15 +1606,16 @@ esac
   });
 
   it("ends by itself after the host is stopped with a session only open in it: the session is let go in time, and then the program, with nothing left to keep", async () => {
-    const lab = await yard({ idleMs: 1_000, unattendedMs: 1_500 }, usual);
+    const lab = await yard({ idleMs: 1000, unattendedMs: 1500 }, usual);
     try {
       const { world } = lab;
       const { host } = await lab.lab();
       const ssh = world.host.ssh;
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1696,9 +1640,10 @@ esac
           records.some((one) => one.record.body?.native?.path0 !== undefined),
         "the CLI's ready, read by the host",
       );
-      const cli = records.find(
-        (one) => one.record.body?.native?.path0 !== undefined,
-      )!.record.body!.native!.pid as number;
+      const cli = readyEvent(records).pid;
+      if (typeof cli !== "number" || !Number.isInteger(cli) || cli <= 0) {
+        throw new Error("Expected a CLI process id");
+      }
       const run = join(lab.home, ".yuki-remote", "run");
       const pidFile = join(run, "agent-1.pid");
       expect(existsSync(pidFile)).toBe(true);
@@ -1746,8 +1691,9 @@ esac
       const ssh = world.host.ssh;
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1845,11 +1791,19 @@ esac
       const stood = async () => {
         await until(
           () =>
-            next!.sshHosts().find((one) => one.id === host.id)?.connection
-              ?.status === "connected",
+            expectPresent(next)
+              .sshHosts()
+              .find((one) => one.id === host.id)?.connection?.status ===
+            "connected",
           "the connection to be connected again",
         );
-        return next!.sshHosts().find((one) => one.id === host.id)!.connection!;
+        return expectPresent(
+          expectPresent(
+            expectPresent(next)
+              .sshHosts()
+              .find((one) => one.id === host.id),
+          ).connection,
+        );
       };
       const up = await stood();
       expect(up).toMatchObject({
@@ -1957,8 +1911,8 @@ esac
       writeFileSync(program, half);
       const halfSum = sha256Of(program);
       writeFileSync(join(versions, "left.part"), "half of something\n");
-      // The probe reads what is there by its hash, not by its name: the file is sent again over
-      // it, and the half-written one is taken away.
+      writeFileSync(join(versions, "notes"), "keep me");
+      // Only the corrupted content-addressed file is ours to replace.
       const before = lab.ssh.over().length;
       await lab.connect(host.id);
       const up = await lab.standing(host.id, "connected");
@@ -1969,12 +1923,17 @@ esac
       );
       expect(sha256Of(program)).toBe(sha256);
       expect(readFileSync(program).equals(whole)).toBe(true);
-      expect(existsSync(join(versions, "left.part"))).toBe(false);
+      expect(readFileSync(join(versions, "left.part"), "utf8")).toBe(
+        "half of something\n",
+      );
+      expect(readFileSync(join(versions, "notes"), "utf8")).toBe("keep me");
       expect(
         lab.ssh
           .over()
           .slice(before)
-          .filter((one) => one.at(-1)!.includes('cat > "$f.part"')),
+          .filter((one) =>
+            expectPresent(one.at(-1)).includes('cat > "$stage/file"'),
+          ),
       ).toHaveLength(1);
       expect(log).toContain(`${sha256}.relay.cjs is there already`);
       await lab.disconnect(host.id);
@@ -1984,7 +1943,7 @@ esac
   });
 
   it("is put there though another Yuki asks the machine what it has meanwhile: an asking takes nothing away from a file under way", async () => {
-    const slow = hostWhoseCatWaits(1_500);
+    const slow = hostWhoseCatWaits(1500);
     const lab = await yard({}, usual);
     let asking: ReturnType<typeof spawn> | undefined;
     try {
@@ -1993,32 +1952,41 @@ esac
       const versions = join(lab.home, ".yuki-remote", "versions");
       lab.ssh.plan({ path: slow.path });
       await lab.connect(host.id);
-      // The relay is under way on the machine: its `.part` is there, and nothing in it yet.
+      // The relay is under way on the machine: its temporary file is there, and nothing in it yet.
       await until(
-        () => existsSync(join(versions, `${sha256}.relay.cjs.part`)),
+        () =>
+          existsSync(versions) &&
+          readdirSync(versions).some(
+            (name) =>
+              name.startsWith(".yuki-transfer-") &&
+              existsSync(join(versions, name, "file")),
+          ),
         "the relay to be under way on the machine",
         30_000,
       );
       // Another computer's Yuki asks the machine what it has, as this one does (browsing a folder,
       // testing the connection): the very script this host asked with, run beside the transfer.
       const probe = lab.ssh.over()[0]?.at(-1);
-      if (probe === undefined)
+      if (probe === undefined) {
         throw new Error("the host asked nothing over the master yet");
+      }
       const other = spawn("sh", ["-c", probe], {
         cwd: lab.home,
         env: { HOME: lab.home, PATH: slow.path, LANG: "C" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       asking = other;
-      const asked = new Promise<number | null>((resolve) =>
-        other.on("close", (code) => resolve(code)),
-      );
+      const asked = new Promise<number | null>((resolve) => {
+        other.on("close", (code) => {
+          resolve(code);
+        });
+      });
       await until(
         () => lab.connection(host.id)?.status === "connected",
         `the connection to be connected (it reads ${lab.connection(host.id)?.status})`,
         30_000,
       );
-      const up = lab.connection(host.id)!;
+      const up = expectPresent(lab.connection(host.id));
       const log = (await lab.details(host.id)).log;
       // The asking ended as any does; the file under way was left to arrive whole.
       expect(await asked).toBe(0);
@@ -2047,10 +2015,13 @@ esac
         .map((one) => String(one).padStart(2, "0"))
         .join(":");
       expect(log).not.toBe("");
-      for (const line of log.split("\n"))
+      for (const line of log.split("\n")) {
         expect(line.startsWith(`${here} `)).toBe(true);
+      }
       // Not UTC's, where this computer's clock is not on UTC.
-      if (here !== "10:32:03") expect(log.includes("10:32:03 ")).toBe(false);
+      if (here !== "10:32:03") {
+        expect(log.includes("10:32:03 ")).toBe(false);
+      }
     } finally {
       await lab.close();
     }

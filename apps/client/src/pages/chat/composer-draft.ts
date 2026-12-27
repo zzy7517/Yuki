@@ -3,15 +3,17 @@ import type {
   ConversationResults,
   MessageView,
 } from "@yuki/client-contracts";
-import type { DocNode, UploadState } from "@yuki/client-contracts/composer-doc";
-import type { StickyTarget } from "@yuki/client-contracts/composer-target";
-import type { Uploads } from "../../components/editor";
-import type { useHost } from "../../services/host";
 import {
+  type DocNode,
+  type UploadState,
   legacyDraftToDoc,
   isBlankDoc,
 } from "@yuki/client-contracts/composer-doc";
-import { WireError } from "@yuki/client-contracts/wire";
+import type { StickyTarget } from "@yuki/client-contracts/composer-target";
+import type { Uploads } from "../../components/editor";
+import type { useHost } from "../../services/host";
+
+import { WireError } from "@yuki/client-transport";
 import {
   batch,
   cleanup,
@@ -46,64 +48,9 @@ import {
 } from "../../services/upload-queue";
 import { readStored, storedKeys } from "../../services/stored";
 
-/** What a chat keeps between visits: the editor's document, its finished uploads, the outbox. */
-interface Draft {
-  /** Local choice for a main chat that does not yet exist. */
-  pendingAgentId?: string;
-  pendingModel?: { agentId: string; model: string };
-  doc: DocNode | null;
-  /** Uploaded attachments by block id (the document's attachment blocks name them). */
-  uploads: Record<string, AttachmentView>;
-  sticky?: StickyTarget;
-  outgoing: Outgoing[];
-}
+import { parseDraft, type Draft } from "./composer-storage";
+
 const empty = (): Draft => ({ doc: null, uploads: {}, outgoing: [] });
-
-type SavedDraft = Partial<Draft> & Parameters<typeof legacyDraftToDoc>[0];
-
-function validNode(node: DocNode): boolean {
-  return (
-    typeof node?.type === "string" &&
-    (node.text === undefined || typeof node.text === "string") &&
-    (node.content === undefined ||
-      (Array.isArray(node.content) && node.content.every(validNode)))
-  );
-}
-
-function validAttachment(file: AttachmentView) {
-  return typeof file?.id === "string";
-}
-
-/** Missing optional fields are compatible with older versions. Invalid storage is not an empty draft. */
-function parseDraft(raw: string): SavedDraft {
-  const saved = JSON.parse(raw) as SavedDraft;
-  if (!saved || typeof saved !== "object" || Array.isArray(saved))
-    throw new Error("Unreadable composer draft");
-  const { doc, uploads, outgoing, text, prefix, attachments } = saved;
-  if (
-    (doc != null && (doc.type !== "doc" || !validNode(doc))) ||
-    (uploads !== undefined &&
-      (!uploads ||
-        typeof uploads !== "object" ||
-        Array.isArray(uploads) ||
-        !Object.values(uploads).every(validAttachment))) ||
-    (outgoing !== undefined &&
-      (!Array.isArray(outgoing) ||
-        outgoing.some(
-          (item) =>
-            typeof item?.id !== "string" ||
-            typeof item.text !== "string" ||
-            !Array.isArray(item.attachments) ||
-            !item.attachments.every(validAttachment),
-        ))) ||
-    (text !== undefined && typeof text !== "string") ||
-    (prefix !== undefined && !Array.isArray(prefix)) ||
-    (attachments !== undefined &&
-      (!Array.isArray(attachments) || !attachments.every(validAttachment)))
-  )
-    throw new Error("Unreadable composer draft");
-  return saved;
-}
 
 type Host = ReturnType<typeof useHost>;
 
@@ -143,8 +90,10 @@ let index:
   | { prefix: string; entries: Map<string, Draft | undefined> }
   | undefined;
 
-function cachedDraft(key: string) {
-  if (!index || !key.startsWith(index.prefix)) return undefined;
+function cachedDraft(key: string): Draft | undefined {
+  if (!index || !key.startsWith(index.prefix)) {
+    return undefined;
+  }
   return index.entries.has(key) ? index.entries.get(key) : empty();
 }
 
@@ -159,13 +108,11 @@ function createDraft(
   initial?: Draft,
   workspace?: EphemeralDraftRef | ConversationDraftRef,
 ) {
-  const pendingAgentId = signal<string | undefined>(undefined);
-  const pendingModel = signal<{ agentId: string; model: string } | undefined>(
-    undefined,
-  );
+  const pendingAgentId = signal<string | undefined>();
+  const pendingModel = signal<{ agentId: string; model: string } | undefined>();
   const doc = signal<DocNode | null>(null);
   const uploadsMap = signal<Record<string, AttachmentView>>({});
-  const sticky = signal<StickyTarget | undefined>(undefined);
+  const sticky = signal<StickyTarget | undefined>();
   const outgoing = signal<Outgoing[]>([]);
   const value = computed<Draft>(() => ({
     pendingAgentId: pendingAgentId(),
@@ -188,26 +135,29 @@ function createDraft(
   /** Messages the host took whose row has not come yet: they stay where they were shown. */
   const landed = signal<Record<string, Landed>>({});
   /** A failed message the reader chose to edit: the composer takes it back into the box. */
-  const editing = signal<Outgoing | undefined>(undefined);
+  const editing = signal<Outgoing | undefined>();
   /**
    * A tail user message whose reply was stopped before producing any output: restored into the
    * composer when the box is empty, or left in the timeline when the user already has a draft.
    */
-  const retracting = signal<Outgoing | undefined>(undefined);
+  const retracting = signal<Outgoing | undefined>();
   /**
    * A user message of the conversation being edited to rewind from: the next send calls
    * `conversations.rewind` with this id instead of appending a new row.
    */
-  const rewinding = signal<RewindDraft | undefined>(undefined);
+  const rewinding = signal<RewindDraft | undefined>();
   // A queue lock, recall or in-place edit needs the mounted editor and its stashed draft.
-  const queueOwnsEditor = signal<(() => boolean) | undefined>(undefined);
-  const canRewind = () => ready() && !rewinding() && !queueOwnsEditor()?.();
+  const queueOwnsEditor = signal<(() => boolean) | undefined>();
+  const canRewind = (): boolean =>
+    ready() && !rewinding() && queueOwnsEditor()?.() !== true;
   /**
    * The page asked for the box to be emptied: counted, so each ask is one (a `/clear` agreed to
    * after the host asked what it would reach).
    */
   const clearing = signal(0);
-  const clear = () => clearing.update((asks) => asks + 1);
+  const clear = (): void => {
+    clearing.update((asks) => asks + 1);
+  };
   const busy = signal(false);
   /** Upload states of this session's blocks: uploading, failed, done (the done ones persist). */
   const queue = createUploadQueue({
@@ -215,7 +165,9 @@ function createDraft(
       void edit({
         uploads: { ...untracked(uploadsMap), [id]: attachment },
       }),
-    onIdle: () => release(),
+    onIdle: () => {
+      release();
+    },
   });
   const { states, uploading } = queue;
   let users = 0;
@@ -227,7 +179,7 @@ function createDraft(
   const readFailed = signal(false);
   let migrating = false;
   let hydrated = initial !== undefined;
-  const unused = () =>
+  const unused = (): boolean =>
     !users &&
     !dirty &&
     debounceTimer === undefined &&
@@ -238,16 +190,21 @@ function createDraft(
     // A failed upload keeps its bytes here for a retry, in this chat, while the app runs.
     (!queue.failed() || (workspace !== undefined && !workspace.accepted)) &&
     (ready() || readFailed()) &&
-    !untracked(outgoing).some((item) => !item.failure);
-  function release() {
-    if (!unused()) return;
+    !untracked(outgoing).some(
+      (item) => item.failure === undefined || item.failure === "",
+    );
+  function release(): void {
+    if (!unused()) {
+      return;
+    }
     const pending = writes;
     void pending.then(() => {
-      if (unused() && writes === pending && opened.get(key) === entry)
+      if (unused() && writes === pending && opened.get(key) === entry) {
         opened.delete(key);
+      }
     });
   }
-  function adopt(saved: Draft) {
+  function adopt(saved: Draft): void {
     batch(() => {
       pendingAgentId.set(saved.pendingAgentId);
       pendingModel.set(saved.pendingModel);
@@ -275,19 +232,24 @@ function createDraft(
     adopt(initial);
     ready.set(true);
   }
-  async function hydrate() {
-    if (initial) return;
+  async function hydrate(): Promise<void> {
+    if (initial) {
+      return;
+    }
     const loading = index;
     const raw = await readStored(key);
     if (raw !== null) {
       const saved = parseDraft(raw);
       adopt({ ...empty(), ...saved });
-      if (loading && loading === index && key.startsWith(loading.prefix))
+      if (loading && loading === index && key.startsWith(loading.prefix)) {
         loading.entries.set(key, snapshotDraft());
+      }
       return;
     }
     const old = await readStored(legacyKey);
-    if (old === null) return;
+    if (old === null) {
+      return;
+    }
     const saved = parseDraft(old);
     const { doc: legacyDoc, uploads: legacyUploads } = legacyDraftToDoc(saved);
     adopt({
@@ -305,20 +267,22 @@ function createDraft(
     await flush();
   }
 
-  function load() {
+  async function load(): Promise<void> {
     readFailed.set(false);
-    return hydrate().then(
-      () => {
-        hydrated = true;
-      },
-      () => readFailed.set(true),
-    );
+    try {
+      await hydrate();
+      hydrated = true;
+    } catch {
+      readFailed.set(true);
+    }
   }
   let reading = load();
-  async function finishLoading() {
+  async function finishLoading(): Promise<void> {
     await reading;
     await handed;
-    if (!readFailed()) ready.set(true);
+    if (!readFailed()) {
+      ready.set(true);
+    }
     release();
   }
   let loaded = finishLoading();
@@ -328,58 +292,93 @@ function createDraft(
       clearTimeout(debounceTimer);
       debounceTimer = undefined;
     }
-    if (!dirty) return writes;
+    if (!dirty) {
+      return writes;
+    }
     dirty = false;
     // Unsent workspace drafts, including failed attempts, live only in this tab.
-    if (workspace && !workspace.accepted) return writes;
+    if (workspace && !workspace.accepted) {
+      return writes;
+    }
     const next = snapshotDraft();
     const version = writeVersion;
     // Coalesce queued keystrokes while preserving the order of writes on native storage.
-    writes = writes
-      .then(async () => {
-        if (writeVersion !== version) return;
-        const blank = !next.doc || isBlankDoc(next.doc);
-        if (
-          migrating ||
-          !blank ||
-          Object.keys(next.uploads).length ||
-          next.sticky ||
-          next.pendingAgentId ||
-          next.pendingModel ||
-          next.outgoing.length
-        ) {
-          await Storage.setItem(key, JSON.stringify(next));
-          // Only this completed write can retire the old key. Retry both operations on failure.
-          if (migrating) {
-            await Storage.removeItem(legacyKey);
-            migrating = false;
-          }
-          if (index && key.startsWith(index.prefix))
-            index.entries.set(key, next);
-        } else {
-          await Storage.removeItem(key);
-          if (index && key.startsWith(index.prefix)) index.entries.delete(key);
-        }
-        failedWrite.set(false);
-      })
-      .catch(() => {
-        failedWrite.set(true);
-      })
-      .finally(() => release());
+    writes = persist(writes, next, version);
     return writes;
   }
-  function edit(patch: Partial<Draft>) {
-    if (!hydrated) return writes;
+  async function persist(
+    previous: Promise<void>,
+    next: Draft,
+    version: number,
+  ): Promise<void> {
+    try {
+      await previous;
+      if (writeVersion !== version) {
+        return;
+      }
+      const blank = !next.doc || isBlankDoc(next.doc);
+      if (
+        migrating ||
+        !blank ||
+        Object.keys(next.uploads).length > 0 ||
+        next.sticky !== undefined ||
+        (next.pendingAgentId !== undefined && next.pendingAgentId !== "") ||
+        next.pendingModel ||
+        next.outgoing.length > 0
+      ) {
+        await Storage.setItem(key, JSON.stringify(next));
+        // Only this completed write can retire the old key. Retry both operations on failure.
+        if (migrating) {
+          await Storage.removeItem(legacyKey);
+          migrating = false;
+        }
+        if (index && key.startsWith(index.prefix)) {
+          index.entries.set(key, next);
+        }
+      } else {
+        await Storage.removeItem(key);
+        if (index && key.startsWith(index.prefix)) {
+          index.entries.delete(key);
+        }
+      }
+      failedWrite.set(false);
+    } catch {
+      failedWrite.set(true);
+    } finally {
+      release();
+    }
+  }
+
+  async function edit(patch: Partial<Draft>): Promise<void> {
+    if (!hydrated) {
+      await writes;
+      return;
+    }
     batch(() => {
-      if ("pendingAgentId" in patch) pendingAgentId.set(patch.pendingAgentId);
-      if ("pendingModel" in patch) pendingModel.set(patch.pendingModel);
-      if ("doc" in patch) doc.set(patch.doc ?? null);
-      if ("uploads" in patch) uploadsMap.set(patch.uploads ?? {});
-      if ("sticky" in patch) sticky.set(patch.sticky);
-      if ("outgoing" in patch) outgoing.set(patch.outgoing ?? []);
+      if ("pendingAgentId" in patch) {
+        pendingAgentId.set(patch.pendingAgentId);
+      }
+      if ("pendingModel" in patch) {
+        pendingModel.set(patch.pendingModel);
+      }
+      if ("doc" in patch) {
+        doc.set(patch.doc ?? null);
+      }
+      if ("uploads" in patch) {
+        uploadsMap.set(patch.uploads ?? {});
+      }
+      if ("sticky" in patch) {
+        sticky.set(patch.sticky);
+      }
+      if ("outgoing" in patch) {
+        outgoing.set(patch.outgoing ?? []);
+      }
     });
     // Unsent workspace drafts, including failed attempts, live only in this tab.
-    if (workspace && !workspace.accepted) return writes;
+    if (workspace && !workspace.accepted) {
+      await writes;
+      return;
+    }
     writeVersion++;
     dirty = true;
     const docOnly =
@@ -390,14 +389,17 @@ function createDraft(
       !("pendingAgentId" in patch) &&
       !("pendingModel" in patch);
     if (docOnly) {
-      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      if (debounceTimer !== undefined) {
+        clearTimeout(debounceTimer);
+      }
       debounceTimer = setTimeout(() => {
         debounceTimer = undefined;
         void flush();
       }, DRAFT_DEBOUNCE_MS);
-      return writes;
+      await writes;
+      return;
     }
-    return flush();
+    await flush();
   }
   /** The attachment plugin's view of this draft's uploads, for one host and chat. */
   function uploads(host: Host, conversationId: string): Uploads {
@@ -418,33 +420,38 @@ function createDraft(
     rewinding,
     clearing,
     clear,
-    get loaded() {
+    get loaded(): Promise<void> {
       return loaded;
     },
     ready,
     readFailed,
     failedWrite,
-    retrySave() {
-      if (failedWrite()) dirty = true;
-      return flush();
+    async retrySave(): Promise<void> {
+      if (failedWrite()) {
+        dirty = true;
+      }
+      await flush();
     },
-    retryLoad() {
+    async retryLoad(): Promise<void> {
       if (readFailed()) {
         reading = load();
         loaded = finishLoading();
       }
-      return loaded;
+      await loaded;
     },
     canRewind,
-    guardRewind(ownsEditor: () => boolean) {
+    guardRewind(ownsEditor: () => boolean): void {
       queueOwnsEditor.set(ownsEditor);
       cleanup(() => {
-        if (untracked(queueOwnsEditor) === ownsEditor)
+        if (untracked(queueOwnsEditor) === ownsEditor) {
           queueOwnsEditor.set(undefined);
+        }
       });
     },
-    beginRewind(message: MessageView) {
-      if (canRewind()) rewinding.set({ message, sending: signal(false) });
+    beginRewind(message: MessageView): void {
+      if (canRewind()) {
+        rewinding.set({ message, sending: signal(false) });
+      }
     },
     busy,
     uploading,
@@ -460,8 +467,9 @@ function createDraft(
         workspace &&
         !workspace.accepted &&
         ((currentDoc && !isBlankDoc(currentDoc)) || currentOutgoing.length)
-      )
+      ) {
         return false;
+      }
       return (
         !failedWrite() &&
         !dirty &&
@@ -472,12 +480,12 @@ function createDraft(
         !queue.failed() &&
         !editing() &&
         !retracting() &&
-        !queueOwnsEditor()?.() &&
+        queueOwnsEditor()?.() !== true &&
         !rewinding()
       );
     },
     forwardFailures: undefined as (() => Promise<void>) | undefined,
-    retain() {
+    retain(): void {
       users++;
       cleanup(() => {
         users--;
@@ -487,17 +495,21 @@ function createDraft(
     },
     edit,
     /** The rows of these landed messages have come: they show as the host's from now on. */
-    settle(ids: readonly string[]) {
+    settle(ids: readonly string[]): void {
       const all = landed();
-      if (!ids.some((id) => id in all)) return;
+      if (!ids.some((id) => id in all)) {
+        return;
+      }
       const next = { ...all };
-      for (const id of ids) delete next[id];
+      for (const id of ids) {
+        delete next[id];
+      }
       landed.set(next);
     },
     /** Attachments of a message brought back to edit: uploaded already. */
     remember: queue.remember,
     /** Takes back uploads the sent message did not carry (blocks taken out before sending). */
-    forget(host: Host, conversationId: string, kept: readonly string[]) {
+    forget(host: Host, conversationId: string, kept: readonly string[]): void {
       const left = Object.keys(untracked(uploadsMap)).filter(
         (id) => !kept.includes(id),
       );
@@ -510,47 +522,52 @@ function createDraft(
      * `other` goes on from there. Asked for before this draft is ready, so the composer opens on
      * what was handed in.
      */
-    takeFrom(other: DraftSource) {
-      const move = () =>
-        Promise.all([reading, other.loaded]).then(async () => {
-          if (readFailed() || !other.ready()) return;
-          const mine = snapshotDraft();
-          const theirs = untracked(other.value);
-          const failed = theirs.outgoing.filter((item) => item.failure);
-          const words =
-            theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
-          // Nothing was kept there: no write is made for either.
-          if (
-            !words &&
-            !failed.length &&
-            theirs.sticky === undefined &&
-            !theirs.pendingAgentId &&
-            !theirs.pendingModel
-          )
-            return;
-          await edit({
-            doc:
-              !mine.doc || isBlankDoc(mine.doc)
-                ? (words ?? mine.doc)
-                : mine.doc,
-            outgoing: [...mine.outgoing, ...failed],
-            sticky: mine.sticky ?? theirs.sticky,
-          });
-          if (failedWrite()) return;
-          // While the target was saving, another send could have failed on the source.
-          const current = untracked(other.value);
-          other.edit({
-            pendingAgentId: undefined,
-            pendingModel: undefined,
-            doc: current.doc === theirs.doc ? null : current.doc,
-            outgoing: current.outgoing.filter((item) => !failed.includes(item)),
-            sticky:
-              current.sticky === theirs.sticky ? undefined : current.sticky,
-          });
-          other.release();
+    async takeFrom(other: DraftSource): Promise<void> {
+      const move = async (prior: Promise<void> | undefined): Promise<void> => {
+        await prior;
+        await Promise.all([reading, other.loaded]);
+        if (readFailed() || !other.ready()) {
+          return;
+        }
+        const mine = snapshotDraft();
+        const theirs = untracked(other.value);
+        const failed = theirs.outgoing.filter(
+          (item) => item.failure !== undefined && item.failure !== "",
+        );
+        const words = theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
+        // Nothing was kept there: no write is made for either.
+        if (
+          !words &&
+          failed.length === 0 &&
+          theirs.sticky === undefined &&
+          (theirs.pendingAgentId === undefined ||
+            theirs.pendingAgentId === "") &&
+          !theirs.pendingModel
+        ) {
+          return;
+        }
+        await edit({
+          doc:
+            !mine.doc || isBlankDoc(mine.doc) ? (words ?? mine.doc) : mine.doc,
+          outgoing: [...mine.outgoing, ...failed],
+          sticky: mine.sticky ?? theirs.sticky,
         });
-      handed = (handed ?? Promise.resolve()).then(move);
-      return handed;
+        if (failedWrite()) {
+          return;
+        }
+        // While the target was saving, another send could have failed on the source.
+        const current = untracked(other.value);
+        void other.edit({
+          pendingAgentId: undefined,
+          pendingModel: undefined,
+          doc: current.doc === theirs.doc ? null : current.doc,
+          outgoing: current.outgoing.filter((item) => !failed.includes(item)),
+          sticky: current.sticky === theirs.sticky ? undefined : current.sticky,
+        });
+        other.release();
+      };
+      handed = move(handed);
+      await handed;
     },
   };
   return entry;
@@ -604,18 +621,22 @@ export function openComposerDraft(
  * the page shown before its first message): what was kept under that name is the chat's own
  * composer's from now on, and nothing is left where no page reads it again.
  */
-export function handDraft(origin: string, from: string, to: string) {
+export async function handDraft(
+  origin: string,
+  from: string,
+  to: string,
+): Promise<void> {
   const source = getDraft(JSON.stringify([origin, from]));
   const destination = JSON.stringify([origin, to]);
   // The old outbox owns in-flight sends until the host answers. A later failure
   // belongs in the new chat even if it has since closed and released its draft.
-  source.forwardFailures = async () => {
+  source.forwardFailures = async (): Promise<void> => {
     const target = getDraft(destination);
     await target.loaded;
     await target.takeFrom(source);
     target.release();
   };
-  return getDraft(destination).takeFrom(source);
+  await getDraft(destination).takeFrom(source);
 }
 
 export async function drainOutbox(
@@ -623,23 +644,29 @@ export async function drainOutbox(
   host: Host,
   origin: string,
   conversationId: string,
-) {
+): Promise<void> {
   const { busy, edit, ready, outgoing } = store;
   if (
     !ready() ||
     busy() ||
     hostIdentity(host.address()) !== origin ||
     host.status() !== "open" ||
-    !outgoing().some((item) => !item.failure)
-  )
+    !outgoing().some(
+      (item) => item.failure === undefined || item.failure === "",
+    )
+  ) {
     return;
-  async function deliver(message: Outgoing) {
+  }
+  async function deliver(message: Outgoing): Promise<void> {
     for (let attempt = 1; ; attempt++) {
-      if (hostIdentity(host.address()) !== origin) return;
+      if (hostIdentity(host.address()) !== origin) {
+        return;
+      }
       try {
         const sendArgs = {
           conversationId,
-          ...(message.expectedAgentId
+          ...(message.expectedAgentId !== undefined &&
+          message.expectedAgentId !== ""
             ? { expectedAgentId: message.expectedAgentId }
             : {}),
           clientId: message.id,
@@ -649,7 +676,7 @@ export async function drainOutbox(
           mentions: message.mentions,
           blocks: message.blocks,
           attachments: message.attachments.map((file) => file.id),
-          ...(message.artifactRefs?.length
+          ...((message.artifactRefs?.length ?? 0) > 0
             ? { artifactRefs: message.artifactRefs }
             : {}),
         };
@@ -658,7 +685,9 @@ export async function drainOutbox(
           "send",
           sendArgs,
         );
-        if (store.workspace) store.workspace.accepted = true;
+        if (store.workspace) {
+          store.workspace.accepted = true;
+        }
         markConversationDraftAccepted(origin, conversationId);
         // Shown where the host put it until its row comes (it may have come already).
         store.landed.update((all) => ({
@@ -674,7 +703,9 @@ export async function drainOutbox(
         }));
         void edit({ outgoing: removeOutgoing(outgoing(), message.id) });
         // A row that never comes to this window (taken back from another one) goes all the same.
-        setTimeout(() => store.settle([message.id]), LANDED_FOR_MS);
+        setTimeout(() => {
+          store.settle([message.id]);
+        }, LANDED_FOR_MS);
         return;
       } catch (cause) {
         if (
@@ -682,13 +713,14 @@ export async function drainOutbox(
           cause.code !== "server" &&
           attempt < 3
         ) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, 1000 * 2 ** (attempt - 1)),
-          );
+          await new Promise((resolve) => {
+            setTimeout(resolve, 1000 * 2 ** (attempt - 1));
+          });
           continue;
         }
         const failure =
-          message.expectedAgentId &&
+          message.expectedAgentId !== undefined &&
+          message.expectedAgentId !== "" &&
           leaderRefusal(cause)?.code === "leader_changed"
             ? uiText("projectRecipientChanged")
             : problemText(cause);
@@ -709,8 +741,12 @@ export async function drainOutbox(
       hostIdentity(host.address()) === origin &&
       host.status() === "open"
     ) {
-      const next = outgoing().find((item) => !item.failure);
-      if (!next) break;
+      const next = outgoing().find(
+        (item) => item.failure === undefined || item.failure === "",
+      );
+      if (!next) {
+        break;
+      }
       await store.flushed();
       await deliver(next);
     }
@@ -725,19 +761,25 @@ export async function drainOutbox(
  * project (`agent_busy`): the row keeps the message, its draft and its files, and a toast says
  * where the agent is, with the way to that topic.
  */
-function sayBusyElsewhere(cause: unknown, host: Host) {
+function sayBusyElsewhere(cause: unknown, host: Host): void {
   const refused = leaderRefusal(cause);
-  if (refused?.code !== "agent_busy") return;
+  if (refused?.code !== "agent_busy") {
+    return;
+  }
+  const { conversationId } = refused;
   showToast({
     title: busyTitle(cause, host.names),
     body: uiText("agentBusyBody"),
     tone: "warning",
-    action: refused.conversationId
-      ? {
-          label: uiText("openTopic"),
-          onPress: () => openChat(refused.conversationId!),
-        }
-      : undefined,
+    action:
+      conversationId !== undefined && conversationId !== ""
+        ? {
+            label: uiText("openTopic"),
+            onPress: (): void => {
+              openChat(conversationId);
+            },
+          }
+        : undefined,
   });
 }
 
@@ -748,11 +790,13 @@ export function discardOutgoing(
   host: Host,
   conversationId: string,
   id: string,
-) {
+): void {
   const currentOutgoing = untracked(store.outgoing);
   const currentUploads = untracked(store.uploaded);
   const message = currentOutgoing.find((item) => item.id === id);
-  if (!message?.failure) return;
+  if (message?.failure === undefined || message.failure === "") {
+    return;
+  }
   const remaining = removeOutgoing(currentOutgoing, id);
   store.edit({ outgoing: remaining });
   const origin = hostIdentity(host.address());
@@ -763,10 +807,13 @@ export function discardOutgoing(
       remaining.some((entry) =>
         entry.attachments.some((other) => other.id === file.id),
       )
-    )
+    ) {
       continue;
+    }
     void uploads.unattach(file.id).catch(() => {});
-    if (origin) forgetPicture(origin, file.id);
+    if (origin !== undefined && origin !== "") {
+      forgetPicture(origin, file.id);
+    }
   }
 }
 
@@ -777,7 +824,7 @@ export function retryOutgoing(
   origin: string,
   conversationId: string,
   id: string,
-) {
+): void {
   store.edit({
     outgoing: untracked(store.outgoing).map((item) =>
       item.id === id ? { ...item, failure: undefined } : item,
@@ -787,12 +834,14 @@ export function retryOutgoing(
 }
 
 // A queued send belongs to its conversation even when another chat is on screen.
-export function resumeComposerOutbox(host: Host) {
+export function resumeComposerOutbox(host: Host): void {
   let wasActive = untracked(lifecycle) === "active";
   effect(() => {
     const active = lifecycle() === "active";
     if (!active && wasActive) {
-      for (const draft of opened.values()) void draft.flush();
+      for (const draft of opened.values()) {
+        void draft.flush();
+      }
     }
     wasActive = active;
   });
@@ -801,22 +850,27 @@ export function resumeComposerOutbox(host: Host) {
   );
   effect(() => {
     const origin = connected();
-    if (!origin) return;
+    if (origin === undefined || origin === "") {
+      return;
+    }
     const scope = `${JSON.stringify([origin]).slice(0, -1)},`;
     let current = true;
     // Another window can change storage without going through edit(). Fall
     // back to ordered reads if our snapshot no longer describes this host.
-    const invalidate = () => {
+    const invalidate = (): void => {
       current = false;
       index = undefined;
     };
     const off = Storage.on("change", ({ key }) => {
       if (
-        !key ||
+        key === undefined ||
+        key === null ||
+        key === "" ||
         key.startsWith(storagePrefix + scope) ||
         key.startsWith(legacyPrefix + scope)
-      )
+      ) {
         invalidate();
+      }
     });
     cleanup(() => {
       off();
@@ -825,26 +879,32 @@ export function resumeComposerOutbox(host: Host) {
     void storedKeys()
       .then(async (keys) => {
         const names = new Set<string>();
-        for (const key of [...keys, ...opened.keys()])
+        for (const key of [...keys, ...opened.keys()]) {
           for (const prefix of [storagePrefix, legacyPrefix])
             if (key.startsWith(prefix + scope))
               names.add(key.slice(prefix.length));
-        if (current)
+        }
+        if (current) {
           index = {
             prefix: storagePrefix + scope,
             entries: new Map(
               [...names].map((name) => [storagePrefix + name, undefined]),
             ),
           };
+        }
         for (const name of names) {
-          if (hostIdentity(host.address()) !== origin) continue;
+          if (hostIdentity(host.address()) !== origin) {
+            continue;
+          }
           let id: unknown;
           try {
             [, id] = JSON.parse(name);
           } catch {
             continue;
           }
-          if (typeof id !== "string") continue;
+          if (typeof id !== "string") {
+            continue;
+          }
           const store = getDraft(name);
           await store.loaded;
           await drainOutbox(store, host, origin, id);

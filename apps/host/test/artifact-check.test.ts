@@ -13,13 +13,15 @@ import { artifactTools } from "../src/artifacts/tools";
 import { Conversations, Timeline } from "../src/conversations/store";
 import { openDatabase, loadMigrations, applyMigrations } from "../src/db";
 import { Projects } from "../src/projects";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { projectRows } from "./project-rows";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
   vi.unstubAllEnvs();
-  for (const close of cleanup.splice(0)) close();
+  for (const close of cleanup.splice(0)) {
+    close();
+  }
 });
 
 function fixture() {
@@ -73,13 +75,17 @@ function fixture() {
     args: Record<string, unknown>,
   ): Promise<HostToolResult> {
     const tool = tools.find((t) => t.name === name);
-    if (!tool) throw new Error("Missing artifact tool " + name);
-    return await tool.handler(args, { signal: AbortSignal.timeout(50_000) });
+    if (!tool) {
+      throw new Error(`Missing artifact tool ${name}`);
+    }
+    return tool.handler(args, { signal: AbortSignal.timeout(50_000) });
   }
   const write = (args: Record<string, unknown>) => call("write_artifact", args);
   const id = (): string => {
     const result = artifacts.list()[0];
-    if (!result) throw new Error("No artifact published");
+    if (!result) {
+      throw new Error("No artifact published");
+    }
     return result.id;
   };
   return { root, artifacts, call, write, id };
@@ -279,7 +285,7 @@ it("creates a template and manages assets independently of versions", async () =
   const assetId = (await artifacts.asset(artifact_id, { action: "list" }))
     .assets?.[0]?.id;
   expect(assetId).toBeTruthy();
-  expect(text(result)).toContain("/_blob/" + assetId);
+  expect(text(result)).toContain(`/_blob/${assetId}`);
   expect(text(await call("list_artifacts", { artifact_id }))).toContain(
     "sample.csv",
   );
@@ -331,14 +337,15 @@ it("does not let new tools read or mutate out-of-scope pages", async () => {
       assets: { action: "put", content: "hi", filename: "x.txt" },
     }),
     await write({ artifact_id, edits: [{ old_str: "secret", new_str: "!" }] }),
-  ])
+  ]) {
     expect(text(result)).toContain("Permission denied");
+  }
 });
 
 const chrome = discoverChromeExecutable({
   dataDir: join(tmpdir(), "unused-browser-probe"),
 });
-it.skipIf(!chrome.executablePath)(
+it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
   "renders in isolated real Chromium tabs, reports failures, captures PNG",
   { timeout: 60_000 },
   async () => {
@@ -384,7 +391,7 @@ it.skipIf(!chrome.executablePath)(
   },
 );
 
-it.skipIf(!chrome.executablePath)(
+it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
   "blocks an unexpected document navigation before any request reaches the target",
   { timeout: 60_000 },
   async () => {
@@ -399,8 +406,9 @@ it.skipIf(!chrome.executablePath)(
     await once(sink, "listening");
     try {
       const address = sink.address();
-      if (!address || typeof address === "string")
+      if (address === null || typeof address === "string") {
         throw new Error("No local listener");
+      }
       await write({
         title: "Blocked",
         kind: "html",
@@ -412,7 +420,7 @@ it.skipIf(!chrome.executablePath)(
         widths: [480],
         screenshot: true,
       });
-      expect(text(result)).toMatch(/restricted preview|left its sandbox/);
+      expect(text(result)).toMatch(/restricted preview|left its sandbox/u);
       expect(result).toMatchObject({ isError: true });
       expect(hits).toBe(0);
     } finally {

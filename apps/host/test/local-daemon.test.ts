@@ -3,12 +3,13 @@
  */
 import {
   encodeJson,
+  ErrorCode,
   FrameDecoder,
   FrameType,
   parseJson,
   PROTOCOL,
-} from "@yuki/remote/protocol";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+} from "@yuki/remote-protocol";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -18,7 +19,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { localBrokerPaths } from "../src/local-daemon/broker-main";
 import { LocalDaemon } from "../src/local-daemon";
 import { RemoteProgram } from "../src/ssh/remote";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrationsDir = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -35,6 +36,8 @@ async function startFakeBroker(
   socketPath: string,
   options: {
     sha256: string;
+    busy?: boolean;
+    beforeReply?(method: string): void;
     sessions: readonly { sessionId: string; live: boolean; unread?: boolean }[];
   },
 ): Promise<FakeBroker> {
@@ -45,7 +48,9 @@ async function startFakeBroker(
   const server = createServer((socket) => {
     connections += 1;
     sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
+    socket.once("close", () => {
+      sockets.delete(socket);
+    });
 
     const decoder = new FrameDecoder();
     let frameId = 1;
@@ -58,9 +63,12 @@ async function startFakeBroker(
           continue;
         }
         const message = parseJson(frame.payload);
-        if (!("id" in message) || !("method" in message)) continue;
+        if (!("id" in message) || !("method" in message)) {
+          continue;
+        }
         const id = message.id;
         const method = message.method;
+        options.beforeReply?.(method);
         if (method === "hello") {
           socket.write(
             encodeJson(
@@ -101,7 +109,13 @@ async function startFakeBroker(
         } else if (method === "daemon.stop") {
           socket.write(
             encodeJson(
-              { jsonrpc: "2.0", id, result: { stopping: true } },
+              options.busy === true
+                ? {
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: ErrorCode.busy, message: "busy" },
+                  }
+                : { jsonrpc: "2.0", id, result: { stopping: true } },
               frameId++,
               0,
             ),
@@ -113,7 +127,9 @@ async function startFakeBroker(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(socketPath, () => resolve());
+    server.listen(socketPath, () => {
+      resolve();
+    });
   });
 
   return {
@@ -121,8 +137,15 @@ async function startFakeBroker(
     sockets,
     connectionCount: () => connections,
     close: async () => {
-      for (const sock of [...sockets]) sock.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const openSockets = [...sockets];
+      for (const sock of openSockets) {
+        sock.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     },
   };
 }
@@ -135,11 +158,18 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    for (const d of daemons.splice(0)) d.detach();
-    for (const b of brokers.splice(0)) await b.close();
-    for (const db of dbs.splice(0)) db.close();
-    for (const dir of dirs.splice(0))
+    for (const d of daemons.splice(0)) {
+      d.detach();
+    }
+    for (const b of brokers.splice(0)) {
+      await b.close();
+    }
+    for (const db of dbs.splice(0)) {
+      db.close();
+    }
+    for (const dir of dirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   function makeLocalDaemon(fingerprint = "current-fp"): {
@@ -160,12 +190,113 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
       options: {
         root: join(dir, "brokers"),
         fingerprint,
-        remote: { helloMs: 2_000 },
+        remote: { helloMs: 2000 },
       },
     });
     daemons.push(daemon);
     return { dir, daemon };
   }
+
+  it("rejects a handshake that completes after detach, without publishing or spawning", async () => {
+    const { daemon } = makeLocalDaemon();
+    let changes = 0;
+    daemon.onChange(() => {
+      changes++;
+    });
+    const broker = await startFakeBroker(daemon.socketPath, {
+      sha256: daemon.fingerprint,
+      sessions: [],
+      beforeReply(method) {
+        if (method === "hello") {
+          daemon.detach();
+        }
+      },
+    });
+    brokers.push(broker);
+    await expect(daemon.ensureConnected()).rejects.toThrow(/cancelled/u);
+    expect(daemon.program).toBeNull();
+    await expect(daemon.ensureConnected()).rejects.toThrow(/cancelled/u);
+    expect(changes).toBe(0);
+    expect(broker.connectionCount()).toBe(1);
+    await vi.waitFor(() => {
+      expect(broker.sockets.size).toBe(0);
+    });
+  });
+
+  it("does not adopt an older generation whose session inventory arrived after detach", async () => {
+    const { daemon } = makeLocalDaemon();
+    const broker = await startFakeBroker(
+      localBrokerPaths(daemon.baseRoot).socket,
+      {
+        sha256: "oldbuild",
+        sessions: [{ sessionId: "legacy", live: true }],
+        beforeReply(method) {
+          if (method === "daemon.status") {
+            daemon.detach();
+          }
+        },
+      },
+    );
+    brokers.push(broker);
+    expect(await daemon.tryConnectExisting()).toBe(false);
+    expect(daemon.connected).toBe(false);
+    expect(daemon.legacyGenerations()).toHaveLength(0);
+    await vi.waitFor(() => {
+      expect(broker.sockets.size).toBe(0);
+    });
+  });
+
+  it("shares the current broker handshake with startup discovery", async () => {
+    const { daemon } = makeLocalDaemon();
+    const broker = await startFakeBroker(daemon.socketPath, {
+      sha256: daemon.fingerprint,
+      sessions: [],
+    });
+    brokers.push(broker);
+    const [joined, program] = await Promise.all([
+      daemon.tryConnectExisting(),
+      daemon.ensureConnected(),
+    ]);
+    expect(joined).toBe(true);
+    expect(daemon.program).toBe(program);
+    expect(broker.connectionCount()).toBe(1);
+    expect(broker.sockets.size).toBe(1);
+  });
+
+  it("keeps a previous generation discoverable if its atomic idle check refuses to stop", async () => {
+    const { daemon } = makeLocalDaemon();
+    const root = join(daemon.baseRoot, "gen-oldbuild");
+    const broker = await startFakeBroker(localBrokerPaths(root).socket, {
+      sha256: "oldbuild",
+      sessions: [],
+      busy: true,
+    });
+    brokers.push(broker);
+    expect(await daemon.tryConnectExisting()).toBe(false);
+    expect(existsSync(root)).toBe(true);
+    await vi.waitFor(() => {
+      expect(broker.sockets.size).toBe(0);
+    });
+  });
+
+  it("keeps a draining generation's socket directory after a transient disconnect", async () => {
+    const { daemon } = makeLocalDaemon();
+    const root = join(daemon.baseRoot, "gen-oldbuild");
+    const broker = await startFakeBroker(localBrokerPaths(root).socket, {
+      sha256: "oldbuild",
+      sessions: [{ sessionId: "live", live: true }],
+    });
+    brokers.push(broker);
+    expect(await daemon.tryConnectExisting()).toBe(true);
+    for (const socket of broker.sockets) {
+      socket.destroy();
+    }
+    await vi.waitFor(() => {
+      expect(daemon.connected).toBe(false);
+    });
+    expect(existsSync(root)).toBe(true);
+    expect(await daemon.tryConnectExisting()).toBe(true);
+  });
 
   it("retries program.reattach() on reconnect backoff when ensureConnected() succeeded but reattach() threw (V-50)", async () => {
     const { daemon } = makeLocalDaemon("fp-reconnect");
@@ -194,7 +325,10 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
     );
 
     // Drop the initial connection so #bindCurrent schedules reconnect + reattach.
-    for (const sock of [...broker.sockets]) sock.destroy();
+    const openSockets = [...broker.sockets];
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
 
     await secondAttemptPromise;
     expect(reattachAttempts).toBe(2);
@@ -228,7 +362,9 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
 
     // Detaching closes the single attached socket cleanly with zero leaked connections.
     daemon.detach();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
     expect(legacyBroker.sockets.size).toBe(0);
   }, 15_000);
 });

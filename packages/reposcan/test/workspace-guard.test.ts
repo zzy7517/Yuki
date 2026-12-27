@@ -41,8 +41,9 @@ it("restores HEAD, staged and raw worktree bytes, retaining untracked files and 
       "--allow-empty",
     ]);
     execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "worker", path]);
-    const write = (name: string, body: string) =>
+    const write = (name: string, body: string) => {
       writeFileSync(join(path, name), body);
+    };
     write(".gitignore", "cache\n");
     write(".gitattributes", "*.txt text eol=lf\n");
     write("a.txt", "staged\n");
@@ -58,7 +59,7 @@ it("restores HEAD, staged and raw worktree bytes, retaining untracked files and 
     git("worktree", "add", "-qb", "other", other);
     writeFileSync(join(other, "keep"), "independent");
     await expect(verifyAndRestoreIfMutated(other, before)).rejects.toThrow(
-      /different worktree/,
+      /different worktree/u,
     );
     expect(readFileSync(join(other, "keep"), "utf8")).toBe("independent");
     expect(git("-C", other, "branch", "--show-current")).toBe("other");

@@ -28,7 +28,7 @@ const CONTEXT_LIMIT = 10_000;
 const HOOK_TIMEOUT_SECONDS = 10;
 const REQUEST_LIMIT = 64 << 10;
 const RELAY_STDIN_LIMIT = 64 * 1024 * 1024;
-const RELAY_TIMEOUT_MS = 5_000;
+const RELAY_TIMEOUT_MS = 5000;
 const GUIDANCE_TAG_PREFIX = "[YUKI-GUIDANCE nonce=";
 /** Oldest Cursor build verified to forward postToolUse additional_context in --print. */
 export const CURSOR_STEER_MIN_VERSION = "2026.10.14";
@@ -135,24 +135,34 @@ export interface CursorHookSession {
 export function cursorVersionSupportsSteer(
   version: string | undefined,
 ): boolean {
-  if (version === undefined || version.trim() === "") return false;
+  if (version === undefined || version.trim() === "") {
+    return false;
+  }
   const found = parseCursorVersion(version);
   const floor = parseCursorVersion(CURSOR_STEER_MIN_VERSION);
-  if (found === undefined || floor === undefined) return false;
+  if (found === undefined || floor === undefined) {
+    return false;
+  }
   return compareVersions(found, floor) >= 0;
 }
 
 /** A workdir can carry managed hooks only when it has none of its own. */
 export function cursorHooksInstallable(cwd: string): boolean {
-  if (cwd.trim() === "") return false;
+  if (cwd.trim() === "") {
+    return false;
+  }
   const dir = join(cwd, ".cursor");
   try {
-    if (existsSync(dir) && !statSync(dir).isDirectory()) return false;
+    if (existsSync(dir) && !statSync(dir).isDirectory()) {
+      return false;
+    }
   } catch {
     return false;
   }
   const path = join(dir, "hooks.json");
-  if (!existsSync(path)) return true;
+  if (!existsSync(path)) {
+    return true;
+  }
   try {
     const existing = readFileSync(path);
     return existing.includes(CURSOR_HOOK_MARKER);
@@ -210,14 +220,20 @@ export function hookContextsOf(toolCall: unknown): string[] {
     !Array.isArray(toolCall)
       ? (toolCall as Record<string, unknown>)
       : undefined;
-  if (root === undefined) return [];
+  if (root === undefined) {
+    return [];
+  }
   const raw = root.hookAdditionalContexts;
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
   const out: string[] = [];
   for (const item of raw) {
     if (item !== null && typeof item === "object" && !Array.isArray(item)) {
       const content = (item as Record<string, unknown>).content;
-      if (typeof content === "string") out.push(content);
+      if (typeof content === "string") {
+        out.push(content);
+      }
     } else if (typeof item === "string") {
       out.push(item);
     }
@@ -283,7 +299,9 @@ class LiveHooks implements CursorHookSession {
 
   listen(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const server = createServer((req, res) => this.#serve(req, res));
+      const server = createServer((req, res) => {
+        this.#serve(req, res);
+      });
       server.on("error", reject);
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
@@ -300,19 +318,27 @@ class LiveHooks implements CursorHookSession {
   }
 
   beginTurn(sessionId: string): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     this.#settleAll(
       new Error("cursor turn ended before guidance was delivered"),
     );
     this.#ended = false;
     this.#active = false;
     this.#sessionId = "";
-    if (sessionId !== "") this.activate(sessionId);
+    if (sessionId !== "") {
+      this.activate(sessionId);
+    }
   }
 
   activate(sessionId: string): void {
-    if (this.#closed || sessionId === "" || this.#ended) return;
-    if (this.#sessionId !== "" && this.#sessionId !== sessionId) return;
+    if (this.#closed || sessionId === "" || this.#ended) {
+      return;
+    }
+    if (this.#sessionId !== "" && this.#sessionId !== sessionId) {
+      return;
+    }
     this.#sessionId = sessionId;
     this.#active = true;
   }
@@ -323,7 +349,7 @@ class LiveHooks implements CursorHookSession {
 
   async steer(text: string): Promise<void> {
     const wrapped = `${this.tag}\n${text}`;
-    if (jsStringLength(wrapped) > CONTEXT_LIMIT) {
+    if (wrapped.length > CONTEXT_LIMIT) {
       throw new Error(
         `cursor hook additional_context exceeds ${CONTEXT_LIMIT} units`,
       );
@@ -341,12 +367,18 @@ class LiveHooks implements CursorHookSession {
     };
     this.#pending.push(input);
     const error = await done.promise;
-    if (error !== undefined) throw error;
+    if (error !== undefined) {
+      throw error;
+    }
   }
 
   receipt(callId: string, contexts: readonly string[]): void {
-    if (this.#closed) return;
-    if (callId === "" && contexts.length === 0) return;
+    if (this.#closed) {
+      return;
+    }
+    if (callId === "" && contexts.length === 0) {
+      return;
+    }
     const retry: PendingSteer[] = [];
     const kept: PendingSteer[] = [];
     for (const input of this.#inflight) {
@@ -367,18 +399,24 @@ class LiveHooks implements CursorHookSession {
       kept.push(input);
     }
     this.#inflight = kept;
-    if (retry.length > 0) this.#pending = [...retry, ...this.#pending];
+    if (retry.length > 0) {
+      this.#pending = [...retry, ...this.#pending];
+    }
   }
 
   endTurn(): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     this.#ended = true;
     this.#active = false;
     this.#settleAll(new SteerIdleError());
   }
 
   close(): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     this.#closed = true;
     this.endTurn();
     const server = this.#server;
@@ -390,14 +428,18 @@ class LiveHooks implements CursorHookSession {
   discardFiles(): void {
     try {
       const current = readFileSync(this.#hooksPath);
-      if (buffersEqual(current, this.#hooksData)) rmSync(this.#hooksPath);
+      if (buffersEqual(current, this.#hooksData)) {
+        rmSync(this.#hooksPath);
+      }
     } catch {
       // gone or replaced
     }
     try {
       if (existsSync(this.#relayPath)) {
         const script = readFileSync(this.#relayPath, "utf8");
-        if (script.includes(CURSOR_HOOK_MARKER)) rmSync(this.#relayPath);
+        if (script.includes(CURSOR_HOOK_MARKER)) {
+          rmSync(this.#relayPath);
+        }
       }
     } catch {
       // gone
@@ -470,8 +512,10 @@ class LiveHooks implements CursorHookSession {
         input.done.resolve(new SteerIdleError());
         continue;
       }
-      let n = jsStringLength(input.text);
-      if (texts.length > 0) n += 2;
+      let n = input.text.length;
+      if (texts.length > 0) {
+        n += 2;
+      }
       if (full || size + n > CONTEXT_LIMIT) {
         full = true;
         kept.push(input);
@@ -484,7 +528,9 @@ class LiveHooks implements CursorHookSession {
       texts.push(input.text);
     }
     this.#pending = kept;
-    if (texts.length === 0) return {};
+    if (texts.length === 0) {
+      return {};
+    }
     this.#inflight.push(...claimed);
     return { additional_context: texts.join("\n\n") };
   }
@@ -536,20 +582,15 @@ function bearerOk(
   token: string,
 ): boolean {
   const value = Array.isArray(header) ? header[0] : header;
-  if (value === undefined) return false;
+  if (value === undefined) {
+    return false;
+  }
   const want = Buffer.from(`Bearer ${token}`);
   const got = Buffer.from(value);
-  if (want.length !== got.length) return false;
-  return timingSafeEqual(want, got);
-}
-
-function jsStringLength(text: string): number {
-  let n = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    n += code > 0xffff ? 2 : 1;
+  if (want.length !== got.length) {
+    return false;
   }
-  return n;
+  return timingSafeEqual(want, got);
 }
 
 function buffersEqual(a: Buffer, b: Buffer): boolean {
@@ -557,8 +598,10 @@ function buffersEqual(a: Buffer, b: Buffer): boolean {
 }
 
 function parseCursorVersion(raw: string): [number, number, number] | undefined {
-  const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
-  if (match === null) return undefined;
+  const match = /v?(\d+)\.(\d+)\.(\d+)/u.exec(raw.trim());
+  if (match === null) {
+    return undefined;
+  }
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
@@ -566,8 +609,10 @@ function compareVersions(
   a: [number, number, number],
   b: [number, number, number],
 ): number {
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+  for (const i of [0, 1, 2] as const) {
+    if (a[i] !== b[i]) {
+      return a[i] < b[i] ? -1 : 1;
+    }
   }
   return 0;
 }

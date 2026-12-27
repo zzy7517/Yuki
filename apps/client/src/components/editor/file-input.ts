@@ -1,4 +1,5 @@
-import type { EditorHandle } from "./editor";
+import type { EditorHandle } from "./plugin";
+
 import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import { Picker } from "nsh";
 import { uiText } from "../../i18n";
@@ -6,7 +7,7 @@ import { problemText } from "../../services/problem-text";
 import { isBmp, pastedFile } from "./bmp-to-png";
 
 /** Why a file over the size limit cannot go. */
-export const tooLarge = (name: string) =>
+export const tooLarge = (name: string): string =>
   uiText("composerFileTooLarge", {
     name,
     limit: `${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`,
@@ -28,10 +29,15 @@ export function refusal(
   room: number,
 ): string | undefined {
   const error = refused.get(file);
-  if (error) return error;
-  if (index >= room)
+  if (error !== undefined && error !== "") {
+    return error;
+  }
+  if (index >= room) {
     return uiText("attachmentCountLimit", { count: MAX_ATTACHMENTS });
-  if (file.size > MAX_ATTACHMENT_BYTES) return tooLarge(file.name);
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return tooLarge(file.name);
+  }
   return undefined;
 }
 
@@ -41,9 +47,13 @@ export function fileInput(
   place: (files: File[], editor: EditorHandle) => boolean,
   blocked?: () => boolean,
 ) {
-  function insert(files: File[], editor: EditorHandle) {
-    if (blocked?.()) return true;
-    if (!files.some(isBmp)) return place(files, editor);
+  function insert(files: File[], editor: EditorHandle): boolean {
+    if (blocked?.() === true) {
+      return true;
+    }
+    if (!files.some((file) => isBmp(file))) {
+      return place(files, editor);
+    }
     void Promise.all(
       files.map((file) =>
         pastedFile(file).catch((error: unknown) =>
@@ -51,18 +61,24 @@ export function fileInput(
         ),
       ),
     ).then((converted) => {
-      if (!blocked?.()) place(converted, editor);
+      if (blocked?.() !== true) {
+        place(converted, editor);
+      }
     });
     return true;
   }
 
-  async function pick(editor: EditorHandle) {
-    if (blocked?.()) return;
+  async function pick(editor: EditorHandle): Promise<void> {
+    if (blocked?.() === true) {
+      return;
+    }
     const chosen = await Picker.pickFiles({
       multiple: true,
       maxSize: MAX_ATTACHMENT_BYTES,
     });
-    if (blocked?.()) return;
+    if (blocked?.() === true) {
+      return;
+    }
     insert(
       chosen.map(
         (item) => item.file ?? refusedFile(item.name, tooLarge(item.name)),

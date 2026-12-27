@@ -1,7 +1,7 @@
 import type { ServerFrame } from "@yuki/client-wire-proto";
 import { afterEach, expect, it, vi } from "vitest";
-import { createWire } from "../src/pipe/wire-service";
-import { publishRaw } from "../src/wire";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
+import { publishRaw } from "@yuki/host-core/wire";
 
 afterEach(() => {
   vi.useRealTimers();

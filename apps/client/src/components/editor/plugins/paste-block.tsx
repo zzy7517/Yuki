@@ -1,21 +1,29 @@
-import type { RichNodeViewProps, TextViewInline } from "nsh/base";
+import {
+  type RichNodeViewProps,
+  type TextViewInline,
+  defineExtension,
+  insertContent,
+  insertContentAt,
+} from "nsh/base";
 import type { ShownPart, TextPlugin } from "../plugin";
 import {
   DOC_NODES,
   lineCount,
   textToNodes,
 } from "@yuki/client-contracts/composer-doc";
-import { signal } from "nsh";
-import { defineExtension, insertContent, insertContentAt } from "nsh/base";
+import { signal, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { Chip, PastePreview } from "../chip";
 import { oneStep } from "../step";
 import { standIn, swapInline } from "../view-source";
 
 /** Puts the folded paste back as its text, in its place: one undoable change. */
-function unfold(props: RichNodeViewProps) {
+function unfold(props: RichNodeViewProps): void {
   const pos = props.getPos();
-  if (pos == null) return;
+  if (pos === null) {
+    return;
+  }
   props.editor.run(
     oneStep(
       insertContentAt(
@@ -27,8 +35,8 @@ function unfold(props: RichNodeViewProps) {
   props.editor.focus();
 }
 
-function PasteView(props: RichNodeViewProps) {
-  const lines = () => lineCount(String(props.node.attrs.text));
+function PasteView(props: RichNodeViewProps): JSX.Element {
+  const lines = (): number => lineCount(String(props.node.attrs.text));
   return (
     <Chip
       icon="lines"
@@ -36,9 +44,13 @@ function PasteView(props: RichNodeViewProps) {
       label={uiText("pastedLines", { count: lines() })}
       selected={props.selected}
       accessibilityLabel={uiText("unfoldPaste", { count: lines() })}
-      onPress={() => unfold(props)}
+      onPress={() => {
+        unfold(props);
+      }}
       removeLabel={uiText("removePaste")}
-      onRemove={() => props.deleteNode()}
+      onRemove={() => {
+        props.deleteNode();
+      }}
     />
   );
 }
@@ -82,7 +94,9 @@ function shownPastes(): ShownPart {
             copyText={text}
             tooltip={<PastePreview text={text} />}
             accessibilityLabel={uiText("unfoldPaste", { count: lines })}
-            onPress={() => opened.set(new Set([...opened(), id]))}
+            onPress={() => {
+              opened.set(new Set([...opened(), id]));
+            }}
           />
         );
       },
@@ -134,7 +148,9 @@ export function pasteBlock(): TextPlugin {
         }),
       ],
       paste(action, editor) {
-        if (action.kind !== "block") return false;
+        if (action.kind !== "block") {
+          return false;
+        }
         editor.session.run(
           oneStep(
             insertContent({

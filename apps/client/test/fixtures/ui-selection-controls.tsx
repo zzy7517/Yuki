@@ -1,6 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
-import { space } from "../../src/components/tokens";
-import { CheckControl, ToggleSwitch } from "../../src/ui";
+
+import { CheckControl, ToggleSwitch, space } from "../../src/ui";
 
 function App() {
   const agreed = signal(false);

@@ -1,6 +1,5 @@
+import { type Layout, space } from "../../ui";
 import { computed, context } from "nsh";
-import type { Layout } from "../../components/theme";
-import { space } from "../../components/tokens";
 
 export const chatWidths = [
   "compact",
@@ -22,7 +21,7 @@ export const chatGutter = space[16];
 
 // Reserve space on both sides so the column remains centred. The ticks sit
 // against the pane edge and leave the text and input aligned at every width.
-function railInset(width: ChatWidth) {
+function railInset(width: ChatWidth): 24 | 32 {
   return width === "comfortable" || width === "compact" ? space[32] : space[24];
 }
 
@@ -30,7 +29,9 @@ export function chatColumnCap(
   width: ChatWidth,
   rail: boolean,
 ): number | undefined {
-  if (width === "wide") return undefined;
+  if (width === "wide") {
+    return undefined;
+  }
   return (
     readingWidths[width] + 2 * (chatGutter + (rail ? railInset(width) : 0))
   );

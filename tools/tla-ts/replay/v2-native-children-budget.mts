@@ -71,7 +71,9 @@ const run = (
     const first = children.view()[0];
     const record =
       first === undefined ? undefined : children.persisted(first.id);
-    if (record === undefined) throw new Error("the child was not started");
+    if (record === undefined) {
+      throw new Error("the child was not started");
+    }
     const bytes = payloadBytes(record);
     const raw = Buffer.byteLength(body, "utf8");
     const json = Buffer.byteLength(JSON.stringify(body), "utf8") - 2;
@@ -79,21 +81,22 @@ const run = (
       `text ${at}: message ${message}, ${body.length} characters (raw ${raw} bytes, as JSON ${json} bytes)`,
     );
     console.log(
-      `   payload ${bytes}; steps ${record.steps.length}; child truncated ${record.truncated} ${JSON.stringify(record.truncationReasons)}` +
-        (bytes > limits.maxTotalBytes
+      `   payload ${bytes}; steps ${record.steps.length}; child truncated ${record.truncated} ${JSON.stringify(record.truncationReasons)}${
+        bytes > limits.maxTotalBytes
           ? `   <-- OVER BUDGET by ${bytes - limits.maxTotalBytes} bytes`
-          : ""),
+          : ""
+      }`,
     );
   }
 };
 
 // Each message opens a short text step, then the long text is merged into it: "ab" twice as a new
 // step would not fit, and a merge is where the admission and the accounting disagree.
-const ctrl = "\u0001".repeat(7_998);
-const quote = '"'.repeat(7_998);
+const ctrl = "\u0001".repeat(7998);
+const quote = '"'.repeat(7998);
 run(
   "A. the file's own limits",
-  { maxTotalBytes: 128 * 1024, maxStepTextChars: 8_000 },
+  { maxTotalBytes: 128 * 1024, maxStepTextChars: 8000 },
   [
     ["m1", "ab"],
     ["m2", ctrl],

@@ -1,5 +1,12 @@
+import { expectPresent } from "../../../test/expect-present";
 import { it, expect } from "vitest";
-import { World, registryOf, runtimeOf, until, WAITING } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  until,
+  WAITING as waitForAbort,
+} from "./world";
 
 it("binds children to the live parent, limits them, follows up and shares only on request", async () => {
   const inputs: string[] = [];
@@ -8,8 +15,11 @@ it("binds children to the live parent, limits them, follows up and shares only o
     turn.say("parent");
   });
   const child = runtimeOf("codex", async (turn) => {
-    if (turn.input === "wait") await WAITING(turn);
-    else turn.say("reply " + turn.input);
+    if (turn.input === "wait") {
+      await waitForAbort(turn);
+    } else {
+      turn.say(`reply ${turn.input}`);
+    }
   });
   const world = await World.start({ runtimes: registryOf(parent, child) });
   try {
@@ -18,7 +28,11 @@ it("binds children to the live parent, limits them, follows up and shares only o
       conversationId: conversation.id,
       text: "start",
     });
-    await world.settled(conversation.id, first.replies[0]!.id, "done");
+    await world.settled(
+      conversation.id,
+      expectPresent(first.replies[0]).id,
+      "done",
+    );
     const session = await world.session(conversation.id, agent.id);
     const request = (action: string, params: Record<string, unknown> = {}) =>
       world.call<{ id: string }>("sessions", "subagent", {
@@ -26,7 +40,9 @@ it("binds children to the live parent, limits them, follows up and shares only o
         action,
         ...params,
       });
-    const children = world.host.product.sessions.live(session)!.children;
+    const children = expectPresent(
+      world.host.product.sessions.live(session),
+    ).children;
     const { id } = await request("spawn", { runtime: "codex", text: "go" });
     await until(
       () => children.view()[0]?.report?.text === "reply go",

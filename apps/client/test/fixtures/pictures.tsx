@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { Message } from "../../src/pages/chat/message";
 import { TranscriptLine } from "../../src/pages/chat/run/transcript-line";
 import { createHost, Host } from "../../src/services/host";

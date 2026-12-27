@@ -46,7 +46,10 @@ const adminRuntime = (id: string) =>
       command: "stub",
     }),
   }) as unknown as Runtime;
-const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+const nextTurn = async () =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
 describe("provider facades", () => {
   it("offers only native interactive methods and closes the provider facade after each call", async () => {
     const admin = new RuntimeAdmin();
@@ -70,7 +73,9 @@ describe("provider facades", () => {
       method: "oauth",
       confirmed: true,
     });
-    if (result.kind !== "pending") throw new Error("login not started");
+    if (result.kind !== "pending") {
+      throw new Error("login not started");
+    }
     await nextTurn();
     expect(
       await admin.run(runtime, { action: "poll", ticket: result.ticket }),
@@ -102,12 +107,15 @@ describe("provider facades", () => {
       method: "api_key",
       confirmed: true,
     });
-    if (req.kind !== "pending") throw new Error("login not started");
+    if (req.kind !== "pending") {
+      throw new Error("login not started");
+    }
     const { ticket } = req;
     await nextTurn();
     const login = await admin.run(runtime, { action: "poll", ticket });
-    if (login.kind !== "pending" || login.prompt?.kind !== "secret")
+    if (login.kind !== "pending" || login.prompt?.kind !== "secret") {
       throw new Error("expected secret prompt");
+    }
     expect(calls.connect).not.toHaveBeenCalled();
     await admin.run(runtime, {
       action: "answer",

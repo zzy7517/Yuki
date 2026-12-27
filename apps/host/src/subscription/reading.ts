@@ -124,7 +124,9 @@ export function subscriptionPoolsOf(
   const pools = new Map<string, SubscriptionPool>();
   for (const window of windows) {
     const usedRatio = usableRatio(window.usedRatio);
-    if (usedRatio === undefined) continue;
+    if (usedRatio === undefined) {
+      continue;
+    }
     const { id, name, scope } = poolOf(window);
     const pool = pools.get(id) ?? {
       id,
@@ -133,7 +135,9 @@ export function subscriptionPoolsOf(
       ...(name === undefined ? {} : { name }),
     };
     const windowId = windowIdOf(window);
-    if (pool.windows.some((one) => one.id === windowId)) continue;
+    if (pool.windows.some((one) => one.id === windowId)) {
+      continue;
+    }
     const resetsAt = instantOf(window.resetsAt);
     pool.windows.push({
       id: windowId,
@@ -146,7 +150,9 @@ export function subscriptionPoolsOf(
     });
     pools.set(id, pool);
   }
-  for (const pool of pools.values()) pool.windows.sort(byLength);
+  for (const pool of pools.values()) {
+    pool.windows.sort(byLength);
+  }
   return [...pools.values()];
 }
 
@@ -157,10 +163,16 @@ function poolOf(window: AccountUsageWindow): {
   scope: SubscriptionScope;
 } {
   const scope = window.scope;
-  if (scope === undefined) return { id: "unknown", scope: "unknown" };
-  if (scope.kind === "account") return { id: "account", scope: "account" };
+  if (scope === undefined) {
+    return { id: "unknown", scope: "unknown" };
+  }
+  if (scope.kind === "account") {
+    return { id: "account", scope: "account" };
+  }
   const name = scope.name.trim();
-  if (name === "") return { id: "unknown", scope: "unknown" };
+  if (name === "") {
+    return { id: "unknown", scope: "unknown" };
+  }
   return { id: `${scope.kind}:${name}`, name, scope: scope.kind };
 }
 
@@ -171,7 +183,9 @@ function poolOf(window: AccountUsageWindow): {
  */
 function windowIdOf(window: AccountUsageWindow): string {
   const own = window.id?.trim();
-  if (own !== undefined && own !== "") return own;
+  if (own !== undefined && own !== "") {
+    return own;
+  }
   if (window.durationMs !== undefined && window.durationMs > 0) {
     return `window:${window.durationMs}`;
   }
@@ -190,13 +204,17 @@ function byLength(
 
 /** A fraction a page can draw: from 0 to 1, and a real 0 is kept as one. */
 function usableRatio(usedRatio: number): number | undefined {
-  if (!Number.isFinite(usedRatio) || usedRatio < 0) return undefined;
+  if (!Number.isFinite(usedRatio) || usedRatio < 0) {
+    return undefined;
+  }
   return Math.min(1, usedRatio);
 }
 
 /** A UTC instant (or a time Cursor sent) as epoch milliseconds. */
 function instantOf(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined) {
+    return undefined;
+  }
   const at = Date.parse(value);
   return Number.isFinite(at) ? at : undefined;
 }

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { resolveComposerBarLayout } from "../src/pages/chat/composer-action-bar";
 import {
@@ -93,7 +94,7 @@ test("typing guard protects the 800ms keystroke window and IME composition deter
 
     // IME composing keeps the guard active regardless of elapsed time.
     guard.setComposing(true);
-    now += 5_000;
+    now += 5000;
     expect(guard.isTyping()).toBe(true);
     expect(isComposerTypingActive(now)).toBe(true);
 
@@ -121,7 +122,9 @@ test("empty composer pulls back latest held message with ArrowUp and Escape befo
   expect(app.shows("label:Queued message: second queued task")).toBe(true);
 
   // Compact single-row queue item stays tight vertically on desktop.
-  const firstRow = app.layout("label:Queued message: first queued task")!;
+  const firstRow = expectPresent(
+    app.layout("label:Queued message: first queued task"),
+  );
   expect(firstRow.height).toBeLessThanOrEqual(48);
 
   // Focus empty editor and press ArrowUp -> recalls the LATEST held message (held-2).
@@ -199,9 +202,11 @@ test("narrow split pane folds secondary controls into + overflow menu and keeps 
   expect(app.shows("label:Mention a member or file")).toBe(false);
   expect(app.shows("id:composer-agent-picker")).toBe(true);
 
-  const actionsBox = app.layout("id:composer-actions")!;
-  const pickerBox = app.layout("id:composer-agent-picker")!;
-  const stopBox = app.layout("id:conversation-composer >> label:Stop reply")!;
+  const actionsBox = expectPresent(app.layout("id:composer-actions"));
+  const pickerBox = expectPresent(app.layout("id:composer-agent-picker"));
+  const stopBox = expectPresent(
+    app.layout("id:conversation-composer >> label:Stop reply"),
+  );
   expect(actionsBox.x).toBeGreaterThanOrEqual(0);
   expect(actionsBox.x + actionsBox.width).toBeLessThanOrEqual(330);
   expect(pickerBox.x + pickerBox.width).toBeLessThanOrEqual(stopBox.x + 1);

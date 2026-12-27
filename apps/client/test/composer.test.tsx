@@ -224,7 +224,7 @@ test("phone: Enter picks a task and Shift+Enter starts a second line", async () 
 
 test("a paste beyond the message limit is attached as a text file", async () => {
   const app = await fixture();
-  await app.paste(input, { text: "x".repeat(100001) });
+  await app.paste(input, { text: "x".repeat(100_001) });
   await app.waitFor("label:File Pasted text.txt");
 });
 

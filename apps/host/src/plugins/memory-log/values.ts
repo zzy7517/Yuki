@@ -1,9 +1,10 @@
+import { isList, parseJson } from "@yuki/json";
 import type { DatabaseSync } from "node:sqlite";
 
 export function parseJsonStringArray(raw: string): string[] {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
+    const parsed: unknown = parseJson(raw);
+    return isList(parsed)
       ? parsed.filter((item): item is string => typeof item === "string")
       : [];
   } catch {
@@ -13,8 +14,8 @@ export function parseJsonStringArray(raw: string): string[] {
 
 export function parseJsonNumberArray(raw: string): number[] {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
+    const parsed: unknown = parseJson(raw);
+    return isList(parsed)
       ? parsed.filter(
           (item): item is number =>
             typeof item === "number" && Number.isSafeInteger(item),

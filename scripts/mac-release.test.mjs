@@ -136,7 +136,9 @@ test("nsh stages a release and signs the exact platform paths, refusing a differ
 
 test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, and seals Yuki.app last", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-release-sign-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const bundle = join(dir, "build", "Yuki.app");
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   const armNode = layout.node("arm64");
@@ -160,7 +162,9 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
     bundle,
     identity,
     entitlementsDir: dir,
-    exec: (cmd, ...args) => calls.push([cmd, ...args]),
+    exec: (cmd, ...args) => {
+      calls.push([cmd, ...args]);
+    },
   });
 
   const plistPath = join(dir, "node-entitlements.plist");
@@ -168,15 +172,15 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
   assert.equal(readFileSync(plistPath, "utf8"), NODE_RUNTIME_ENTITLEMENTS);
   assert.match(
     NODE_RUNTIME_ENTITLEMENTS,
-    /com\.apple\.security\.cs\.allow-jit/,
+    /com\.apple\.security\.cs\.allow-jit/u,
   );
   assert.match(
     NODE_RUNTIME_ENTITLEMENTS,
-    /com\.apple\.security\.cs\.allow-unsigned-executable-memory/,
+    /com\.apple\.security\.cs\.allow-unsigned-executable-memory/u,
   );
   assert.match(
     NODE_RUNTIME_ENTITLEMENTS,
-    /com\.apple\.security\.cs\.disable-library-validation/,
+    /com\.apple\.security\.cs\.disable-library-validation/u,
   );
 
   assert.deepEqual(calls, [
@@ -240,7 +244,9 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
 
 test("resolveOptions validates smoke and Developer ID release environments", (t) => {
   const temp = mkdtempSync(join(tmpdir(), "yuki-opts-"));
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(temp, { recursive: true, force: true });
+  });
   writeFileSync(join(temp, "yuki.secret"), "secret-key\n");
   writeFileSync(join(temp, "yuki.pub"), "public-key\n");
 

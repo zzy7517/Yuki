@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { PathRules } from "../src";
 
 const posix = new PathRules("posix", "/home/ada");
-const win = new PathRules("win32", "C:\\Users\\Ada");
+const win = new PathRules("win32", String.raw`C:\Users\Ada`);
 
 const resolved = (rules: PathRules, raw: string) => {
   const out = rules.resolve(raw);
@@ -20,15 +20,15 @@ describe("a POSIX machine's paths", () => {
   it("refuses what is relative, a drive or a share, and NUL", () => {
     expect(resolved(posix, "code/eta")).toBe("not_absolute");
     expect(resolved(posix, "~ada/x")).toBe("not_absolute");
-    expect(resolved(posix, "C:\\Users")).toBe("invalid");
+    expect(resolved(posix, String.raw`C:\Users`)).toBe("invalid");
     expect(resolved(posix, "C:/Users")).toBe("invalid");
-    expect(resolved(posix, "\\\\server\\share")).toBe("invalid");
+    expect(resolved(posix, String.raw`\\server\share`)).toBe("invalid");
     expect(resolved(posix, "/a\0b")).toBe("invalid");
     expect(resolved(posix, "  ")).toBe("invalid");
   });
 
   it("keeps a backslash as part of a name, which it is there", () => {
-    expect(resolved(posix, "/tmp/a\\b")).toBe("/tmp/a\\b");
+    expect(resolved(posix, String.raw`/tmp/a\b`)).toBe(String.raw`/tmp/a\b`);
   });
 
   it("shortens under the home only, and crumbs start at ~ there", () => {
@@ -64,61 +64,72 @@ describe("a POSIX machine's paths", () => {
 
 describe("a Windows machine's paths", () => {
   it("takes either slash after a drive, and writes backslashes", () => {
-    expect(resolved(win, "C:\\Users\\Ada\\code")).toBe("C:\\Users\\Ada\\code");
-    expect(resolved(win, "c:/Users/Ada/code/")).toBe("c:\\Users\\Ada\\code");
+    expect(resolved(win, String.raw`C:\Users\Ada\code`)).toBe(
+      String.raw`C:\Users\Ada\code`,
+    );
+    expect(resolved(win, "c:/Users/Ada/code/")).toBe(
+      String.raw`c:\Users\Ada\code`,
+    );
     expect(resolved(win, "D:")).toBe("D:\\");
     expect(resolved(win, "D:\\")).toBe("D:\\");
-    expect(resolved(win, "D:\\a\\..\\b")).toBe("D:\\b");
+    expect(resolved(win, String.raw`D:\a\..\b`)).toBe(String.raw`D:\b`);
   });
 
   it("expands ~ with either separator", () => {
-    expect(resolved(win, "~")).toBe("C:\\Users\\Ada");
-    expect(resolved(win, "~\\code")).toBe("C:\\Users\\Ada\\code");
-    expect(resolved(win, "~/code/eta")).toBe("C:\\Users\\Ada\\code\\eta");
+    expect(resolved(win, "~")).toBe(String.raw`C:\Users\Ada`);
+    expect(resolved(win, String.raw`~\code`)).toBe(
+      String.raw`C:\Users\Ada\code`,
+    );
+    expect(resolved(win, "~/code/eta")).toBe(String.raw`C:\Users\Ada\code\eta`);
   });
 
   it("takes a UNC share, and refuses a path with no drive", () => {
-    expect(resolved(win, "\\\\nas\\share\\proj")).toBe("\\\\nas\\share\\proj");
-    expect(resolved(win, "//nas/share/proj")).toBe("\\\\nas\\share\\proj");
-    expect(resolved(win, "\\\\nas")).toBe("invalid");
+    expect(resolved(win, String.raw`\\nas\share\proj`)).toBe(
+      String.raw`\\nas\share\proj`,
+    );
+    expect(resolved(win, "//nas/share/proj")).toBe(
+      String.raw`\\nas\share\proj`,
+    );
+    expect(resolved(win, String.raw`\\nas`)).toBe("invalid");
     expect(resolved(win, "/home/ada")).toBe("invalid");
-    expect(resolved(win, "\\Users")).toBe("invalid");
+    expect(resolved(win, String.raw`\Users`)).toBe("invalid");
     expect(resolved(win, "code")).toBe("not_absolute");
-    expect(resolved(win, "C:\\a<b")).toBe("invalid");
+    expect(resolved(win, String.raw`C:\a<b`)).toBe("invalid");
   });
 
   it("shortens under the home whatever the case, and crumbs reach the drive", () => {
-    expect(win.display("c:\\users\\ada\\code")).toBe("~\\code");
-    expect(win.display("D:\\work")).toBe("D:\\work");
-    expect(win.crumbs("C:\\Users\\Ada\\code\\eta")).toEqual([
+    expect(win.display(String.raw`c:\users\ada\code`)).toBe(String.raw`~\code`);
+    expect(win.display(String.raw`D:\work`)).toBe(String.raw`D:\work`);
+    expect(win.crumbs(String.raw`C:\Users\Ada\code\eta`)).toEqual([
       { name: "~", path: "C:\\Users\\Ada" },
       { name: "code", path: "C:\\Users\\Ada\\code" },
       { name: "eta", path: "C:\\Users\\Ada\\code\\eta" },
     ]);
-    expect(win.crumbs("D:\\work\\eta")).toEqual([
+    expect(win.crumbs(String.raw`D:\work\eta`)).toEqual([
       { name: "D:", path: "D:\\" },
       { name: "work", path: "D:\\work" },
       { name: "eta", path: "D:\\work\\eta" },
     ]);
-    expect(win.crumbs("\\\\nas\\share\\p")).toEqual([
+    expect(win.crumbs(String.raw`\\nas\share\p`)).toEqual([
       { name: "\\\\nas\\share", path: "\\\\nas\\share\\" },
       { name: "p", path: "\\\\nas\\share\\p" },
     ]);
     expect(win.parent("D:\\")).toBeNull();
-    expect(win.parent("D:\\work")).toBe("D:\\");
+    expect(win.parent(String.raw`D:\work`)).toBe("D:\\");
   });
 
   it("refuses the names Windows refuses", () => {
     for (const name of [
-      "a\\b",
+      String.raw`a\b`,
       "a:b",
       "what?",
       "con",
       "NUL.txt",
 
       "lpt1",
-    ])
+    ]) {
       expect(win.validName(name), name).toBe(false);
+    }
     expect(win.validName("console")).toBe(true);
   });
 });

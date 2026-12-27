@@ -2,6 +2,13 @@
  * The host end to end, as a page uses it: what it offers, an agent and a project, and a
  * conversation on them (the harness is `./world`).
  */
+import {
+  sqlNullableText,
+  sqlNumber,
+  rowOf,
+  sqlText,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentRuntimeInfo,
   AgentResults,
@@ -39,8 +46,9 @@ describe("a group of several directories", () => {
     });
     try {
       const ada = await world.agent("Ada");
-      for (const name of ["web", "api"])
+      for (const name of ["web", "api"]) {
         mkdirSync(join(world.dataDir, name), { recursive: true });
+      }
       const web = (await world.project(join(world.dataDir, "web"))).project;
       // The second directory is one of the same project's: a project may work in several, and a
       // directory of it may be another project's too.
@@ -54,7 +62,7 @@ describe("a group of several directories", () => {
         "create",
         {
           projectId: web.id,
-          directoryIds: [web.primaryDirectoryId!, directory.id],
+          directoryIds: [expectPresent(web.primaryDirectoryId), directory.id],
           agentIds: [ada.id],
         },
       );
@@ -93,7 +101,11 @@ describe("a group of several directories", () => {
         conversationId: conversation.id,
         text: "Where are they?",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       // What it is told of them comes first: which they are, and where each is.
       expect(told[0]).toContain("[Project workspace: ");
       expect(told[0]).not.toContain("Your session starts in the first");
@@ -107,7 +119,11 @@ describe("a group of several directories", () => {
         text: "Where is it?",
       });
       expect(second.replies).toHaveLength(1);
-      await world.settled(one.conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        one.conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       expect(told[1]).not.toContain("[Project workspace:");
       expect(
         world.conversations().find((each) => each.id === one.conversation.id)
@@ -180,8 +196,9 @@ describe("what the host offers", () => {
         "tasks.attachment",
         "tasks.usage",
         "usage.refreshPricing",
-      ])
+      ]) {
         expect(ops, op).toContain(op);
+      }
       // What this host does not have is not offered, so a client leaves the place for it empty.
       for (const op of [
         "plugins.update",
@@ -189,8 +206,9 @@ describe("what the host offers", () => {
         "captain.direct",
         "sessions.prompt",
         "providers.save",
-      ])
+      ]) {
         expect(ops, op).not.toContain(op);
+      }
 
       // The lists come with hello, so a page draws before it asks.
       expect(Object.keys(world.client.state().targets)).toEqual(
@@ -252,7 +270,7 @@ describe("what the host offers", () => {
 
       // An unknown call is an error naming it, not a hang.
       await expect(world.call("tasks", "noSuchOp", {})).rejects.toThrow(
-        /unknown op: tasks\.noSuchOp/,
+        /unknown op: tasks\.noSuchOp/u,
       );
     } finally {
       await world.stop();
@@ -497,7 +515,7 @@ describe("a conversation", () => {
       });
       expect(sent.message.data).toMatchObject({ woke: [agent.id], joined: [] });
       expect(sent.replies).toHaveLength(1);
-      const reply = sent.replies[0]!;
+      const reply = expectPresent(sent.replies[0]);
       expect(reply).toMatchObject({
         agentId: agent.id,
         status: "queued",
@@ -531,7 +549,7 @@ describe("a conversation", () => {
       }[];
       expect(activity).toEqual([
         {
-          id: process[1]!.id,
+          id: expectPresent(process[1]).id,
           name: "Bash",
           input: { command: "ls" },
           output: "a.txt\nb.txt",
@@ -570,32 +588,24 @@ describe("a conversation", () => {
       ]);
       // The row says where the run starts in the session: before the briefing it began with.
       expect(row.data.runFrom).toBe(0);
-      expect((transcript[0]!.message as { content: unknown }).content).toBe(
-        "[conversation: hello]\nthe user says:\nhello",
-      );
-      const call = transcript[1]!.message as {
-        content: { type: string }[];
-        stopReason: string;
-      };
+      expect(expectPresent(transcript[0]).message).toMatchObject({
+        content: "[conversation: hello]\nthe user says:\nhello",
+      });
       // Its thought and its call are one message, ended by the call.
-      expect(call.content.map((part) => part.type)).toEqual([
-        "thinking",
-        "toolCall",
-      ]);
-      expect(call.stopReason).toBe("toolUse");
-      expect(transcript[2]!.message).toMatchObject({
+      expect(expectPresent(transcript[1]).message).toMatchObject({
+        content: [{ type: "thinking" }, { type: "toolCall" }],
+        stopReason: "toolUse",
+      });
+      expect(expectPresent(transcript[2]).message).toMatchObject({
         role: "toolResult",
         toolName: "Bash",
         isError: false,
       });
-      const answer = transcript[3]!.message as {
-        content: unknown;
-        stopReason: string;
-      };
-      expect(answer.content).toEqual([
+      const answer = expectPresent(transcript[3]).message;
+      expect(answer).toHaveProperty("content", [
         { type: "text", text: "Here is what I found." },
       ]);
-      expect(answer.stopReason).toBe("stop");
+      expect(answer).toHaveProperty("stopReason", "stop");
     } finally {
       await world.stop();
     }
@@ -612,7 +622,7 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      const replyId = replies[0]!.id;
+      const replyId = expectPresent(replies[0]).id;
 
       await until(
         () => world.row(conversation.id, replyId)?.status === "working",
@@ -623,7 +633,7 @@ describe("a conversation", () => {
         () => world.core(sessionId)?.streaming?.role === "assistant",
         "the streamed message",
       );
-      const core = world.core(sessionId)!;
+      const core = expectPresent(world.core(sessionId));
       expect(core.running).toBe(true);
       expect((core.streaming as { content: unknown }).content).toEqual([
         { type: "text", text: "Working" },
@@ -664,7 +674,7 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "go",
       });
-      const replyId = replies[0]!.id;
+      const replyId = expectPresent(replies[0]).id;
       await until(
         () => world.row(conversation.id, replyId)?.status === "working",
         "the reply to be working",
@@ -695,7 +705,11 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "once more",
       });
-      await world.settled(conversation.id, third.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(third.replies[0]).id,
+        "working",
+      );
       const fourth = await world.send({
         conversationId: conversation.id,
         text: "and then",
@@ -711,11 +725,17 @@ describe("a conversation", () => {
         },
       );
       expect(ended.stopped.map((row) => [row.id, row.status])).toEqual([
-        [third.replies[0]!.id, "stopping"],
-        [fourth.replies[0]!.id, "stopped"],
+        [expectPresent(third.replies[0]).id, "stopping"],
+        [expectPresent(fourth.replies[0]).id, "stopped"],
       ]);
-      await world.settled(conversation.id, third.replies[0]!.id, "stopped");
-      expect(world.row(conversation.id, fourth.replies[0]!.id)).toMatchObject({
+      await world.settled(
+        conversation.id,
+        expectPresent(third.replies[0]).id,
+        "stopped",
+      );
+      expect(
+        world.row(conversation.id, expectPresent(fourth.replies[0]).id),
+      ).toMatchObject({
         status: "stopped",
         text: "",
       });
@@ -736,7 +756,9 @@ describe("a conversation", () => {
         text: "hello",
       });
       await until(
-        () => world.row(conversation.id, replies[0]!.id)?.status === "working",
+        () =>
+          world.row(conversation.id, expectPresent(replies[0]).id)?.status ===
+          "working",
         "the reply to be working",
       );
       // The run holds its session: the context cannot start over under it.
@@ -747,7 +769,11 @@ describe("a conversation", () => {
         "busy",
       );
       gate.release();
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       const first = await world.session(conversation.id, agent.id);
 
       // Cleared: the session that held the context is gone, and the member holds none until it
@@ -766,7 +792,7 @@ describe("a conversation", () => {
       );
       await expect(
         world.call("sessions", "resync", { session: first }),
-      ).rejects.toThrow(/no session is/);
+      ).rejects.toThrow(/no session is/u);
       // What was said in the conversation is still there, followed by a context_cleared divider,
       // and the member's lastSeq advances to the divider so the next session starts clean.
       const afterClear = world.timeline(conversation.id);
@@ -775,7 +801,7 @@ describe("a conversation", () => {
         "Working done.",
         "Context cleared. New session.",
       ]);
-      const divider = afterClear[2]!;
+      const divider = expectPresent(afterClear[2]);
       expect(divider).toMatchObject({
         kind: "system",
         author: "system",
@@ -791,7 +817,11 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "again",
       });
-      await world.settled(conversation.id, again.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(again.replies[0]).id,
+        "done",
+      );
       const second = await world.session(conversation.id, agent.id);
       expect(second).not.toBe(first);
       const briefing = world
@@ -835,12 +865,20 @@ describe("a conversation", () => {
         text: "first prompt",
         mentions: [agent.id],
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const second = await world.send({
         conversationId: conversation.id,
         text: "second prompt",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       const before = await world.session(conversation.id, agent.id);
       expect(world.timeline(conversation.id).map((row) => row.text)).toEqual([
         "first prompt",
@@ -861,7 +899,11 @@ describe("a conversation", () => {
       expect(rewound.message.text).toBe("edited first");
       expect(rewound.message.mentions).toEqual([]);
       expect(rewound.replies).toHaveLength(1);
-      await world.settled(conversation.id, rewound.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(rewound.replies[0]).id,
+        "done",
+      );
       expect(world.timeline(conversation.id).map((row) => row.text)).toEqual([
         "edited first",
         "Working done.",
@@ -894,12 +936,20 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "first prompt",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const second = await world.send({
         conversationId: conversation.id,
         text: "second prompt",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       const before = await world.session(conversation.id, agent.id);
 
       // Rewound to a message the agent had already answered once: its reply is kept, and the new
@@ -913,7 +963,11 @@ describe("a conversation", () => {
           text: "second prompt, again",
         },
       );
-      await world.settled(conversation.id, rewound.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(rewound.replies[0]).id,
+        "done",
+      );
       expect(world.timeline(conversation.id).map((row) => row.text)).toEqual([
         "first prompt",
         "Working done.",
@@ -922,7 +976,7 @@ describe("a conversation", () => {
       ]);
       const after = await world.session(conversation.id, agent.id);
       expect(after).not.toBe(before);
-      const told = inputs.at(-1)!;
+      const told = expectPresent(inputs.at(-1));
       expect(told).toContain("first prompt");
       expect(told).toContain("Ada:\nWorking done.");
       expect(told).toContain("Every message of this conversation is below");
@@ -955,12 +1009,20 @@ describe("a conversation", () => {
         conversationId: conversation.id,
         text: "what is this project?",
       });
-      await world.settled(conversation.id, one.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(one.replies[0]).id,
+        "done",
+      );
       const two = await world.send({
         conversationId: conversation.id,
         text: "and where are its tests?",
       });
-      await world.settled(conversation.id, two.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(two.replies[0]).id,
+        "done",
+      );
       const before = await world.session(conversation.id, agent.id);
       expect(told.map((turn) => turn.runtime)).toEqual(["cursor", "cursor"]);
 
@@ -973,7 +1035,8 @@ describe("a conversation", () => {
       // Each project chat holds its own independent session; retiring the agent resets `last_seq`
       // to 0 so the next CLI session receives the conversation history cleanly.
       expect(
-        world.host.store.get<{ session_id: string | null; last_seq: number }>(
+        world.host.store.readOne(
+          rowOf({ session_id: sqlNullableText, last_seq: sqlNumber }),
           "SELECT session_id, last_seq FROM participant WHERE conversation_id = ? AND agent_id = ?",
           conversation.id,
           agent.id,
@@ -984,17 +1047,21 @@ describe("a conversation", () => {
       });
       await expect(
         world.call("sessions", "resync", { session: before }),
-      ).rejects.toThrow(/no session is/);
+      ).rejects.toThrow(/no session is/u);
 
       const three = await world.send({
         conversationId: conversation.id,
         text: "carry on from there",
       });
-      await world.settled(conversation.id, three.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(three.replies[0]).id,
+        "done",
+      );
       const after = await world.session(conversation.id, agent.id);
       expect(after).not.toBe(before);
       // The new CLI's first turn: the conversation it never saw, its own answers among it.
-      const first = told.at(-1)!;
+      const first = expectPresent(told.at(-1));
       expect(first.runtime).toBe("claude");
       expect(first.input).toContain("what is this project?");
       expect(first.input).toContain("and where are its tests?");
@@ -1030,8 +1097,8 @@ describe("a conversation", () => {
       await until(
         () =>
           inTurn &&
-          world.row(conversation.id, first.replies[0]!.id)?.status ===
-            "working",
+          world.row(conversation.id, expectPresent(first.replies[0]).id)
+            ?.status === "working",
         "the first reply working",
       );
       // Simulate `#replace` resetting last_seq to 0 while the turn is running.
@@ -1046,7 +1113,11 @@ describe("a conversation", () => {
         mode: "steer",
       });
       gate.release();
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       expect(steered).toHaveLength(1);
       expect(steered[0]).toContain("also check edge cases");
       expect(steered[0]).not.toContain("The conversation so far:");
@@ -1075,8 +1146,8 @@ describe("a conversation", () => {
       });
       await until(
         () =>
-          world.row(conversation.id, first.replies[0]!.id)?.status ===
-          "working",
+          world.row(conversation.id, expectPresent(first.replies[0]).id)
+            ?.status === "working",
         "the first reply working",
       );
       const second = await world.send({
@@ -1093,7 +1164,7 @@ describe("a conversation", () => {
       expect(second.replies[0]).toMatchObject({ status: "queued", seq: 4 });
       expect(world.members(conversation.id)[0]).toMatchObject({
         status: "working",
-        activeReplyId: first.replies[0]!.id,
+        activeReplyId: expectPresent(first.replies[0]).id,
       });
 
       // A retry with the same `clientId` is the same message, and wakes nobody twice.
@@ -1111,12 +1182,12 @@ describe("a conversation", () => {
 
       const one = await world.settled(
         conversation.id,
-        first.replies[0]!.id,
+        expectPresent(first.replies[0]).id,
         "done",
       );
       const two = await world.settled(
         conversation.id,
-        second.replies[0]!.id,
+        expectPresent(second.replies[0]).id,
         "done",
       );
       expect([one.seq, two.seq]).toEqual([2, 4]);
@@ -1144,8 +1215,11 @@ describe("a conversation", () => {
           turn.say("started");
           await new Promise<void>((resolve) => {
             const check = (): void => {
-              if (turn.steered.length > 0) resolve();
-              else setTimeout(check, 10);
+              if (turn.steered.length > 0) {
+                resolve();
+              } else {
+                setTimeout(check, 10);
+              }
             };
             check();
           });
@@ -1161,8 +1235,8 @@ describe("a conversation", () => {
       });
       await until(
         () =>
-          world.row(conversation.id, first.replies[0]!.id)?.status ===
-          "working",
+          world.row(conversation.id, expectPresent(first.replies[0]).id)
+            ?.status === "working",
         "the first reply working",
       );
 
@@ -1187,14 +1261,14 @@ describe("a conversation", () => {
 
       const row = await world.settled(
         conversation.id,
-        first.replies[0]!.id,
+        expectPresent(first.replies[0]).id,
         "done",
       );
       // The chat is named after its first message by then (`conversations/title.ts`), and what
       // the session is told names the chat as it is now.
-      const named = world
-        .conversations()
-        .find((one) => one.id === conversation.id)!.name;
+      const named = expectPresent(
+        world.conversations().find((one) => one.id === conversation.id),
+      ).name;
       expect(row.text).toBe(
         ` and took: [conversation: ${named}]\nthe user says:\nand also this`,
       );
@@ -1217,9 +1291,11 @@ describe("a conversation", () => {
 
   it("wakes by a name in a reply an agent that can work in the project, though it was never named in the chat", async () => {
     const ada = runtimeOf("claude", (turn) => {
-      if (turn.input.includes("the user says:\nstart"))
+      if (turn.input.includes("the user says:\nstart")) {
         turn.say("@Bob: please look into this.\nI asked Bob.");
-      else turn.say("Ada here.");
+      } else {
+        turn.say("Ada here.");
+      }
     });
     const world = await World.start({ runtimes: registryOf(ada) });
     try {
@@ -1242,7 +1318,11 @@ describe("a conversation", () => {
       });
       expect(sent.replies.map((row) => row.agentId)).toEqual([first.id]);
       expect(sent.message.mentions).toEqual([first.id]);
-      await world.settled(conversation.id, sent.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
 
       // A project's chat has no members: whoever can work in the project can be named, by the
       // person and by an agent's reply alike (`docs/project-leader.md` §1.1). Bob's turn is in
@@ -1254,11 +1334,15 @@ describe("a conversation", () => {
             .some((row) => row.agentId === second.id),
         "Bob to be woken",
       );
-      const bobs = world
-        .timeline(conversation.id)
-        .find((row) => row.agentId === second.id)!;
+      const bobs = expectPresent(
+        world
+          .timeline(conversation.id)
+          .find((row) => row.agentId === second.id),
+      );
       await world.settled(conversation.id, bobs.id, "done");
-      const adas = world.row(conversation.id, sent.replies[0]!.id)!;
+      const adas = expectPresent(
+        world.row(conversation.id, expectPresent(sent.replies[0]).id),
+      );
       expect(adas.mentions).toEqual([second.id]);
 
       // Naming nobody in a historical topic is refused with leader_required.
@@ -1320,7 +1404,11 @@ describe("a conversation", () => {
       });
       expect(named.replies.map((row) => row.agentId)).toEqual([bob.id]);
       expect(named.message.mentions).toEqual([bob.id]);
-      await world.settled(conversation.id, named.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(named.replies[0]).id,
+        "done",
+      );
       expect(
         world
           .timeline(conversation.id)
@@ -1342,7 +1430,11 @@ describe("a conversation", () => {
         text: "bring Bob in",
         mentions: [ada.id],
       });
-      await world.settled(conversation.id, bringing.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(bringing.replies[0]).id,
+        "done",
+      );
       await until(
         () =>
           world
@@ -1350,7 +1442,9 @@ describe("a conversation", () => {
             .filter((row) => row.author === "agent").length === 3,
         "Bob to be woken by the name in Ada's reply",
       );
-      const adasReply = world.row(conversation.id, bringing.replies[0]!.id)!;
+      const adasReply = expectPresent(
+        world.row(conversation.id, expectPresent(bringing.replies[0]).id),
+      );
       expect(adasReply).toMatchObject({ agentId: ada.id, mentions: [bob.id] });
       const woken = world
         .timeline(conversation.id)
@@ -1375,7 +1469,11 @@ describe("a conversation", () => {
         mentions: [ada.id],
       });
       expect(toAda.replies.map((row) => row.agentId)).toEqual([ada.id]);
-      await world.settled(conversation.id, toAda.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(toAda.replies[0]).id,
+        "done",
+      );
     } finally {
       await world.stop();
     }
@@ -1407,7 +1505,11 @@ describe("a conversation", () => {
         text: "hello",
         mentions: [ada.id],
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       // Bob was never added: being named is what brings him in.
       const named = await world.send({
         conversationId: conversation.id,
@@ -1415,7 +1517,11 @@ describe("a conversation", () => {
         mentions: [bob.id],
       });
       expect(named.replies.map((row) => row.agentId)).toEqual([bob.id]);
-      await world.settled(conversation.id, named.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(named.replies[0]).id,
+        "done",
+      );
 
       // Its own context, under its own name: the two agents' are apart.
       const adaSession = await world.session(conversation.id, ada.id);
@@ -1423,7 +1529,7 @@ describe("a conversation", () => {
       expect(bobSession).not.toBe(adaSession);
       // Its first wake holds none of the chat, so it is told all of it: what was said, and by
       // whom, in a session that holds none of it.
-      const first4Bob = told.find((turn) => turn.by === "Bob")!;
+      const first4Bob = expectPresent(told.find((turn) => turn.by === "Bob"));
       expect(first4Bob.input).toContain(
         "Every message of this conversation is below",
       );
@@ -1431,10 +1537,8 @@ describe("a conversation", () => {
       expect(first4Bob.input).toContain("Ada:\nAda's view.");
       expect(first4Bob.input).toContain("what do you think?");
       // Both stand at the end of what they have been shown, up to their own reply's row.
-      const marks = world.host.store.all<{
-        agent_id: string;
-        last_seq: number;
-      }>(
+      const marks = world.host.store.readAll(
+        rowOf({ agent_id: sqlText, last_seq: sqlNumber }),
         "SELECT agent_id, last_seq FROM participant WHERE conversation_id = ? ORDER BY invited_at, rowid",
         conversation.id,
       );
@@ -1459,7 +1563,11 @@ describe("reading back", () => {
         conversationId: conversation.id,
         text: "go",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       const sessionId = await world.session(conversation.id, agent.id);
 
       type Page = SessionHistoryResult & { hasMore?: boolean };
@@ -1474,7 +1582,7 @@ describe("reading back", () => {
       expect(newest.hasMore).toBe(true);
       const older = await world.call<Page>("sessions", "history", {
         session: sessionId,
-        beforeSeq: newest.rows[0]!.seq,
+        beforeSeq: expectPresent(newest.rows[0]).seq,
       });
       expect(older.rows.map((row) => row.message.role)).toEqual([
         "user",
@@ -1485,7 +1593,7 @@ describe("reading back", () => {
       await refused(
         world.call("sessions", "image", {
           session: sessionId,
-          entryId: older.rows[0]!.entryId,
+          entryId: expectPresent(older.rows[0]).entryId,
           index: 0,
         }),
         "not_found",
@@ -1498,7 +1606,7 @@ describe("reading back", () => {
       expect(opened.session).toBe(sessionId);
       await expect(
         world.call("sessions", "resync", { session: "no-such-session" }),
-      ).rejects.toThrow(/no session/);
+      ).rejects.toThrow(/no session/u);
     } finally {
       await world.stop();
     }
@@ -1514,8 +1622,12 @@ describe("reading back", () => {
           conversationId: conversation.id,
           text: `go ${at}`,
         });
-        replies.push(sent.replies[0]!.id);
-        await world.settled(conversation.id, sent.replies[0]!.id, "done");
+        replies.push(expectPresent(sent.replies[0]).id);
+        await world.settled(
+          conversation.id,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
       }
       const listed = () =>
         (
@@ -1630,7 +1742,11 @@ describe("reading back", () => {
         conversationId: conversation.id,
         text: "First topic with Ada",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const adaSession = await world.session(conversation.id, ada.id);
       expect(world.core(adaSession)?.cwd).toBe(ada.home);
 
@@ -1654,7 +1770,11 @@ describe("reading back", () => {
         conversationId: conversation.id,
         text: "Continue with Bob",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       const bobSession = await world.session(conversation.id, bob.id);
       expect(world.core(bobSession)?.cwd).toBe(bob.home);
       // Bob's new session is given every message, including what Ada answered.
@@ -1675,7 +1795,11 @@ describe("reading back", () => {
         conversationId: conversation.id,
         text: "Brand new chapter",
       });
-      await world.settled(conversation.id, third.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(third.replies[0]).id,
+        "done",
+      );
       expect(told[2]).toContain("Brand new chapter");
       expect(told[2]).not.toContain("First topic with Ada");
       expect(told[2]).not.toContain("Continue with Bob");
@@ -1690,10 +1814,14 @@ describe("reading back", () => {
     const world = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", async (turn) => {
-          if (speakBeforeAbort) turn.say("partial output");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          if (speakBeforeAbort) {
+            turn.say("partial output");
+          }
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
+          });
         }),
       ),
     });
@@ -1720,12 +1848,20 @@ describe("reading back", () => {
         text: "typo message",
         attachments: ["att-1"],
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "working",
+      );
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
-        messageId: first.replies[0]!.id,
+        messageId: expectPresent(first.replies[0]).id,
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "stopped",
+      );
 
       const retracted = await world.call<ConversationResults["retract"]>(
         "conversations",
@@ -1746,12 +1882,20 @@ describe("reading back", () => {
         text: "fixed message",
         attachments: ["att-1"],
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "working",
+      );
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
-        messageId: second.replies[0]!.id,
+        messageId: expectPresent(second.replies[0]).id,
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "stopped",
+      );
       const kept = await world.call<ConversationResults["retract"]>(
         "conversations",
         "retract",
@@ -1772,7 +1916,11 @@ describe("reading back", () => {
         conversationId: conversation.id,
         text: "keep partial",
       });
-      await world.settled(conversation.id, third.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(third.replies[0]).id,
+        "working",
+      );
       const sessionId = await world.session(conversation.id, agent.id);
       await until(() => {
         const streaming = world.core(sessionId)?.streaming as
@@ -1787,9 +1935,13 @@ describe("reading back", () => {
       }, "partial output before stop");
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
-        messageId: third.replies[0]!.id,
+        messageId: expectPresent(third.replies[0]).id,
       });
-      await world.settled(conversation.id, third.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(third.replies[0]).id,
+        "stopped",
+      );
       const notRetracted = await world.call<ConversationResults["retract"]>(
         "conversations",
         "retract",

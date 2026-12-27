@@ -15,9 +15,11 @@ export function formatTaskResultText(
 export function parseTaskResultText(
   text: string,
 ): { title: string; number: number; body: string } | undefined {
-  const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/.exec(text);
+  const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/u.exec(text);
   const title = header?.[1];
-  if (!header || !title) return undefined;
+  if (!header || title === undefined || title === "") {
+    return undefined;
+  }
   return {
     title,
     number: Number(header[2]),
@@ -73,7 +75,9 @@ export type ToolBlock = Extract<RunBlock, { type: "tool" }>;
  */
 export function savedTools(data: Record<string, unknown>): ToolBlock[] {
   const saved = data.activity;
-  if (!Array.isArray(saved)) return [];
+  if (!Array.isArray(saved)) {
+    return [];
+  }
   return saved.flatMap((entry: Partial<ToolActivity> | null) =>
     typeof entry?.id === "string" && typeof entry.name === "string"
       ? [
@@ -101,7 +105,9 @@ export function splitReply(blocks: readonly RunBlock[]): {
   answer: RunBlock[];
 } {
   let end = blocks.length;
-  while (end > 0 && blocks[end - 1]!.type === "text") end -= 1;
+  while (end > 0 && blocks.at(end - 1)?.type === "text") {
+    end -= 1;
+  }
   return { steps: blocks.slice(0, end), answer: blocks.slice(end) };
 }
 
@@ -112,7 +118,7 @@ export function savedBlocks(message: {
 }): RunBlock[] {
   const tools = savedTools(message.data);
   const saved = message.data.process;
-  if (!Array.isArray(saved))
+  if (!Array.isArray(saved)) {
     return [
       ...(message.thinking === ""
         ? []
@@ -125,6 +131,7 @@ export function savedBlocks(message: {
           ]),
       ...tools,
     ];
+  }
   const byId = new Map(tools.map((tool) => [tool.id, tool]));
   return saved.flatMap((step: Partial<ProcessStep> | null, at): RunBlock[] => {
     if (step?.type === "tool") {
@@ -133,7 +140,9 @@ export function savedBlocks(message: {
       const tool = byId.get(String(step.id));
       return tool === undefined ? [] : [tool];
     }
-    if (step?.type === "steer") return [{ type: "steer", id: `step${at}` }];
+    if (step?.type === "steer") {
+      return [{ type: "steer", id: `step${at}` }];
+    }
     return (step?.type === "thinking" || step?.type === "text") &&
       typeof step.text === "string"
       ? [{ type: step.type, id: `step${at}`, text: step.text }]
@@ -234,8 +243,9 @@ function runStart(
   rows.forEach((row, index) => {
     if (
       runFrom === undefined ? row.message.role === "user" : row.seq <= runFrom
-    )
+    ) {
       start = index + 1;
+    }
   });
   return start;
 }
@@ -248,7 +258,9 @@ export function streamDrawn(
   rows: readonly ViewMessageRow[],
   streaming: AgentMessage | undefined,
 ): streaming is AgentMessage {
-  if (streaming?.role !== "assistant") return false;
+  if (streaming?.role !== "assistant") {
+    return false;
+  }
   const stamp = stampOf(streaming);
   return (
     stamp > 0 &&
@@ -316,16 +328,24 @@ function blocksFrom(
   // to its row: the page draws them as the same elements throughout, so the words already shown
   // are not drawn again when it lands, and the next message's words are drawn fresh. A row without
   // a time falls back to its entry.
-  const add = (fallback: string, message: AgentMessage) => {
+  const add = (fallback: string, message: AgentMessage): void => {
     const stamp = stampOf(message);
     const id = stamp > 0 ? `at${stamp}` : fallback;
     contentOf(message).forEach((part, index) => {
       const key = `${id}:${index}`;
-      if (part.type === "thinking" && part.thinking)
+      if (
+        part.type === "thinking" &&
+        part.thinking !== undefined &&
+        part.thinking !== ""
+      ) {
         blocks.push({ type: "thinking", id: key, text: part.thinking });
-      else if (part.type === "text" && part.text)
+      } else if (
+        part.type === "text" &&
+        part.text !== undefined &&
+        part.text !== ""
+      ) {
         blocks.push({ type: "text", id: key, text: part.text });
-      else if (part.type === "toolCall" && part.id !== undefined) {
+      } else if (part.type === "toolCall" && part.id !== undefined) {
         const block: ToolBlock = {
           type: "tool",
           id: part.id,
@@ -337,15 +357,18 @@ function blocksFrom(
         blocks.push(block);
       }
     });
-    if (!log || message.role !== "assistant") return;
+    if (!log || message.role !== "assistant") {
+      return;
+    }
     const { stopReason, errorMessage } = message;
-    if (stopReason === "error" || stopReason === "aborted")
+    if (stopReason === "error" || stopReason === "aborted") {
       blocks.push({
         type: "error",
         id: `${id}:error`,
         aborted: stopReason === "aborted",
         text: errorMessage ?? "",
       });
+    }
   };
   let briefed = false;
   const run = rows.slice(start);
@@ -354,20 +377,22 @@ function blocksFrom(
     if (message.role === "user" && !log) {
       // The briefing is the run's first message; a user message after it, or after anything the
       // run said (the briefing may be out of the view's window), is a steer.
-      if (briefed || blocks.length > 0)
+      if (briefed || blocks.length > 0) {
         blocks.push({ type: "steer", id: row.entryId });
+      }
       briefed = true;
     } else if (message.role === "user") {
       const content = (message as { content?: unknown }).content;
       const text = typeof content === "string" ? content : resultText(message);
       const images = imagesOf(row.entryId, message);
-      if (log && briefed && (text !== "" || images.length > 0))
+      if (log && briefed && (text !== "" || images.length > 0)) {
         blocks.push({
           type: "user",
           id: row.entryId,
           text,
           ...(images.length > 0 ? { images } : {}),
         });
+      }
       briefed = true;
     } else if (message.role === "assistant") {
       add(row.entryId, message);
@@ -376,7 +401,9 @@ function blocksFrom(
       if (call !== undefined) {
         call.output = resultText(message);
         const images = imagesOf(row.entryId, message);
-        if (images.length > 0) call.images = images;
+        if (images.length > 0) {
+          call.images = images;
+        }
         call.details = message.details;
         call.status = message.isError ? "failed" : "completed";
       }
@@ -392,18 +419,25 @@ function blocksFrom(
       });
     }
   }
-  if (streamDrawn(run, streaming)) add("stream", streaming);
+  if (streamDrawn(run, streaming)) {
+    add("stream", streaming);
+  }
   return blocks;
 }
 
 /** The shell command a call ran, when its input says it ran one. */
 export function commandOf(input: unknown): string | undefined {
-  if (typeof input !== "object" || input === null) return undefined;
+  if (typeof input !== "object" || input === null) {
+    return undefined;
+  }
   const command =
     (input as { command?: unknown; cmd?: unknown }).command ??
     (input as { cmd?: unknown }).cmd;
-  if (typeof command === "string") return command;
-  if (Array.isArray(command) && command.every((p) => typeof p === "string"))
+  if (typeof command === "string") {
+    return command;
+  }
+  if (Array.isArray(command) && command.every((p) => typeof p === "string")) {
     return command.join(" ");
+  }
   return undefined;
 }

@@ -1,3 +1,4 @@
+import { Palette, Screen, type Layout } from "../../src/ui";
 import type { GenerativeUiDiffRefResult } from "@yuki/client-contracts";
 import {
   colorScheme,
@@ -8,7 +9,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Palette, palette, Screen, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { TimelineRowVisibility } from "../../src/pages/chat/timeline-visibility";
 import { Widget } from "../../src/pages/chat/widgets/widget";
@@ -19,7 +20,7 @@ const SAMPLE_CODE = [
   "$showExtra = false",
   'root = Walkthrough("Fix concurrent publish race", "Serialized per-artifact writes and guarded reconnect.", [sec1, sec2, checks, actions], "Low Risk", "success")',
   'sec1 = Section("1. Store write lock", [h1], "Prevents concurrent temp file overwrites.")',
-  'h1 = DiffHunk("apps/host/src/artifacts/store.ts", "@@ -142,3 +142,5 @@\\n const tmp = stagingPath(id);\\n-await rename(tmp, dest);\\n+await withLock(id, async () => {\\n+  await rename(tmp, dest);\\n+});", [a1], 142, "Serialized rename")',
+  String.raw`h1 = DiffHunk("apps/host/src/artifacts/store.ts", "@@ -142,3 +142,5 @@\n const tmp = stagingPath(id);\n-await rename(tmp, dest);\n+await withLock(id, async () => {\n+  await rename(tmp, dest);\n+});", [a1], 142, "Serialized rename")`,
   'a1 = Annotation(143, "Why changed", "Parallel publishes for the same artifactId previously raced on rename.", "warning")',
   'sec2 = Section("2. Live workspace hunk", [h2], "Fetched directly from host workspace.")',
   'h2 = DiffRef("apps/client/src/services/artifacts.ts", [a2], 0, "Reconnect version guard")',
@@ -35,7 +36,9 @@ const OFFSCREEN_CODE = [
 
 function FixtureApp() {
   const events = signal<string[]>([]);
-  const log = (entry: string) => events.update((prev) => [...prev, entry]);
+  const log = (entry: string) => {
+    events.update((prev) => [...prev, entry]);
+  };
   const c = () => palette(colorScheme());
   const mountRev = signal(0);
   const offscreenNear = signal(false);
@@ -129,14 +132,18 @@ function FixtureApp() {
               <View
                 role="button"
                 accessibilityLabel="Remount OpenUi"
-                onPress={() => mountRev.update((n) => n + 1)}
+                onPress={() => {
+                  mountRev.update((n) => n + 1);
+                }}
               >
                 <Text>Remount OpenUi</Text>
               </View>
               <View
                 role="button"
                 accessibilityLabel="Reveal offscreen row"
-                onPress={() => offscreenNear.set(true)}
+                onPress={() => {
+                  offscreenNear.set(true);
+                }}
               >
                 <Text>Reveal offscreen row</Text>
               </View>
@@ -151,10 +158,12 @@ function FixtureApp() {
                     }}
                     conversationId="conv-1"
                     messageId="msg-1"
-                    onDraft={(text) => log(`draft:${text}`)}
-                    onOpenFile={(ref) =>
-                      log(`openFile:${ref.path}:${String(ref.line ?? 0)}`)
-                    }
+                    onDraft={(text) => {
+                      log(`draft:${text}`);
+                    }}
+                    onOpenFile={(ref) => {
+                      log(`openFile:${ref.path}:${String(ref.line ?? 0)}`);
+                    }}
                   />
                 )}
               </Each>

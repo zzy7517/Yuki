@@ -10,7 +10,11 @@ test("upward displacement >= 24px (wheel, touch, or scrollbar thumb drag) immedi
   const stickingEvents: boolean[] = [];
   const scroller = createStickToBottom({
     now: () => clock,
-    callbacks: { onStickingChange: (next) => stickingEvents.push(next) },
+    callbacks: {
+      onStickingChange: (next) => {
+        stickingEvents.push(next);
+      },
+    },
   });
 
   // Resting at bottom.
@@ -195,9 +199,15 @@ test("scroll callbacks fire strictly on boolean edges, not per scrolled pixel", 
   const scroller = createStickToBottom({
     now: () => clock,
     callbacks: {
-      onStickingChange: () => stickingCalls++,
-      onNearEndChange: () => nearEndCalls++,
-      onFarFromEndChange: () => farCalls++,
+      onStickingChange: () => {
+        stickingCalls++;
+      },
+      onNearEndChange: () => {
+        nearEndCalls++;
+      },
+      onFarFromEndChange: () => {
+        farCalls++;
+      },
     },
   });
 

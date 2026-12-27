@@ -1,3 +1,5 @@
+import { type Layout, Fonts, Palette, Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   BoardTaskDetail,
@@ -10,7 +12,7 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { ChatWidth } from "../../src/pages/settings/appearance";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import {
   colorScheme,
   signal,
@@ -20,7 +22,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Fonts, Palette, palette, Screen } from "../../src/components";
+
 import type { PaletteId } from "../../src/components/palettes";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Workspace } from "../../src/app/workspace";
@@ -150,7 +152,7 @@ function buildCrowdedTasks(): BoardTaskView[] {
     { length: 215 },
     (_, i) => {
       const num = i + 1;
-      const proj = baseProjects[i % baseProjects.length]!;
+      const proj = expectPresent(baseProjects[i % baseProjects.length]);
       return {
         id: `t-done-${num}`,
         number: num,
@@ -162,7 +164,7 @@ function buildCrowdedTasks(): BoardTaskView[] {
         conversationId: "conv-leader",
         originConversationId: "conv-leader",
         createdBy: { kind: "agent", agentId: "ada" },
-        assigneeAgentId: baseAgents[i % baseAgents.length]!.id,
+        assigneeAgentId: expectPresent(baseAgents[i % baseAgents.length]).id,
         runStatus: "completed",
         lastActivityAt: fixedNow - (300 - i) * 3_600_000,
         comments: 1,
@@ -313,7 +315,7 @@ function buildCrowdedTasks(): BoardTaskView[] {
   ];
 
   const activeOpen: BoardTaskView[] = openSpecs.map((spec, idx) => {
-    const proj = baseProjects[spec.projectIdx]!;
+    const proj = expectPresent(baseProjects[spec.projectIdx]);
     return {
       id: `t-open-${spec.number}`,
       number: spec.number,
@@ -342,8 +344,12 @@ function buildCrowdedTasks(): BoardTaskView[] {
 }
 
 function buildTasks(scenario: string): BoardTaskView[] {
-  if (scenario === "empty") return [];
-  if (scenario === "crowded") return buildCrowdedTasks();
+  if (scenario === "empty") {
+    return [];
+  }
+  if (scenario === "crowded") {
+    return buildCrowdedTasks();
+  }
   if (scenario === "reviews") {
     const delivery = (
       number: number,
@@ -985,9 +991,10 @@ export function DispatchFixture(props: {
       revisions: {},
       sections: { task: detailOf(item), activity: [] },
     };
-    const execId = item.assigneeAgentId?.startsWith("runtime:")
-      ? "mira"
-      : (item.assigneeAgentId ?? "ada");
+    const execId =
+      item.assigneeAgentId?.startsWith("runtime:") === true
+        ? "mira"
+        : (item.assigneeAgentId ?? "ada");
     convTargets[`conversations.exec-${item.id}`] = {
       version: 1,
       revisions: {},
@@ -1038,7 +1045,7 @@ export function DispatchFixture(props: {
             {
               id: `review:move-${task.number}:report-${task.number}`,
               taskId: task.id,
-              at: task.waitPeriods.at(-1)!.start,
+              at: expectPresent(task.waitPeriods.at(-1)).start,
               summary:
                 "Updated the task layout and verified the status indicators on desktop and phone.",
             },
@@ -1122,15 +1129,18 @@ export function DispatchFixture(props: {
       const current =
         (state.targets.tasks?.sections.list as BoardTaskView[]) ?? [];
       const next = current.map((one) => {
-        if (one.id !== taskId) return one;
+        if (one.id !== taskId) {
+          return one;
+        }
         const result = { ...one, ...patch };
         if (patch.status && patch.status !== one.status && !patch.waitPeriods) {
           const at = Date.now();
           const periods = (one.waitPeriods ?? []).map((p) =>
             p.end === undefined ? { ...p, end: at } : p,
           );
-          if (patch.status === "later" || patch.status === "in_review")
+          if (patch.status === "later" || patch.status === "in_review") {
             periods.push({ status: patch.status, start: at });
+          }
           result.waitPeriods = periods;
         }
         return result;
@@ -1176,7 +1186,7 @@ export function DispatchFixture(props: {
       const task = [...tasks, ...archivedTasks].find(
         (item) => item.id === (args as { taskId: string }).taskId,
       );
-      if (task)
+      if (task) {
         return {
           branch: `yuki/task-${task.number}`,
           path: `/w/${task.id}`,
@@ -1185,6 +1195,7 @@ export function DispatchFixture(props: {
           minus: 0,
           truncated: false,
         };
+      }
     }
     if (target === "inbox" && action === "review") {
       const { taskId, decision } = args as { taskId: string; decision: string };
@@ -1202,8 +1213,9 @@ export function DispatchFixture(props: {
     }
     if (target === "tasks" && action === "update") {
       const payload = args as { taskId: string; status?: BoardTaskStatus };
-      if (payload.status)
+      if (payload.status) {
         mutateTask(payload.taskId, { status: payload.status });
+      }
       return { ok: true };
     }
     if (target === "tasks" && action === "removeDependency") {
@@ -1338,7 +1350,7 @@ export function DispatchFixture(props: {
                   <View
                     role="button"
                     accessibilityLabel="Simulate reassign t-191"
-                    onPress={() =>
+                    onPress={() => {
                       mutateTask("t-191", {
                         assigneeAgentId: "kai",
                         status: "in_review",
@@ -1347,8 +1359,8 @@ export function DispatchFixture(props: {
                           { status: "in_review", start: fixedNow - 120_000 },
                         ],
                         runFinishedAt: fixedNow - 120_000,
-                      })
-                    }
+                      });
+                    }}
                   >
                     <Text>Reassign 191</Text>
                   </View>
@@ -1357,7 +1369,9 @@ export function DispatchFixture(props: {
                       <View
                         role="button"
                         accessibilityLabel={state()}
-                        onPress={() => simulate(state())}
+                        onPress={() => {
+                          simulate(state());
+                        }}
                       >
                         <Text>{state()}</Text>
                       </View>
@@ -1373,12 +1387,12 @@ export function DispatchFixture(props: {
                   <View
                     role="button"
                     accessibilityLabel="Accept"
-                    onPress={() =>
+                    onPress={() => {
                       mutateTask(`t-${targetNumber}`, {
                         status: "done",
                         completedAt: Date.now(),
-                      })
-                    }
+                      });
+                    }}
                   >
                     <Text>Accept</Text>
                   </View>
@@ -1393,7 +1407,9 @@ export function DispatchFixture(props: {
                   taskId={openTaskId()}
                   onOpen={openTaskId.set}
                   onRelatedTask={openTaskId.set}
-                  onClose={() => openTaskId.set("")}
+                  onClose={() => {
+                    openTaskId.set("");
+                  }}
                   onCreate={() => {}}
                 />
               </If>

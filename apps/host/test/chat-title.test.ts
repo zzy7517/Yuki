@@ -3,6 +3,7 @@
  * first message gave it, once, when one was chosen in the settings. Its own session, its own
  * spending, and never a hand-typed name written over.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
 import type {
   ChatNamingSettings,
@@ -54,16 +55,9 @@ const nameOf = (one: World, conversationId: string): string | undefined =>
 
 /** A moment for what runs after a message to have had its say. */
 const settle = (ms = 120): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Rows of the host's own tables, which a page does not read. */
-function rows<T extends Record<string, unknown>>(
-  one: World,
-  sql: string,
-  ...params: (string | number | null)[]
-): T[] {
-  return one.host.store.all<T>(sql, ...params);
-}
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 describe("the naming settings", () => {
   it("publishes global ADHD mode independently of title settings and skips naming sessions", async () => {
@@ -142,10 +136,10 @@ describe("the naming settings", () => {
       model: null,
     });
     expect(() => saveChatSettings(settings, { mode: "loud" })).toThrow(
-      /mode is one of/,
+      /mode is one of/u,
     );
     expect(() => saveChatSettings(settings, { agentId: 4 })).toThrow(
-      /agentId is an id/,
+      /agentId is an id/u,
     );
     // What was refused changed nothing.
     expect(namingSettings(settings)).toEqual({
@@ -162,13 +156,15 @@ describe("a chat named through an agent", () => {
     const one = await World.start({ runtimes: registryOf(agent.runtime) });
     try {
       const { conversation } = await one.chat();
+      const availableAgents = one.agents();
+      const agentId = expectPresent(availableAgents[0]).id;
       const { settings } = await one.call<ConversationResults["setSettings"]>(
         "conversations",
         "setSettings",
-        { mode: "refined", agentId: (await one.agents())[0]!.id },
+        { mode: "refined", agentId },
       );
       expect(settings.mode).toBe("refined");
-      expect(settingsOf(one)?.agentId).toBe((await one.agents())[0]!.id);
+      expect(settingsOf(one)?.agentId).toBe(agentId);
 
       const first = await one.send({
         conversationId: conversation.id,
@@ -246,7 +242,11 @@ describe("a chat named through an agent", () => {
       });
       for (const text of ["Fix the login bug", "More context"]) {
         const sent = await one.send({ conversationId: conversation.id, text });
-        await one.settled(conversation.id, sent.replies[0]!.id, "done");
+        await one.settled(
+          conversation.id,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
         await until(
           () => nameOf(one, conversation.id) === "Fallback title",
           "fallback title",
@@ -283,7 +283,7 @@ describe("a chat named through an agent", () => {
       // The reply the message woke is not held up by the tidy that failed.
       const reply = await one.settled(
         conversation.id,
-        sent.replies[0]!.id,
+        expectPresent(sent.replies[0]).id,
         "done",
       );
       expect(reply.text).toBe("Here you go.");
@@ -316,9 +316,11 @@ describe("a chat named through an agent", () => {
             return;
           }
           // Never answers: the host has to stop waiting by itself.
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
+          });
         }),
       ),
       namingTimeoutMs: 80,
@@ -333,15 +335,18 @@ describe("a chat named through an agent", () => {
         conversationId: conversation.id,
         text: "Fix the login bug",
       });
-      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await one.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       await until(
         () => one.logs.some((line) => line.startsWith("[naming]")),
         "the tidy to time out",
       );
       expect(nameOf(one, conversation.id)).toBe("Fix the login bug");
       expect(
-        rows<{ retired: number }>(
-          one,
+        one.host.store.all(
           "SELECT retired FROM session WHERE purpose = 'naming'",
         ),
       ).toEqual([{ retired: 1 }]);
@@ -352,7 +357,9 @@ describe("a chat named through an agent", () => {
 
   it("drops what it answered when a person renamed the chat meanwhile", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const one = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", async (turn) => {
@@ -377,7 +384,11 @@ describe("a chat named through an agent", () => {
         text: "Fix the login bug",
       });
       // The reply is done while the tidy is still out: the chat waits for neither.
-      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await one.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       await until(
         () => nameOf(one, conversation.id) === "Fix the login bug",
         "the derived title",
@@ -416,21 +427,16 @@ describe("a chat named through an agent", () => {
       // The chat's own side is the one it points at, and the only session it has.
       const members = one.members(conversation.id);
       expect(members).toHaveLength(1);
-      const chatSession = members[0]!.sessionId!;
+      const chatSession = expectPresent(expectPresent(members[0]).sessionId);
       expect(chatSession).not.toBeNull();
       // The tidy is a session of its own, retired and belonging to no chat's side.
-      const naming = rows<{
-        id: string;
-        conversation_id: string;
-        task_id: null;
-      }>(
-        one,
+      const naming = one.host.store.all(
         "SELECT id, conversation_id, task_id FROM session WHERE purpose = 'naming' AND retired = 1",
       );
       expect(naming).toHaveLength(1);
-      expect(naming[0]!.conversation_id).toBe(conversation.id);
-      expect(naming[0]!.task_id).toBeNull();
-      expect(naming[0]!.id).not.toBe(chatSession);
+      expect(expectPresent(naming[0]).conversation_id).toBe(conversation.id);
+      expect(expectPresent(naming[0]).task_id).toBeNull();
+      expect(expectPresent(naming[0]).id).not.toBe(chatSession);
       // The chat's own transcript holds the conversation, never the words of a tidy.
       const said = one
         .transcript(chatSession)
@@ -515,7 +521,7 @@ describe("a chat named through an agent", () => {
         text: "Fix the login bug",
         mentions: [ada.id],
       });
-      await one.settled(topic.id, sent.replies[0]!.id, "done");
+      await one.settled(topic.id, expectPresent(sent.replies[0]).id, "done");
       const { conversation } = await one.call<
         ConversationResults["regenerateName"]
       >("conversations", "regenerateName", {
@@ -547,8 +553,7 @@ describe("a chat named through an agent", () => {
       // Nothing was named by it: no title written, and the session it ran in is gone.
       expect(nameOf(one, conversation.id)).toBe(before);
       expect(
-        rows<{ retired: number }>(
-          one,
+        one.host.store.all(
           "SELECT retired FROM session WHERE purpose = 'naming'",
         ),
       ).toEqual([{ retired: 1 }]);
@@ -586,8 +591,7 @@ describe("a chat named through an agent", () => {
         "the tidy to be counted",
       );
       // What it spent is the chat's, and belongs to no task (`session.task_id` is null).
-      const spending = rows<{ task_id: string | null; purpose: string }>(
-        one,
+      const spending = one.host.store.all(
         "SELECT session.task_id AS task_id, session.purpose AS purpose FROM usage JOIN session ON session.id = usage.session_id WHERE usage.conversation_id = ?",
         conversation.id,
       );
@@ -606,8 +610,11 @@ describe("a chat named through an agent", () => {
     const prompts: string[] = [];
     const base = runtimeOf("claude", (turn) => {
       prompts.push(turn.input);
-      if (turn.input.includes(ASKED_FOR_A_TITLE)) turn.say("Login bug fix");
-      else turn.say("Here you go.");
+      if (turn.input.includes(ASKED_FOR_A_TITLE)) {
+        turn.say("Login bug fix");
+      } else {
+        turn.say("Here you go.");
+      }
     });
     const observed: Runtime = {
       ...base,
@@ -644,16 +651,20 @@ describe("a chat named through an agent", () => {
       await one.settled(conversation.id, sent.message.id, "done");
 
       const namingOpen = opened.find((opt) => opt.name?.includes("naming"));
-      const chatOpen = opened.find((opt) => !opt.name?.includes("naming"));
+      const chatOpen = opened.find(
+        (opt) => opt.name?.includes("naming") !== true,
+      );
       expect(chatOpen).toBeDefined();
       expect(namingOpen).toBeDefined();
       // The chat session gets the agent's instructions and conversation tools; the naming one gets neither.
-      expect(chatOpen!.appendSystemPrompt).toContain(
+      expect(expectPresent(chatOpen).appendSystemPrompt).toContain(
         "ALWAYS ANSWER IN STRICT JSON ONLY",
       );
-      expect(chatOpen!.mcpServers?.length ?? 0).toBeGreaterThan(0);
-      expect(namingOpen!.appendSystemPrompt).toBeUndefined();
-      expect(namingOpen!.mcpServers).toBeUndefined();
+      expect(expectPresent(chatOpen).mcpServers?.length ?? 0).toBeGreaterThan(
+        0,
+      );
+      expect(expectPresent(namingOpen).appendSystemPrompt).toBeUndefined();
+      expect(expectPresent(namingOpen).mcpServers).toBeUndefined();
       const namingPromptSent = prompts.find((p) =>
         p.includes(ASKED_FOR_A_TITLE),
       );
@@ -669,8 +680,12 @@ describe("a chat named through an agent", () => {
   it("does not block later calls on the same connection while regenerating, so a manual rename wins CAS", async () => {
     let release!: () => void;
     let started!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const entered = new Promise<void>((resolve) => (started = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     let count = 0;
     const one = await World.start({
       runtimes: registryOf(
@@ -838,7 +853,9 @@ describe("a chat named through an agent", () => {
 
   it("does not prompt or leak a session that finished opening after the timeout", async () => {
     let releaseOpen!: () => void;
-    const openGate = new Promise<void>((resolve) => (releaseOpen = resolve));
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
     let prompted = false;
     let disposed = false;
     const base = runtimeOf("claude", () => {
@@ -874,10 +891,9 @@ describe("a chat named through an agent", () => {
         { agentId: ada.id },
       );
       expect(tried.title).toBeNull();
-      expect(tried.error).toMatch(/did not answer within/);
+      expect(tried.error).toMatch(/did not answer within/u);
       expect(
-        rows<{ retired: number }>(
-          one,
+        one.host.store.all(
           "SELECT retired FROM session WHERE purpose = 'naming'",
         ),
       ).toEqual([{ retired: 1 }]);
@@ -895,8 +911,12 @@ describe("a chat named through an agent", () => {
   it("keeps an in-flight naming session running when the chat's context is cleared", async () => {
     let release!: () => void;
     let entered!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const namingStarted = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const namingStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
     const one = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", async (turn) => {
@@ -920,7 +940,11 @@ describe("a chat named through an agent", () => {
         conversationId: conversation.id,
         text: "Fix the login bug",
       });
-      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await one.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       await namingStarted;
 
       const cleared = await one.call<ConversationResults["resetContext"]>(
@@ -963,8 +987,7 @@ describe("a chat named through an agent", () => {
     });
     try {
       expect(
-        rows<{ retired: number }>(
-          second,
+        second.host.store.all(
           "SELECT retired FROM session WHERE id = 'orphan-naming'",
         ),
       ).toEqual([{ retired: 1 }]);

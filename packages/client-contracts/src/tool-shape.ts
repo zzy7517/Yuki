@@ -1,6 +1,6 @@
-import type { ToolBlock } from "./run";
+import { isList, isRecord } from "@yuki/json";
+import { type ToolBlock, commandOf } from "./run";
 import { createPatch } from "diff";
-import { commandOf } from "./run";
 
 // What a tool call was, read from the shape of what it was called with rather than from its name:
 // Claude Code's `Edit` and Codex's `fileChange` are one thing to a reader (a file
@@ -43,9 +43,6 @@ type ToolShape =
 
 type Fields = Record<string, unknown>;
 
-const isRecord = (value: unknown): value is Fields =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const str = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
 
@@ -58,17 +55,22 @@ export function shapeOf(block: ToolBlock): ToolShape {
     (block.name === "commandExecution" && isRecord(input)
       ? str(input.input)
       : undefined);
-  if (command !== undefined) return { kind: "command", command };
-  if (!isRecord(input)) return { kind: "other" };
+  if (command !== undefined) {
+    return { kind: "command", command };
+  }
+  if (!isRecord(input)) {
+    return { kind: "other" };
+  }
   const path = str(input.file_path) ?? str(input.path) ?? "";
 
   // An edit may keep the patch it applied.
   const applied = str(details.patch);
-  if (applied !== undefined && applied !== "")
+  if (applied !== undefined && applied !== "") {
     return { kind: "patch", files: [{ path, patch: applied }] };
+  }
   // Claude Code's Edit and MultiEdit, before the result is back.
   const pairs = editPairs(input);
-  if (pairs.length > 0)
+  if (pairs.length > 0) {
     return {
       kind: "patch",
       files: [
@@ -80,20 +82,28 @@ export function shapeOf(block: ToolBlock): ToolShape {
         },
       ],
     };
+  }
   // Codex's fileChange: its input is the changes, as JSON text.
   const changes = codexChanges(input);
-  if (changes.length > 0) return { kind: "patch", files: changes };
+  if (changes.length > 0) {
+    return { kind: "patch", files: changes };
+  }
   const content = str(input.content);
-  if (path !== "" && content !== undefined)
+  if (path !== "" && content !== undefined) {
     return { kind: "write", path, content };
+  }
   const items = planItems(input, details);
-  if (items.length > 0) return { kind: "plan", items };
+  if (items.length > 0) {
+    return { kind: "plan", items };
+  }
   return { kind: "other" };
 }
 
 function editPairs(input: Fields): [string, string][] {
   const one = (edit: unknown): [string, string] | undefined => {
-    if (!isRecord(edit)) return undefined;
+    if (!isRecord(edit)) {
+      return undefined;
+    }
     const before = str(edit.old_string) ?? str(edit.oldText);
     const after = str(edit.new_string) ?? str(edit.newText);
     return before === undefined || after === undefined
@@ -101,7 +111,9 @@ function editPairs(input: Fields): [string, string][] {
       : [before, after];
   };
   const top = one(input);
-  if (top !== undefined) return [top];
+  if (top !== undefined) {
+    return [top];
+  }
   return Array.isArray(input.edits)
     ? input.edits.flatMap((edit) => {
         const pair = one(edit);
@@ -126,16 +138,23 @@ function codexChanges(input: Fields): FilePatch[] {
       return [];
     }
   }
-  if (isRecord(changes))
+  if (isRecord(changes)) {
     changes = Object.entries(changes).map(([path, change]) => ({
       ...(isRecord(change) ? change : {}),
       path,
     }));
-  if (!Array.isArray(changes)) return [];
+  }
+  if (!Array.isArray(changes)) {
+    return [];
+  }
   return changes.flatMap((change): FilePatch[] => {
-    if (!isRecord(change)) return [];
+    if (!isRecord(change)) {
+      return [];
+    }
     const path = str(change.path);
-    if (path === undefined) return [];
+    if (path === undefined) {
+      return [];
+    }
     const kind = isRecord(change.kind)
       ? str(change.kind.type)
       : str(change.kind);
@@ -156,27 +175,35 @@ function codexChanges(input: Fields): FilePatch[] {
 
 function planItems(input: Fields, details: Fields): PlanItem[] {
   const item = (value: unknown): PlanItem | undefined => {
-    if (!isRecord(value)) return undefined;
+    if (!isRecord(value)) {
+      return undefined;
+    }
     const content = str(value.content) ?? str(value.step) ?? str(value.subject);
     return content === undefined
       ? undefined
       : { content, status: str(value.status) ?? "pending" };
   };
-  const list = (value: unknown) =>
+  const list = (value: unknown): PlanItem[] =>
     Array.isArray(value) ? value.flatMap((entry) => item(entry) ?? []) : [];
   // Claude Code's TodoWrite, Codex's update_plan.
   const written = list(input.todos ?? input.plan);
-  if (written.length > 0) return written;
+  if (written.length > 0) {
+    return written;
+  }
   // Step tools answer with the step, or the whole list.
   const listed = list(details.tasks);
-  if (listed.length > 0) return listed;
+  if (listed.length > 0) {
+    return listed;
+  }
   const one = item(details.task);
   return one === undefined ? [] : [one];
 }
 
 /** Where a command's whole output went when what it printed was cut. */
 export function fullOutputOf(block: ToolBlock): string | undefined {
-  if (!isRecord(block.details)) return undefined;
+  if (!isRecord(block.details)) {
+    return undefined;
+  }
   const truncation = block.details.truncation;
   const truncated =
     (isRecord(truncation) && truncation.truncated === true) ||
@@ -186,8 +213,9 @@ export function fullOutputOf(block: ToolBlock): string | undefined {
 }
 
 export function childrenOf(block: ToolBlock): ChildStep[] {
-  if (!isRecord(block.details) || !Array.isArray(block.details.children))
+  if (!isRecord(block.details) || !Array.isArray(block.details.children)) {
     return [];
+  }
   return block.details.children.filter(
     (child): child is ChildStep =>
       isRecord(child) &&
@@ -222,24 +250,46 @@ const PREFERRED = [
 ];
 
 export function summarizeArgs(args: unknown, limit = 60): string {
-  if (args === undefined || args === null) return "";
-  if (typeof args === "string") return cut(args, limit);
-  if (typeof args !== "object") return cut(String(args), limit);
-  const record = args as Record<string, unknown>;
-  for (const key of PREFERRED) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim().length > 0)
-      return cut(value, limit);
+  if (args === undefined || args === null) {
+    return "";
   }
-  for (const value of Object.values(record)) {
-    if (typeof value === "string" && value.trim().length > 0)
+  if (typeof args === "string") {
+    return cut(args, limit);
+  }
+  if (isList(args)) {
+    const example = args.find(
+      (value): value is string =>
+        typeof value === "string" && value.trim().length > 0,
+    );
+    return example === undefined ? "" : cut(example, limit);
+  }
+  if (
+    typeof args === "number" ||
+    typeof args === "boolean" ||
+    typeof args === "bigint" ||
+    typeof args === "symbol"
+  ) {
+    return cut(String(args), limit);
+  }
+  if (!isRecord(args)) {
+    return "";
+  }
+  for (const key of PREFERRED) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim().length > 0) {
       return cut(value, limit);
+    }
+  }
+  for (const value of Object.values(args)) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return cut(value, limit);
+    }
   }
   return "";
 }
 
 function cut(text: string, limit: number): string {
   // Newlines become spaces: a multi-line command in a one-line row is a broken layout.
-  const squashed = text.trim().replace(/\s+/g, " ");
+  const squashed = text.trim().replaceAll(/\s+/gu, " ");
   return squashed.length <= limit ? squashed : `${squashed.slice(0, limit)}…`;
 }

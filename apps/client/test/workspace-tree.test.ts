@@ -4,7 +4,7 @@ import type {
   WorkspaceDiffHunk,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import { hunkHeading, rowsOfHunk } from "../src/pages/chat/workspace-diff";
 import { changeRows, fileKeyOf } from "../src/pages/chat/workspace-change-rows";
@@ -62,7 +62,7 @@ const names = (nodes: readonly TreeNode[]): string[] =>
 test("change categories use whole path segments and common test and document names", () => {
   for (const path of [
     "apps/client/test/fixtures/view.tsx",
-    "TESTS\\data\\README.md",
+    String.raw`TESTS\data\README.md`,
     "lib/__tests__/setup.ts",
     "src/button.spec.tsx",
     "docs/example.test.js",
@@ -71,11 +71,12 @@ test("change categories use whole path segments and common test and document nam
     "LoginTests.swift",
     "login_spec.rb",
     "e2e/checkout.ts",
-  ])
+  ]) {
     expect(changeCategory(path)).toBe("tests");
+  }
   for (const path of [
     "packages/a/docs/diagram.png",
-    "doc\\guide.html",
+    String.raw`doc\guide.html`,
     "README",
     "CHANGELOG.md",
     "docs/spec.md",
@@ -83,8 +84,9 @@ test("change categories use whole path segments and common test and document nam
     "api.test.mdx",
     "guide.MDX",
     "api.rst",
-  ])
+  ]) {
     expect(changeCategory(path)).toBe("docs");
+  }
   for (const path of [
     "src/contest.ts",
     "docsify/config.ts",
@@ -92,8 +94,9 @@ test("change categories use whole path segments and common test and document nam
     "src/license.ts",
     "src/readme.js",
     "package.json",
-  ])
+  ]) {
     expect(changeCategory(path)).toBe("code");
+  }
 });
 
 test("category counts preserve Git order and use the new path while search includes the repository name", () => {
@@ -121,7 +124,7 @@ test("category counts preserve Git order and use the new path while search inclu
 test("file tree icons match names before compound and simple extensions", () => {
   const file = (path: string) => workspaceIconSource("file", path);
   const dir = (path: string) => workspaceIconSource("folder", path);
-  expect(file("apps\\client\\package.json")).toBe(file("package.json"));
+  expect(file(String.raw`apps\client\package.json`)).toBe(file("package.json"));
   expect(file("package.json")).not.toBe(file("config.json"));
   expect(file("src/main.test.ts")).toBe(file("main.spec.ts"));
   expect(file("main.test.ts")).not.toBe(file("main.ts"));
@@ -502,7 +505,9 @@ test("layers claim each file once, keep unclassified files and honor per-file fo
     "truncated",
   ]);
   const fold = rows.find((row) => row.kind === "diff-fold");
-  if (!fold || fold.kind !== "diff-fold") throw new Error("missing fold");
+  if (!fold) {
+    throw new Error("missing fold");
+  }
   expect(fold.hidden).toBe(6);
   const expanded = changeRows({
     ...input,

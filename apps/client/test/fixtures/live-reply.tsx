@@ -1,3 +1,4 @@
+import { Button, Label, Palette } from "../../src/ui";
 import type {
   AgentMessage,
   MemberView,
@@ -5,7 +6,7 @@ import type {
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, UrlScheme, View, windowSize } from "nsh";
-import { Button, Label, palette, Palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";
@@ -308,20 +309,23 @@ function kept(ending: Ending): Partial<MessageView> {
     { type: "text", text: note },
     { type: "tool", id: "t1" },
   ];
-  if (ending === "plain")
+  if (ending === "plain") {
     return {
       status: "done",
       text: plain,
       data: { process: [{ type: "text", text: plain }] },
     };
-  if (ending === "stopped")
+  }
+  if (ending === "stopped") {
     return { status: "stopped", text: "", data: { activity, process } };
-  if (ending === "failed")
+  }
+  if (ending === "failed") {
     return {
       status: "failed",
       text: "Provider said 500.",
       data: { activity, process, code: "run_failed" },
     };
+  }
   return {
     status: "done",
     text: answer,
@@ -528,7 +532,7 @@ function Fixture() {
       case "twice":
         return twice;
       case "runningTool":
-        return UrlScheme.url()?.includes("running-note")
+        return UrlScheme.url()?.includes("running-note") === true
           ? opened.slice(0, 2)
           : runningTool;
       case "planAndTools":
@@ -571,7 +575,9 @@ function Fixture() {
         version: 1,
         revisions: {},
         sections: {
-          list: [{ id: "ada", name: "Ada", runtime: pi ? "pi" : "claude" }],
+          list: [
+            { id: "ada", name: "Ada", runtime: pi === true ? "pi" : "claude" },
+          ],
         },
       },
       "sessions.s-ada": sessionTarget(),
@@ -595,7 +601,10 @@ function Fixture() {
     data:
       runFrom() === undefined
         ? {}
-        : { runFrom: runFrom(), ...(pi ? { taskRunId: "pi-run" } : {}) },
+        : {
+            runFrom: runFrom(),
+            ...(pi === true ? { taskRunId: "pi-run" } : {}),
+          },
     createdAt: at,
     updatedAt: at,
     ...(atWork()
@@ -771,7 +780,7 @@ function Fixture() {
           <Button
             label="Write more"
             // The run writes on a moment later, while the reader has the panel open.
-            onPress={() =>
+            onPress={() => {
               setTimeout(() => {
                 later.set([
                   row(6, {
@@ -786,8 +795,8 @@ function Fixture() {
                     "sessions.s-ada": sessionTarget(),
                   },
                 }));
-              }, 500)
-            }
+              }, 500);
+            }}
           />
           <Button
             label="Not started"
@@ -856,15 +865,30 @@ function Fixture() {
               }));
             }}
           />
-          <Button label="Queue" onPress={() => queued.set(true)} />
+          <Button
+            label="Queue"
+            onPress={() => {
+              queued.set(true);
+            }}
+          />
           <Button
             label="Finish"
-            onPress={() =>
-              ending.set(sessionMode() === "plain" ? "plain" : "done")
-            }
+            onPress={() => {
+              ending.set(sessionMode() === "plain" ? "plain" : "done");
+            }}
           />
-          <Button label="End stopped" onPress={() => ending.set("stopped")} />
-          <Button label="End failed" onPress={() => ending.set("failed")} />
+          <Button
+            label="End stopped"
+            onPress={() => {
+              ending.set("stopped");
+            }}
+          />
+          <Button
+            label="End failed"
+            onPress={() => {
+              ending.set("failed");
+            }}
+          />
           <Button
             label="Reload"
             onPress={() => {
@@ -899,7 +923,9 @@ function Fixture() {
             members={members()}
             onWidgetDraft={() => {}}
             onTask={() => {}}
-            onRetry={() => retried.update((n) => n + 1)}
+            onRetry={() => {
+              retried.update((n) => n + 1);
+            }}
             onReadDraft={() => {}}
             registerAction={() => () => {}}
           />

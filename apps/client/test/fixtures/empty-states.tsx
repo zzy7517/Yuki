@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { Tasks } from "../../src/pages/tasks/tasks";
 import { createHost, Host } from "../../src/services/host";
 
@@ -25,10 +26,14 @@ const task = (number: number, title: string) =>
 function Fixture() {
   const host = createHost();
   const retries = signal(0);
-  host.retry = () => retries.set(retries() + 1);
-  host.wake = () => retries.set(retries() + 1);
+  host.retry = () => {
+    retries.set(retries() + 1);
+  };
+  host.wake = () => {
+    retries.set(retries() + 1);
+  };
   host.state.update((state) => ({ ...state, status: "open" }));
-  const list = (tasks: BoardTaskView[]) =>
+  const list = (tasks: BoardTaskView[]) => {
     host.state.update((state) => ({
       ...state,
       missing: {},
@@ -37,24 +42,30 @@ function Fixture() {
         tasks: { version: 1, revisions: {}, sections: { list: tasks } },
       },
     }));
+  };
   return (
     <Host.Provider value={host}>
       <View style={{ flexDirection: "row" }}>
         <Button
           label="Fail"
-          onPress={() =>
+          onPress={() => {
             host.state.update((state) => ({
               ...state,
               missing: { ...state.missing, tasks: true },
-            }))
-          }
+            }));
+          }}
         />
-        <Button label="Load none" onPress={() => list([])} />
+        <Button
+          label="Load none"
+          onPress={() => {
+            list([]);
+          }}
+        />
         <Button
           label="Load two"
-          onPress={() =>
-            list([task(1, "Fix the footer"), task(2, "Write the notes")])
-          }
+          onPress={() => {
+            list([task(1, "Fix the footer"), task(2, "Write the notes")]);
+          }}
         />
         <Button label={`Retries ${retries()}`} onPress={() => {}} />
       </View>

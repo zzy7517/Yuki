@@ -5,12 +5,13 @@ import {
   type LayerInstallChatFullDeps,
   type LayerInstallChatController,
 } from "./layerfs-chat";
-import type { Wire } from "./pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { SshHosts } from "./ssh/hosts";
 import type { Tasks } from "./tasks";
-import { op, Refusal } from "./wire";
-import { installTask, setLayerLimit } from "./tasks/layerfs";
-import { sendLayerPackage } from "./ssh/deploy";
+import { op, Refusal } from "@yuki/host-core/wire";
+import { type Store, sqlNullableText } from "@yuki/host-core/store";
+import { setLayerLimit } from "./tasks/layerfs";
+import { sendLayerPackage } from "./ssh/transfer";
 import {
   createLayerGuard,
   layerGuide,
@@ -24,15 +25,18 @@ import {
 
 interface LayerOpsDeps
   extends Pick<
-      LayerInstallChatFullDeps,
-      | "settings"
-      | "engine"
-      | "createFreeChat"
-      | "notifyChanged"
-      | "globalLeaderAgent"
-      | "warn"
-    >,
-    Omit<Parameters<typeof installTask>[0], "missing" | "primary"> {
+    LayerInstallChatFullDeps,
+    | "settings"
+    | "engine"
+    | "draftFreeChat"
+    | "projects"
+    | "agents"
+    | "defaultAgent"
+    | "notifyChanged"
+    | "globalLeaderAgent"
+    | "warn"
+  > {
+  store: Store;
   wire: Wire;
   primary: { id: string; name: string };
   ssh: SshHosts;
@@ -52,11 +56,10 @@ export function registerLayerOps(deps: LayerOpsDeps): {
     store,
     projects,
     agents,
-    sessions,
     settings,
     engine,
     defaultAgent,
-    createFreeChat,
+    draftFreeChat,
   } = deps;
   // The client selects a machine, never a binary, a download origin or a path.
   const installing = new Set<string>();
@@ -252,7 +255,8 @@ export function registerLayerOps(deps: LayerOpsDeps): {
       const program = local ? undefined : ssh.program(machineId);
       const remoteHome = local
         ? undefined
-        : store.value<string | null>(
+        : store.readValue(
+            sqlNullableText,
             "SELECT home FROM machine WHERE id = ?",
             machineId,
           );
@@ -278,7 +282,7 @@ export function registerLayerOps(deps: LayerOpsDeps): {
         guide,
       };
     },
-    createFreeChat,
+    draftFreeChat,
     publishConversation: (conversationId) => {
       engine.publishConversation(conversationId);
       wire.pushNow(`conversations.${conversationId}`);
@@ -292,27 +296,6 @@ export function registerLayerOps(deps: LayerOpsDeps): {
     op(wire, "layerfs", "installChat", layerChat.open, {
       unordered: true,
     }),
-    op(
-      wire,
-      "layerfs",
-      "installTask",
-      (args) =>
-        installTask(
-          {
-            primary,
-            store,
-            agents,
-            projects,
-            sessions,
-            board: deps.board,
-            defaultAgent,
-            missing: async () =>
-              (await layerStatus(primary.id, "status")) === "noPackage",
-          },
-          args,
-        ),
-      { unordered: true },
-    ),
     op(
       wire,
       "layerfs",

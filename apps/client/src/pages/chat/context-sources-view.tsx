@@ -1,3 +1,19 @@
+import {
+  Button,
+  Caption,
+  colors,
+  Label,
+  row,
+  Selectable,
+  StatusDot,
+  control,
+  radius,
+  space,
+  weight,
+  Disclosure,
+  Separator,
+  Segmented,
+} from "../../ui";
 import type {
   ContextBreakdown,
   ContextCategory,
@@ -11,24 +27,14 @@ import type {
   SessionHostContextSources,
   SessionRuntimeBreakdownMeta,
 } from "@yuki/client-contracts";
-import { computed, Scroll, signal, View } from "nsh";
-import {
-  Button,
-  Caption,
-  colors,
-  Label,
-  row,
-  Selectable,
-} from "../../components";
+import { computed, Scroll, signal, View, type JSX } from "nsh";
+
 import { touchScreen } from "../../ui/pointer";
-import { StatusDot } from "../../components/status-dot";
-import { control, radius, space, weight } from "../../components/tokens";
+
 import { formatLocale, uiText } from "../../i18n";
 import { relativeTime } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
-import { Disclosure } from "../../ui/disclosure";
-import { Separator } from "../../ui/surface";
-import { Segmented } from "../../ui/tabs";
+
 import { exactTokens } from "../../usage";
 
 const categories = {
@@ -94,7 +100,9 @@ function isItem(entry: unknown): entry is ContextItem {
 }
 
 function isCategory(entry: unknown): entry is ContextCategory {
-  if (!isObject(entry)) return false;
+  if (!isObject(entry)) {
+    return false;
+  }
   const { name, tokens, kind, items } = entry;
   return (
     typeof name === "string" &&
@@ -234,7 +242,9 @@ export function parseContextBreakdownResponse(
 }
 
 export function displayRuntimeLabel(runtimeId: string | undefined): string {
-  if (!runtimeId) return uiText("agent");
+  if (runtimeId === undefined || runtimeId === "") {
+    return uiText("agent");
+  }
   return runtimeId.startsWith("acp.")
     ? runtimeId.slice(4)
     : runtimeName(runtimeId);
@@ -268,9 +278,9 @@ export function ContextSourcesView(props: {
   canQueryRuntime: boolean;
   queryingRuntime?: boolean;
   onQueryRuntime?: () => void;
-}) {
-  const hasReport = () => props.data.breakdown !== null;
-  const hasHost = () => props.data.hostSources !== undefined;
+}): JSX.Element {
+  const hasReport = (): boolean => props.data.breakdown !== null;
+  const hasHost = (): boolean => props.data.hostSources !== undefined;
 
   return (
     <View style={{ gap: space[12] }} testID="context-sources">
@@ -311,10 +321,13 @@ export function ContextSourcesView(props: {
   );
 }
 
-function HostSourcesSection(props: { sources: SessionHostContextSources }) {
+const locale = formatLocale;
+
+function HostSourcesSection(props: {
+  sources: SessionHostContextSources;
+}): JSX.Element {
   const c = colors();
-  const locale = () => formatLocale();
-  const totalSummary = () => {
+  const totalSummary = (): string => {
     const parts: string[] = [];
     if (props.sources.basis === "configured") {
       parts.push(uiText("contextHostConfiguredBadge"));
@@ -360,16 +373,18 @@ function HostSourcesSection(props: { sources: SessionHostContextSources }) {
         <View style={{ gap: space[4] }}>
           <Each of={props.sources.sources} key={(entry) => entry.kind}>
             {(entry) => {
-              const item = () => entry();
-              const label = () => uiText(sourceKindKeys[item().kind]);
-              const modeLabel = () => {
+              const item = (): HostContextSourceItem => entry();
+              const label = (): string => uiText(sourceKindKeys[item().kind]);
+              const modeLabel = (): string => {
                 const mode = item().mode;
-                if (!mode) return "";
+                if (mode === undefined || mode === "") {
+                  return "";
+                }
                 const key = modeKeys[mode];
                 return key ? uiText(key) : "";
               };
-              const metric = () => formatHostMetric(item());
-              const content = () => (
+              const metric = (): string => formatHostMetric(item());
+              const content = (): JSX.Element => (
                 <>
                   <StatusDot
                     color={item().status === "injected" ? c().ink : c().muted}
@@ -457,8 +472,8 @@ function RuntimeStatusSection(props: {
   canQueryRuntime: boolean;
   queryingRuntime?: boolean;
   onQueryRuntime?: () => void;
-}) {
-  const statusText = () => {
+}): JSX.Element {
+  const statusText = (): string => {
     switch (props.meta.status) {
       case "unsupported":
         return uiText("contextRuntimeUnsupported", {
@@ -467,7 +482,7 @@ function RuntimeStatusSection(props: {
       case "dormant":
         return uiText("contextRuntimeDormant");
       case "failed":
-        return props.meta.error
+        return props.meta.error !== undefined && props.meta.error !== ""
           ? uiText("contextRuntimeReadError", { error: props.meta.error })
           : uiText("contextReadFailed");
       default:
@@ -514,7 +529,7 @@ function RuntimeBreakdownSection(props: {
   canQueryRuntime: boolean;
   queryingRuntime?: boolean;
   onQueryRuntime?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const filter = signal<Filter>("all");
   const rows = computed(() =>
@@ -543,18 +558,20 @@ function RuntimeBreakdownSection(props: {
       ({ category }) => filter() === "all" || category.kind === filter(),
     ),
   );
-  const fraction = () =>
+  const fraction = (): number =>
     Math.min(1, props.report.tokens / props.report.contextWindow);
-  const consistent = () =>
+  const consistent = (): boolean =>
     rows().reduce(
       (total, { category }) =>
         total + (category.kind === "used" ? category.tokens : 0),
       0,
     ) === props.report.tokens;
 
-  const snapshotCaption = () => {
+  const snapshotCaption = (): string => {
     const meta = props.meta;
-    if (!meta?.cached) return "";
+    if (meta?.cached !== true) {
+      return "";
+    }
     if (meta.observedAt !== null) {
       return uiText("contextCachedSnapshot", {
         time: relativeTime(meta.observedAt),
@@ -663,10 +680,11 @@ function RuntimeBreakdownSection(props: {
       </If>
       <Each of={visible()} key={(entry) => entry.index}>
         {(entry) => {
-          const item = () => entry().category;
-          const label = () => item().name;
-          const amount = () => exactTokens(item().tokens, formatLocale());
-          const content = () => (
+          const item = (): ContextCategory => entry().category;
+          const label = (): string => item().name;
+          const amount = (): string =>
+            exactTokens(item().tokens, formatLocale());
+          const content = (): JSX.Element => (
             <>
               <StatusDot color={c()[entry().tone]} />
               <Label variant="small" style={{ flex: 1, minWidth: 0 }}>

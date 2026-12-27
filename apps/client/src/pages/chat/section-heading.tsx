@@ -1,7 +1,15 @@
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
-import { control, sizes, space, weight } from "../../components/tokens";
+import {
+  Button,
+  colors,
+  Label,
+  row,
+  control,
+  sizes,
+  space,
+  weight,
+} from "../../ui";
+import { type JSX, View } from "nsh";
+
 import { uiText } from "../../i18n";
 
 /** A Context-tab section's heading: its name, and whatever it offers at the right end. */
@@ -9,7 +17,7 @@ export function SectionHeading(props: {
   label: string;
   count?: number;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -40,14 +48,14 @@ export function ViewAll(props: {
   label: string;
   phone?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   return (
     <Button
       label={uiText("viewAll")}
       accessibilityLabel={props.label}
       tone="ghost"
       labelTone="muted"
-      size={props.phone ? control.lg : undefined}
+      size={props.phone === true ? control.lg : undefined}
       onPress={props.onPress}
     />
   );

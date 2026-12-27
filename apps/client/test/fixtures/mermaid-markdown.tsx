@@ -1,6 +1,7 @@
+import { Button, Palette } from "../../src/ui";
 import type { LogBlock, MessageView } from "@yuki/client-contracts";
 import { colorScheme, mount, Scroll, signal, View } from "nsh";
-import { Button, Palette, palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { chatText } from "../../src/components/editor";
 import { Message } from "../../src/pages/chat/message";
 import { TranscriptLine } from "../../src/pages/chat/run/transcript-line";
@@ -110,20 +111,33 @@ function Fixture() {
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Button
                   label="Tab Message"
-                  onPress={() => tab.set("message")}
+                  onPress={() => {
+                    tab.set("message");
+                  }}
                 />
-                <Button label="Tab Single" onPress={() => tab.set("single")} />
+                <Button
+                  label="Tab Single"
+                  onPress={() => {
+                    tab.set("single");
+                  }}
+                />
                 <Button
                   label="Tab Transcript"
-                  onPress={() => tab.set("transcript")}
+                  onPress={() => {
+                    tab.set("transcript");
+                  }}
                 />
                 <Button
                   label="Tab Streaming"
-                  onPress={() => tab.set("streaming")}
+                  onPress={() => {
+                    tab.set("streaming");
+                  }}
                 />
                 <Button
                   label="Tab Fallbacks"
-                  onPress={() => tab.set("fallbacks")}
+                  onPress={() => {
+                    tab.set("fallbacks");
+                  }}
                 />
                 <Button
                   label="Finish Stream"

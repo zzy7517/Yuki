@@ -1,6 +1,8 @@
+import { Button } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import { mount, signal, View, Text, UrlScheme } from "nsh";
 import { SubscriptionBar } from "../../src/app/subscription-bar";
-import { Button } from "../../src/components";
+
 import { createHost, Host } from "../../src/services/host";
 import { allowances } from "./subscription";
 
@@ -10,16 +12,16 @@ function Fixture() {
   const calls = signal(0);
   const polling = UrlScheme.url()?.includes("polling");
   let local = allowances("local", false, false);
-  if (polling) {
+  if (polling === true) {
     local.readings = local.readings.filter((r) => r.status === "error");
   }
   let ssh = allowances("ssh", false, true);
-  const sample = ssh.readings[0]!;
+  const sample = expectPresent(ssh.readings[0]);
   sample.sampledAt = Date.now() - 601_000;
-  const windows = sample.pools[0]!.windows;
-  windows[0]!.usedRatio = 1;
-  windows[1]!.resetsAt = Date.now() - 1000;
-  const publish = () =>
+  const windows = expectPresent(sample.pools[0]).windows;
+  expectPresent(windows[0]).usedRatio = 1;
+  expectPresent(windows[1]).resetsAt = Date.now() - 1000;
+  const publish = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -28,24 +30,30 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            list: polling
-              ? [
-                  {
-                    id: "local",
-                    kind: "primary",
-                    name: "Home",
-                    status: "online",
-                  },
-                ]
-              : [
-                  {
-                    id: "local",
-                    kind: "primary",
-                    name: "Home",
-                    status: "online",
-                  },
-                  { id: "ssh", kind: "ssh", name: "Remote", status: "online" },
-                ],
+            list:
+              polling === true
+                ? [
+                    {
+                      id: "local",
+                      kind: "primary",
+                      name: "Home",
+                      status: "online",
+                    },
+                  ]
+                : [
+                    {
+                      id: "local",
+                      kind: "primary",
+                      name: "Home",
+                      status: "online",
+                    },
+                    {
+                      id: "ssh",
+                      kind: "ssh",
+                      name: "Remote",
+                      status: "online",
+                    },
+                  ],
           },
         },
         projects: {
@@ -56,10 +64,11 @@ function Fixture() {
         subscription: {
           version: 1,
           revisions: {},
-          sections: { list: polling ? [local] : [local, ssh] },
+          sections: { list: polling === true ? [local] : [local, ssh] },
         },
       },
     }));
+  };
   publish();
   let rejectOld: (() => void) | undefined;
   host.call = (async (
@@ -68,7 +77,7 @@ function Fixture() {
     args: { force: boolean; machineId: string },
   ) => {
     calls.update((n) => n + 1);
-    if (polling) {
+    if (polling === true) {
       if (calls() === 2) {
         local = allowances("local", false, false);
         local.readings = local.readings.filter(
@@ -108,10 +117,13 @@ function Fixture() {
       publish();
       return local;
     }
-    if (args.force)
+    if (args.force) {
       await new Promise<void>((_, reject) => {
-        rejectOld = () => reject(new Error("late failure"));
+        rejectOld = () => {
+          reject(new Error("late failure"));
+        };
       });
+    }
     return args.machineId === "ssh" ? ssh : local;
   }) as typeof host.call;
   const newLogin = () => {
@@ -128,7 +140,12 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <Button label="Switch machine" onPress={() => remote.set(!remote())} />
+        <Button
+          label="Switch machine"
+          onPress={() => {
+            remote.set(!remote());
+          }}
+        />
         <Button label="Switch login" onPress={newLogin} />
         <Button label="Reject old" onPress={() => rejectOld?.()} />
         <Text>{`requests:${calls()}`}</Text>

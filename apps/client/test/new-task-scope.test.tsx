@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/new-task-scope.tsx";
@@ -105,7 +106,9 @@ test("In is cleared from its menu, and on a phone the rows sit above Create", as
     const pill = app.layout(`label:${name}`);
     expect(pill).toBeTruthy();
     expect(create).toBeTruthy();
-    expect(pill!.y + pill!.height).toBeLessThanOrEqual(create!.y + 1);
+    expect(
+      expectPresent(pill).y + expectPresent(pill).height,
+    ).toBeLessThanOrEqual(expectPresent(create).y + 1);
   }
 });
 

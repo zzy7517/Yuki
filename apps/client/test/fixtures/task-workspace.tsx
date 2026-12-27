@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import type {
@@ -7,12 +8,12 @@ import type {
   WorkspacePullRequestDetails,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
-import { Button } from "../../src/ui";
+import { Button, Screen, Palette, type Layout } from "../../src/ui";
 import { Conversation } from "../../src/pages/chat/conversation";
 import type { PaletteId } from "../../src/components/palettes";
-import { Screen, Palette, palette, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import {
   mount,
   colorScheme,
@@ -160,7 +161,9 @@ const wideLine = `  const wide = "${"a".repeat(4000)}";`;
 
 function bigFile(path: string, options: { edit: boolean; wide?: boolean }) {
   const lines = Array.from({ length: bigLineCount }, (_, i) => bigLine(i));
-  if (options.wide) lines[bigLineCount / 2] = wideLine;
+  if (options.wide === true) {
+    lines[bigLineCount / 2] = wideLine;
+  }
   return {
     path,
     kind: "text" as const,
@@ -359,7 +362,9 @@ function Fixture(props: {
     scenario === "custom-handoff" ||
     scenario === "handoff" ||
     scenario === "cancelled";
-  if (scenario === "cancelled") task.status = "cancelled";
+  if (scenario === "cancelled") {
+    task.status = "cancelled";
+  }
   const group = scenario.startsWith("group");
   const subtasks = scenario.includes("subtask");
   const chat = group || scenario === "home" || scenario === "old";
@@ -436,28 +441,29 @@ function Fixture(props: {
   } else if (scenario === "bug-review-child") {
     taskList = [task, reviewSubtaskDetail];
   }
-  const messages: MessageView[] = props.reply
-    ? [
-        {
-          id: "reply",
-          conversationId: "execution",
-          seq: 1,
-          kind: "message",
-          author: "agent",
-          agentId: "ada",
-          text: props.reply,
-          thinking: "",
-          status: "done",
-          revision: 1,
-          rootMessageId: null,
-          replyToId: null,
-          mentions: [],
-          createdAt: start,
-          updatedAt: start,
-          data: {},
-        },
-      ]
-    : [];
+  const messages: MessageView[] =
+    props.reply !== null && props.reply !== ""
+      ? [
+          {
+            id: "reply",
+            conversationId: "execution",
+            seq: 1,
+            kind: "message",
+            author: "agent",
+            agentId: "ada",
+            text: props.reply,
+            thinking: "",
+            status: "done",
+            revision: 1,
+            rootMessageId: null,
+            replyToId: null,
+            mentions: [],
+            createdAt: start,
+            updatedAt: start,
+            data: {},
+          },
+        ]
+      : [];
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -470,7 +476,7 @@ function Fixture(props: {
       ...(scenario === "bug-review" || scenario === "bug-review-child"
         ? ["tasks.skipBugReview"]
         : []),
-      ...(props.reply && scenario !== "old"
+      ...(props.reply !== null && props.reply !== "" && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
         : switchable
           ? [
@@ -652,14 +658,20 @@ function Fixture(props: {
     if (
       target === "taskWorkspace" &&
       chat &&
-      (scope.taskId || scope.conversationId !== "execution" || !scope.projectId)
-    )
+      ((scope.taskId !== undefined && scope.taskId !== "") ||
+        scope.conversationId !== "execution" ||
+        scope.projectId === undefined ||
+        scope.projectId === "")
+    ) {
       throw new Error("Wrong workspace");
+    }
     sent.set([
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
-    if (target === "tasks" && action === "skipBugReview") return { task };
+    if (target === "tasks" && action === "skipBugReview") {
+      return { task };
+    }
     if (subtasks && (action === "send" || action === "createSubtask")) {
       sent.set([...sent(), JSON.stringify(args)]);
       if (
@@ -734,27 +746,39 @@ function Fixture(props: {
       ]);
       return { taskId: task.id };
     }
-    if (target !== "taskWorkspace") return undefined;
+    if (target !== "taskWorkspace") {
+      return undefined;
+    }
     if (scenario.endsWith("terminal")) {
       // The terminal ops answer as a host with one fresh shell would: nothing listed, an open
       // gives an id, an attach replays a prompt, input and resize are taken, close ends it.
-      if (action === "terminalList") return { terminals: [] };
-      if (action === "terminalOpen") return { terminalId: "term-1" };
-      if (action === "terminalAttach")
+      if (action === "terminalList") {
+        return { terminals: [] };
+      }
+      if (action === "terminalOpen") {
+        return { terminalId: "term-1" };
+      }
+      if (action === "terminalAttach") {
         return { text: "$ ", end: 2, open: true, code: null };
-      if (action === "terminalInput" || action === "terminalResize")
+      }
+      if (action === "terminalInput" || action === "terminalResize") {
         return { ok: true };
-      if (action === "terminalClose") return { closed: true };
+      }
+      if (action === "terminalClose") {
+        return { closed: true };
+      }
     }
     if (scenario === "pictures") {
-      if (action === "status")
+      if (action === "status") {
         return {
           ...status,
           changes: [{ ...status.changes[0], path: "picker.png" }],
         };
-      if (action === "tree")
+      }
+      if (action === "tree") {
         return { files: ["picker.png", "old.png"], truncated: false };
-      if (action === "file" && call.path?.endsWith(".png")) {
+      }
+      if (action === "file" && call.path?.endsWith(".png") === true) {
         const binary = {
           path: call.path,
           kind: "binary",
@@ -767,8 +791,13 @@ function Fixture(props: {
           });
           sent.set([...sent(), "slow answered"]);
         }
-        if (!scope.image || scope.taskId === "t3" || call.path === "old.png")
+        if (
+          scope.image !== true ||
+          scope.taskId === "t3" ||
+          call.path === "old.png"
+        ) {
           return binary;
+        }
         return {
           ...binary,
           image: {
@@ -781,23 +810,28 @@ function Fixture(props: {
       }
     }
     if (scenario === "changing") {
-      if (action === "status") return status;
-      if (action === "tree")
+      if (action === "status") {
+        return status;
+      }
+      if (action === "tree") {
         return {
           files: ["src/login.ts", "src/util.ts", "src/editable.ts"],
           truncated: false,
         };
+      }
       if (action === "diff") {
         const key = `diff:${call.path}`;
         const n = (readCounts.get(key) ?? 0) + 1;
         readCounts.set(key, n);
-        if (n >= 2) await holdChange();
+        if (n >= 2) {
+          await holdChange();
+        }
         return {
           ...loginDiff,
-          path: call.path!,
+          path: expectPresent(call.path),
           hunks: [
             {
-              ...loginDiff.hunks[0]!,
+              ...expectPresent(loginDiff.hunks[0]),
               lines: [{ kind: "add", text: `diff version ${n}` }],
             },
           ],
@@ -808,7 +842,9 @@ function Fixture(props: {
         const n = (readCounts.get(key) ?? 0) + 1;
         readCounts.set(key, n);
         if (call.path === "src/editable.ts") {
-          if (n >= 2) await holdChange();
+          if (n >= 2) {
+            await holdChange();
+          }
           return {
             path: call.path,
             kind: "text",
@@ -826,9 +862,11 @@ function Fixture(props: {
             edit: { version: `v${n}`, finalNewline: false },
           };
         }
-        if (n >= 2) await holdChange();
+        if (n >= 2) {
+          await holdChange();
+        }
         return {
-          path: call.path!,
+          path: expectPresent(call.path),
           kind: "text",
           lines: [`readonly version ${n}`],
           truncated: false,
@@ -839,26 +877,35 @@ function Fixture(props: {
       // "bigSlow" answers the big file's diff 300 ms late and the plain file at once: two
       // reads of one panel whose answers come back out of order.
       const slow = scenario === "bigSlow" && call.path === "src/big.ts";
-      if (slow) await new Promise((done) => setTimeout(done, 300));
-      if (action === "status") return bigStatus;
-      if (action === "tree")
+      if (slow) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 300);
+        });
+      }
+      if (action === "status") {
+        return bigStatus;
+      }
+      if (action === "tree") {
         return {
           files: ["src/big.ts", "src/plain.ts", "src/small.ts"],
           truncated: false,
         };
-      if (action === "diff")
+      }
+      if (action === "diff") {
         return call.path === "src/big.ts"
           ? bigDiff(call.path)
-          : { ...loginDiff, path: call.path! };
+          : { ...loginDiff, path: expectPresent(call.path) };
+      }
       if (action === "file") {
         // `src/plain.ts` is in no change: it opens as words, as wide as a file preview gets.
-        if (call.path === "src/plain.ts")
+        if (call.path === "src/plain.ts") {
           return bigFile(call.path, {
             edit: !scenario.includes("Read"),
             wide: scenario.includes("Wide"),
           });
+        }
         return {
-          path: call.path!,
+          path: expectPresent(call.path),
           kind: "text",
           lines: ["export const small = true;"],
           truncated: false,
@@ -907,9 +954,10 @@ function Fixture(props: {
           truncated: false,
         };
       }
-      if (scope.refreshRemote) {
-        if ((callOptions?.timeoutMs ?? 0) < 60_000)
+      if (scope.refreshRemote === true) {
+        if ((callOptions?.timeoutMs ?? 0) < 60_000) {
           throw new Error("Expected fetch timeout >= 60000ms");
+        }
         compareFetchCount += 1;
         if (compareFetchCount === 1) {
           await new Promise<void>((done) => {
@@ -979,9 +1027,9 @@ function Fixture(props: {
           committed: {
             snapshot: "snap-1",
             changes: [
-              status.changes[1]!,
+              expectPresent(status.changes[1]),
               {
-                ...status.changes[3]!,
+                ...expectPresent(status.changes[3]),
                 path: "src/auth/session.ts",
                 change: "added" as const,
               },
@@ -995,17 +1043,19 @@ function Fixture(props: {
       scenario === "compare" &&
       (action === "status" || action === "setComparison")
     ) {
-      const id = scope.directoryId!;
-      if (action === "setComparison") choices.set(id, scope.branch ?? "");
+      const id = expectPresent(scope.directoryId);
+      if (action === "setComparison") {
+        choices.set(id, scope.branch ?? "");
+      }
       const web = id === "web";
       const target =
-        choices.get(id) || (web ? "origin/main" : "origin/release");
+        (choices.get(id) ?? "") || (web ? "origin/main" : "origin/release");
       const changes = web ? status.changes.slice(1) : [];
       const committed = web
         ? [
-            status.changes[1]!,
+            expectPresent(status.changes[1]),
             {
-              ...status.changes[3]!,
+              ...expectPresent(status.changes[3]),
               path: "src/auth/session.ts",
               change: "added" as const,
             },
@@ -1013,26 +1063,26 @@ function Fixture(props: {
         : [];
       return {
         ...status,
-        path: "/w/" + id,
+        path: `/w/${id}`,
         branch: "feature/login",
         changes,
         comparison: {
           target,
-          custom: !!choices.get(id),
+          custom: (choices.get(id) ?? "") !== "",
           branches: [
             "origin/main",
             "origin/release",
             "origin/dev",
             ...Array.from(
               { length: 20 },
-              (_, index) => "origin/feature/" + index,
+              (_, index) => `origin/feature/${index}`,
             ),
           ],
           state: web ? "ahead" : "merged",
           targetOid: web ? "5b3f1d09" : "c09281fa",
-          freshness: scope.refreshRemote ? "fetched" : "cached",
+          freshness: scope.refreshRemote === true ? "fetched" : "cached",
           committed: {
-            snapshot: id + "@" + target,
+            snapshot: `${id}@${target}`,
             changes: committed,
             truncated: false,
           },
@@ -1043,19 +1093,24 @@ function Fixture(props: {
       if (
         scope.taskId !== task.id ||
         scope.branch !== (switched() ? "other" : status.branch)
-      )
+      ) {
         throw new Error("Wrong PR target");
+      }
       const attempt = ++reviewReads;
-      if (switched() && attempt === 2)
+      if (switched() && attempt === 2) {
         return { details: null, error: "branch_changed" };
-      if (switched() || scenario === "pr-checks-empty")
+      }
+      if (switched() || scenario === "pr-checks-empty") {
         return { details: null };
-      if (scenario === "pr-checks-error" || attempt === 2)
+      }
+      if (scenario === "pr-checks-error" || attempt === 2) {
         return { details: null, error: "unavailable" };
-      if (scenario === "pr-checks-slow" && attempt === 1)
+      }
+      if (scenario === "pr-checks-slow" && attempt === 1) {
         await new Promise<void>((done) => {
           releasePrLookup = done;
         });
+      }
       const url = "https://github.com/acme/portal/pull/383";
       const ok = attempt > 1;
       const details: WorkspacePullRequestDetails = {
@@ -1082,7 +1137,7 @@ function Fixture(props: {
           ].map((name, i) => ({
             name,
             state: ok ? ("passed" as const) : ("failed" as const),
-            url: "https://github.com/acme/portal/actions/runs/" + (i + 1),
+            url: `https://github.com/acme/portal/actions/runs/${i + 1}`,
             startedAt: "2026-12-26T08:45:00Z",
             completedAt: "2026-12-26T08:47:13Z",
           })),
@@ -1099,14 +1154,16 @@ function Fixture(props: {
           {
             author: "Ada",
             body: "Check the migration first.",
-            url: url + "#issuecomment-12",
+            url: `${url}#issuecomment-12`,
           },
         ],
       };
       return { details };
     }
     if (action === "pullRequest") {
-      if (scenario === "pr-none") return { pullRequest: null };
+      if (scenario === "pr-none") {
+        return { pullRequest: null };
+      }
       if (scenario === "pr-switch" && scope.branch === "feature/other") {
         await new Promise<void>((done) => {
           releasePrLookup = done;
@@ -1127,7 +1184,9 @@ function Fixture(props: {
           },
         };
       }
-      if (scenario === "pr-error") throw new Error("gh unavailable");
+      if (scenario === "pr-error") {
+        throw new Error("gh unavailable");
+      }
       if (
         scenario === "pr-open" ||
         scenario === "pr-switch" ||
@@ -1165,9 +1224,12 @@ function Fixture(props: {
       return { pullRequest: null };
     }
     if (action === "status") {
-      if (switched()) return { ...status, branch: "other" };
-      if (scenario === "pr-switch" && stepCounter > 0)
+      if (switched()) {
+        return { ...status, branch: "other" };
+      }
+      if (scenario === "pr-switch" && stepCounter > 0) {
         return { ...status, branch: "feature/other" };
+      }
       // Branches that merged each other's older tips: more than one common ancestor, so nothing
       // is compared. The second is a state a newer host knows and this client does not.
       if (scenario === "crossed" || scenario === "newer-state") {
@@ -1196,13 +1258,13 @@ function Fixture(props: {
             custom: true,
             branches: missing ? [] : ["origin/topic"],
             state: missing ? "missing" : "equivalent",
-            freshness: scope.refreshRemote ? "failed" : "cached",
+            freshness: scope.refreshRemote === true ? "failed" : "cached",
             ...(missing
               ? {}
               : {
                   committed: {
                     snapshot: "squash",
-                    changes: [status.changes[1]!],
+                    changes: [expectPresent(status.changes[1])],
                     truncated: false,
                   },
                 }),
@@ -1247,10 +1309,15 @@ function Fixture(props: {
           truncated: false,
         };
       }
-      if (scope.projectId === "p2")
+      if (scope.projectId === "p2") {
         return { ...status, path: "/server", branch: "server" };
-      if (scenario === "failed") throw new Error("the host is busy");
-      if (scenario === "plain") return plainStatus;
+      }
+      if (scenario === "failed") {
+        throw new Error("the host is busy");
+      }
+      if (scenario === "plain") {
+        return plainStatus;
+      }
       if (scenario === "long-path") {
         return {
           ...status,
@@ -1261,7 +1328,7 @@ function Fixture(props: {
         ? { ...status, changes: [], plus: 0, minus: 0 }
         : status;
     }
-    if ((scenario === "long" || scenario === "longEdit") && action === "diff")
+    if ((scenario === "long" || scenario === "longEdit") && action === "diff") {
       return {
         ...loginDiff,
         hunks: [
@@ -1274,7 +1341,8 @@ function Fixture(props: {
           },
         ],
       };
-    if ((scenario === "long" || scenario === "longEdit") && action === "file")
+    }
+    if ((scenario === "long" || scenario === "longEdit") && action === "file") {
       return {
         path: call.path,
         kind: "text",
@@ -1284,13 +1352,15 @@ function Fixture(props: {
           : {}),
         truncated: false,
       };
+    }
     if (action === "diff") {
       // Nothing has a change to read where there is no repository.
-      if (scenario === "plain")
+      if (scenario === "plain") {
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
-      if (scope.committed)
+      }
+      if (scope.committed !== undefined && scope.committed !== "") {
         return {
           ...loginDiff,
           path: call.path,
@@ -1301,13 +1371,15 @@ function Fixture(props: {
             },
           ],
         };
-      if (saved)
+      }
+      if (saved) {
         return {
           ...loginDiff,
           hunks: [
             { ...loginDiff.hunks[0], lines: [{ kind: "add", text: saved }] },
           ],
         };
+      }
       return call.path === "src/policy.ts" ? policyDiff : loginDiff;
     }
     if (
@@ -1331,7 +1403,7 @@ function Fixture(props: {
         edit: { version: "v2", finalNewline: false },
       };
     }
-    if (modern && action === "file")
+    if (modern && action === "file") {
       return {
         path: call.path,
         kind: "text",
@@ -1343,19 +1415,22 @@ function Fixture(props: {
         truncated: false,
         edit: { version: conflict ? "new" : "v1", finalNewline: false },
       };
-    if (action === "file")
+    }
+    if (action === "file") {
       return {
         path: call.path,
         kind: "text",
         lines: ["// the file, as it is on disk", "export const read = true;"],
         truncated: false,
       };
-    if (action === "tree" && scenario === "list")
+    }
+    if (action === "tree" && scenario === "list") {
       return {
         files: Array.from({ length: 80 }, (_, i) => "src/file-" + i),
         truncated: false,
       };
-    if (action === "tree")
+    }
+    if (action === "tree") {
       return {
         // One file of the tree that nothing changed in: `src/util.ts`.
         files:
@@ -1371,16 +1446,19 @@ function Fixture(props: {
               ],
         truncated: false,
       };
+    }
     if (action === "commit") {
       // The host refuses a commit by a code the client translates.
-      if (scenario === "refused")
+      if (scenario === "refused") {
         throw new WireError("server", "nothing_to_commit", {
           code: "nothing_to_commit",
         });
-      if (scenario === "plain")
+      }
+      if (scenario === "plain") {
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
+      }
       return { commit: "abc1234" };
     }
     return undefined;
@@ -1460,7 +1538,9 @@ function Fixture(props: {
                   <Button
                     label="Release change"
                     onPress={() => {
-                      for (const release of pendingChanges.splice(0)) release();
+                      for (const release of pendingChanges.splice(0)) {
+                        release();
+                      }
                     }}
                   />
                 </If>
@@ -1491,7 +1571,9 @@ function Fixture(props: {
                 <If when={scenario === "pictures"}>
                   <Button
                     label="Switch task"
-                    onPress={() => activeTask.set("t3")}
+                    onPress={() => {
+                      activeTask.set("t3");
+                    }}
                   />
                   <Button
                     label="Release image"
@@ -1501,11 +1583,11 @@ function Fixture(props: {
                 <If when={scenario === "home"}>
                   <Button
                     label="Check restart"
-                    onPress={() =>
+                    onPress={() => {
                       canRestart.set(
                         hasWorkspaceDrafts(host) ? "Blocked" : "Ready",
-                      )
-                    }
+                      );
+                    }}
                   />
                   <Text>{canRestart()}</Text>
                   <If
@@ -1555,7 +1637,9 @@ function Fixture(props: {
                 }
                 fileOpener={
                   scenario === "group-external"
-                    ? () => (file) => sent.set([file.path + "#" + file.line])
+                    ? () => (file) => {
+                        sent.set([`${file.path}#${file.line}`]);
+                      }
                     : scenario === "group-disabled"
                       ? () => undefined
                       : undefined

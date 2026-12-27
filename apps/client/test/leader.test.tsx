@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentRequestView,
   AgentView,
@@ -6,7 +7,7 @@ import type {
   MessageView,
   ProjectView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import { expect, test } from "nsh/test";
 import { leaderMessages } from "../src/i18n/messages/leader";
@@ -131,11 +132,13 @@ test("a project's main chat is the one it names, else the one marked as it, else
     isMain: true,
     projectId: "api",
   });
-  expect(mainChatOf(projects.get("site")!, [topic, main])).toBe(main);
+  const site = expectPresent(projects.get("site"));
+  const api = expectPresent(projects.get("api"));
+  expect(mainChatOf(site, [topic, main])).toBe(main);
   // Named, it is found even if the row's mark is missing.
-  expect(mainChatOf(projects.get("site")!, [chat("main")])).toBeDefined();
+  expect(mainChatOf(site, [chat("main")])).toBeDefined();
   // Not named (null until the first message): the row marked `isMain` in that project.
-  expect(mainChatOf(projects.get("api")!, [main, other])).toBe(other);
+  expect(mainChatOf(api, [main, other])).toBe(other);
   expect(
     mainChatOf(project("new", { mainConversationId: null }), [main]),
   ).toBeUndefined();
@@ -778,8 +781,8 @@ test("the Leader is the Leader in both languages, and every new line is said in 
     expect(en?.trim()).not.toBe("");
     expect(zh?.trim()).not.toBe("");
     // Never the old words for the new idea.
-    expect(en).not.toMatch(/Captain|steward\b|group owner/i);
-    expect(zh).not.toMatch(/主理人|群主|船长/);
+    expect(en).not.toMatch(/Captain|steward\b|group owner/iu);
+    expect(zh).not.toMatch(/主理人|群主|船长/u);
   }
   // The word itself is kept, not translated into one of them.
   expect(leaderMessages.leader).toEqual(["Leader", "Leader"]);

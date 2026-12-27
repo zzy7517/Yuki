@@ -1,11 +1,10 @@
+import { type light, row, border, radius, space } from "../../../ui";
 import type {
   MemoryCacheEntry,
   MemorySessionSummary,
 } from "@yuki/client-contracts";
 import type { ViewStyle } from "nsh";
-import type { light } from "../../../components/theme";
-import { row } from "../../../components/theme";
-import { border, radius, space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 
 export const spreadRow: ViewStyle = {
@@ -31,7 +30,9 @@ export function formatShortDateTime(ts: number): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
   const units = ["B", "KB", "MB", "GB"] as const;
   let value = bytes;
   let i = 0;
@@ -43,12 +44,18 @@ export function formatBytes(bytes: number): string {
 }
 
 export function speakerLabel(role: string, kind: string): string {
-  if (role === "user") return uiText("memoryBrowserRoleUser");
+  if (role === "user") {
+    return uiText("memoryBrowserRoleUser");
+  }
   if (kind === "task_activity" || kind === "note") {
     return uiText("memoryBrowserRoleTask");
   }
-  if (role === "assistant") return uiText("memoryBrowserRoleAssistant");
-  if (role === "system") return uiText("memoryBrowserRoleSystem");
+  if (role === "assistant") {
+    return uiText("memoryBrowserRoleAssistant");
+  }
+  if (role === "system") {
+    return uiText("memoryBrowserRoleSystem");
+  }
   return uiText("memoryBrowserToolGeneric");
 }
 
@@ -98,7 +105,10 @@ export function buildScopeMarkdown(input: {
       const d = formatShortDate(s.updatedAt);
       const cnt = uiText("memoryBrowserSessionCount", { count: s.eventCount });
       lines.push("", `### ${s.title} (${d ? `${d} · ` : ""}${cnt})`);
-      if (s.summary?.trim()) lines.push("", s.summary.trim());
+      const summary = s.summary?.trim() ?? "";
+      if (summary !== "") {
+        lines.push("", summary);
+      }
     }
   }
   return lines.join("\n");

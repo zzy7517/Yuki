@@ -3,7 +3,7 @@
  * Machine 1 of docs/state-machines.md: the connection between the app and one host.
  *
  * Code this models:
- *   packages/client-contracts/src/wire.ts     — `class Wire`: connect / retryNow / wake / close,
+ *   packages/client-transport/src/index.ts     — `class Wire`: connect / retryNow / wake / close,
  *                                               `WireStatus`, the heartbeat and the backoff, and
  *                                               the `WireObserver` callbacks (hello / dropped /
  *                                               attemptFailed) that write the status.

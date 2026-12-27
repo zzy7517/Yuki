@@ -1,12 +1,14 @@
+import { expectPresent } from "../../../test/expect-present";
+import { clientHello, type ServerFrame } from "@yuki/client-wire-proto";
 /*
  * The connection rules with no port and no socket library (`pipe/connection.ts`, `wire-service.ts`,
  * `registry.ts`): hello, calls, order, subscriptions, and what is refused.
  */
-import type { ServerFrame } from "@yuki/client-wire-proto";
-import { describe, expect, it } from "vitest";
+
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createConnection } from "../src/pipe/connection";
-import { createWire } from "../src/pipe/wire-service";
-import { publish, publishRaw, Refusal } from "../src/wire";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
+import { Args, type publish, publishRaw, Refusal } from "@yuki/host-core/wire";
 
 type Wire = ReturnType<typeof createWire>;
 
@@ -40,7 +42,9 @@ function host(setup: (wire: Wire) => void = () => undefined) {
   const peers = new Map<number, ServerFrame[]>();
   wire.attachSink((addressed) => {
     if (addressed.socketId === undefined) {
-      for (const box of peers.values()) box.push(addressed.frame);
+      for (const box of peers.values()) {
+        box.push(addressed.frame);
+      }
       return;
     }
     peers.get(addressed.socketId)?.push(addressed.frame);
@@ -50,10 +54,16 @@ function host(setup: (wire: Wire) => void = () => undefined) {
     const box: ServerFrame[] = [];
     peers.set(id, box);
     const connection = createConnection(
-      { id, send: (frame) => box.push(frame) },
+      {
+        id,
+        send: (frame) => {
+          box.push(frame);
+        },
+      },
       { wire, mounted: () => [{ name: "one" }] },
     );
-    const hello = box[0]!;
+    void connection.handle(clientHello());
+    const hello = expectPresent(box[0]);
     box.length = 0;
     return {
       connection,
@@ -69,7 +79,9 @@ function host(setup: (wire: Wire) => void = () => undefined) {
 }
 
 const tick = (): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, 5));
+  new Promise((resolve) => {
+    setTimeout(resolve, 5);
+  });
 
 const states = (frames: ServerFrame[]): ServerFrame[] =>
   frames.filter((frame) => frame.type === "state");
@@ -85,7 +97,9 @@ describe("hello", () => {
     });
     const peer = connect(7);
     const hello = peer.hello;
-    if (hello.type !== "hello") throw new Error("hello is not first");
+    if (hello.type !== "hello") {
+      throw new Error("hello is not first");
+    }
     expect(hello.heartbeat).toBe(true);
     expect(hello.mounted).toEqual([{ name: "one" }]);
     expect(hello.ops).toEqual([
@@ -106,6 +120,38 @@ describe("hello", () => {
 });
 
 describe("calls", () => {
+  it("limits readers to matching fields and still checks the bytes on the wire", () => {
+    interface Fields {
+      name?: string | null;
+      count: number;
+      tags: string[];
+    }
+    const args = new Args<Fields>({
+      op: "call",
+      target: "things",
+      action: "make",
+      args: { name: null, count: "2", tags: ["a"] },
+    });
+    expectTypeOf(args).toExtend<Args>();
+    expectTypeOf<Args<Fields>["nullableString"]>()
+      .parameter(0)
+      .toEqualTypeOf<"name">();
+    expectTypeOf<Args<Fields>["integer"]>()
+      .parameter(0)
+      .toEqualTypeOf<"count">();
+    expectTypeOf<Args<Fields>["strings"]>()
+      .parameter(0)
+      .toEqualTypeOf<"tags">();
+    expectTypeOf<Args<Fields>["raw"]>()
+      .parameter(0)
+      .toEqualTypeOf<keyof Fields>();
+    expect(args.nullableString("name")).toBeNull();
+    expect(args.strings("tags")).toEqual(["a"]);
+    expect(() => args.integer("count")).toThrow(
+      "things.make: count must be an integer",
+    );
+  });
+
   it("answers a call with what its handler returns, under the call's own id", async () => {
     const peer = host((wire) => {
       wire.handle("things", "make", () => ({ result: { made: true } }));
@@ -179,7 +225,9 @@ describe("calls", () => {
 
   it("applies a connection's frames in the order they arrived", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const peer = host((wire) => {
       wire.handle("things", "slow", async () => {
         await gate;
@@ -202,7 +250,9 @@ describe("calls", () => {
 
   it("lets a read that may take a while answer out of turn", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const peer = host((wire) => {
       wire.handle("things", "slow", async () => {
         await gate;
@@ -226,14 +276,14 @@ describe("calls", () => {
   });
 
   it("refuses a second registration under one name, and a name that is not one", () => {
-    const { wire } = host((wire) =>
-      wire.handle("things", "make", () => undefined),
-    );
+    const { wire } = host((connection) => {
+      connection.handle("things", "make", () => undefined);
+    });
     expect(() => wire.handle("things", "make", () => undefined)).toThrow(
-      /already registered/,
+      /already registered/u,
     );
     expect(() => wire.handle("Bad Name", "make", () => undefined)).toThrow(
-      /invalid target name/,
+      /invalid target name/u,
     );
   });
 });
@@ -341,8 +391,9 @@ describe("state", () => {
 
   it("keeps the host up when a section cannot be read", () => {
     const peer = host((wire) => {
-      // @ts-expect-error Catalogued `publish` rejects targets absent from `STATE_TARGET_SECTIONS`.
-      if (false) publish(wire, "unlistedTarget", { count: () => 0 });
+      expectTypeOf<"unlistedTarget">().not.toExtend<
+        Parameters<typeof publish>[1]
+      >();
       publishRaw(
         wire,
         "broken",
@@ -356,7 +407,9 @@ describe("state", () => {
       );
     }).connect(7);
     const hello = peer.hello;
-    if (hello.type !== "hello") throw new Error("hello is not first");
+    if (hello.type !== "hello") {
+      throw new Error("hello is not first");
+    }
     expect(hello.state.broken).toEqual({
       sections: { error: { message: "the disk is gone" } },
       revisions: { error: expect.any(String) },
@@ -366,7 +419,9 @@ describe("state", () => {
   it("respects warnOnMissingState when a client subscribes to an unregistered target", () => {
     const quietWarnings: string[] = [];
     const quietWire = createWire({
-      warn: (message) => quietWarnings.push(message),
+      warn: (message) => {
+        quietWarnings.push(message);
+      },
       warnOnMissingState: false,
     });
     quietWire.subscribe(1, "optional.missing");
@@ -374,7 +429,9 @@ describe("state", () => {
 
     const loudWarnings: string[] = [];
     const loudWire = createWire({
-      warn: (message) => loudWarnings.push(message),
+      warn: (message) => {
+        loudWarnings.push(message);
+      },
     });
     loudWire.subscribe(1, "optional.missing");
     expect(loudWarnings).toHaveLength(1);
@@ -382,7 +439,9 @@ describe("state", () => {
 
   it("V-17: queued subscribe behind an in-flight call does not run after close()", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const { wire, connect } = host((w) => {
       w.handle("things", "slow", async () => {
         await gate;
@@ -399,8 +458,8 @@ describe("state", () => {
     peer.connection.close();
     release();
     await Promise.all([inFlightCall, queuedSubscribe]);
-    expect(wire.state.watches(7, "thing")).toBe(false);
-    expect(wire.state.watcherCount("thing")).toBe(0);
+    expect(wire.watches(7, "thing")).toBe(false);
+    expect(wire.watcherCount("thing")).toBe(0);
   });
 
   it("V-18: re-subscribing after a missing target registers delivers its initial snapshot", async () => {
@@ -477,7 +536,9 @@ describe("state", () => {
     });
     const delivered: ServerFrame[] = [];
     wire.attachSink((addressed) => {
-      if (addressed.socketId === 1) delivered.push(addressed.frame);
+      if (addressed.socketId === 1) {
+        delivered.push(addressed.frame);
+      }
     });
     wire.stateOf("flaky", {
       eager: false,
@@ -502,15 +563,15 @@ describe("state", () => {
     expect(delivered).toHaveLength(1);
     delivered.length = 0;
 
-    nowMs = 1_000;
+    nowMs = 1000;
     rev = "r2";
     throwOnce = true;
     wire.push("flaky");
     expect(delivered).toEqual([]);
     expect(scheduled).toBeDefined();
 
-    nowMs = 2_000;
-    const retry = scheduled!;
+    nowMs = 2000;
+    const retry = expectPresent(scheduled);
     scheduled = undefined;
     retry();
     expect(delivered).toEqual([
@@ -528,8 +589,8 @@ describe("state", () => {
       w.handle("a.b", "c", () => ({ result: "from_ab_c" }), {
         unordered: true,
       });
-      w.handle("a", "b.c", () => ({ result: "from_a_bc" }));
     });
+    const remove = wire.handle("a", "b.c", () => ({ result: "from_a_bc" }));
     expect(wire.isUnordered("a.b", "c")).toBe(true);
     expect(wire.isUnordered("a", "b.c")).toBe(false);
 
@@ -541,7 +602,7 @@ describe("state", () => {
       { type: "reply", requestId: "r2", ok: true, result: "from_a_bc" },
     ]);
 
-    expect(wire.registry.unregister("a", "b.c")).toBe(true);
+    remove();
     expect(wire.isUnordered("a.b", "c")).toBe(true);
     expect(wire.descriptors().map((d) => `${d.target}|${d.action}`)).toEqual([
       "a.b|c",
@@ -571,7 +632,7 @@ describe("state", () => {
           ),
         ).resolves.toBeUndefined();
         expect(bad.fresh()).toEqual([{ type: "error", message: "bad frame" }]);
-        expect(wire.state.watches(badId, "t")).toBe(false);
+        expect(wire.watches(badId, "t")).toBe(false);
 
         expect(() => {
           wire.event("t", "tool:start", { step: 1 });
@@ -607,4 +668,74 @@ describe("state", () => {
       }
     }
   });
+});
+
+describe("protocol negotiation", () => {
+  it.each([
+    { op: "call", target: "things", action: "make", requestId: "early" },
+    { op: "subscribe", target: "things" },
+    { op: "native", kind: "menu", action: "hit" },
+    { op: "hello" },
+    { op: "hello", protocolVersion: -1 },
+    { op: "hello", protocolVersion: "1" },
+  ])("refuses %j before exposing any state", async (frame) => {
+    const wire = now();
+    const box: ServerFrame[] = [];
+    let calls = 0;
+    wire.handle(
+      "things",
+      "make",
+      () => {
+        calls++;
+        return { result: true };
+      },
+      { unordered: true },
+    );
+    const connection = createConnection(
+      {
+        id: 8,
+        send: (sent) => {
+          box.push(sent);
+        },
+      },
+      { wire, mounted: () => [] },
+    );
+    connection.send({
+      type: "event",
+      target: "private",
+      name: "moved",
+      data: 1,
+    });
+    expect(box).toEqual([]);
+    await connection.handle(JSON.stringify(frame));
+    await connection.handle(
+      JSON.stringify({ op: "call", target: "things", action: "make" }),
+    );
+    expect(box).toEqual([
+      expect.objectContaining({ type: "error", code: "protocol_mismatch" }),
+    ]);
+    expect(calls).toBe(0);
+    connection.close();
+  });
+});
+
+it("releases a transport that never offers its protocol, even if it remains connected", async () => {
+  vi.useFakeTimers();
+  try {
+    const wire = now();
+    const disconnect = vi.fn();
+    const send = vi.fn();
+    const socket = { id: 9, send, disconnect };
+    const connection = createConnection(socket, { wire, mounted: () => [] });
+    vi.advanceTimersByTime(60_000);
+    await connection.handle(clientHello());
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "error", code: "protocol_mismatch" }),
+    );
+    connection.close();
+  } finally {
+    vi.useRealTimers();
+  }
 });

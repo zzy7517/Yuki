@@ -1,5 +1,5 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
-import { control } from "../src/components/tokens";
 
 // Settings › Skills: master-detail split view, selection switching, SKILL.md preview & editor
 // (including unsaved-edit confirmation on dismiss), agent switches & rollback, placement conflict
@@ -65,8 +65,8 @@ test("wide split view shows compact skill rows on the left (~30%) and inline ski
     app.texts().some((text) => text.includes("# Release notes")),
   );
 
-  const master = app.layout("id:library-master-pane")!;
-  const detail = app.layout("id:library-detail-pane")!;
+  const master = expectPresent(app.layout("id:library-master-pane"));
+  const detail = expectPresent(app.layout("id:library-detail-pane"));
   expect(master.width).toBeGreaterThanOrEqual(360);
   expect(master.width).toBeLessThanOrEqual(420);
   expect(detail.x).toBeGreaterThanOrEqual(master.x + master.width);
@@ -613,16 +613,16 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   await longApp.waitFor("id:skill-row-s-24");
   await longApp.scroll("id:skills-list-scroll", 400);
   const beforeOffset =
-    longApp.layout("id:skill-row-s-15")!.y -
-    longApp.layout("id:skills-list-scroll")!.y;
+    expectPresent(longApp.layout("id:skill-row-s-15")).y -
+    expectPresent(longApp.layout("id:skills-list-scroll")).y;
   await longApp.press("id:skill-row-s-15");
   await longApp.waitFor("id:library-detail-pane");
   await longApp.press("label:Back");
   await longApp.waitUntil(() => !longApp.shows("id:library-detail-pane"));
   expect(lit(longApp, "id:skill-row-s-15")).toBe(true);
   const afterOffset =
-    longApp.layout("id:skill-row-s-15")!.y -
-    longApp.layout("id:skills-list-scroll")!.y;
+    expectPresent(longApp.layout("id:skill-row-s-15")).y -
+    expectPresent(longApp.layout("id:skills-list-scroll")).y;
   expect(Math.abs(afterOffset - beforeOffset)).toBe(0);
   longApp.dispose();
 
@@ -652,7 +652,7 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   await app.waitUntil(
     () => app.value("label:reference/notes.md") === "# Notes\n\n- one\n",
   );
-  const reader = app.layout("label:reference/notes.md >> nth=0")!;
+  const reader = expectPresent(app.layout("label:reference/notes.md >> nth=0"));
   expect(reader.width).toBe(390);
   await app.press("label:Done");
   await app.waitUntil(() => app.count("label:Done") === 0);
@@ -663,10 +663,12 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
 
   // Chinese localization on phone: unified list, on-demand share popover without pushing detail, no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
-  for (const text of ["技能", "冲突", "有更新", "文件夹不见了", "批量"])
+  for (const text of ["技能", "冲突", "有更新", "文件夹不见了", "批量"]) {
     expect(zh.texts()).toContain(text);
-  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
+  }
+  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"]) {
     expect(zh.texts()).not.toContain(gone);
+  }
   await zh.waitFor("id:skill-row-share-native:lint");
   await zh.press("id:skill-row-share-native:lint");
   await zh.waitFor("id:skill-row-share-opt-native:lint-ada");
@@ -681,8 +683,8 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   await tablet.waitFor("id:library-detail-pane");
   expect(tablet.texts()).not.toContain("In your agents");
   expect(tablet.texts()).not.toContain("Bring in");
-  const listBox = tablet.layout("id:skills-list-scroll")!;
-  const detailBox = tablet.layout("id:library-detail-pane")!;
+  const listBox = expectPresent(tablet.layout("id:skills-list-scroll"));
+  const detailBox = expectPresent(tablet.layout("id:library-detail-pane"));
   expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
   expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
   await tablet.press("id:skill-row-share-native:lint");

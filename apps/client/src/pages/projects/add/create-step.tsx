@@ -3,11 +3,20 @@ import type {
   ProjectResults,
   PlacesResults,
   RecentPlace,
+  PlaceRef,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { Layout } from "../../../components";
-import { cleanup, effect, signal, untracked, View } from "nsh";
+import { type JSX, cleanup, effect, signal, untracked, View } from "nsh";
+
+import { shownWhile } from "../../../ui/pending";
+
+import { uiText } from "../../../i18n";
+import { follow, useHost } from "../../../services/host";
 import {
+  Callout,
+  createFieldValidation,
+  Disclosure,
+  FormField,
+  type Layout,
   Button,
   colors,
   Field,
@@ -17,24 +26,16 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../../components";
-import { shownWhile } from "../../../ui/pending";
-import { control, space } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
-import { follow, useHost } from "../../../services/host";
-import {
-  Callout,
-  createFieldValidation,
-  Disclosure,
-  FormField,
+  control,
+  space,
 } from "../../../ui";
 import { projectFailure, type ProjectFailure } from "../project-failure";
 import { toastAdded } from "./added";
 import { FolderBrowser, FolderIconButton } from "./folder-browser";
 
 /** Two paths joined as one, for the machine to normalize. */
-const joined = (parent: string, name: string) =>
-  `${parent.trim().replace(/\/+$/, "")}/${name.trim().replace(/^\/+/, "")}`;
+const joined = (parent: string, name: string): string =>
+  `${parent.trim().replace(/\/+$/u, "")}/${name.trim().replace(/^\/+/u, "")}`;
 /** How long a typed parent waits to be asked of the machine. */
 const resolveDebounce = 300;
 /** What a machine is taken to have when it could not be asked: a git, as most have; the host says otherwise when it creates. */
@@ -62,11 +63,11 @@ export function CreateStep(props: {
   onCreated: (id: string) => void;
   /** Hears whether the folder browser stands in for the form, which is taller. */
   onPicking?: (picking: boolean) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   follow(() => "places");
   const name = signal("");
   const nameField = createFieldValidation(() =>
@@ -75,15 +76,13 @@ export function CreateStep(props: {
   const parent = signal("");
   /** The fold over the location: closed on this computer, open on an SSH host (orca's). */
   const open = signal(props.hostName !== undefined);
-  const capabilities = signal<PlaceCapabilities | undefined>(undefined);
+  const capabilities = signal<PlaceCapabilities | undefined>();
   /** The parent as the machine reads it: undefined while asked, null when it is no folder there. */
-  const resolved = signal<PlacesResults["resolve"] | null | undefined>(
-    undefined,
-  );
+  const resolved = signal<PlacesResults["resolve"] | null | undefined>();
   const busy = signal(false);
   // Said to be creating only once it has lasted a moment (DESIGN §12).
   const shown = shownWhile(() => busy());
-  const failure = signal<ProjectFailure | undefined>(undefined);
+  const failure = signal<ProjectFailure | undefined>();
   const picking = signal(false);
   effect(() => {
     props.onPicking?.(picking());
@@ -97,8 +96,9 @@ export function CreateStep(props: {
       const recent = host
         .list<RecentPlace>("places", "recent")
         .find((one) => one.machineId === machineId || machineId === undefined);
-      if (recent?.parent && untracked(parent) === "")
+      if (recent?.parent && untracked(parent) === "") {
         parent.set(recent.parent.path);
+      }
       return;
     }
     let current = true;
@@ -111,12 +111,18 @@ export function CreateStep(props: {
       })
       .then(
         (value) => {
-          if (!current) return;
+          if (!current) {
+            return;
+          }
           capabilities.set(value);
-          if (untracked(parent) === "") parent.set(value.cloneParent.path);
+          if (untracked(parent) === "") {
+            parent.set(value.cloneParent.path);
+          }
         },
         () => {
-          if (current) capabilities.set(unsaid);
+          if (current) {
+            capabilities.set(unsaid);
+          }
         },
       );
   });
@@ -124,7 +130,9 @@ export function CreateStep(props: {
   effect(() => {
     const typed = parent().trim();
     resolved.set(undefined);
-    if (typed === "" || !host.can("places.resolve")) return;
+    if (typed === "" || !host.can("places.resolve")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -137,36 +145,45 @@ export function CreateStep(props: {
         })
         .then(
           (value) => {
-            if (current)
+            if (current) {
               resolved.set(value.exists && value.directory ? value : null);
+            }
           },
           () => {
-            if (current) resolved.set(null);
+            if (current) {
+              resolved.set(null);
+            }
           },
         );
     }, resolveDebounce);
-    cleanup(() => clearTimeout(timer));
+    cleanup(() => {
+      clearTimeout(timer);
+    });
   });
 
-  const gitKnown = () =>
+  const gitKnown = (): boolean =>
     !host.can("places.capabilities") || capabilities() !== undefined;
-  const hasGit = () =>
+  const hasGit = (): boolean =>
     !host.can("places.capabilities") || capabilities()?.git !== false;
-  const parentOk = () => parent().trim() !== "" && resolved() !== null;
-  const valid = () =>
+  const parentOk = (): boolean => parent().trim() !== "" && resolved() !== null;
+  const valid = (): boolean =>
     nameField.valid() && parentOk() && hasGit() && resolved() !== undefined;
   /** Where the project will be; while the parent typed is being read, as typed. */
-  const target = () => {
+  const target = (): PlaceRef | undefined => {
     const typed = parent().trim();
     const base = resolved();
     const what = name().trim();
-    if (typed === "") return capabilities()?.cloneParent;
-    if (!base) return { path: typed, display: typed };
+    if (typed === "") {
+      return capabilities()?.cloneParent;
+    }
+    if (!base) {
+      return { path: typed, display: typed };
+    }
     return what === ""
       ? base
       : { path: joined(base.path, what), display: joined(base.display, what) };
   };
-  const place = () =>
+  const place = (): string =>
     parent().trim() === ""
       ? (target()?.display ?? uiText("apLocationNone"))
       : (target()?.display ?? "");
@@ -175,23 +192,35 @@ export function CreateStep(props: {
    * (orca's four); where the project will be once it is named, and nothing before that.
    */
   const line = (): { text: string; tone: "muted" | "red" } | undefined => {
-    if (!gitKnown()) return { text: uiText("apCheckingGit"), tone: "muted" };
-    if (!hasGit()) return { text: uiText("apGitRequired"), tone: "red" };
-    if (parent().trim() === "")
+    if (!gitKnown()) {
+      return { text: uiText("apCheckingGit"), tone: "muted" };
+    }
+    if (!hasGit()) {
+      return { text: uiText("apGitRequired"), tone: "red" };
+    }
+    if (parent().trim() === "") {
       return { text: uiText("apParentFirst"), tone: "red" };
-    if (resolved() === null)
+    }
+    if (resolved() === null) {
       return {
         text: uiText("apNotDirectory", { path: parent().trim() }),
         tone: "red",
       };
-    if (name().trim() === "") return undefined;
+    }
+    if (name().trim() === "") {
+      return undefined;
+    }
     return { text: target()?.display ?? "", tone: "muted" };
   };
 
-  async function create() {
-    if (busy()) return;
+  async function create(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     nameField.reveal();
-    if (!valid()) return;
+    if (!valid()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {
@@ -218,7 +247,7 @@ export function CreateStep(props: {
     ...textStyle(type("small")),
     borderColor: c().strong,
   };
-  const browser = () => (
+  const browser = (): JSX.Element => (
     <FolderBrowser
       machineId={props.machineId}
       phone={phone()}
@@ -228,10 +257,12 @@ export function CreateStep(props: {
         parent.set(folder.path);
         picking.set(false);
       }}
-      onCancel={() => picking.set(false)}
+      onCancel={() => {
+        picking.set(false);
+      }}
     />
   );
-  const form = () => (
+  const form = (): JSX.Element => (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
         <View
@@ -251,7 +282,7 @@ export function CreateStep(props: {
               placeholder={uiText("apNamePlaceholder")}
               value={name()}
               autoFocus
-              invalid={!!nameField.error()}
+              invalid={(nameField.error() ?? "") !== ""}
               onBlur={nameField.reveal}
               onChange={(text) => {
                 name.set(text);
@@ -290,7 +321,7 @@ export function CreateStep(props: {
                       <Field
                         label={uiText("apLocation")}
                         placeholder={
-                          props.hostName
+                          props.hostName !== undefined && props.hostName !== ""
                             ? uiText("apParentPlaceholderHost")
                             : uiText("apParentPlaceholder")
                         }
@@ -310,7 +341,9 @@ export function CreateStep(props: {
                         <FolderIconButton
                           icon="folder"
                           label={uiText("apChooseFolder")}
-                          onPress={() => picking.set(true)}
+                          onPress={() => {
+                            picking.set(true);
+                          }}
                         />
                       </View>
                     </View>

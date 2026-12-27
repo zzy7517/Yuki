@@ -1,5 +1,5 @@
-import type { JSX, ViewRef, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
+
 import { colors, row } from "./theme";
 import { control, icon, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
@@ -24,14 +24,15 @@ export function ListRow(props: {
   controlRef?: (node: ViewRef) => void;
   style?: ViewStyle;
   onPress?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.title,
     disabled: () => Boolean(props.disabled),
     selected: () => props.selected,
     focusRingKind: "inset",
-    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
+    hoverBackground: () =>
+      props.selected === true ? c().selected : c().selectedSoft,
     onPress: props.onPress,
   });
   const baseStyle = (): ViewStyle => ({
@@ -42,12 +43,12 @@ export function ListRow(props: {
     paddingVertical: space[8],
     borderBottomWidth: 1,
     borderColor: c().border,
-    backgroundColor: props.selected ? c().selected : undefined,
-    cursor: props.onPress && !props.disabled ? "pointer" : undefined,
+    backgroundColor: props.selected === true ? c().selected : undefined,
+    cursor: props.onPress && props.disabled !== true ? "pointer" : undefined,
     ...press.fade(),
     ...props.style,
   });
-  const inner = () => (
+  const inner = (): JSX.Element => (
     <>
       {props.leading}
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
@@ -101,7 +102,7 @@ export function SectionHeader(props: {
   rowHeight?: number;
   leading?: JSX.Element;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -117,7 +118,8 @@ export function SectionHeader(props: {
       <View
         style={{
           ...row,
-          height: props.rowHeight ?? (props.phone ? control.md : space[24]),
+          height:
+            props.rowHeight ?? (props.phone === true ? control.md : space[24]),
           gap: space[8],
         }}
       >
@@ -134,7 +136,7 @@ export function SectionHeader(props: {
           <Label
             weight={weight.strong}
             lines={1}
-            tone={props.muted ? "muted" : "foreground"}
+            tone={props.muted === true ? "muted" : "foreground"}
           >
             {props.title}
           </Label>

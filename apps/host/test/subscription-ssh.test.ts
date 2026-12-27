@@ -62,4 +62,4 @@ it("reads only the SSH machine's native and opted-in saved allowances", async ()
   } finally {
     await lab.close();
   }
-}, 60000);
+}, 60_000);

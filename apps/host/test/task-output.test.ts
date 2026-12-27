@@ -1,14 +1,15 @@
-import type {
-  BoardTaskView,
-  TaskListSections,
-  TaskOutputEvent,
-  TaskResults,
-} from "@yuki/client-contracts";
+import { sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import {
+  type BoardTaskView,
+  type TaskListSections,
+  type TaskOutputEvent,
+  type TaskResults,
   TASK_OUTPUT_EVENT,
   TASK_OUTPUT_IDLE_MS,
   TASK_OUTPUT_REFRESH_MS,
 } from "@yuki/client-contracts";
+
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -33,14 +34,20 @@ function latch() {
 function waitOrAbort(turn: ScriptedTurn, gate: { wait: Promise<void> }) {
   return Promise.race([
     gate.wait,
-    new Promise<void>((resolve) =>
-      turn.signal.addEventListener("abort", () => resolve(), { once: true }),
-    ),
+    new Promise<void>((resolve) => {
+      turn.signal.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
+    }),
   ]);
 }
 
 function fakeClock() {
-  let now = 1_000;
+  let now = 1000;
   return {
     now: () => now,
     advance: (ms: number) => {
@@ -54,7 +61,9 @@ describe("TaskOutputTracker", () => {
     const clock = fakeClock();
     const emitted: TaskOutputEvent[] = [];
     const tracker = new TaskOutputTracker({
-      emit: (event) => emitted.push(event),
+      emit: (event) => {
+        emitted.push(event);
+      },
       isExecutorRun: () => true,
       now: clock.now,
     });
@@ -106,7 +115,9 @@ describe("TaskOutputTracker", () => {
     const emitted: TaskOutputEvent[] = [];
     const allowed = new Set<string>(["t1:r1", "t2:r2", "t3:r3"]);
     const tracker = new TaskOutputTracker({
-      emit: (event) => emitted.push(event),
+      emit: (event) => {
+        emitted.push(event);
+      },
       isExecutorRun: (taskId, runId) => allowed.has(`${taskId}:${runId}`),
       now: clock.now,
     });
@@ -191,8 +202,9 @@ describe("task output wire events", { timeout: 15_000 }, () => {
       world.client.wire.subscribe("tasks");
       const events: TaskOutputEvent[] = [];
       const off = world.client.wire.onEvent("tasks", (event) => {
-        if (event.name === TASK_OUTPUT_EVENT)
+        if (event.name === TASK_OUTPUT_EVENT) {
           events.push(event.data as TaskOutputEvent);
+        }
       });
       try {
         const created = await world.call<TaskResults["create"]>(
@@ -206,8 +218,8 @@ describe("task output wire events", { timeout: 15_000 }, () => {
             ],
           },
         );
-        const alpha = created.tasks[0]!;
-        const beta = created.tasks[1]!;
+        const alpha = expectPresent(created.tasks[0]);
+        const beta = expectPresent(created.tasks[1]);
 
         const board = () =>
           section<TaskListSections["list"]>(world.client, "tasks", "list") ??
@@ -224,8 +236,10 @@ describe("task output wire events", { timeout: 15_000 }, () => {
           "both tasks to be running with runIds on the board",
         );
 
-        const alphaRunId = taskRow(alpha.id)!.runId!;
-        const betaRunId = taskRow(beta.id)!.runId!;
+        const alphaRunId = expectPresent(
+          expectPresent(taskRow(alpha.id)).runId,
+        );
+        const betaRunId = expectPresent(expectPresent(taskRow(beta.id)).runId);
 
         // Both tasks emit active during pure thinking without any text_delta.
         await until(
@@ -248,9 +262,9 @@ describe("task output wire events", { timeout: 15_000 }, () => {
 
         // Entering a long-running tool call must NOT emit idle even past the old 1s silence window.
         startToolA.open();
-        await new Promise((resolve) =>
-          setTimeout(resolve, TASK_OUTPUT_IDLE_MS + 150),
-        );
+        await new Promise((resolve) => {
+          setTimeout(resolve, TASK_OUTPUT_IDLE_MS + 150);
+        });
         expect(
           events.some((e) => e.taskId === alpha.id && e.state === "idle"),
         ).toBe(false);
@@ -268,8 +282,9 @@ describe("task output wire events", { timeout: 15_000 }, () => {
           await until(() => late.state().status === "open", "late client open");
           const lateEvents: TaskOutputEvent[] = [];
           late.wire.onEvent("tasks", (event) => {
-            if (event.name === TASK_OUTPUT_EVENT)
+            if (event.name === TASK_OUTPUT_EVENT) {
               lateEvents.push(event.data as TaskOutputEvent);
+            }
           });
           late.wire.subscribe("tasks");
           await until(
@@ -286,17 +301,20 @@ describe("task output wire events", { timeout: 15_000 }, () => {
           // Finish tool call, stream text, and steer: Alpha stays active throughout (no false idle).
           endToolA.open();
           startSpeakA.open();
-          const executionConversationId = world.host.store.value<string>(
+          const executionConversationId = world.host.store.readValue(
+            sqlText,
             "SELECT id FROM conversation WHERE task_id = ?",
             alpha.id,
           );
           expect(typeof executionConversationId).toBe("string");
           await world.call("conversations", "send", {
-            conversationId: executionConversationId!,
+            conversationId: expectPresent(executionConversationId),
             text: "Please also check dark mode",
             mode: "steer",
           });
-          await new Promise((resolve) => setTimeout(resolve, 80));
+          await new Promise((resolve) => {
+            setTimeout(resolve, 80);
+          });
           expect(
             events.some((e) => e.taskId === alpha.id && e.state === "idle"),
           ).toBe(false);
@@ -361,8 +379,9 @@ describe("SSH remote task output wire events", { timeout: 120_000 }, () => {
       world.client.wire.subscribe("tasks");
       const events: TaskOutputEvent[] = [];
       const off = world.client.wire.onEvent("tasks", (event) => {
-        if (event.name === TASK_OUTPUT_EVENT)
+        if (event.name === TASK_OUTPUT_EVENT) {
           events.push(event.data as TaskOutputEvent);
+        }
       });
       try {
         const created = await world.call<TaskResults["create"]>(
@@ -379,7 +398,7 @@ describe("SSH remote task output wire events", { timeout: 120_000 }, () => {
             ],
           },
         );
-        const task = created.tasks[0]!;
+        const task = expectPresent(created.tasks[0]);
 
         await until(
           () =>

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/task-cards.tsx";
@@ -39,7 +40,7 @@ test("a fold the reader chose survives a reload, as on the web", async () => {
   await first.press(cardHead);
   await first.press(draftHead);
   const saved = first.storage();
-  expect(JSON.parse(saved["yuki.card-folds.v1"]!)).toEqual({
+  expect(JSON.parse(expectPresent(saved["yuki.card-folds.v1"]))).toEqual({
     "card-1": 1,
     "draft-1": 1,
   });
@@ -82,7 +83,7 @@ for (const width of [1440, 390] as const) {
     if (width === 390) {
       const link = app.layout("label:Open task #427");
       expect(link).not.toBeNull();
-      expect(link!.width).toBeGreaterThan(100);
+      expect(expectPresent(link).width).toBeGreaterThan(100);
     }
   });
 }

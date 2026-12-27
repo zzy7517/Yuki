@@ -1,12 +1,7 @@
-import type { Wire, WireState } from "@yuki/client-contracts/wire";
+import { Button, Fonts, Palette, SafeArea } from "../../src/ui";
+import type { Wire, WireState } from "@yuki/client-transport";
 import { colorScheme, mount, signal, Text, UrlScheme, View } from "nsh";
-import {
-  Button,
-  Fonts,
-  Palette,
-  SafeArea,
-  palette,
-} from "../../src/components";
+import { palette } from "../../src/components";
 import { ArtifactsPage } from "../../src/pages/artifacts/artifacts";
 import { ArtifactAnnotationBox } from "../../src/pages/chat/artifact-annotation-box";
 import { createArtifactViewerState } from "../../src/pages/chat/artifact-viewer-state";
@@ -38,7 +33,9 @@ function Viewer(props: { worker: boolean }) {
       </If>
       <Button
         label="Select source"
-        onPress={() => viewer.pickSourceLine(1, ["<button>Save</button>"])}
+        onPress={() => {
+          viewer.pickSourceLine(1, ["<button>Save</button>"]);
+        }}
       />
       <ArtifactAnnotationBox state={viewer} phone={() => false} />
     </View>
@@ -81,12 +78,14 @@ function Fixture() {
   // On a cold start only the library list has been followed by the workspace.
   host.subscriptionWire.set({
     subscribe(name: string) {
-      calls.update((prev) => [...prev, "subscribe " + name]);
+      calls.update((prev) => [...prev, `subscribe ${name}`]);
       const snapshot = targets[name];
       let active = true;
       if (snapshot) {
         queueMicrotask(() => {
-          if (!active) return;
+          if (!active) {
+            return;
+          }
           host.state.update((state) => ({
             ...state,
             targets: { ...state.targets, [name]: snapshot },
@@ -118,12 +117,13 @@ function Fixture() {
     action: string,
     args?: unknown,
   ): Promise<T> => {
-    if (action === "readText")
+    if (action === "readText") {
       return {
         artifactId: "demo",
         version: 2,
         text: "<button>Save</button>",
       } as T;
+    }
     calls.update((prev) => [
       ...prev,
       `${target}.${action} ${JSON.stringify(args)}`,

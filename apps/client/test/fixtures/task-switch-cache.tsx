@@ -1,11 +1,14 @@
+import { Button, Palette, Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import type {
   BoardTaskDetail,
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import type { WireSocketEvents } from "@yuki/client-contracts/wire";
+import type { WireSocketEvents } from "@yuki/client-transport";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
-import { Button, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { WorkspacePanel } from "../../src/pages/chat/workspace-panel";
 import { createWorkspaceState } from "../../src/pages/chat/workspace-state";
 import type { FileReference } from "../../src/pages/chat/workspace-links";
@@ -25,7 +28,7 @@ function ChatPanel(props: { id: string }) {
   return (
     <Text>
       {timeline()
-        ? `chat:${props.id}:${timeline()!.messages[0]?.text ?? ""}`
+        ? `chat:${props.id}:${expectPresent(timeline()).messages[0]?.text ?? ""}`
         : `loading:chat:${props.id}`}
     </Text>
   );
@@ -88,7 +91,7 @@ function RetentionFixture() {
   function sendSnapshot(events: WireSocketEvents, gen: number, target: string) {
     if (target.startsWith("tasks.")) {
       const id = target.slice("tasks.".length);
-      const num = Number(id.replace(/\D/g, "")) || 1;
+      const num = Number(id.replaceAll(/\D/gu, "")) || 1;
       events.message(
         JSON.stringify({
           type: "state",
@@ -147,14 +150,27 @@ function RetentionFixture() {
         close: () => undefined,
         send: (raw) => {
           const parsed = JSON.parse(raw) as { op: string; target?: string };
-          if (parsed.op === "subscribe" && parsed.target) {
+          if (
+            parsed.op === "subscribe" &&
+            parsed.target !== undefined &&
+            parsed.target !== ""
+          ) {
             frames.update((all) => [...all, `sub:g${gen}:${parsed.target}`]);
-            const deliver = () => sendSnapshot(events, gen, parsed.target!);
-            if (holdSub()) pendingSubs.push(deliver);
-            else deliver();
+            const deliver = () => {
+              sendSnapshot(events, gen, expectPresent(parsed.target));
+            };
+            if (holdSub()) {
+              pendingSubs.push(deliver);
+            } else {
+              deliver();
+            }
             return;
           }
-          if (parsed.op === "unsubscribe" && parsed.target) {
+          if (
+            parsed.op === "unsubscribe" &&
+            parsed.target !== undefined &&
+            parsed.target !== ""
+          ) {
             frames.update((all) => [...all, `unsub:g${gen}:${parsed.target}`]);
           }
         },
@@ -163,11 +179,14 @@ function RetentionFixture() {
   });
 
   function greet() {
-    if (!activeEvents) return;
+    if (!activeEvents) {
+      return;
+    }
     activeEvents.open();
     activeEvents.message(
       JSON.stringify({
         type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
         ops: [],
         mounted: [],
         state: {},
@@ -178,7 +197,7 @@ function RetentionFixture() {
   host.start({ origin: "http://host-a.invalid" });
   greet();
 
-  const currentNumber = () => Number(activeTask().replace(/\D/g, "")) || 1;
+  const currentNumber = () => Number(activeTask().replaceAll(/\D/gu, "")) || 1;
 
   return (
     <Host.Provider value={host}>
@@ -188,15 +207,39 @@ function RetentionFixture() {
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               <Button
                 label="Next task"
-                onPress={() => activeTask.set(`t${currentNumber() + 1}`)}
+                onPress={() => {
+                  activeTask.set(`t${currentNumber() + 1}`);
+                }}
               />
-              <Button label="Go t1" onPress={() => activeTask.set("t1")} />
-              <Button label="Go t2" onPress={() => activeTask.set("t2")} />
-              <Button label="Go t3" onPress={() => activeTask.set("t3")} />
-              <Button label="Go t6" onPress={() => activeTask.set("t6")} />
+              <Button
+                label="Go t1"
+                onPress={() => {
+                  activeTask.set("t1");
+                }}
+              />
+              <Button
+                label="Go t2"
+                onPress={() => {
+                  activeTask.set("t2");
+                }}
+              />
+              <Button
+                label="Go t3"
+                onPress={() => {
+                  activeTask.set("t3");
+                }}
+              />
+              <Button
+                label="Go t6"
+                onPress={() => {
+                  activeTask.set("t6");
+                }}
+              />
               <Button
                 label="Toggle extra watcher"
-                onPress={() => extraWatcher.update((v) => !v)}
+                onPress={() => {
+                  extraWatcher.update((v) => !v);
+                }}
               />
               <Button
                 label="Refresh extra watcher"
@@ -209,15 +252,24 @@ function RetentionFixture() {
                   activeEvents?.close();
                 }}
               />
-              <Button label="Greet current" onPress={() => greet()} />
+              <Button
+                label="Greet current"
+                onPress={() => {
+                  greet();
+                }}
+              />
               <Button
                 label="Toggle hold sub"
-                onPress={() => holdSub.update((v) => !v)}
+                onPress={() => {
+                  holdSub.update((v) => !v);
+                }}
               />
               <Button
                 label="Release sub"
                 onPress={() => {
-                  while (pendingSubs.length > 0) pendingSubs.shift()?.();
+                  while (pendingSubs.length > 0) {
+                    pendingSubs.shift()?.();
+                  }
                 }}
               />
               <Button
@@ -236,7 +288,12 @@ function RetentionFixture() {
                   greet();
                 }}
               />
-              <Button label="Clear log" onPress={() => frames.set([])} />
+              <Button
+                label="Clear log"
+                onPress={() => {
+                  frames.set([]);
+                }}
+              />
             </View>
             <Text>{`active:${activeTask()}`}</Text>
             <Text>{`hold:${holdSub()}`}</Text>
@@ -370,12 +427,14 @@ function WorkspaceTreeFixture() {
           };
           if (
             parsed.op === "subscribe" &&
-            parsed.target?.startsWith("tasks.")
+            parsed.target?.startsWith("tasks.") === true
           ) {
             pushTaskState(events, parsed.target.slice("tasks.".length), 1);
             return;
           }
-          if (parsed.op !== "call" || parsed.target !== "taskWorkspace") return;
+          if (parsed.op !== "call" || parsed.target !== "taskWorkspace") {
+            return;
+          }
           const action = parsed.action ?? "";
           const taskId = String(parsed.args?.taskId ?? "");
           calls.update((all) => [
@@ -420,8 +479,11 @@ function WorkspaceTreeFixture() {
               }
               replyOk(treeFor(taskId));
             };
-            if (holdTree()) pendingTrees.push(deliver);
-            else deliver();
+            if (holdTree()) {
+              pendingTrees.push(deliver);
+            } else {
+              deliver();
+            }
             return;
           }
           if (action === "file") {
@@ -491,18 +553,45 @@ function WorkspaceTreeFixture() {
   });
 
   function greet() {
-    if (!activeEvents) return;
+    if (!activeEvents) {
+      return;
+    }
     activeEvents.open();
     activeEvents.message(
       JSON.stringify({
         type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
         ops: [
-          { name: "taskWorkspace.status" },
-          { name: "taskWorkspace.tree" },
-          { name: "taskWorkspace.file" },
-          { name: "taskWorkspace.save" },
-          { name: "taskWorkspace.commit" },
-          { name: "taskWorkspace.setComparison" },
+          {
+            name: "taskWorkspace.status",
+            target: "taskWorkspace",
+            action: "status",
+          },
+          {
+            name: "taskWorkspace.tree",
+            target: "taskWorkspace",
+            action: "tree",
+          },
+          {
+            name: "taskWorkspace.file",
+            target: "taskWorkspace",
+            action: "file",
+          },
+          {
+            name: "taskWorkspace.save",
+            target: "taskWorkspace",
+            action: "save",
+          },
+          {
+            name: "taskWorkspace.commit",
+            target: "taskWorkspace",
+            action: "commit",
+          },
+          {
+            name: "taskWorkspace.setComparison",
+            target: "taskWorkspace",
+            action: "setComparison",
+          },
         ],
         mounted: [],
         state: {},
@@ -527,11 +616,23 @@ function WorkspaceTreeFixture() {
         <Palette.Provider value={() => palette(colorScheme())}>
           <View style={{ flex: 1, gap: 6, padding: 8 }}>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-              <Button label="Task t1" onPress={() => activeTask.set("t1")} />
-              <Button label="Task t2" onPress={() => activeTask.set("t2")} />
+              <Button
+                label="Task t1"
+                onPress={() => {
+                  activeTask.set("t1");
+                }}
+              />
+              <Button
+                label="Task t2"
+                onPress={() => {
+                  activeTask.set("t2");
+                }}
+              />
               <Button
                 label="Toggle hold tree"
-                onPress={() => holdTree.update((v) => !v)}
+                onPress={() => {
+                  holdTree.update((v) => !v);
+                }}
               />
               <Button
                 label="Resolve oldest tree"
@@ -542,7 +643,9 @@ function WorkspaceTreeFixture() {
               <Button
                 label="Resolve tree"
                 onPress={() => {
-                  while (pendingTrees.length > 0) pendingTrees.shift()?.();
+                  while (pendingTrees.length > 0) {
+                    pendingTrees.shift()?.();
+                  }
                 }}
               />
               <Button
@@ -575,8 +678,9 @@ function WorkspaceTreeFixture() {
                     files: ["README.md", "src/alpha.ts", "src/from-agent.ts"],
                     truncated: false,
                   });
-                  if (activeEvents)
+                  if (activeEvents) {
                     pushTaskState(activeEvents, "t1", runCount + 1);
+                  }
                 }}
               />
               <Button
@@ -605,11 +709,15 @@ function WorkspaceTreeFixture() {
               />
               <Button
                 label="Go lru-1"
-                onPress={() => activeTask.set("lru-1")}
+                onPress={() => {
+                  activeTask.set("lru-1");
+                }}
               />
               <Button
                 label="Go lru-2"
-                onPress={() => activeTask.set("lru-2")}
+                onPress={() => {
+                  activeTask.set("lru-2");
+                }}
               />
               <Button
                 label="Switch host B"
@@ -638,7 +746,12 @@ function WorkspaceTreeFixture() {
                   activeTask.set("big");
                 }}
               />
-              <Button label="Clear calls" onPress={() => calls.set([])} />
+              <Button
+                label="Clear calls"
+                onPress={() => {
+                  calls.set([]);
+                }}
+              />
             </View>
             <Text testID="calls-log">{`CALLS|${calls().join("|")}`}</Text>
             <View style={{ flex: 1, minHeight: 0 }}>

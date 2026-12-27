@@ -37,7 +37,7 @@ const taskRow: InboxItemView = {
   actorAgentId: "ada",
   conversationId: "chat-1",
   messageId: null,
-  at: now - 1_000,
+  at: now - 1000,
 };
 
 const group: ConversationSummary = {
@@ -71,9 +71,15 @@ function App() {
           phone={scenario === "phone"}
           conversations={() => (quiet ? [] : [group])}
           inbox={() => (quiet || alone ? [] : [taskRow])}
-          onOpenConversation={(id) => opened.set(`conversation ${id}`)}
-          onOpenTask={(id) => opened.set(`task ${id}`)}
-          onOpenInbox={() => opened.set("inbox")}
+          onOpenConversation={(id) => {
+            opened.set(`conversation ${id}`);
+          }}
+          onOpenTask={(id) => {
+            opened.set(`task ${id}`);
+          }}
+          onOpenInbox={() => {
+            opened.set("inbox");
+          }}
         />
         <View style={{ paddingTop: 240, gap: 8 }}>
           <Text>{notes.island() ? "island on" : "island off"}</Text>

@@ -13,13 +13,17 @@ let buffer: RingBuffer<Entry> = new RingBuffer<Entry>({
 });
 
 export const push = (size: 0 | 1 | 2 | 3) => {
-  if (buffer.droppedCount() >= 2) return;
+  if (buffer.droppedCount() >= 2) {
+    return;
+  }
   buffer.push({ size });
 };
 
 export const grow = (to: 0 | 1 | 2 | 3) => {
   const last = buffer.list(1)[0];
-  if (last === undefined) return;
+  if (last === undefined) {
+    return;
+  }
   last.size = to;
   buffer.updateBytes(last);
 };
@@ -30,7 +34,9 @@ export const clear = () => {
 
 const counted = () => {
   let sum = 0;
-  for (const entry of buffer.list()) sum += entry.size;
+  for (const entry of buffer.list()) {
+    sum += entry.size;
+  }
   return sum;
 };
 

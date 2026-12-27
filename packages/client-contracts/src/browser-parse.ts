@@ -6,6 +6,7 @@
  * desktop companion, and client event handlers) parses untrusted payloads once here and
  * passes strongly-typed values internally.
  */
+import { isRecord } from "@yuki/json";
 import {
   BROWSER_DEFAULT_PROFILE,
   BROWSER_DOWNLOAD_CHUNK_BYTES,
@@ -57,7 +58,7 @@ import {
   type BrowserViewport,
   type WorkspaceBrowserEvent,
 } from "./browser";
-import type { AttachmentView } from "./product";
+import type { AttachmentView } from "./attachments";
 import { base64EncodedLength } from "./runtime-inventory";
 
 export type BrowserParseResult<T> =
@@ -70,10 +71,6 @@ function ok<T>(value: T): BrowserParseResult<T> {
 
 function fail(error: string): BrowserParseResult<never> {
   return { ok: false, error };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isFiniteNumber(value: unknown): value is number {

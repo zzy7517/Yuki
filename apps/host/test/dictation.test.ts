@@ -11,9 +11,9 @@ const data = wav.toString("base64");
 it("checks WAV data and refuses other sample rates and malformed base64 before sending", () => {
   expect(validRecording(data)).toBe(true);
   const wrong = Buffer.from(wav);
-  wrong.writeUInt32LE(44100, 24);
+  wrong.writeUInt32LE(44_100, 24);
   expect(validRecording(wrong.toString("base64"))).toBe(false);
-  expect(validRecording(data + " ")).toBe(false);
+  expect(validRecording(`${data} `)).toBe(false);
   expect(validRecording("AAAA")).toBe(false);
 });
 it("uses only the selected recognizer and never starts a chat turn", async () => {
@@ -26,7 +26,7 @@ it("uses only the selected recognizer and never starts a chat turn", async () =>
       sources: async () => ({
         kind: "ok",
         maxDurationSeconds: 60,
-        maxAudioBytes: 1920044,
+        maxAudioBytes: 1_920_044,
         sources: [
           {
             id: "offline",
@@ -37,7 +37,7 @@ it("uses only the selected recognizer and never starts a chat turn", async () =>
         ],
       }),
       transcribe: async (_, input) => {
-        sent.push(input.source.id + "-" + input.source.location);
+        sent.push(`${input.source.id}-${input.source.location}`);
         return { kind: "ok", text: "draft" };
       },
     },

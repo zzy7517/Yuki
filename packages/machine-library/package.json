@@ -20,6 +20,7 @@
     "@botiverse/oar": "0.159.1",
     "@yuki/client-contracts": "*",
     "@yuki/host-core": "*",
+    "@yuki/json": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*"
   }

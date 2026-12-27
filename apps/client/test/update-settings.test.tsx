@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { testThemes, themeStorage } from "./theme-storage";
 
@@ -69,18 +70,22 @@ for (const [layout, width, height] of [
         });
         await app.waitFor("id:update-checkout");
         const texts = app.texts();
-        for (const word of words[standing]!) {
+        for (const word of expectPresent(words[standing])) {
           expect(texts.some((line) => line.includes(word))).toBe(true);
         }
-        orders[skin] = texts.filter((line) => words[standing]!.includes(line));
+        orders[skin] = texts.filter((line) =>
+          expectPresent(words[standing]).includes(line),
+        );
         // The action is offered only where an update can be brought.
         expect(app.shows("label:Update and restart host")).toBe(
           standing === "behind",
         );
         app.dispose();
       }
-      const baseline = orders[testThemes[0]!]!;
-      for (const skin of testThemes) expect(orders[skin]).toEqual(baseline);
+      const baseline = expectPresent(orders[expectPresent(testThemes[0])]);
+      for (const skin of testThemes) {
+        expect(orders[skin]).toEqual(baseline);
+      }
     });
   }
 }

@@ -1,25 +1,33 @@
-import { effect, keymap, platform, Scroll, signal, View } from "nsh";
-import { Button, colors, focusRing, Icon, Label, row } from "../../components";
+import { effect, keymap, platform, Scroll, signal, View, type JSX } from "nsh";
+
 import { FocusAreas } from "../../app/focus-areas";
 import { AgentFace } from "../../components/agent-face";
 import { canHover, touchSlop } from "../../ui/pointer";
-import { chosenFade, hoverFade } from "../../components/motion";
+
+import { LinearStatusIcon } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
 import {
+  ConfirmDialog,
+  hint,
+  Button,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  chosenFade,
+  hoverFade,
   dotSize,
-  LinearStatusIcon,
   StatusDot,
-} from "../../components/status-dot";
-import {
   avatar,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { ConfirmDialog, hint } from "../../ui";
+} from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
@@ -43,6 +51,8 @@ import {
   stateTargets,
   type ArtifactDetail,
   type ViewCore,
+  type NativeChildView,
+  type BrowserTabState,
 } from "@yuki/client-contracts";
 
 /** Cap each tab pill's width so several tabs stay legible on one horizontal row. */
@@ -54,13 +64,13 @@ export function CenterTabBar(props: {
   mainAgentId?: string | null | undefined;
   task?: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const banner = props.controller.banner;
-  const closingFile = signal<CenterFileTab | undefined>(undefined);
-  const closingArtifact = signal<CenterArtifactTab | undefined>(undefined);
-  const allTabIds = () => [
+  const closingFile = signal<CenterFileTab | undefined>();
+  const closingArtifact = signal<CenterArtifactTab | undefined>();
+  const allTabIds = (): string[] => [
     MAIN_TAB_ID,
     ...props.controller.tabs().map((one) => one.id),
   ];
@@ -68,22 +78,25 @@ export function CenterTabBar(props: {
   // Only an explicit press hands off to the newly visible composer.
   // Arrow keys keep roving on the tab strip.
   const areas = FocusAreas();
-  function pressTab(tab?: CenterTab) {
+  function pressTab(tab?: CenterTab): void {
     const id = tab?.id ?? MAIN_TAB_ID;
     props.controller.select(id);
-    if (!props.phone && (!tab || tab.kind === "session"))
+    if (!props.phone && (!tab || tab.kind === "session")) {
       queueMicrotask(() => {
         if (props.controller.activeId() === id) areas?.focusComposer();
       });
+    }
   }
   const roving = createRovingFocus<string>({
     orientation: "horizontal",
     activeId: () => props.controller.activeId(),
     items: () => allTabIds().map((id) => ({ id })),
-    onFocusChange: (id) => props.controller.select(id),
+    onFocusChange: (id) => {
+      props.controller.select(id);
+    },
   });
 
-  function requestClose(tab: CenterTab) {
+  function requestClose(tab: CenterTab): void {
     if (tab.kind === "file") {
       const isDirty =
         props.controller.hooks.isFileDirty.get(tab.id)?.() ?? false;
@@ -119,48 +132,60 @@ export function CenterTabBar(props: {
   // AppKit checks nsh bindings before the window's Close menu item. Leave
   // the command unbound on the main chat and temporary sessions.
   effect(() => {
-    if (platform.os !== "macos" && platform.os !== "web") return;
+    if (platform.os !== "macos" && platform.os !== "web") {
+      return;
+    }
     const { activeId, tabs } = props.controller;
     const tab = tabs().find((item) => item.id === activeId());
-    if (!tab || tab.kind === "session") return;
+    if (!tab || tab.kind === "session") {
+      return;
+    }
     return keymap.bind(
       "cmd+w",
       () => {
-        if (activeId() !== tab.id || overlayShowing()) return;
+        if (activeId() !== tab.id || overlayShowing()) {
+          return;
+        }
         requestClose(tab);
       },
       { when: "always", overFocused: true },
     );
   });
 
-  const sessionRunning = (conversationId: string) => {
+  const sessionRunning = (conversationId: string): boolean => {
     const members =
       host.section(`conversations.${conversationId}`, "members") ?? [];
     return members.some((member) => activeReply(member.status));
   };
 
-  const sessionDisplayName = (tab: Extract<CenterTab, { kind: "session" }>) => {
+  const sessionDisplayName = (
+    tab: Extract<CenterTab, { kind: "session" }>,
+  ): string => {
     const info = host.section(`conversations.${tab.conversationId}`, "info");
     const summary = host.conversation(tab.conversationId);
     const name = (info?.name ?? summary?.name ?? tab.name ?? "").trim();
     return name || uiText("centerFreeChatName", { index: tab.number });
   };
 
-  const sessionAgentId = (tab: Extract<CenterTab, { kind: "session" }>) => {
+  const sessionAgentId = (
+    tab: Extract<CenterTab, { kind: "session" }>,
+  ): string | undefined => {
     const info = host.section(`conversations.${tab.conversationId}`, "info");
     return info?.stewardId ?? info?.leaderId ?? undefined;
   };
 
-  const subagentView = (tab: CenterSubagentTab) => {
+  const subagentView = (
+    tab: CenterSubagentTab,
+  ): NativeChildView | undefined => {
     const list =
       host.section(`sessions.${tab.sessionId}`, "nativeChildren") ?? [];
     return list.find((item) => item.id === tab.childKey);
   };
 
-  const subagentDisplayName = (tab: CenterSubagentTab) =>
+  const subagentDisplayName = (tab: CenterSubagentTab): string =>
     subagentView(tab)?.name ?? tab.name;
 
-  const artifactDisplayName = (tab: CenterArtifactTab) => {
+  const artifactDisplayName = (tab: CenterArtifactTab): string => {
     const meta = host.section<ArtifactDetail | null>(
       stateTargets.artifact(tab.artifactId),
       "meta",
@@ -168,14 +193,19 @@ export function CenterTabBar(props: {
     return artifactTabLabel(tab, meta?.title);
   };
 
-  const tabLabel = (tab: CenterTab) => {
-    if (tab.kind === "file") return fileTabLabel(tab, props.controller.tabs());
-    if (tab.kind === "changes")
+  const tabLabel = (tab: CenterTab): string => {
+    if (tab.kind === "file") {
+      return fileTabLabel(tab, props.controller.tabs());
+    }
+    if (tab.kind === "changes") {
       return changesTabLabel(tab, props.controller.tabs());
-    if (tab.kind === "terminal")
+    }
+    if (tab.kind === "terminal") {
       return uiText("centerTerminalName", { index: tab.number });
-    if (tab.kind === "browser")
+    }
+    if (tab.kind === "browser") {
       return browserTabLabel(tab, props.controller.browserState(tab.id));
+    }
     if (tab.kind === "subagent") {
       return subagentTabLabel(
         tab,
@@ -183,7 +213,9 @@ export function CenterTabBar(props: {
         subagentDisplayName,
       );
     }
-    if (tab.kind === "artifact") return artifactDisplayName(tab);
+    if (tab.kind === "artifact") {
+      return artifactDisplayName(tab);
+    }
     return sessionDisplayName(tab);
   };
 
@@ -217,11 +249,14 @@ export function CenterTabBar(props: {
             }}
           >
             {/* Permanent main session tab (never closable). */}
-            {(() => {
-              const active = () => props.controller.activeId() === MAIN_TAB_ID;
+            {((): JSX.Element => {
+              const active = (): boolean =>
+                props.controller.activeId() === MAIN_TAB_ID;
               return (
                 <View
-                  ref={(node) => roving.register(MAIN_TAB_ID, node)}
+                  ref={(node) => {
+                    roving.register(MAIN_TAB_ID, node);
+                  }}
                   testID="center-tab-main"
                   role="tab"
                   focusable={roving.isTabStop(MAIN_TAB_ID)}
@@ -231,7 +266,9 @@ export function CenterTabBar(props: {
                   hitSlop={touchSlop(control.md)}
                   tooltip={hint(props.mainLabel, c)}
                   accessibilityState={{ selected: active() }}
-                  onPress={() => pressTab()}
+                  onPress={() => {
+                    pressTab();
+                  }}
                   hoverStyle={
                     canHover && !active()
                       ? { backgroundColor: c().selectedSoft }
@@ -244,7 +281,8 @@ export function CenterTabBar(props: {
                     gap: space[4],
                     height: control.md,
                     maxWidth: tabMaxWidth,
-                    paddingHorizontal: props.task ? space[8] : space[12],
+                    paddingHorizontal:
+                      props.task === true ? space[8] : space[12],
                     borderRadius: radius.lg,
                     backgroundColor: active() ? c().selected : "transparent",
                     cursor: "pointer",
@@ -265,7 +303,7 @@ export function CenterTabBar(props: {
                   >
                     {(id) => <AgentFace id={id()} size={avatar.sm} />}
                   </If>
-                  <If when={!props.task}>
+                  <If when={props.task !== true}>
                     <Label
                       variant="small"
                       weight={active() ? weight.strong : weight.regular}
@@ -293,16 +331,19 @@ export function CenterTabBar(props: {
             >
               <Each of={props.controller.tabs()} key={(tab) => tab.id}>
                 {(tab) => {
-                  const active = () => props.controller.activeId() === tab().id;
-                  const label = () => tabLabel(tab());
-                  const detail = () => {
+                  const active = (): boolean =>
+                    props.controller.activeId() === tab().id;
+                  const label = (): string => tabLabel(tab());
+                  const detail = (): string | undefined => {
                     const item = tab();
-                    if (item.kind === "file")
+                    if (item.kind === "file") {
                       return joinDisplayPath(item.rootPath, item.path);
-                    if (item.kind === "changes")
+                    }
+                    if (item.kind === "changes") {
                       return [label(), item.baseline, item.rootPath]
                         .filter(Boolean)
                         .join(" · ");
+                    }
                     if (item.kind === "browser") {
                       const live = props.controller.browserState(item.id);
                       const url = live?.url ?? item.initialState.url;
@@ -316,7 +357,7 @@ export function CenterTabBar(props: {
                     }
                     return item.kind === "terminal" ? item.rootPath : label();
                   };
-                  const dirty = () =>
+                  const dirty = (): boolean =>
                     (tab().kind === "file" &&
                       (props.controller.hooks.isFileDirty.get(tab().id)?.() ??
                         false)) ||
@@ -325,27 +366,40 @@ export function CenterTabBar(props: {
                         tab().id,
                       )?.() ??
                         false));
-                  const busy = () => {
+                  const busy = (): boolean => {
                     const current = tab();
                     return (
                       current.kind === "session" &&
                       sessionRunning(current.conversationId)
                     );
                   };
-                  const subagentStatus = () => {
+                  const subagentStatus = ():
+                    | "pending"
+                    | "running"
+                    | "completed"
+                    | "failed"
+                    | "paused"
+                    | "stopped"
+                    | undefined => {
                     const current = tab();
-                    if (current.kind !== "subagent") return undefined;
+                    if (current.kind !== "subagent") {
+                      return undefined;
+                    }
                     const view = subagentView(current);
-                    if (!view) return undefined;
+                    if (!view) {
+                      return undefined;
+                    }
                     const core = host.section<ViewCore>(
                       `sessions.${current.sessionId}`,
                       "core",
                     );
                     return effectiveNativeChildStatus(view, core?.running);
                   };
-                  const browserLive = () => {
+                  const browserLive = (): BrowserTabState | undefined => {
                     const current = tab();
-                    if (current.kind !== "browser") return undefined;
+                    if (current.kind !== "browser") {
+                      return undefined;
+                    }
                     return (
                       props.controller.browserState(current.id) ??
                       current.initialState
@@ -371,14 +425,18 @@ export function CenterTabBar(props: {
                       }}
                     >
                       <View
-                        ref={(node) => roving.register(tab().id, node)}
+                        ref={(node) => {
+                          roving.register(tab().id, node);
+                        }}
                         testID={`center-tab-${tab().id}`}
                         role="tab"
                         focusable={roving.isTabStop(tab().id)}
                         accessibilityLabel={label()}
                         tooltip={hint(detail(), c)}
                         accessibilityState={{ selected: active() }}
-                        onPress={() => pressTab(tab())}
+                        onPress={() => {
+                          pressTab(tab());
+                        }}
                         hoverStyle={
                           canHover && !active()
                             ? { backgroundColor: c().selectedSoft }
@@ -443,7 +501,8 @@ export function CenterTabBar(props: {
                               CenterTab,
                               { kind: "session" }
                             >;
-                            const agentId = () => sessionAgentId(current);
+                            const agentId = (): string | undefined =>
+                              sessionAgentId(current);
                             return (
                               <If
                                 when={agentId()}
@@ -527,7 +586,9 @@ export function CenterTabBar(props: {
                           name: label(),
                         })}
                         hitSlop={touchSlop(space[16])}
-                        onPress={() => requestClose(tab())}
+                        onPress={() => {
+                          requestClose(tab());
+                        }}
                         hoverStyle={
                           canHover
                             ? { backgroundColor: c().selected }
@@ -579,7 +640,9 @@ export function CenterTabBar(props: {
             tone="ghost"
             size={control.sm}
             iconSize={icon.sm}
-            onPress={() => banner.set("")}
+            onPress={() => {
+              banner.set("");
+            }}
           />
         </View>
       </If>
@@ -594,7 +657,9 @@ export function CenterTabBar(props: {
             })}
             confirmLabel={uiText("centerDiscardAndClose")}
             tone="danger"
-            onClose={() => closingFile.set(undefined)}
+            onClose={() => {
+              closingFile.set(undefined);
+            }}
             onConfirm={() => {
               const current = tab();
               props.controller.hooks.discardFileDraft.get(current.id)?.();
@@ -615,7 +680,9 @@ export function CenterTabBar(props: {
             })}
             confirmLabel={uiText("artifactDiscardAndClose")}
             tone="danger"
-            onClose={() => closingArtifact.set(undefined)}
+            onClose={() => {
+              closingArtifact.set(undefined);
+            }}
             onConfirm={() => {
               const current = tab();
               props.controller.hooks.discardArtifactDraft.get(current.id)?.();

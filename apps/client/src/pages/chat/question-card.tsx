@@ -1,11 +1,11 @@
-import type { JSX } from "nsh";
-import { reduceMotion, signal, View } from "nsh";
-import { colors, focusRing, Label, row, SmoothScroll } from "../../components";
-import { canHover, touchSlop } from "../../ui/pointer";
-import { motion, curve } from "../../components/motion";
-import { shownWhile } from "../../ui/pending";
-import { Spinner } from "../../ui/spinner";
 import {
+  colors,
+  focusRing,
+  Label,
+  row,
+  SmoothScroll,
+  motion,
+  curve,
   border,
   control,
   icon,
@@ -13,7 +13,14 @@ import {
   radius,
   shadow,
   space,
-} from "../../components/tokens";
+} from "../../ui";
+import { type JSX, reduceMotion, signal, View } from "nsh";
+
+import { canHover, touchSlop } from "../../ui/pointer";
+
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 
@@ -27,10 +34,15 @@ const submissions = new WeakMap<ReturnType<typeof useHost>, Set<string>>();
 export function questionSubmission(id: () => string) {
   const host = useHost();
   const key = signal("");
-  async function submit<T>(action: string, work: () => Promise<T>) {
+  async function submit<T>(
+    action: string,
+    work: () => Promise<T>,
+  ): Promise<T | undefined> {
     const pending = submissions.get(host) ?? new Set<string>();
     const question = id();
-    if (pending.has(question)) return;
+    if (pending.has(question)) {
+      return;
+    }
     submissions.set(host, pending);
     pending.add(question);
     key.set(action);
@@ -53,17 +65,30 @@ export function Choice(props: {
   disabled?: boolean;
   busy?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const interactive = () => !props.disabled && !props.busy;
-  const waiting = shownWhile(() => !!props.busy);
-  const tone = () =>
-    props.selected ? "buttonInk" : props.quiet ? "muted" : "ink";
+  const interactive = (): boolean =>
+    props.disabled !== true && props.busy !== true;
+  const waiting = shownWhile(() => props.busy === true);
+  const tone = (): "ink" | "buttonInk" | "muted" => {
+    if (props.selected === true) {
+      return "buttonInk";
+    }
+    return props.quiet === true ? "muted" : "ink";
+  };
+  const resolveBorderColor = (): string => {
+    if (props.selected === true) {
+      return c().ink;
+    }
+    return props.quiet === true ? c().border : c().strong;
+  };
   return (
     <View
       role="button"
       accessibilityLabel={
-        props.hint ? `${props.label}. ${props.hint}` : props.label
+        props.hint !== undefined && props.hint !== ""
+          ? `${props.label}. ${props.hint}`
+          : props.label
       }
       accessibilityState={{
         selected: props.selected,
@@ -71,10 +96,12 @@ export function Choice(props: {
         busy: props.busy ?? false,
       }}
       onPress={() => {
-        if (interactive()) props.onPress();
+        if (interactive()) {
+          props.onPress();
+        }
       }}
       hoverStyle={
-        !canHover || props.selected || !interactive()
+        !canHover || props.selected === true || !interactive()
           ? undefined
           : { backgroundColor: c().selected }
       }
@@ -88,15 +115,11 @@ export function Choice(props: {
         paddingVertical: space[4],
         paddingHorizontal: space[12],
         borderWidth: 1,
-        borderColor: props.selected
-          ? c().ink
-          : props.quiet
-            ? c().border
-            : c().strong,
+        borderColor: resolveBorderColor(),
         // A control's box, as a button's (DESIGN §7).
         borderRadius: radius.md,
-        backgroundColor: props.selected ? c().ink : "transparent",
-        opacity: props.disabled ? opacity.disabled : 1,
+        backgroundColor: props.selected === true ? c().ink : "transparent",
+        opacity: props.disabled === true ? opacity.disabled : 1,
         cursor: interactive() ? "pointer" : "default",
       }}
     >
@@ -108,7 +131,9 @@ export function Choice(props: {
           flexShrink: 1,
         }}
       >
-        {props.showHint && props.hint
+        {props.showHint === true &&
+        props.hint !== undefined &&
+        props.hint !== ""
           ? `${props.label} · ${props.hint}`
           : props.label}
       </Label>
@@ -136,10 +161,12 @@ const flashing = signal("");
 let flashTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Lights up the card of question `id` for a moment, after a jump to it. */
-export function flashQuestion(id: string) {
+export function flashQuestion(id: string): void {
   clearTimeout(flashTimer);
   flashing.set(id);
-  flashTimer = setTimeout(() => flashing.set(""), motion.highlight.hold);
+  flashTimer = setTimeout(() => {
+    flashing.set("");
+  }, motion.highlight.hold);
 }
 
 /** Whether a jump just lit this question's card. */

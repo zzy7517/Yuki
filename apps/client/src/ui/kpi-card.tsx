@@ -1,4 +1,4 @@
-import { View } from "nsh";
+import { View, type JSX } from "nsh";
 import { row } from "./theme";
 import { icon, space, weight } from "./tokens";
 import { Caption, Icon, Label } from "./text";
@@ -14,7 +14,7 @@ export function KpiCard(props: {
   deltaDirection?: "up" | "down" | "flat";
   deltaTone?: "mutedInk" | "green" | "red" | "warningInk";
   hint?: string[];
-}) {
+}): JSX.Element {
   const deltaGlyph = (): "arrowUp" | "down" | undefined =>
     props.deltaDirection === "up"
       ? "arrowUp"

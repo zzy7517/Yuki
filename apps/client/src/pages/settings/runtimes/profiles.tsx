@@ -6,9 +6,18 @@ import {
   type MachineView,
   type RuntimeProfileResults,
   type RuntimeProfileView,
+  type AgentRuntimeAccount,
 } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
+import { effect, signal, View, type JSX } from "nsh";
+
+import { localizedText as tr, uiText } from "../../../i18n";
+import { useFeatures } from "../../../services/features";
+import { useHost } from "../../../services/host";
+import { problemText } from "../../../services/problem-text";
 import {
+  Badge,
+  ConfirmDialog,
+  ToggleSwitch,
   Button,
   colors,
   Field,
@@ -16,42 +25,33 @@ import {
   Label,
   row,
   Selectable,
-} from "../../../components";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../../components/tokens";
-import { localizedText as tr, uiText } from "../../../i18n";
-import { useFeatures } from "../../../services/features";
-import { useHost } from "../../../services/host";
-import { problemText } from "../../../services/problem-text";
-import { Badge, ConfirmDialog, ToggleSwitch } from "../../../ui";
+} from "../../../ui";
 import { AccountParts } from "./account-parts";
 import { RuntimeAdminPanel } from "./admin";
 import type { RuntimeListing } from "./listing";
+
+const label = (): string =>
+  tr("Share host skills & instructions (read-only)", "只读共享宿主技能与指令");
 
 function SharedAssetsRow(props: {
   checked: boolean;
   disabled: boolean;
   borderTop?: boolean;
   onChange: (next: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const label = () =>
-    tr(
-      "Share host skills & instructions (read-only)",
-      "只读共享宿主技能与指令",
-    );
   return (
     <View
       style={{
         ...row,
         gap: space[12],
-        ...(props.borderTop
+        ...(props.borderTop === true
           ? {
               paddingTop: space[8],
               borderTopWidth: border.hair,
@@ -87,7 +87,7 @@ function ProfileItem(props: {
   phone: boolean;
   expanded: boolean;
   onToggle: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const editing = signal(false);
@@ -97,19 +97,21 @@ function ProfileItem(props: {
   const deleting = signal(false);
   const itemError = signal("");
 
-  const cleanupState = () => props.profile.cleanupState;
+  const cleanupState = (): "failed" | "deleting" | "unverified" | undefined =>
+    props.profile.cleanupState;
   const account = () =>
     props.listing.account(props.machine, props.runtime.id, props.profile.id);
-  const readyAccount = () => {
+  const readyAccount = (): AgentRuntimeAccount | undefined => {
     const state = account();
     return state?.state === "ready" ? state.account : undefined;
   };
-  const accountError = () => {
+  const accountError = (): string | undefined => {
     const state = account();
     return state?.state === "error" ? state.message : undefined;
   };
-  const canUpdate = () => host.can("runtimeProfiles.update") && !cleanupState();
-  const canDelete = () => host.can("runtimeProfiles.delete");
+  const canUpdate = (): boolean =>
+    host.can("runtimeProfiles.update") && !cleanupState();
+  const canDelete = (): boolean => host.can("runtimeProfiles.delete");
 
   effect(() => {
     if (props.expanded && !cleanupState()) {
@@ -122,9 +124,11 @@ function ProfileItem(props: {
     }
   });
 
-  async function saveLabel() {
+  async function saveLabel(): Promise<void> {
     const next = labelDraft().trim();
-    if (!next || saving()) return;
+    if (!next || saving()) {
+      return;
+    }
     saving.set(true);
     itemError.set("");
     try {
@@ -141,8 +145,10 @@ function ProfileItem(props: {
     }
   }
 
-  async function toggleSharedAssets(next: boolean) {
-    if (saving()) return;
+  async function toggleSharedAssets(next: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     itemError.set("");
     try {
@@ -158,8 +164,10 @@ function ProfileItem(props: {
     }
   }
 
-  async function removeProfile(force: boolean) {
-    if (deleting()) return;
+  async function removeProfile(force: boolean): Promise<void> {
+    if (deleting()) {
+      return;
+    }
     deleting.set(true);
     itemError.set("");
     try {
@@ -452,7 +460,9 @@ function ProfileItem(props: {
             modalFocus
             onConfirm={() => void removeProfile(mode() === "force")}
             onClose={() => {
-              if (!deleting()) confirmDelete.set(null);
+              if (!deleting()) {
+                confirmDelete.set(null);
+              }
             }}
           />
         )}
@@ -470,7 +480,7 @@ export function RuntimeProfilesSection(props: {
   machine: MachineView;
   runtime: AgentRuntimeInfo;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const features = useFeatures();
   const c = colors();
@@ -479,19 +489,26 @@ export function RuntimeProfilesSection(props: {
   const shareHostAssets = signal(false);
   const creating = signal(false);
   const createError = signal("");
-  const expandedId = signal<string | undefined>(undefined);
+  const expandedId = signal<string | undefined>();
 
-  const hasFeature = () => features.runtimeProfiles();
-  const canCreate = () => host.can("runtimeProfiles.create");
-  const supported = () => isIsolatedProfileRuntime(props.runtime.id);
-  const restricted = () => isMultiAccountRestrictedRuntime(props.runtime.id);
-  const profiles = () =>
+  const hasFeature = (): boolean => features.runtimeProfiles();
+  const canCreate = (): boolean => host.can("runtimeProfiles.create");
+  const supported = (): boolean => isIsolatedProfileRuntime(props.runtime.id);
+  const restricted = (): boolean =>
+    isMultiAccountRestrictedRuntime(props.runtime.id);
+  const profiles = (): RuntimeProfileView[] =>
     props.listing.profiles(props.machine, props.runtime.id);
 
-  async function createProfile() {
-    const label = newLabel().trim();
+  async function createProfile(): Promise<void> {
+    const profileLabel = newLabel().trim();
     const runtimeId = props.runtime.id;
-    if (!label || creating() || !isIsolatedProfileRuntime(runtimeId)) return;
+    if (
+      profileLabel === "" ||
+      creating() ||
+      !isIsolatedProfileRuntime(runtimeId)
+    ) {
+      return;
+    }
     creating.set(true);
     createError.set("");
     try {
@@ -501,7 +518,7 @@ export function RuntimeProfilesSection(props: {
         {
           machineId: props.machine.id,
           runtime: runtimeId,
-          label,
+          label: profileLabel,
           sharedHostAssets: shareHostAssets(),
         },
         { timeoutMs: 40_000 },
@@ -628,11 +645,11 @@ export function RuntimeProfilesSection(props: {
                 profile={profile()}
                 phone={props.phone}
                 expanded={expandedId() === profile().id}
-                onToggle={() =>
+                onToggle={() => {
                   expandedId.set(
                     expandedId() === profile().id ? undefined : profile().id,
-                  )
-                }
+                  );
+                }}
               />
             )}
           </Each>

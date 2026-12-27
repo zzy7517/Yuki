@@ -5,11 +5,13 @@
  * including never letting a file be read as a page on the host's own origin. Each case here is one
  * that would be a bug if it passed, so they are kept beside the happy paths (`attachments.test.ts`).
  */
-import type { AttachmentView } from "@yuki/client-contracts";
+import { expectPresent } from "../../../test/expect-present";
 import {
+  type AttachmentView,
   ATTACH_CHUNK_BYTES,
   MAX_ATTACHMENT_BYTES,
 } from "@yuki/client-contracts";
+
 import {
   mkdirSync,
   mkdtempSync,
@@ -25,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Attachments, storedName } from "../src/attachments";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { projectRows } from "./project-rows";
 import { createSite } from "../src/http";
 
@@ -68,7 +70,9 @@ function open(): { attachments: Attachments; root: string; store: Store } {
 }
 
 afterEach(() => {
-  for (const one of opened.splice(0)) one.close();
+  for (const one of opened.splice(0)) {
+    one.close();
+  }
 });
 
 const chunk = (
@@ -95,22 +99,23 @@ describe("names", () => {
     expect(storedName(long).length).toBeLessThanOrEqual(120);
     // Not every dot makes an extension.
     expect(storedName("a.diff.too long and not an extension")).toBe(
-      "a.diff.too long and not an extension".replace(/ /g, " "),
+      "a.diff.too long and not an extension".replaceAll(" ", " "),
     );
     expect(storedName("..")).toBe("file");
     expect(storedName("...")).toBe("file");
     expect(storedName("-.-")).toBe("file");
     expect(storedName("a\u0000b")).toBe("a-b");
-    expect(storedName("a\\b")).toBe("a-b");
+    expect(storedName(String.raw`a\b`)).toBe("a-b");
     expect(storedName("%2e%2e%2fetc")).toBe("%2e%2e%2fetc");
   });
 
   it("refuses an upload id that is not one", async () => {
     const { attachments } = open();
-    for (const id of ["../x", "a/b", "", ".", "a".repeat(200), "a b"])
+    for (const id of ["../x", "a/b", "", ".", "a".repeat(200), "a b"]) {
       await expect(
         attachments.put(owner, chunk(0, true, Buffer.from("x"), { id })),
       ).rejects.toMatchObject({ problem: { code: "bad_upload_id" } });
+    }
   });
 });
 
@@ -134,7 +139,7 @@ describe("chunks", () => {
   it("puts a file together twice at once without mixing the two", async () => {
     const { attachments } = open();
     const bytes = Buffer.alloc(ATTACH_CHUNK_BYTES * 2 + 7, 9);
-    for (let index = 0; index < 2; index++)
+    for (let index = 0; index < 2; index++) {
       await attachments.put(
         owner,
         chunk(
@@ -146,6 +151,7 @@ describe("chunks", () => {
           ),
         ),
       );
+    }
     // Two last chunks for the same upload, both finalising the same staged bytes.
     const [one, two] = await Promise.all([
       attachments.put(
@@ -160,9 +166,9 @@ describe("chunks", () => {
     expect(one).toEqual(two);
     expect(one?.size).toBe(bytes.byteLength);
     const read = await attachments.read("up");
-    expect(statSync(read!.path).size).toBe(bytes.byteLength);
+    expect(statSync(expectPresent(read).path).size).toBe(bytes.byteLength);
     // No half-written file is left beside it.
-    const kept = readdirSync(join(read!.path, ".."));
+    const kept = readdirSync(join(expectPresent(read).path, ".."));
     expect(kept.filter((name) => name.endsWith(".part"))).toEqual([]);
   });
 
@@ -275,13 +281,15 @@ describe("the port", () => {
       const answered = await site(attachments)(
         new Request(`http://h/attachments/${id}`),
       );
-      expect(answered!.headers.get("content-type")).toBe(
+      expect(expectPresent(answered).headers.get("content-type")).toBe(
         "application/octet-stream",
       );
-      expect(answered!.headers.get("x-content-type-options")).toBe("nosniff");
-      expect(answered!.headers.get("content-disposition")).toContain(
-        "attachment;",
-      );
+      expect(
+        expectPresent(answered).headers.get("x-content-type-options"),
+      ).toBe("nosniff");
+      expect(
+        expectPresent(answered).headers.get("content-disposition"),
+      ).toContain("attachment;");
     }
   });
 
@@ -291,11 +299,11 @@ describe("the port", () => {
     const answered = await site(attachments)(
       new Request("http://h/attachments/up", { method: "HEAD" }),
     );
-    expect(answered!.status).toBe(200);
-    expect(answered!.headers.get("content-length")).toBe(
+    expect(expectPresent(answered).status).toBe(200);
+    expect(expectPresent(answered).headers.get("content-length")).toBe(
       String(Buffer.from("\u0089PNG").byteLength),
     );
-    expect(await answered!.text()).toBe("");
+    expect(await expectPresent(answered).text()).toBe("");
   });
 
   it("asks nothing of a file when the host serves no attachments", async () => {

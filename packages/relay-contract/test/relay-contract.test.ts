@@ -117,7 +117,7 @@ describe("relay-contract crypto & E2EE v1", () => {
       E2eePayloadType.WireText,
       "frame 2",
     );
-    await expect(hostSession.decrypt(ct4)).rejects.toThrow(/counter gap/i);
+    await expect(hostSession.decrypt(ct4)).rejects.toThrow(/counter gap/iu);
 
     // AAD header tamper rejected
     const tampered = new Uint8Array(ct3);

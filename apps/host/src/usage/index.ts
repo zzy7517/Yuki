@@ -24,9 +24,9 @@ import {
   type UsageTotals,
   type UsageWindow,
 } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
-import type { Row, Store } from "../store";
-import { op, publish, Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import type { Store } from "@yuki/host-core/store";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import {
   deleteCustomPrice,
   emptyUsageTotals,
@@ -38,7 +38,7 @@ import {
   UsageAccumulator,
   type RawUsageRow,
 } from "./aggregate";
-import { PriceCatalog, type RefreshResult } from "./pricing";
+import type { PriceCatalog, RefreshResult } from "./pricing";
 
 export const RETENTION_DAYS = 90;
 export const RETENTION_MS = RETENTION_DAYS * 86_400_000;
@@ -179,7 +179,7 @@ export class UsageLedger {
 
   /** Earliest recorded usage timestamp in epoch ms, or null when no usage exists yet. */
   since(): number | null {
-    const row = this.#store.get<Row>("SELECT MIN(at) AS first_at FROM usage");
+    const row = this.#store.get("SELECT MIN(at) AS first_at FROM usage");
     return typeof row?.first_at === "number" ? row.first_at : null;
   }
 
@@ -190,7 +190,7 @@ export class UsageLedger {
   }
 
   #rowsSince(sinceMs: number): RawUsageRow[] {
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE at >= ? ORDER BY at ASC, id ASC`,
       sinceMs,
     );
@@ -347,7 +347,9 @@ export class UsageLedger {
 
   #providers(rows: readonly RawUsageRow[], now: number): ProviderUsage[] {
     const byProvider = new Map<string, Record<UsageWindow, UsageAccumulator>>();
-    const ensure = (provider: string) => {
+    const ensure = (
+      provider: string,
+    ): Record<"5h" | "24h" | "7d" | "30d", UsageAccumulator> => {
       let entry = byProvider.get(provider);
       if (entry === undefined) {
         entry = {
@@ -424,12 +426,14 @@ export class UsageLedger {
    */
   conversation(conversationId: string): ConversationUsage | null {
     const rows = this.#store
-      .all<Row>(
+      .all(
         `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE conversation_id = ? ORDER BY at ASC, id ASC`,
         conversationId,
       )
       .map(parseRawUsageRow);
-    if (rows.length === 0) return null;
+    if (rows.length === 0) {
+      return null;
+    }
 
     const totalAcc = new UsageAccumulator();
     const byMember = new Map<
@@ -503,7 +507,9 @@ export class UsageLedger {
       op(wire, "usage", "refreshPricing", async (): Promise<RefreshResult> => {
         const res = await this.#pricing.refresh(fetch, this.#now);
         wire.pushNow("usage");
-        if (res.ok) this.#onPricingChange?.();
+        if (res.ok) {
+          this.#onPricingChange?.();
+        }
         return res;
       }),
       op(wire, "usage", "setCustomPrice", (args): CustomModelPrice => {
@@ -542,7 +548,9 @@ export class UsageLedger {
           throw new Refusal("invalid_model", "model must not be empty");
         }
         const removed = this.deleteCustomPrice(provider, model);
-        if (removed) wire.pushNow("usage");
+        if (removed) {
+          wire.pushNow("usage");
+        }
         return { removed };
       }),
     ];
@@ -553,7 +561,9 @@ export class UsageLedger {
       this.prune();
       pruneTimer = setInterval(
         () => {
-          if (this.prune() > 0) wire.pushNow("usage");
+          if (this.prune() > 0) {
+            wire.pushNow("usage");
+          }
         },
         60 * 60 * 1000,
       );
@@ -561,8 +571,12 @@ export class UsageLedger {
     }
 
     return () => {
-      if (pruneTimer !== undefined) clearInterval(pruneTimer);
-      for (const off of offs) off();
+      if (pruneTimer !== undefined) {
+        clearInterval(pruneTimer);
+      }
+      for (const off of offs) {
+        off();
+      }
     };
   }
 }

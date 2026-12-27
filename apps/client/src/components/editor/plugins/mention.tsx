@@ -1,17 +1,25 @@
-import type {
-  MenuArtifact,
-  MenuItem,
-  MenuMember,
-  MenuState,
-  MenuTask,
-} from "@yuki/client-contracts/composer-menu";
-import type { RichNodeViewProps } from "nsh/base";
-import type { EditorHandle } from "../editor";
-import type { TextPlugin } from "../plugin";
-import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
-import { buildMenu } from "@yuki/client-contracts/composer-menu";
-import { computed, effect, signal, untracked, View } from "nsh";
 import {
+  SmoothScroll,
+  Caption,
+  Label,
+  colors,
+  row,
+  control,
+  opacity,
+  shadow,
+  space,
+  weight,
+} from "../../../ui";
+import {
+  type MenuArtifact,
+  type MenuItem,
+  type MenuMember,
+  type MenuState,
+  type MenuTask,
+  buildMenu,
+} from "@yuki/client-contracts/composer-menu";
+import {
+  type RichNodeViewProps,
   defineExtension,
   exitSuggestion,
   insertMention,
@@ -19,12 +27,15 @@ import {
   setSuggestionOpen,
   suggestion,
 } from "nsh/base";
+
+import type { TextPlugin, EditorHandle } from "../plugin";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+
+import { computed, effect, signal, untracked, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { EmptyMenu } from "../../../ui/empty";
-import { SmoothScroll } from "../../../ui/smooth-scroll";
-import { Caption, Label } from "../../../ui/text";
-import { colors, row } from "../../theme";
-import { control, opacity, shadow, space, weight } from "../../tokens";
+
 import { MentionChip } from "../chip";
 import { standIn } from "../view-source";
 
@@ -51,7 +62,7 @@ const PREFIXES = [
 ];
 const KEYS = ["ArrowUp", "ArrowDown", "Enter", "Tab"];
 
-function MentionView(props: RichNodeViewProps) {
+function MentionView(props: RichNodeViewProps): JSX.Element {
   return (
     <MentionChip
       label={String(props.node.attrs.label)}
@@ -90,7 +101,13 @@ function mentionView(target?: ShownMentionsTarget): TextPlugin["view"] {
                       name: label,
                     },
                   )}
-                  onPress={onOpen && id ? () => onOpen(id) : undefined}
+                  onPress={
+                    onOpen && id
+                      ? () => {
+                          onOpen(id);
+                        }
+                      : undefined
+                  }
                 />
               );
             },
@@ -113,7 +130,13 @@ function mentionView(target?: ShownMentionsTarget): TextPlugin["view"] {
             accessibilityLabel={uiText(onOpen ? "openMember" : "mention", {
               name: label,
             })}
-            onPress={onOpen && id ? () => onOpen(id) : undefined}
+            onPress={
+              onOpen && id
+                ? () => {
+                    onOpen(id);
+                  }
+                : undefined
+            }
           />
         );
       },
@@ -160,25 +183,34 @@ export function mention(options: {
   );
   let editor: EditorHandle | undefined;
   const lastKeys = { mention: 0, task: 0 };
-  const choices = () => menu()?.items ?? [];
-  const selected = () => Math.min(index(), Math.max(0, choices().length - 1));
-  function pick(item: MenuItem) {
+  const choices = (): MenuItem[] => menu()?.items ?? [];
+  const selected = (): number =>
+    Math.min(index(), Math.max(0, choices().length - 1));
+  function pick(item: MenuItem): void {
     const current = menu();
-    if (!editor || !current) return;
+    if (!editor || !current) {
+      return;
+    }
     const range = { from: current.from, to: current.to };
-    if (item.kind === "member")
+    if (item.kind === "member") {
       editor.session.run(
         insertMention(range, item.memberId, item.label, DOC_NODES.mention),
       );
-    else editor.session.run(replaceSuggestion(item.value, current.key));
+    } else {
+      editor.session.run(replaceSuggestion(item.value, current.key));
+    }
     menu.set(null);
     editor.focus();
   }
-  function read() {
-    if (!editor) return;
+  function read(): void {
+    if (!editor) {
+      return;
+    }
     for (const key of ["mention", "task"] as const) {
       const state = editor.session.suggestion(key);
-      if (!state?.active) continue;
+      if (state?.active !== true) {
+        continue;
+      }
       if (key === "mention") {
         options.onFiles?.();
         options.onArtifacts?.();
@@ -193,8 +225,9 @@ export function mention(options: {
         dismissed: false,
       });
       // The list says whether it has rows, so an empty one lets ⏎ send.
-      if (state.open !== !!built)
-        editor.session.run(setSuggestionOpen(!!built, key));
+      if (state.open !== Boolean(built)) {
+        editor.session.run(setSuggestionOpen(Boolean(built), key));
+      }
       const previous = menu();
       if (!built) {
         menu.set(null);
@@ -206,7 +239,9 @@ export function mention(options: {
         return;
       }
       missed.set(null);
-      if (previous?.query !== built.query || previous.key !== key) index.set(0);
+      if (previous?.query !== built.query || previous.key !== key) {
+        index.set(0);
+      }
       menu.set({ ...built, key, from: state.range.from, to: state.range.to });
       const coords = editor.session.coordsAtPos(state.range.from) as {
         x: number;
@@ -215,13 +250,15 @@ export function mention(options: {
       if (state.keyCount !== lastKeys[key]) {
         lastKeys[key] = state.keyCount;
         const count = built.items.length;
-        if (state.lastKey === "ArrowUp")
+        if (state.lastKey === "ArrowUp") {
           index.set((selected() - 1 + count) % count);
-        else if (state.lastKey === "ArrowDown")
+        } else if (state.lastKey === "ArrowDown") {
           index.set((selected() + 1) % count);
-        else if (state.lastKey === "Enter" || state.lastKey === "Tab") {
-          const item = built.items[selected()];
-          if (item) pick(item);
+        } else if (state.lastKey === "Enter" || state.lastKey === "Tab") {
+          const item = built.items.at(selected());
+          if (item !== undefined) {
+            pick(item);
+          }
         }
       }
       return;
@@ -293,7 +330,9 @@ export function mention(options: {
           options.members?.();
           options.artifacts?.();
           untracked(() => {
-            if (menu() || missed()) read();
+            if (menu() || missed()) {
+              read();
+            }
           });
         });
         return stop;
@@ -309,11 +348,15 @@ export function mention(options: {
           }
           wide={options.wide}
           describe={options.describe}
-          onHover={(i) => index.set(i)}
+          onHover={(i) => {
+            index.set(i);
+          }}
           onPick={pick}
           onDismiss={() => {
             const current = menu()?.key ?? missed()?.key;
-            if (current && editor) editor.session.run(exitSuggestion(current));
+            if (current && editor) {
+              editor.session.run(exitSuggestion(current));
+            }
             missed.set(null);
           }}
         />
@@ -332,22 +375,25 @@ function SuggestionList(props: {
   onHover: (index: number) => void;
   onPick: (item: MenuItem) => void;
   onDismiss: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const open = computed(
     () => (props.menu()?.items.length ?? 0) > 0 || props.missed() !== null,
   );
-  const missedText = () => {
+  const missedText = (): string => {
     const missed = props.missed();
-    if (!missed) return "";
+    if (!missed) {
+      return "";
+    }
     const query = missed.query.trim();
-    if (missed.key === "task")
+    if (missed.key === "task") {
       return query
         ? uiText("noTaskSuggestionsMatch", { query })
         : uiText("noTaskSuggestions");
+    }
     return query ? uiText("noMentionsMatch", { query }) : uiText("noMentions");
   };
-  const wide = () => props.wide?.() ?? false;
+  const wide = (): boolean => props.wide?.() ?? false;
   return (
     <If when={open()}>
       <View
@@ -396,8 +442,12 @@ function SuggestionList(props: {
                       : entry().value.trim()
                 }
                 accessibilityState={{ selected: props.selected() === i() }}
-                onMouseEnter={() => props.onHover(i())}
-                onPress={() => props.onPick(entry())}
+                onMouseEnter={() => {
+                  props.onHover(i());
+                }}
+                onPress={() => {
+                  props.onPick(entry());
+                }}
                 hoverStyle={
                   props.selected() === i()
                     ? undefined

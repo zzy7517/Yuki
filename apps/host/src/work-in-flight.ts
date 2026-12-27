@@ -1,6 +1,7 @@
 import { IN_FLIGHT_SQL } from "./conversations/message-queries";
-import type { Store } from "./store";
+import { type Store, sqlText, rowOf, sqlNumber } from "@yuki/host-core/store";
 import { ACTIVE_RUN_SQL } from "./tasks/runs";
+import { Refusal } from "@yuki/host-core/wire";
 
 export interface ScheduleWork {
   readonly projectId: string;
@@ -8,14 +9,25 @@ export interface ScheduleWork {
   readonly profileId: string | null;
 }
 
-// The scheduler owns the identity used at launch, even if the agent is
-// reconfigured later. SSH observations live only as long as their connection.
-type ReadScheduleWork = () => readonly ScheduleWork[];
-const readers = new WeakMap<Store, ReadScheduleWork>();
+export interface ScheduleAccount {
+  readonly id: string;
+  readonly machineId: string;
+  readonly runtime: string;
+}
+
+interface ScheduleWorkReader {
+  read(): readonly ScheduleWork[];
+  protectProfile<T>(profile: ScheduleAccount, commit: () => T): Promise<T>;
+  covers: (planId: string, action: "archive" | "delete") => boolean;
+}
+
+// Current execution evidence is distinct from permission to remove an account.
+// Offline is not a running claim and it is not proof of idleness either.
+const readers = new WeakMap<Store, ScheduleWorkReader>();
 
 export function watchScheduleWork(
   store: Store,
-  read: ReadScheduleWork,
+  read: ScheduleWorkReader,
 ): () => void {
   readers.set(store, read);
   return () => {
@@ -26,7 +38,55 @@ export function watchScheduleWork(
 }
 
 function scheduleWork(store: Store): readonly ScheduleWork[] {
-  return readers.get(store)?.() ?? [];
+  return readers.get(store)?.read() ?? [];
+}
+
+export async function protectProfileRemoval<T>(
+  store: Store,
+  profile: ScheduleAccount,
+  commit: () => T,
+): Promise<T> {
+  const reader = readers.get(store);
+  if (!reader) {
+    if (
+      store.value(
+        "SELECT 1 FROM schedule WHERE machine_id = ? AND (agent_id IS NOT NULL OR runtime_id = ? OR runtime_id IS NULL) LIMIT 1",
+        profile.machineId,
+        profile.runtime,
+      ) !== undefined
+    ) {
+      throw new Refusal(
+        "machine_offline",
+        "Reconnect the SSH machine to verify its scheduled work.",
+      );
+    }
+    return commit();
+  }
+  const result = await reader.protectProfile(profile, commit);
+  return result;
+}
+
+/** Enforce the same proof at the final synchronous write. Internal callers
+ * cannot silently skip an SSH check by bypassing a wire or MCP handler. */
+export function requireScheduleGuard(
+  store: Store,
+  subject: "agent" | "project",
+  id: string,
+  action: "archive" | "delete",
+): void {
+  const related = store.readAll(
+    rowOf({ id: sqlText }),
+    `SELECT s.id FROM schedule s JOIN machine m ON m.id = s.machine_id
+     WHERE m.kind = 'ssh' AND ${subject === "project" ? "s.project_id" : "s.agent_id"} = ?`,
+    id,
+  );
+  const guard = readers.get(store);
+  if (related.some((plan) => guard?.covers(plan.id, action) !== true)) {
+    throw new Refusal(
+      "machine_offline",
+      "Verify the associated SSH schedules before changing this record.",
+    );
+  }
 }
 
 // Both an agent and its account must stay available to running work. Legacy
@@ -85,7 +145,8 @@ export function projectHasWork(store: Store, projectId: string): boolean {
   if (scheduleWork(store).some((run) => run.projectId === projectId)) {
     return true;
   }
-  const busy = store.value<number>(
+  const busy = store.readValue(
+    sqlNumber,
     `SELECT 1 FROM (SELECT ? AS target_id) WHERE
         EXISTS (
           SELECT 1 FROM message m

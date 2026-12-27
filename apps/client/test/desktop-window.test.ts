@@ -74,7 +74,12 @@ test("useStartupWindowBoundsGuard clamps once after visible layout and skips non
   const small = box(0, 25, 1440, 815);
   const state = signal<WindowState | null>(null);
   const calls: unknown[] = [];
-  useStartupWindowBoundsGuard({ state, setBounds: (b) => calls.push(b) });
+  useStartupWindowBoundsGuard({
+    state,
+    setBounds: (b) => {
+      calls.push(b);
+    },
+  });
 
   // Pre-layout 0x0 and hidden states do not consume the one-shot guard.
   state.set(winState(box(0, 0, 0, 0), small));
@@ -95,7 +100,9 @@ test("useStartupWindowBoundsGuard clamps once after visible layout and skips non
     const skipped: unknown[] = [];
     useStartupWindowBoundsGuard({
       state: signal<WindowState | null>(s),
-      setBounds: (b) => skipped.push(b),
+      setBounds: (b) => {
+        skipped.push(b);
+      },
     });
     expect(skipped).toHaveLength(0);
   }

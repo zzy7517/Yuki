@@ -9,24 +9,39 @@ import { addressableAgents } from "./conversation-kind";
 import type { useHost } from "./host";
 
 type Host = ReturnType<typeof useHost>;
-export const singleLeader = (host: Pick<Host, "section">) =>
+export const singleLeader = (host: Pick<Host, "section">): boolean =>
   host.section<boolean>("projects", "singleLeader") === true;
-export const hasProjectChats = (host: Pick<Host, "can">) =>
+export const hasProjectChats = (host: Pick<Host, "can">): boolean =>
   host.can("conversations.openProjectChat");
 
 /** A historical main chat whose recipient is the configured runtime that follows the home
  * Leader: the machines it coordinates between, for the link that says so. */
-export function coordinationMachines(host: Host, project?: ProjectView) {
-  if (!singleLeader(host) || !project?.leaderAgentId || !project.machineId)
+export function coordinationMachines(
+  host: Host,
+  project?: ProjectView,
+): { leader: string; project: string } | undefined {
+  if (
+    !singleLeader(host) ||
+    project?.leaderAgentId === undefined ||
+    project.leaderAgentId === null ||
+    project.leaderAgentId === "" ||
+    project.machineId === null ||
+    project.machineId === ""
+  ) {
     return;
+  }
   const leader = host.agent(project.leaderAgentId);
-  if (!leader) return;
+  if (!leader) {
+    return;
+  }
   const machines = host.list<MachineView>("machines");
   const source =
     leader.machineId ??
     machines.find((machine) => machine.kind === "primary")?.id;
-  if (!source || source === project.machineId) return;
-  const nameOf = (id: string) =>
+  if (source === undefined || source === "" || source === project.machineId) {
+    return;
+  }
+  const nameOf = (id: string): string =>
     machines.find((machine) => machine.id === id)?.name ?? id;
   return { leader: nameOf(source), project: nameOf(project.machineId) };
 }
@@ -50,8 +65,9 @@ export function projectContacts(
     project.archived ||
     project.kind === "agent_home" ||
     project.directories?.length === 0
-  )
+  ) {
     return [];
+  }
   const primary = host
     .list<MachineView>("machines")
     .find((machine) => machine.kind === "primary")?.id;
@@ -82,18 +98,21 @@ export function projectHistory(
         "type" | "directAgentId" | "isMain" | "projectId"
       >
     | undefined,
-) {
+): boolean {
   return (
     hasProjectChats(host) &&
     chat?.type === "project" &&
-    (!chat.directAgentId ||
+    (chat.directAgentId === undefined ||
+      chat.directAgentId === "" ||
       (!!host.state().targets.agents && !host.agent(chat.directAgentId)))
   );
 }
 
 /** A single cwd does not describe a multi-repository project's scope. */
-export function projectChatLocation(project?: ProjectView) {
-  if (!project || project.directories?.length === 0) return undefined;
+export function projectChatLocation(project?: ProjectView): string | undefined {
+  if (!project || project.directories?.length === 0) {
+    return undefined;
+  }
   const count = project.directories?.length ?? 1;
   return count > 1 ? uiText("projectChatLocation", { count }) : project.display;
 }

@@ -13,6 +13,10 @@ export interface FileReference {
 
 export type OpenReference = (file: FileReference) => void;
 
+export function showBadWorkspacePath(): void {
+  showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+}
+
 /** The dock can be closed or still reading its roots. Keep only the latest click. */
 export function createWorkspaceLinks(
   available: () => boolean,
@@ -27,21 +31,34 @@ export function createWorkspaceLinks(
       host.can("taskWorkspace.file"),
   );
   const open: OpenReference = (file) => {
-    if (!enabled()) return;
+    if (!enabled()) {
+      return;
+    }
     pending.set(file);
     reveal();
   };
   return { pending, open: () => (enabled() ? open : undefined) };
 }
 
-const drive = /^[a-z]:\//i;
+const drive = /^[a-z]:\//iu;
 const location =
-  /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+(?::\d+)?)?)$/i;
+  /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+(?::\d+)?)?)$/iu;
+
+function hasAsciiControl(path: string): boolean {
+  for (const char of path) {
+    if ((char.codePointAt(0) ?? 0) < 32) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** A Markdown destination, including file URLs and the line formats used by agents. */
 export function fileReference(url: string): FileReference | undefined {
-  if (!url || url.startsWith("#") || url.includes("?")) return;
-  let path = url.replace(/^file:\/\/(?:localhost)?(?=\/)/i, "");
+  if (!url || url.startsWith("#") || url.includes("?")) {
+    return;
+  }
+  let path = url.replace(/^file:\/\/(?:localhost)?(?=\/)/iu, "");
   try {
     path = decodeURIComponent(path).replaceAll("\\", "/");
   } catch {
@@ -49,21 +66,27 @@ export function fileReference(url: string): FileReference | undefined {
   }
   const suffix = location.exec(path);
   const line = suffix ? Number(suffix[1] ?? suffix[2]) : undefined;
-  if (line !== undefined && (!Number.isSafeInteger(line) || line < 1)) return;
-  if (suffix) path = path.slice(0, suffix.index);
-  path = path.replace(/^\/(?=[a-z]:\/)/i, "").replace(/^\.\//, "");
-  const rest = drive.test(path) ? path.slice(3) : path.replace(/^\//, "");
+  if (line !== undefined && (!Number.isSafeInteger(line) || line < 1)) {
+    return;
+  }
+  if (suffix) {
+    path = path.slice(0, suffix.index);
+  }
+  path = path.replace(/^\/(?=[a-z]:\/)/iu, "").replace(/^\.\//u, "");
+  const rest = drive.test(path) ? path.slice(3) : path.replace(/^\//u, "");
   if (
     !rest ||
-    /[\x00-\x1f:#?]/.test(rest) ||
+    /[:#?]/u.test(rest) ||
+    hasAsciiControl(rest) ||
     rest
       .split("/")
       .some(
         (part) =>
-          !part || part === "." || part === ".." || /^\.git$/i.test(part),
+          !part || part === "." || part === ".." || /^\.git$/iu.test(part),
       )
-  )
+  ) {
     return;
+  }
   return line === undefined ? { path } : { path, line };
 }
 
@@ -71,16 +94,22 @@ export function fileReference(url: string): FileReference | undefined {
 export function inWorkspace(
   file: FileReference,
   paths: readonly (string | undefined)[],
-) {
+): { index: number; path: string } | undefined {
   const { path } = file;
   const windows = drive.test(path);
-  if (!windows && !path.startsWith("/")) return { index: 0, path };
+  if (!windows && !path.startsWith("/")) {
+    return { index: 0, path };
+  }
   let index = -1;
   let length = 0;
   paths.forEach((root, i) => {
-    if (!root) return;
-    const prefix = root.replaceAll("\\", "/").replace(/\/$/, "") + "/";
-    if (prefix.length <= length) return;
+    if (root === undefined || root === "") {
+      return;
+    }
+    const prefix = `${root.replaceAll("\\", "/").replace(/\/$/u, "")}/`;
+    if (prefix.length <= length) {
+      return;
+    }
     const start = path.slice(0, prefix.length);
     if (
       windows ? start.toLowerCase() === prefix.toLowerCase() : start === prefix
@@ -89,8 +118,9 @@ export function inWorkspace(
       length = prefix.length;
     }
   });
-  if (index >= 0 && length < path.length)
+  if (index >= 0 && length < path.length) {
     return { index, path: path.slice(length) };
+  }
 }
 
 // A standalone name needs a familiar extension. A path with a directory
@@ -101,34 +131,46 @@ const candidate =
   /(?:^|[\s(（“"'【，。；：、])([\p{L}\p{N}_./\\:@#%+-]*[\p{L}\p{N}_-])(?=$|[\s)）”"'】,.;，。；：、])/gu;
 
 function looksLikeFile(value: string): boolean {
-  if (!value.includes(".") || /[\s<>|"`]/.test(value)) return false;
+  if (!value.includes(".") || /[\s<>|"`]/u.test(value)) {
+    return false;
+  }
   const file = fileReference(value);
-  if (!file) return false;
+  if (!file) {
+    return false;
+  }
   return (
     file.line !== undefined ||
-    /\/[^/]+\.[\w-]+$/.test(file.path) ||
+    /\/[^/]+\.[\w-]+$/u.test(file.path) ||
     filename.test(file.path)
   );
 }
 
 function linked(node: TextViewInline): TextViewInline[] | undefined {
-  if (node.type === "link") return [node];
+  if (node.type === "link") {
+    return [node];
+  }
   if (
     node.type === "code" &&
-    (/^(Dockerfile|Makefile|\.gitignore)$/.test(node.code) ||
+    (/^(Dockerfile|Makefile|\.gitignore)$/u.test(node.code) ||
       looksLikeFile(node.code))
-  )
+  ) {
     return [{ type: "link", url: node.code, content: [node] }];
-  if (node.type !== "text" || !node.text.includes(".")) return;
+  }
+  if (node.type !== "text" || !node.text.includes(".")) {
+    return undefined;
+  }
   const result: TextViewInline[] = [];
   let from = 0;
   for (const match of node.text.matchAll(candidate)) {
     const word = match[1];
-    if (!word || !looksLikeFile(word)) continue;
+    if (!word || !looksLikeFile(word)) {
+      continue;
+    }
     const end = match.index + match[0].length;
     const start = end - word.length;
-    if (start > from)
+    if (start > from) {
       result.push({ type: "text", text: node.text.slice(from, start) });
+    }
     result.push({
       type: "link",
       url: word,
@@ -136,44 +178,62 @@ function linked(node: TextViewInline): TextViewInline[] | undefined {
     });
     from = end;
   }
-  if (!from) return;
-  if (from < node.text.length)
+  if (!from) {
+    return undefined;
+  }
+  if (from < node.text.length) {
     result.push({ type: "text", text: node.text.slice(from) });
+  }
   return result;
 }
 
 /** Extract deduplicated workspace file references mentioned in an agent reply's Markdown. */
 export function replyFileReferences(markdown: string): FileReference[] {
-  if (!markdown || !/\.[a-z]|`(?:Dockerfile|Makefile)/i.test(markdown))
+  if (!markdown || !/\.[a-z]|`(?:Dockerfile|Makefile)/iu.test(markdown)) {
     return [];
+  }
   // Strip fenced code blocks so examples inside ```...``` stay unlinked, matching `replyFiles`.
-  const stripped = markdown.replace(/```[\s\S]*?```/g, "");
+  const stripped = markdown.replaceAll(/```[\s\S]*?```/gu, "");
   const out: FileReference[] = [];
   const seen = new Set<string>();
-  const add = (ref: FileReference | undefined) => {
-    if (!ref) return;
+  const add = (ref: FileReference | undefined): void => {
+    if (!ref) {
+      return;
+    }
     const key = `${ref.path}:${ref.line ?? ""}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) {
+      return;
+    }
     seen.add(key);
     out.push(ref);
   };
-  for (const match of stripped.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)) {
+  for (const match of stripped.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/gu)) {
     const url = match[1];
-    if (!url || /^(?:https?:\/\/|mailto:|#)/i.test(url)) continue;
+    if (!url || /^(?:https?:\/\/|mailto:|#)/iu.test(url)) {
+      continue;
+    }
     add(fileReference(url));
   }
-  for (const match of stripped.matchAll(/`([^`\n]+)`/g)) {
+  for (const match of stripped.matchAll(/`([^`\n]+)`/gu)) {
     const code = match[1];
-    if (!code) continue;
-    if (/^(Dockerfile|Makefile|\.gitignore)$/.test(code) || looksLikeFile(code))
+    if (!code) {
+      continue;
+    }
+    if (
+      /^(Dockerfile|Makefile|\.gitignore)$/u.test(code) ||
+      looksLikeFile(code)
+    ) {
       add(fileReference(code));
+    }
   }
   const withoutLinksAndCode = stripped
-    .replace(/\[[^\]]+\]\([^)]+\)/g, " ")
-    .replace(/`[^`\n]+`/g, " ");
+    .replaceAll(/\[[^\]]+\]\([^)]+\)/gu, " ")
+    .replaceAll(/`[^`\n]+`/gu, " ");
   for (const match of withoutLinksAndCode.matchAll(candidate)) {
     const word = match[1];
-    if (!word || !looksLikeFile(word)) continue;
+    if (!word || !looksLikeFile(word)) {
+      continue;
+    }
     add(fileReference(word));
   }
   return out;
@@ -193,21 +253,26 @@ export function replyFiles(target: ReplyFilesTarget): TextPlugin {
         const open = typeof target === "function" ? target : target.read();
         return {
           touches: ({ markdown }) =>
-            !view.streaming &&
+            view.streaming !== true &&
             !!open() &&
-            /\.[a-z]|`(?:Dockerfile|Makefile)/i.test(markdown),
+            /\.[a-z]|`(?:Dockerfile|Makefile)/iu.test(markdown),
           document: (doc) =>
-            !view.streaming && open() ? swapInline(doc, linked) : doc,
+            view.streaming !== true && open() ? swapInline(doc, linked) : doc,
           onLinkPress(url) {
-            if (/^(?:https?:\/\/|mailto:)/i.test(url)) {
+            if (/^(?:https?:\/\/|mailto:)/iu.test(url)) {
               void openUrl(url);
               return;
             }
             const visit = open();
-            if (url.startsWith("#") || !visit) return;
+            if (url.startsWith("#") || !visit) {
+              return;
+            }
             const file = fileReference(url);
-            if (file) visit(file);
-            else showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+            if (file) {
+              visit(file);
+            } else {
+              showBadWorkspacePath();
+            }
           },
         };
       },

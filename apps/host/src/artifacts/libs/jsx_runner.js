@@ -8,11 +8,13 @@
     return function LucideIcon(props) {
       var R = g.React;
       var L = g.lucide;
-      if (!R) return null;
+      if (!R) {
+        return null;
+      }
       var p = props || {};
       var def =
         L && L.icons
-          ? L.icons[iconName] || L.icons[iconName.replace(/Icon$/, "")]
+          ? L.icons[iconName] || L.icons[iconName.replace(/Icon$/u, "")]
           : null;
       var size = p.size != null ? p.size : 20;
       var color = p.color != null ? p.color : "currentColor";
@@ -46,14 +48,14 @@
         );
       }
       var children = nodes.map(function (node, idx) {
-        if (!Array.isArray(node) || typeof node[0] !== "string") return null;
+        if (!Array.isArray(node) || typeof node[0] !== "string") {
+          return null;
+        }
         var rawAttrs = node[1] && typeof node[1] === "object" ? node[1] : {};
         var attrs = { key: idx };
         for (var k in rawAttrs) {
           if (Object.prototype.hasOwnProperty.call(rawAttrs, k)) {
-            var rk = k.replace(/-([a-z])/g, function (_, c) {
-              return c.toUpperCase();
-            });
+            const rk = k.replaceAll(/-([a-z])/gu, (_, c) => c.toUpperCase());
             attrs[rk] = rawAttrs[k];
           }
         }
@@ -73,9 +75,12 @@
             typeof prop !== "string" ||
             prop === "__esModule" ||
             prop === "then"
-          )
+          ) {
             return undefined;
-          if (!lucideCache[prop]) lucideCache[prop] = makeLucideComponent(prop);
+          }
+          if (!lucideCache[prop]) {
+            lucideCache[prop] = makeLucideComponent(prop);
+          }
           return lucideCache[prop];
         },
       },
@@ -108,41 +113,46 @@
   }
 
   function rewriteOfflineImports(code) {
-    return String(code || "").replace(
-      /^[ \t]*import\s+([\s\S]*?)\s+from\s+["']([^"']+)["']\s*;?[ \t]*$/gm,
+    return String(code || "").replaceAll(
+      /^[ \t]*import\s+([\s\S]*?)\s+from\s+["']([^"']+)["']\s*;?[ \t]*$/gmu,
       function (full, clause, spec) {
-        var glob = OFFLINE_GLOBALS[spec];
-        if (!glob) return full;
-        var c = clause.trim();
-        var expr = "(globalThis." + glob + " || {})";
-        var parts = [];
-        var mStar = c.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/);
-        if (mStar)
+        const glob = OFFLINE_GLOBALS[spec];
+        if (!glob) {
+          return full;
+        }
+        const c = clause.trim();
+        const expr = `(globalThis.${glob} || {})`;
+        const parts = [];
+        const mStar = c.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/u);
+        if (mStar) {
           return importWord(mStar[1], glob) + mStar[1] + " = " + expr + ";";
-        var braceIdx = c.indexOf("{");
+        }
+        const braceIdx = c.indexOf("{");
         if (braceIdx >= 0) {
-          var before = c.slice(0, braceIdx).replace(/,\s*$/, "").trim();
-          var inside = c.slice(braceIdx + 1, c.lastIndexOf("}")).trim();
-          if (before)
+          const before = c.slice(0, braceIdx).replace(/,\s*$/u, "").trim();
+          const inside = c.slice(braceIdx + 1, c.lastIndexOf("}")).trim();
+          if (before) {
             parts.push(importWord(before, glob) + before + " = " + expr + ";");
+          }
           if (inside) {
-            var mapped = inside.replace(
-              /\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/g,
+            const mapped = inside.replaceAll(
+              /\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/gu,
               "$1: $2",
             );
-            parts.push("const { " + mapped + " } = " + expr + ";");
+            parts.push(`const { ${mapped} } = ${expr};`);
           }
           return parts.join(" ");
         }
-        return importWord(c, glob) + c + " = " + expr + ";";
+        return `${importWord(c, glob) + c} = ${expr};`;
       },
     );
   }
 
   function transform(code, opts) {
     var S = g.Sucrase;
-    if (!S || typeof S.transform !== "function")
+    if (!S || typeof S.transform !== "function") {
       throw new Error("Sucrase compiler not loaded");
+    }
     var o = Object.assign(
       {
         transforms: ["typescript", "jsx"],
@@ -156,16 +166,22 @@
   }
 
   function runAll() {
-    if (typeof document === "undefined") return;
+    if (typeof document === "undefined") {
+      return;
+    }
     var nodes = document.querySelectorAll(
       'script[type="text/babel"],script[type="text/jsx"],script[type="text/tsx"],script[type="text/typescript"]',
     );
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
-      if (el.dataset.magpieJsxRan) continue;
+      if (el.dataset.magpieJsxRan) {
+        continue;
+      }
       el.dataset.magpieJsxRan = "1";
       var src = el.textContent || "";
-      if (!src.trim()) continue;
+      if (!src.trim()) {
+        continue;
+      }
       var compiled = transform(src, {
         transforms:
           el.type === "text/typescript"
@@ -175,7 +191,7 @@
         production: true,
       });
       var out = document.createElement("script");
-      out.textContent = "(function(){\n" + compiled + "\n})();";
+      out.textContent = `(function(){\n${compiled}\n})();`;
       el.parentNode.insertBefore(out, el.nextSibling);
     }
   }

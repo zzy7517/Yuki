@@ -106,12 +106,16 @@ export function readUpgradeStatus(
   now: number = Date.now(),
 ): UpgradeStatusView | undefined {
   const stored = readStoredUpgradeStatus(dataDir);
-  if (stored === undefined) return undefined;
+  if (stored === undefined) {
+    return undefined;
+  }
   const { owner, pid, ...status } = stored;
   const writer = typeof pid === "number" ? pid : 0;
   const gone =
     writer === 0 ? now - status.startedAt > START_GRACE_MS : !alive(writer);
-  if (status.state !== "running" || !gone) return status;
+  if (status.state !== "running" || !gone) {
+    return status;
+  }
   return {
     ...status,
     state: "lost",
@@ -130,8 +134,12 @@ export type UnderWay = "yes" | "no" | "unknown";
  */
 export function upgradeUnderWay(dataDir: string): UnderWay {
   const read = readStatusFile(dataDir);
-  if (read === "unknown") return "unknown";
-  if (read === "absent") return "no";
+  if (read === "unknown") {
+    return "unknown";
+  }
+  if (read === "absent") {
+    return "no";
+  }
   return read.state === "running" &&
     typeof read.pid === "number" &&
     read.pid !== 0 &&
@@ -205,10 +213,16 @@ export class UpgradeStatusWriter {
    * newer upgrade replaces it, this writer stops writing.
    */
   #canWrite(): boolean {
-    if (this.#yielded) return false;
+    if (this.#yielded) {
+      return false;
+    }
     const onDisk = readStatusFile(this.#dataDir);
-    if (onDisk === "absent") return true;
-    if (onDisk === "unknown") return false;
+    if (onDisk === "absent") {
+      return true;
+    }
+    if (onDisk === "unknown") {
+      return false;
+    }
     if (
       onDisk.id !== this.#status.id ||
       onDisk.owner !== this.#status.owner ||
@@ -224,14 +238,18 @@ export class UpgradeStatusWriter {
   }
 
   #save(): void {
-    if (!this.#canWrite()) return;
+    if (!this.#canWrite()) {
+      return;
+    }
     writeUpgradeStatus(this.#dataDir, this.#status);
   }
 
   #flush(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    if (this.#pending.length === 0) return;
+    if (this.#pending.length === 0) {
+      return;
+    }
     this.#status = {
       ...this.#status,
       log: [...this.#status.log, ...this.#pending].slice(-LOG_LINES),
@@ -242,10 +260,17 @@ export class UpgradeStatusWriter {
 
   /** A line of what was done, or of what a program said. */
   log(line: string): void {
-    if (this.#status.state !== "running") return;
+    if (this.#status.state !== "running") {
+      return;
+    }
     this.#pending.push(line.slice(0, 400));
-    if (this.#flushMs === 0) this.#flush();
-    else this.#timer ??= setTimeout(() => this.#flush(), this.#flushMs);
+    if (this.#flushMs === 0) {
+      this.#flush();
+    } else {
+      this.#timer ??= setTimeout(() => {
+        this.#flush();
+      }, this.#flushMs);
+    }
   }
 
   target(to: string): void {

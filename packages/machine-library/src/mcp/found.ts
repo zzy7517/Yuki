@@ -10,7 +10,7 @@
  * fail. A server whose definition cannot be understood is left out the same way.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import type { McpTransport } from "@yuki/client-contracts";
 import {
   nativeMcpFiles,
@@ -21,6 +21,23 @@ import {
 
 export { nativeMcpFiles as mcpFiles };
 export type { NativeMcpFile as McpFile, NativeMcpFormat, RuntimeEnv };
+
+export function nativeFingerprint(
+  home: string,
+  env: RuntimeEnv,
+  appliedKeys: readonly string[],
+): string {
+  const parts: string[] = [appliedKeys.join(",")];
+  for (const file of nativeMcpFiles(home, env)) {
+    try {
+      const st = statSync(file.path);
+      parts.push(`${file.path}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      parts.push(`${file.path}:-`);
+    }
+  }
+  return parts.join("|");
+}
 
 /* ---------------------------------------------------------------- JSON and TOML */
 
@@ -33,19 +50,48 @@ const text = (value: Json): string | undefined =>
   typeof value === "string" && value !== "" ? value : undefined;
 
 function strings(value: Json): string[] | undefined {
-  if (typeof value === "string") return value === "" ? undefined : [value];
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string"))
+  if (typeof value === "string") {
+    return value === "" ? undefined : [value];
+  }
+  if (
+    !Array.isArray(value) ||
+    !value.every((item) => typeof item === "string")
+  ) {
     return undefined;
+  }
   return value as string[];
 }
 
 function table(value: Json): Record<string, string> | undefined {
-  if (!isTable(value)) return undefined;
+  if (!isTable(value)) {
+    return undefined;
+  }
   const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value))
+  for (const [key, item] of Object.entries(value)) {
     if (typeof item === "string" || typeof item === "number")
       out[key] = String(item);
+  }
   return out;
+}
+
+function skipComments(source: string, offset: number): number {
+  let look = offset;
+  for (;;) {
+    while (look < source.length && /\s/u.test(source.charAt(look))) {
+      look += 1;
+    }
+    if (source[look] === "/" && source[look + 1] === "/") {
+      while (look < source.length && source[look] !== "\n") {
+        look += 1;
+      }
+    } else if (source[look] === "/" && source[look + 1] === "*") {
+      const end = source.indexOf("*/", look + 2);
+      look = end === -1 ? source.length : end + 2;
+    } else {
+      break;
+    }
+  }
+  return look;
 }
 
 /**
@@ -63,32 +109,31 @@ export function loose(source: string): Json {
       if (char === "\\") {
         out += next ?? "";
         at += 1;
-      } else if (char === quote) quote = undefined;
+      } else if (char === quote) {
+        quote = undefined;
+      }
       continue;
     }
     if (char === '"' || char === "'") {
       quote = char;
       out += char;
     } else if (char === "/" && next === "/") {
-      while (at < source.length && source[at] !== "\n") at += 1;
+      while (at < source.length && source[at] !== "\n") {
+        at += 1;
+      }
       out += "\n";
     } else if (char === "/" && next === "*") {
       const end = source.indexOf("*/", at + 2);
       at = end === -1 ? source.length : end + 1;
     } else if (char === ",") {
-      let look = at + 1;
-      for (;;) {
-        while (look < source.length && /\s/.test(source[look]!)) look += 1;
-        if (source[look] === "/" && source[look + 1] === "/") {
-          while (look < source.length && source[look] !== "\n") look += 1;
-        } else if (source[look] === "/" && source[look + 1] === "*") {
-          const end = source.indexOf("*/", look + 2);
-          look = end === -1 ? source.length : end + 2;
-        } else break;
-      }
+      const look = skipComments(source, at + 1);
       const after = source[look];
-      if (after !== "}" && after !== "]") out += char;
-    } else out += char;
+      if (after !== "}" && after !== "]") {
+        out += char;
+      }
+    } else {
+      out += char;
+    }
   }
   return JSON.parse(out) as Json;
 }
@@ -105,12 +150,14 @@ export const tomlTable = (
 function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
   let holder = into;
   for (const part of parts.slice(0, -1)) {
-    const next = holder[part];
-    if (tomlTable(next) === undefined) {
+    const next = tomlTable(holder[part]);
+    if (next === undefined) {
       const made: Record<string, Toml> = {};
       holder[part] = made;
       holder = made;
-    } else holder = next as Record<string, Toml>;
+    } else {
+      holder = next;
+    }
   }
   holder[parts[parts.length - 1]!] = item;
 }
@@ -133,11 +180,15 @@ export function toml(
   const space = (): void => {
     while (at < source.length) {
       const char = source[at]!;
-      if (char === " " || char === "\t" || char === "\n" || char === "\r")
+      if (char === " " || char === "\t" || char === "\n" || char === "\r") {
         at += 1;
-      else if (char === "#") {
-        while (at < source.length && source[at] !== "\n") at += 1;
-      } else return;
+      } else if (char === "#") {
+        while (at < source.length && source[at] !== "\n") {
+          at += 1;
+        }
+      } else {
+        return;
+      }
     }
   };
   const key = (): string[] => {
@@ -145,10 +196,13 @@ export function toml(
     for (;;) {
       space();
       const char = source[at]!;
-      if (char === '"' || char === "'") parts.push(string(char));
-      else {
-        const bare = /^[A-Za-z0-9_-]+/.exec(source.slice(at))?.[0];
-        if (bare === undefined) throw new Error("a key was expected");
+      if (char === '"' || char === "'") {
+        parts.push(string(char));
+      } else {
+        const bare = /^[A-Za-z0-9_-]+/u.exec(source.slice(at))?.[0];
+        if (bare === undefined) {
+          throw new Error("a key was expected");
+        }
         parts.push(bare);
         at += bare.length;
       }
@@ -164,16 +218,22 @@ export function toml(
     const fence =
       source.slice(at, at + 3) === quote.repeat(3) ? quote.repeat(3) : quote;
     at += fence.length;
-    if (fence.length === 3 && source.slice(at, at + 1) === "\n") at += 1;
+    if (fence.length === 3 && source.slice(at, at + 1) === "\n") {
+      at += 1;
+    }
     const end = source.indexOf(fence, at);
-    if (end === -1) throw new Error("a string does not end");
+    if (end === -1) {
+      throw new Error("a string does not end");
+    }
     const body = source.slice(at, end);
     at = end + fence.length;
-    if (quote === "'") return body;
+    if (quote === "'") {
+      return body;
+    }
     return body
-      .replace(/\\\r?\n\s*/g, "")
-      .replace(
-        /\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g,
+      .replaceAll(/\\\r?\n\s*/gu, "")
+      .replaceAll(
+        /\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/gu,
         (_all, escape: string) => {
           const simple: Record<string, string> = {
             n: "\n",
@@ -184,18 +244,22 @@ export function toml(
             b: "\b",
             f: "\f",
           };
-          if (escape[0] === "u" || escape[0] === "U")
+          if (escape.startsWith("u") || escape.startsWith("U")) {
             return String.fromCodePoint(parseInt(escape.slice(1), 16));
+          }
           return simple[escape] ?? escape;
         },
       );
   };
   const value = (): Toml => {
     space();
-    if (at >= source.length)
+    if (at >= source.length) {
       throw new Error("the file ends where a value was expected");
+    }
     const char = source[at]!;
-    if (char === '"' || char === "'") return string(char);
+    if (char === '"' || char === "'") {
+      return string(char);
+    }
     if (char === "[") {
       at += 1;
       const items: Toml[] = [];
@@ -227,7 +291,9 @@ export function toml(
         }
         const parts = key();
         space();
-        if (source[at] !== "=") throw new Error("= was expected");
+        if (source[at] !== "=") {
+          throw new Error("= was expected");
+        }
         at += 1;
         assign(out, parts, value());
       }
@@ -237,26 +303,29 @@ export function toml(
       at += rest.startsWith("true") ? 4 : 5;
       return rest.startsWith("true");
     }
-    const number = /^[+-]?\d[\d_]*(\.\d+)?([eE][+-]?\d+)?/.exec(rest)?.[0];
+    const number = /^[+-]?\d[\d_]*(\.\d+)?([eE][+-]?\d+)?/u.exec(rest)?.[0];
     if (number !== undefined && number !== "") {
       at += number.length;
-      return Number(number.replace(/_/g, ""));
+      return Number(number.replaceAll("_", ""));
     }
-    const word = /^[^\s,}\]]+/.exec(rest)?.[0] ?? "";
+    const word = /^[^\s,}\]]+/u.exec(rest)?.[0] ?? "";
     at += word.length;
     return word;
   };
   try {
     for (;;) {
       space();
-      if (at >= source.length) break;
+      if (at >= source.length) {
+        break;
+      }
       if (source[at] === "[") {
         const many = source[at + 1] === "[";
         at += many ? 2 : 1;
         const parts = key();
         space();
-        if (!source.startsWith(many ? "]]" : "]", at))
+        if (!source.startsWith(many ? "]]" : "]", at)) {
           throw new Error("a table header does not end");
+        }
         at += many ? 2 : 1;
         let into = root;
         for (const part of parts.slice(0, -1)) {
@@ -276,14 +345,16 @@ export function toml(
           list.push(fresh);
           current = fresh;
         } else {
-          if (tomlTable(into[last]) === undefined) into[last] = {};
-          current = into[last] as Record<string, Toml>;
+          current = tomlTable(into[last]) ?? {};
+          into[last] = current;
         }
         continue;
       }
       const parts = key();
       space();
-      if (source[at] !== "=") throw new Error("= was expected");
+      if (source[at] !== "=") {
+        throw new Error("= was expected");
+      }
       at += 1;
       assign(current, parts, value());
     }
@@ -333,7 +404,7 @@ export interface Found {
 
 export type Launch = Omit<Found, "key" | "from" | "others">;
 
-const WIN_EXE_SUFFIX = /\.(exe|cmd|bat|ps1)$/i;
+const WIN_EXE_SUFFIX = /\.(exe|cmd|bat|ps1)$/iu;
 
 /**
  * Normalize trivial cross-platform stdio launch wrappers (aligned with Magpie's `unwrapped`):
@@ -343,7 +414,9 @@ function canonicalStdio(
   command: string | null,
   args: readonly string[],
 ): { command: string | null; args: string[] } {
-  if (command === null) return { command: null, args: [...args] };
+  if (command === null) {
+    return { command: null, args: [...args] };
+  }
   let cmd = command.trim();
   let nextArgs = [...args];
   const lower = cmd.toLowerCase();
@@ -369,9 +442,13 @@ function sameStringRecord(
   const b = right ?? {};
   const aKeys = Object.keys(a);
   const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
+  if (aKeys.length !== bKeys.length) {
+    return false;
+  }
   for (const key of aKeys) {
-    if (a[key] !== b[key]) return false;
+    if (a[key] !== b[key]) {
+      return false;
+    }
   }
   return true;
 }
@@ -391,7 +468,9 @@ export const sameLaunch = (
     url: string | null;
   },
 ): boolean => {
-  if (left.transport !== right.transport) return false;
+  if (left.transport !== right.transport) {
+    return false;
+  }
   if (left.transport === "stdio") {
     const a = canonicalStdio(left.command, left.args);
     const b = canonicalStdio(right.command, right.args);
@@ -482,7 +561,9 @@ export const foundKey = (
 };
 
 const address = (value: string | undefined): string | null => {
-  if (value === undefined) return null;
+  if (value === undefined) {
+    return null;
+  }
   try {
     const parsed = new URL(value);
     return parsed.protocol === "http:" || parsed.protocol === "https:"
@@ -496,8 +577,8 @@ const address = (value: string | undefined): string | null => {
 function entry(
   name: string,
   given: {
-    transport?: string;
-    command?: string;
+    transport?: string | undefined;
+    command?: string | undefined;
     args?: string[] | undefined;
     env?: Record<string, string> | undefined;
     url?: string | undefined;
@@ -505,7 +586,7 @@ function entry(
   },
 ): Launch | undefined {
   const url = address(given.url);
-  const command = given.command?.trim() || null;
+  const command = (given.command?.trim() ?? "") || null;
   if (url !== null) {
     const kind = given.transport ?? "http";
     return {
@@ -518,7 +599,9 @@ function entry(
       headers: given.headers ?? {},
     };
   }
-  if (command === null) return undefined;
+  if (command === null) {
+    return undefined;
+  }
   return {
     name,
     transport: "stdio",
@@ -557,128 +640,130 @@ export function serversInFile(file: NativeMcpFile): {
   return parseServers(raw, file.format);
 }
 
-/** Parse MCP server definitions from raw file contents in a runtime's format. */
+/** A truncated TOML section may precede valid ones. Only complete sections are usable. */
+function readTomlServers(raw: string): { servers: Launch[]; unread: boolean } {
+  const incomplete: { header?: string[] | undefined } = {};
+  const doc = toml(raw, (_message, _at, header) => {
+    incomplete.header = header;
+  });
+  const open = incomplete.header;
+  const rows: [string, Toml][] = [];
+  if (Array.isArray(doc.mcp_servers)) {
+    const tables = doc.mcp_servers.filter(
+      (row) => tomlTable(row) !== undefined,
+    );
+    const whole = open?.length === 1 ? tables.slice(0, -1) : tables;
+    for (const row of whole) {
+      const name = text(tomlTable(row)?.name);
+      if (name !== undefined) {
+        rows.push([name, row]);
+      }
+    }
+  } else {
+    for (const [name, value] of Object.entries(
+      tomlTable(doc.mcp_servers) ?? {},
+    )) {
+      if (open?.[0] !== "mcp_servers" || open[1] !== name) {
+        rows.push([name, value]);
+      }
+    }
+  }
+  const servers: Launch[] = [];
+  for (const [name, value] of rows) {
+    const row = tomlTable(value);
+    if (row === undefined || name === "") {
+      continue;
+    }
+    const made = entry(text(row.name) ?? name, {
+      transport: text(row.transport),
+      command: text(row.command),
+      args: strings(row.args),
+      env: table(row.env),
+      url: text(row.url),
+      headers: table(row.headers) ?? table(row.http_headers),
+    });
+    if (made !== undefined) {
+      servers.push(made);
+    }
+  }
+  return { servers, unread: open !== undefined };
+}
+
+function readOpenCode(doc: Record<string, Json>): Launch[] {
+  const { servers, ...direct } = tableOf(doc.mcp);
+  const entries = isTable(servers) ? { ...servers, ...direct } : direct;
+  const result: Launch[] = [];
+  for (const [name, value] of Object.entries(entries)) {
+    if (!isTable(value)) {
+      continue;
+    }
+    const kind = text(value.type);
+    const command = value.command;
+    const made = entry(name, {
+      transport: kind === "remote" ? "http" : kind,
+      command: Array.isArray(command) ? text(command[0]) : text(command),
+      args: Array.isArray(command) ? strings(command.slice(1)) : undefined,
+      env: table(value.environment),
+      url: text(value.url),
+      headers: table(value.headers),
+    });
+    if (made !== undefined) {
+      result.push(made);
+    }
+  }
+  return result;
+}
+
+function readJsonServers(
+  doc: Record<string, Json>,
+  format: NativeMcpFormat,
+): Launch[] {
+  const result: Launch[] = [];
+  for (const [name, value] of Object.entries(tableOf(doc.mcpServers))) {
+    if (!isTable(value)) {
+      continue;
+    }
+    const gemini = format === "gemini" || format === "qwen";
+    const url = text(value.url);
+    const httpUrl = gemini ? text(value.httpUrl) : undefined;
+    const serverUrl =
+      format === "antigravity" ? text(value.serverUrl) : undefined;
+    const inferred =
+      gemini && httpUrl === undefined && url !== undefined ? "sse" : undefined;
+    const made = entry(name, {
+      transport: text(value.type) ?? text(value.transport) ?? inferred,
+      command: text(value.command),
+      args: strings(value.args),
+      env: table(value.env),
+      url: serverUrl ?? httpUrl ?? url,
+      headers: table(value.headers),
+    });
+    if (made !== undefined) {
+      result.push(made);
+    }
+  }
+  return result;
+}
+
+/** Discovery tolerates incomplete TOML, while writers reject every unread document. */
 export function parseServers(
   raw: string,
   format: NativeMcpFormat,
 ): { servers: Launch[]; unread: boolean } {
-  let unread = false;
-  const out: Launch[] = [];
   try {
     if (format === "codex" || format === "grok" || format === "vibe") {
-      let open: string[] | undefined;
-      const doc = toml(raw, (_message, _at, header) => {
-        unread = true;
-        open = header;
-      });
-      const servers = doc.mcp_servers;
-      const rows: [string, Toml][] = [];
-      if (Array.isArray(servers)) {
-        const tables = servers.filter((row) => tomlTable(row) !== undefined);
-        const whole = open?.length === 1 ? tables.slice(0, -1) : tables;
-        for (const row of whole) {
-          const name = text(tomlTable(row)?.name);
-          if (name !== undefined) rows.push([name, row]);
-        }
-      } else {
-        for (const [name, value] of Object.entries(tomlTable(servers) ?? {}))
-          if (open?.[0] !== "mcp_servers" || open[1] !== name)
-            rows.push([name, value]);
-      }
-      for (const [name, value] of rows) {
-        const row = tomlTable(value);
-        if (row === undefined || name === "") continue;
-        const transport = text(row.transport);
-        const command = text(row.command);
-        const args = strings(row.args);
-        const env = table(row.env);
-        const url = text(row.url);
-        const headers = table(row.headers) ?? table(row.http_headers);
-        const made = entry(text(row.name) ?? name, {
-          ...(transport !== undefined ? { transport } : {}),
-          ...(command !== undefined ? { command } : {}),
-          ...(args !== undefined ? { args } : {}),
-          ...(env !== undefined ? { env } : {}),
-          ...(url !== undefined ? { url } : {}),
-          ...(headers !== undefined ? { headers } : {}),
-        });
-        if (made !== undefined) out.push(made);
-      }
-      return { servers: out, unread };
+      return readTomlServers(raw);
     }
     const doc = loose(raw);
-    if (!isTable(doc)) return { servers: [], unread: true };
-    if (format === "opencode") {
-      const mcp = tableOf(doc.mcp);
-      const map: Record<string, Json> = {};
-      if (isTable(mcp.servers)) {
-        Object.assign(map, mcp.servers);
-      }
-      for (const [name, value] of Object.entries(mcp)) {
-        if (name === "servers" && isTable(value)) continue;
-        map[name] = value;
-      }
-      for (const [name, value] of Object.entries(map)) {
-        if (!isTable(value)) continue;
-        const kind = text(value.type);
-        const transport = kind === "remote" ? "http" : kind;
-        const command = Array.isArray(value.command)
-          ? text(value.command[0])
-          : text(value.command);
-        const args = Array.isArray(value.command)
-          ? strings(value.command.slice(1))
-          : undefined;
-        const env = table(value.environment);
-        const url = text(value.url);
-        const headers = table(value.headers);
-        const made = entry(name, {
-          ...(transport !== undefined ? { transport } : {}),
-          ...(command !== undefined ? { command } : {}),
-          ...(args !== undefined ? { args } : {}),
-          ...(env !== undefined ? { env } : {}),
-          ...(url !== undefined ? { url } : {}),
-          ...(headers !== undefined ? { headers } : {}),
-        });
-        if (made !== undefined) out.push(made);
-      }
-      return { servers: out, unread };
+    if (!isTable(doc)) {
+      return { servers: [], unread: true };
     }
-    for (const [name, value] of Object.entries(tableOf(doc.mcpServers))) {
-      if (!isTable(value)) continue;
-      const transport = text(value.type) ?? text(value.transport);
-      const command = text(value.command);
-      const args = strings(value.args);
-      const env = table(value.env);
-      const url =
-        format === "antigravity"
-          ? (text(value.serverUrl) ?? text(value.url))
-          : format === "gemini" || format === "qwen"
-            ? (text(value.httpUrl) ?? text(value.url))
-            : text(value.url);
-      const inferredTransport =
-        transport ??
-        ((format === "gemini" || format === "qwen") &&
-        text(value.httpUrl) === undefined &&
-        text(value.url) !== undefined
-          ? "sse"
-          : undefined);
-      const headers = table(value.headers);
-      const made = entry(name, {
-        ...(inferredTransport !== undefined
-          ? { transport: inferredTransport }
-          : {}),
-        ...(command !== undefined ? { command } : {}),
-        ...(args !== undefined ? { args } : {}),
-        ...(env !== undefined ? { env } : {}),
-        ...(url !== undefined ? { url } : {}),
-        ...(headers !== undefined ? { headers } : {}),
-      });
-      if (made !== undefined) out.push(made);
-    }
+    const servers =
+      format === "opencode" ? readOpenCode(doc) : readJsonServers(doc, format);
+    return { servers, unread: false };
   } catch {
-    unread = true;
+    return { servers: [], unread: true };
   }
-  return { servers: out, unread };
 }
 
 /** A configuration file that exists and could not be read completely. */
@@ -712,11 +797,15 @@ export function mergeSameNameFound(
   }
   let best = clusters[0]!;
   for (const cluster of clusters.slice(1)) {
-    if (cluster.members.length > best.members.length) best = cluster;
+    if (cluster.members.length > best.members.length) {
+      best = cluster;
+    }
   }
   const others: FoundOther[] = [];
   for (const cluster of clusters) {
-    if (cluster === best) continue;
+    if (cluster === best) {
+      continue;
+    }
     for (const item of cluster.members) {
       others.push({
         runtime: item.runtime,
@@ -752,13 +841,13 @@ export function mergeSameNameFound(
  * - If runtimes disagree on the definition for the same name, the largest agreeing cluster
  *   (tie-broken by canonical runtime scan order) becomes the primary definition, and every
  *   differing runtime is attached under `others` instead of creating duplicate same-name rows.
- * - Optionally excludes entries recorded as Yuki-managed (`skip(runtime, name)`), so only
+ * - Optionally excludes entries recorded as Yuki-managed (`skip(runtime, name, file)`), so only
  *   user-owned native definitions are returned.
  */
 export function foundServers(
   home: string,
   env: RuntimeEnv,
-  skip?: (runtime: string, name: string) => boolean,
+  skip?: (runtime: string, name: string, path: string) => boolean,
 ): { servers: Found[]; unread: UnreadFile[] } {
   interface Discovered {
     made: Launch;
@@ -769,9 +858,13 @@ export function foundServers(
   const unread: UnreadFile[] = [];
   for (const file of nativeMcpFiles(home, env)) {
     const read = serversInFile(file);
-    if (read.unread) unread.push({ runtime: file.runtime, file: file.path });
+    if (read.unread) {
+      unread.push({ runtime: file.runtime, file: file.path });
+    }
     for (const made of read.servers) {
-      if (skip?.(file.runtime, made.name)) continue;
+      if (skip?.(file.runtime, made.name, file.path) === true) {
+        continue;
+      }
       const list = byName.get(made.name) ?? [];
       if (!list.some((one) => one.runtime === file.runtime)) {
         list.push({ made, runtime: file.runtime, file: file.path });

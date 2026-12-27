@@ -19,13 +19,19 @@ export function buildSteps(platform, source, buildImage, sandboxImage) {
     "--features",
     "layerfs-cli/tls",
   ];
-  if (platform === "darwin") return [cargo];
-  if (platform !== "linux") throw new Error("Unsupported platform");
-  for (const image of [buildImage, sandboxImage])
-    if (!/^sha256:[a-f0-9]{64}$/.test(image))
+  if (platform === "darwin") {
+    return [cargo];
+  }
+  if (platform !== "linux") {
+    throw new Error("Unsupported platform");
+  }
+  for (const image of [buildImage, sandboxImage]) {
+    if (!/^sha256:[a-f0-9]{64}$/u.test(image)) {
       throw new Error(
         "Specify immutable local Docker image IDs for build and sandbox",
       );
+    }
+  }
   return [
     [
       ...cargo,
@@ -74,12 +80,13 @@ async function build(source, out, base, ...images) {
     execFileSync(command, args, { cwd: source, stdio: "inherit" });
   }
   checkSource(source);
-  if (process.platform === "linux")
+  if (process.platform === "linux") {
     await cp(
       join(source, "target/bundle/sources"),
       join(out, "sources", process.arch),
       { recursive: true },
     );
+  }
   return pack(source, out, base);
 }
 
@@ -92,26 +99,30 @@ export async function catalog(directories) {
       await readFile(join(dir, "packages.json"), "utf8"),
     );
     for (const [target, pin] of Object.entries(entries)) {
-      if (!/^(linux|darwin)-(arm64|x64)$/.test(target) || result[target])
+      if (!/^(linux|darwin)-(arm64|x64)$/u.test(target) || result[target]) {
         throw new Error("Unknown or duplicate target: " + target);
+      }
       const { url, sha256 } = pin;
       const parsed = new URL(url);
-      const file = sha256 + ".tar.gz";
+      const file = `${sha256}.tar.gz`;
       if (
-        !/^[a-f0-9]{64}$/.test(sha256) ||
+        !/^[a-f0-9]{64}$/u.test(sha256) ||
         parsed.protocol !== "https:" ||
         parsed.username ||
         parsed.password ||
         parsed.search ||
         parsed.hash ||
-        !parsed.pathname.endsWith("/" + file) ||
+        !parsed.pathname.endsWith(`/${file}`) ||
         (await digest(join(dir, file))) !== sha256
-      )
+      ) {
         throw new Error("Invalid release package: " + target);
+      }
       result[target] = { sha256, url };
     }
   }
-  if (!Object.keys(result).length) throw new Error("No release packages");
+  if (Object.keys(result).length === 0) {
+    throw new Error("No release packages");
+  }
   return result;
 }
 
@@ -120,14 +131,15 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const [action, ...args] = process.argv.slice(2);
-  if (action === "catalog")
+  if (action === "catalog") {
     console.log(JSON.stringify(await catalog(args), null, 2));
-  else if (action === "build" && args.length >= 2)
+  } else if (action === "build" && args.length >= 2) {
     console.log(
       await build(resolve(args[0]), resolve(args[1]), ...args.slice(2)),
     );
-  else
+  } else {
     throw new Error(
       "Expected build <checkout> <out> [https-base] [build-id sandbox-id] or catalog <out>...",
     );
+  }
 }

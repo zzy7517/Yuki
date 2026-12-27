@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { chosenEdge, palette } from "../src/components/theme";
 
@@ -45,8 +46,8 @@ for (const [mode, brand] of modes) {
       `${palette(mode).ink}ff`,
     );
     // The chosen row's edge moves nothing in the row: its icon stands where an unchosen row's does.
-    const chosen = app.layout("id:sidebar-nav-icon-chat")!;
-    const rest = app.layout("id:sidebar-nav-icon-tasks")!;
+    const chosen = expectPresent(app.layout("id:sidebar-nav-icon-chat"));
+    const rest = expectPresent(app.layout("id:sidebar-nav-icon-tasks"));
     expect([chosen.x, rest.x, chosen.clipped]).toEqual([rest.x, rest.x, false]);
   });
 }

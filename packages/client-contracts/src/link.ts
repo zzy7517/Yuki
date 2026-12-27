@@ -1,4 +1,3 @@
-import type { PromptImage } from "./operations";
 import type { MachinePlaceOp } from "./places/types";
 import type { ProcessStep, ToolActivity } from "./product";
 import type { RuntimeTokenCounts } from "./usage";
@@ -24,11 +23,11 @@ import type { RuntimeTokenCounts } from "./usage";
  * other side may be silent.
  */
 
-/**
- * How a daemon was started, which decides whether it can replace itself: only a compiled binary
- * that a service manager brings back up after it exits can.
- */
-export type DaemonInstall = "service" | "binary" | "source";
+/** One picture sent with a prompt. */
+export interface PromptImage {
+  mime: string;
+  dataBase64: string;
+}
 
 /** What the primary asks of the daemon that may take a while (`svc` calls). */
 export interface DaemonServiceParams {

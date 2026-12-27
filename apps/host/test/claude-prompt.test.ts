@@ -30,18 +30,23 @@ function stream(prefix: Event[] = [], runtime = "claude") {
     id: "root",
     events(observer, options) {
       emit = observer;
-      for (const event of prefix)
+      for (const event of prefix) {
         if (options?.cursor && event.seq > options.cursor.afterSeq)
           observer(event);
+      }
       return () => undefined;
     },
   };
   promptEvents(
     session,
     runtime,
-    (event) => seen.push(event),
+    (event) => {
+      seen.push(event);
+    },
     prefix.length ? { sessionId: "root", afterSeq: 0 } : undefined,
-    (event) => observed.push(event),
+    (event) => {
+      observed.push(event);
+    },
   );
   return { seen, emit, observed };
 }
@@ -91,15 +96,21 @@ it("rebuilds observed work from the prefix without replaying it as a new reply",
   const observed: Event[] = [];
   const seen: Event[] = [];
   const events: Session["events"] = (observer, options) => {
-    if (options?.cursor?.afterSeq === -1) observer(result);
+    if (options?.cursor?.afterSeq === -1) {
+      observer(result);
+    }
     return () => undefined;
   };
   promptEvents(
     { id: "root", events },
     "codex",
-    (event) => seen.push(event),
+    (event) => {
+      seen.push(event);
+    },
     undefined,
-    (event) => observed.push(event),
+    (event) => {
+      observed.push(event);
+    },
   );
   expect(observed).toEqual([result]);
   expect(seen).toEqual([]);

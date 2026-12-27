@@ -2,12 +2,21 @@
  * Modal dialog to add, edit, or remove a host-persisted custom model price (USD / 1M tokens).
  */
 import type { CustomModelPrice } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
-import { Button, Field, Modal, row, SmoothScroll } from "../../components";
-import { space } from "../../components/tokens";
+import { effect, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Callout, dialogWidth, FormField } from "../../ui";
+import {
+  Callout,
+  dialogWidth,
+  FormField,
+  Button,
+  Field,
+  Modal,
+  row,
+  SmoothScroll,
+  space,
+} from "../../ui";
 
 export interface CustomPriceDraft {
   provider: string;
@@ -17,14 +26,20 @@ export interface CustomPriceDraft {
 
 function parseRate(raw: string): number | null {
   const trimmed = raw.trim();
-  if (trimmed === "") return 0;
+  if (trimmed === "") {
+    return 0;
+  }
   const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
   return parsed;
 }
 
 function rateString(value: number | undefined): string {
-  if (value === undefined || value === 0) return "";
+  if (value === undefined || value === 0) {
+    return "";
+  }
   return String(value);
 }
 
@@ -34,7 +49,7 @@ export function UsagePriceDialog(props: {
   onClose: () => void;
   onSaved: (saved: CustomModelPrice) => void;
   onRemoved: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const model = signal("");
   const provider = signal("");
@@ -43,12 +58,14 @@ export function UsagePriceDialog(props: {
   const cacheReadRate = signal("");
   const cacheWriteRate = signal("");
   const cacheWrite1hRate = signal("");
-  const error = signal<string | undefined>(undefined);
+  const error = signal<string | undefined>();
   const busy = signal(false);
 
   effect(() => {
     const d = props.draft;
-    if (d === null) return;
+    if (d === null) {
+      return;
+    }
     model.set(d.existing?.model ?? d.model);
     provider.set(d.existing?.provider ?? d.provider);
     inputRate.set(rateString(d.existing?.input));
@@ -60,8 +77,10 @@ export function UsagePriceDialog(props: {
     busy.set(false);
   });
 
-  const onSave = async () => {
-    if (busy()) return;
+  const onSave = async (): Promise<void> => {
+    if (busy()) {
+      return;
+    }
     const cleanModel = model().trim();
     const input = parseRate(inputRate());
     const output = parseRate(outputRate());
@@ -95,7 +114,7 @@ export function UsagePriceDialog(props: {
           cacheWrite1h,
         },
       );
-      if (saved) props.onSaved(saved);
+      props.onSaved(saved);
       props.onClose();
     } catch (err) {
       error.set(
@@ -106,9 +125,11 @@ export function UsagePriceDialog(props: {
     }
   };
 
-  const onRemove = async () => {
+  const onRemove = async (): Promise<void> => {
     const existing = props.draft?.existing;
-    if (!existing || busy()) return;
+    if (!existing || busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {

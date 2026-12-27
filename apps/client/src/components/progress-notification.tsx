@@ -1,3 +1,18 @@
+import {
+  motion,
+  Icon,
+  Label,
+  colors,
+  focusRing,
+  row,
+  border,
+  control,
+  icon,
+  opacity,
+  shadow,
+  space,
+  weight,
+} from "../ui";
 import type { IconName } from "../ui/icons";
 import {
   cleanup,
@@ -7,21 +22,10 @@ import {
   signal,
   untracked,
   View,
+  type JSX,
 } from "nsh";
 import { uiText } from "../i18n";
 import { canHover, touchScreen } from "../ui/pointer";
-import { motion } from "./motion";
-import { Icon, Label } from "../ui/text";
-import { colors, focusRing, row } from "./theme";
-import {
-  border,
-  control,
-  icon,
-  opacity,
-  shadow,
-  space,
-  weight,
-} from "./tokens";
 
 const progressCardWidth = 320;
 const indeterminateBarWidth = 96;
@@ -121,22 +125,33 @@ const entryTimers = new Map<string, EntryTimers>();
 let nextId = 0;
 
 function clampProgress(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
+  if (value === undefined || !Number.isFinite(value)) {
+    return undefined;
+  }
   return Math.max(0, Math.min(1, value));
 }
 
-function clearTimer(id: string, kind: keyof EntryTimers) {
+function clearTimer(id: string, kind: keyof EntryTimers): void {
   const timers = entryTimers.get(id);
-  const handle = timers?.[kind];
-  if (!handle) return;
-  clearTimeout(handle);
+  if (!timers || timers[kind] === undefined) {
+    return;
+  }
+  clearTimeout(timers[kind]);
   delete timers[kind];
-  if (!timers.reveal && !timers.slow && !timers.eta) entryTimers.delete(id);
+  if (
+    timers.reveal === undefined &&
+    timers.slow === undefined &&
+    timers.eta === undefined
+  ) {
+    entryTimers.delete(id);
+  }
 }
 
-function clearEntryTimers(id: string) {
+function clearEntryTimers(id: string): void {
   const timers = entryTimers.get(id);
-  if (!timers) return;
+  if (!timers) {
+    return;
+  }
   clearTimeout(timers.reveal);
   clearTimeout(timers.slow);
   clearTimeout(timers.eta);
@@ -148,7 +163,7 @@ function setEntryTimer(
   kind: keyof EntryTimers,
   delayMs: number,
   run: () => void,
-) {
+): void {
   clearTimer(id, kind);
   let timers = entryTimers.get(id);
   if (!timers) {
@@ -164,7 +179,7 @@ function setEntryTimer(
   );
 }
 
-function dismissEntry(id: string) {
+function dismissEntry(id: string): void {
   clearEntryTimers(id);
   entries.update((all) => all.filter((entry) => entry.id !== id));
 }
@@ -172,13 +187,13 @@ function dismissEntry(id: string) {
 function updateEntry(
   id: string,
   transform: (entry: ProgressEntry) => ProgressEntry,
-) {
+): void {
   entries.update((all) =>
     all.map((entry) => (entry.id === id ? transform(entry) : entry)),
   );
 }
 
-function scheduleEtaWarmup(id: string) {
+function scheduleEtaWarmup(id: string): void {
   setEntryTimer(id, "eta", ETA_WARMUP_MS, () => {
     updateEntry(id, (entry) =>
       entry.phase === "running" ? { ...entry, etaNow: Date.now() } : entry,
@@ -186,7 +201,7 @@ function scheduleEtaWarmup(id: string) {
   });
 }
 
-function scheduleSlowHint(id: string, delayMs: number) {
+function scheduleSlowHint(id: string, delayMs: number): void {
   setEntryTimer(id, "slow", delayMs, () => {
     updateEntry(id, (entry) =>
       entry.phase === "running" && entry.progress === undefined
@@ -199,11 +214,17 @@ function scheduleSlowHint(id: string, delayMs: number) {
 /** Formats remaining milliseconds into a concise localized ETA string. */
 export function formatRemaining(remainingMs: number): string {
   const seconds = Math.round(remainingMs / 1000);
-  if (seconds < 1) return uiText("progressLessThanSecond");
-  if (seconds < 60) return uiText("progressSecondsLeft", { seconds });
+  if (seconds < 1) {
+    return uiText("progressLessThanSecond");
+  }
+  if (seconds < 60) {
+    return uiText("progressSecondsLeft", { seconds });
+  }
   const minutes = Math.floor(seconds / 60);
   const remSeconds = seconds % 60;
-  if (remSeconds === 0) return uiText("progressMinutesLeft", { minutes });
+  if (remSeconds === 0) {
+    return uiText("progressMinutesLeft", { minutes });
+  }
   return uiText("progressMinutesSecondsLeft", {
     minutes,
     seconds: remSeconds,
@@ -237,7 +258,9 @@ export function startProgress(options: ProgressOptions): ProgressHandle {
   const current = untracked(entries);
   const kept = current.filter((entry) => entry.id !== id);
   const dropped = kept.slice(0, Math.max(0, kept.length - 3));
-  for (const entry of dropped) clearEntryTimers(entry.id);
+  for (const entry of dropped) {
+    clearEntryTimers(entry.id);
+  }
   entries.set([...kept.slice(-3), next]);
 
   setEntryTimer(id, "reveal", motion.reveal, () => {
@@ -246,15 +269,20 @@ export function startProgress(options: ProgressOptions): ProgressHandle {
     );
   });
 
-  if (initialProgress === undefined) scheduleSlowHint(id, slowAfterMs);
-  else scheduleEtaWarmup(id);
+  if (initialProgress === undefined) {
+    scheduleSlowHint(id, slowAfterMs);
+  } else {
+    scheduleEtaWarmup(id);
+  }
 
   return {
     id,
     update(patch) {
       const ts = Date.now();
       const existing = untracked(entries).find((entry) => entry.id === id);
-      if (!existing || existing.phase !== "running") return;
+      if (!existing || existing.phase !== "running") {
+        return;
+      }
       const nextProgress =
         "progress" in patch ? clampProgress(patch.progress) : existing.progress;
       const becameDeterminate =
@@ -263,16 +291,25 @@ export function startProgress(options: ProgressOptions): ProgressHandle {
         "progress" in patch &&
         nextProgress === undefined &&
         existing.progress !== undefined;
-      if (nextProgress !== undefined) clearTimer(id, "slow");
-      if (becameDeterminate) scheduleEtaWarmup(id);
+      if (nextProgress !== undefined) {
+        clearTimer(id, "slow");
+      }
+      if (becameDeterminate) {
+        scheduleEtaWarmup(id);
+      }
       let slow = nextProgress !== undefined ? false : existing.slow;
       if (switchedToIndeterminate) {
         const left = existing.slowAfterMs - (ts - existing.startedAt);
-        if (left <= 0) slow = true;
-        else scheduleSlowHint(id, left);
+        if (left <= 0) {
+          slow = true;
+        } else {
+          scheduleSlowHint(id, left);
+        }
       }
       updateEntry(id, (entry) => {
-        if (entry.phase !== "running") return entry;
+        if (entry.phase !== "running") {
+          return entry;
+        }
         const progress =
           "progress" in patch ? clampProgress(patch.progress) : entry.progress;
         const firstProgressAt =
@@ -296,9 +333,11 @@ export function startProgress(options: ProgressOptions): ProgressHandle {
     complete(done) {
       clearEntryTimers(id);
       const existing = untracked(entries).find((entry) => entry.id === id);
-      if (!existing) return;
+      if (!existing) {
+        return;
+      }
       // Dismiss quick completions that never crossed the 300 ms reveal delay unless asked to show.
-      if (!existing.revealed && !done?.showWhenQuick) {
+      if (!existing.revealed && done?.showWhenQuick !== true) {
         dismissEntry(id);
         return;
       }
@@ -334,21 +373,25 @@ export function startProgress(options: ProgressOptions): ProgressHandle {
   };
 }
 
-function isEntryVisible(entry: ProgressEntry) {
-  if (entry.phase === "error") return true;
-  if (entry.phase === "done")
+function isEntryVisible(entry: ProgressEntry): boolean {
+  if (entry.phase === "error") {
+    return true;
+  }
+  if (entry.phase === "done") {
     return entry.revealed || Boolean(entry.showWhenQuick);
+  }
   return entry.revealed;
 }
 
-const visibleEntries = () => entries().filter(isEntryVisible);
+const visibleEntries = (): ProgressEntry[] =>
+  entries().filter((entry) => isEntryVisible(entry));
 
 /** Whether any progress notification is currently revealed and visible. */
-export function hasVisibleProgress() {
+export function hasVisibleProgress(): boolean {
   return visibleEntries().length > 0;
 }
 
-function IndeterminateBar() {
+function IndeterminateBar(): JSX.Element {
   const c = colors();
   const sweep = createMotion();
   effect(() => {
@@ -366,7 +409,9 @@ function IndeterminateBar() {
       iterations: "infinite",
     });
   });
-  cleanup(() => sweep.stop());
+  cleanup(() => {
+    sweep.stop();
+  });
   return (
     <View
       role="progressbar"
@@ -393,14 +438,16 @@ function IndeterminateBar() {
 function ProgressCard(props: {
   entry: () => ProgressEntry;
   phone: () => boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const hovered = signal(false);
   const closeFocused = signal(false);
 
-  const statusLine = () => {
+  const statusLine = (): string | undefined => {
     const item = props.entry();
-    if (item.phase !== "running") return item.detail;
+    if (item.phase !== "running") {
+      return item.detail;
+    }
     const parts: string[] = [];
     if (item.count) {
       parts.push(
@@ -424,23 +471,27 @@ function ProgressCard(props: {
         parts.push(formatRemaining(remainingMs));
       }
     }
-    if (item.detail) parts.unshift(item.detail);
+    if (item.detail !== undefined && item.detail !== "") {
+      parts.unshift(item.detail);
+    }
     return parts.length ? parts.join(" · ") : undefined;
   };
 
-  const canOpen = () =>
+  const canOpen = (): boolean =>
     props.entry().phase === "done" && Boolean(props.entry().onOpen);
 
-  const showClose = () => {
+  const showClose = (): boolean => {
     const item = props.entry();
-    if (item.phase === "running") return Boolean(item.onCancel);
+    if (item.phase === "running") {
+      return Boolean(item.onCancel);
+    }
     return true;
   };
 
-  const closeLabel = () =>
+  const closeLabel = (): string =>
     props.entry().phase === "running" ? uiText("cancel") : uiText("close");
 
-  const closeVisible = () =>
+  const closeVisible = (): boolean =>
     props.entry().phase !== "running" ||
     hovered() ||
     closeFocused() ||
@@ -458,11 +509,15 @@ function ProgressCard(props: {
         .filter(Boolean)
         .join(". ")}
       accessibilityHint={canOpen() ? uiText("openResult") : undefined}
-      onMouseEnter={() => hovered.set(canHover)}
-      onMouseLeave={() => hovered.set(false)}
+      onMouseEnter={() => {
+        hovered.set(canHover);
+      }}
+      onMouseLeave={() => {
+        hovered.set(false);
+      }}
       onPress={
         canOpen()
-          ? () => {
+          ? (): void => {
               const open = props.entry().onOpen;
               dismissEntry(props.entry().id);
               open?.();
@@ -576,11 +631,17 @@ function ProgressCard(props: {
           <View
             role="button"
             accessibilityLabel={closeLabel()}
-            onFocus={() => closeFocused.set(true)}
-            onBlur={() => closeFocused.set(false)}
+            onFocus={() => {
+              closeFocused.set(true);
+            }}
+            onBlur={() => {
+              closeFocused.set(false);
+            }}
             onPress={() => {
               const item = props.entry();
-              if (item.phase === "running") item.onCancel?.();
+              if (item.phase === "running") {
+                item.onCancel?.();
+              }
               dismissEntry(item.id);
             }}
             hoverStyle={{ backgroundColor: c().selected }}
@@ -637,7 +698,7 @@ function ProgressCard(props: {
 /**
  * Pure presentational stack of revealed progress notifications, positioned by `NotificationHost`.
  */
-export function ProgressStack(props: { phone: () => boolean }) {
+export function ProgressStack(props: { phone: () => boolean }): JSX.Element {
   return (
     <If when={visibleEntries().length > 0}>
       <View

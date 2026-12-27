@@ -9,27 +9,34 @@
  * remote program (`ssh/hosts.ts`). An agent's machine never changes: its directory, its chats and
  * its sessions are there.
  */
-import { agentHasWork } from "./work-in-flight";
+import { agentHasWork, requireScheduleGuard } from "./work-in-flight";
 import { IN_FLIGHT_SQL, RUN_ID_SQL } from "./conversations/message-queries";
-import type {
-  AgentFields,
-  AgentRuntime,
-  AgentStatus,
-  AgentView,
-  DeletedAgentView,
-  ProjectView,
-  ThinkingLevel,
+import {
+  type AgentFields,
+  type AgentRuntime,
+  type AgentStatus,
+  type AgentView,
+  type DeletedAgentView,
+  type ProjectView,
+  type ThinkingLevel,
+  isAgentRuntime,
+  isThinkingLevel,
 } from "@yuki/client-contracts";
-import { isAgentRuntime, isThinkingLevel } from "@yuki/client-contracts";
+
 import type { RefusedSessionOptions } from "@botiverse/oar";
 import { leaderRefusal } from "@yuki/runtimes";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { MachineRecord } from "./machines";
 import type { ProjectRecord, Projects } from "./projects";
-import type { Row, Store } from "./store";
-import { newId } from "./store";
-import { Refusal } from "./wire";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
+
+import { Refusal } from "@yuki/host-core/wire";
 
 export interface AgentRecord {
   id: string;
@@ -94,12 +101,15 @@ export function scopedModel(
   agent: AgentSnapshot,
   value: string | null | undefined,
 ): string | undefined {
-  if (value == null) return;
-  if (!isModelOf(agent.runtime, value))
+  if (value === null || value === undefined) {
+    return;
+  }
+  if (!isModelOf(agent.runtime, value)) {
     throw new Refusal(
       "model_mismatch",
       "Choose a model from this agent's runtime.",
     );
+  }
   return value;
 }
 
@@ -116,7 +126,7 @@ function isModelOf(runtime: string, model: string): boolean {
 export class Agents {
   readonly #store: Store;
   readonly #projects: Projects;
-  readonly #primary: MachineRecord;
+  readonly #primaryId: string;
   readonly #home: string;
   readonly #installed: (runtime: string) => boolean;
   /**
@@ -149,7 +159,7 @@ export class Agents {
     store: Store,
     projects: Projects,
     deps: {
-      primary: MachineRecord;
+      primary: { readonly id: string };
       /** Where the agents' own directories are made. */
       home: string;
       /** Whether a runtime is one this machine has (through oar). */
@@ -186,18 +196,18 @@ export class Agents {
   ) {
     this.#store = store;
     this.#projects = projects;
-    this.#primary = deps.primary;
+    this.#primaryId = deps.primary.id;
     this.#home = deps.home;
     this.#installed = deps.installed;
     this.#refused = deps.refused;
     this.#ssh = deps.ssh;
-    this.#hasBrokerRuntime = deps.hasBrokerRuntime ?? (() => false);
+    this.#hasBrokerRuntime = deps.hasBrokerRuntime ?? ((): false => false);
     this.#profileOf = deps.profileOf;
     this.#now = deps.now ?? Date.now;
   }
 
   get(id: string): AgentRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM agent WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
@@ -206,20 +216,25 @@ export class Agents {
 
   /** An agent's name, including one that has been soft-deleted, for historical display. */
   nameOf(id: string): string | undefined {
-    return this.#store.value<string>("SELECT name FROM agent WHERE id = ?", id);
+    return this.#store.readValue(
+      sqlText,
+      "SELECT name FROM agent WHERE id = ?",
+      id,
+    );
   }
 
   /** An agent: a refusal names what was asked for. */
   require(id: string): AgentRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     return record;
   }
 
   list(): AgentRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM agent WHERE deleted_at IS NULL ORDER BY created_at`,
       )
       .map(recordOf);
@@ -228,7 +243,7 @@ export class Agents {
   /** Soft-deleted agents' display metadata, for historical timelines, tasks, and usage. */
   deleted(): DeletedAgentView[] {
     return this.#store
-      .all<Row>(
+      .all(
         "SELECT id, name, runtime, avatar_seed, deleted_at FROM agent WHERE deleted_at IS NOT NULL ORDER BY deleted_at",
       )
       .map((row) => ({
@@ -250,8 +265,9 @@ export class Agents {
     const statuses = this.#replies();
     for (const agentId of this.running()) {
       // A reply that waits for the user says so over a run.
-      if (statuses.get(agentId) !== "waiting_for_input")
+      if (statuses.get(agentId) !== "waiting_for_input") {
         statuses.set(agentId, "working");
+      }
     }
     return statuses;
   }
@@ -263,7 +279,7 @@ export class Agents {
   running(): Set<string> {
     return new Set(
       this.#store
-        .all<Row>(
+        .all(
           `SELECT r.agent_id AS mentioned, COALESCE(t.assignee_agent, t.created_by_agent) AS executor
              FROM task_run r JOIN task t ON t.id = r.task_id
             WHERE r.status IN ('starting', 'running')`,
@@ -283,21 +299,23 @@ export class Agents {
    */
   #replies(): Map<string, AgentStatus> {
     const statuses = new Map<string, AgentStatus>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT agent_id, status FROM message
         WHERE agent_id IS NOT NULL AND ${RUN_ID_SQL} IS NULL AND status IN ${IN_FLIGHT_SQL}`,
     )) {
       const agentId = row.agent_id as string;
       const status: AgentStatus =
         row.status === "waiting_for_input" ? "waiting_for_input" : "working";
-      if (statuses.get(agentId) !== "waiting_for_input")
+      if (statuses.get(agentId) !== "waiting_for_input") {
         statuses.set(agentId, status);
+      }
     }
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       "SELECT to_agent_id AS agent_id FROM agent_request WHERE status IN ('queued', 'working')",
-    ))
+    )) {
       if (statuses.get(row.agent_id as string) !== "waiting_for_input")
         statuses.set(row.agent_id as string, "working");
+    }
     return statuses;
   }
 
@@ -312,15 +330,18 @@ export class Agents {
    */
   ensureHome(agentId: string): ProjectRecord {
     const existing = this.#projects.homeOf(agentId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const agent = this.require(agentId);
-    const machineId = agent.machineId ?? this.#primary.id;
-    if (machineId !== this.#primary.id)
+    const machineId = agent.machineId ?? this.#primaryId;
+    if (machineId !== this.#primaryId) {
       throw new Refusal(
         "unknown_project",
         `${agent.name} has no home directory on its machine`,
         { agentId },
       );
+    }
     const home = join(this.home, agent.id);
     mkdirSync(home, { recursive: true });
     return this.#projects.home({
@@ -348,7 +369,7 @@ export class Agents {
     return (
       leaderRefusal(
         record.runtime,
-        this.#refused(record.runtime, record.machineId ?? this.#primary.id),
+        this.#refused(record.runtime, record.machineId ?? this.#primaryId),
       ) === undefined
     );
   }
@@ -424,7 +445,9 @@ export class Agents {
       updatedAt: now,
     };
     this.#store.transaction(() => {
-      if (placed === undefined) mkdirSync(home, { recursive: true });
+      if (placed === undefined) {
+        mkdirSync(home, { recursive: true });
+      }
       this.#insert(record);
       // The home project is named for the agent: a chat with it alone is a conversation there,
       // and so takes the agent's name.
@@ -470,13 +493,14 @@ export class Agents {
     );
     // Its own directory is named for it in the list of projects.
     const home = this.#projects.homeOf(agentId);
-    if (home !== undefined && home.name !== draft.name)
+    if (home !== undefined && home.name !== draft.name) {
       this.#store.run(
         "UPDATE project SET name = ?, updated_at = ? WHERE id = ?",
         draft.name,
         this.#now(),
         home.id,
       );
+    }
     return this.view(
       this.require(agentId),
       this.statuses().get(agentId) ?? "idle",
@@ -489,17 +513,19 @@ export class Agents {
    */
   delete(agentId: string): void {
     const agent = this.require(agentId);
-    if (agent.systemRole)
+    if (agent.systemRole) {
       throw new Refusal(
         "agent_in_use",
         "Built-in system agents cannot be deleted.",
         { reason: "system", agentId },
       );
-    const channels = this.#store.all<{ id: string; name: string }>(
+    }
+    const channels = this.#store.readAll(
+      rowOf({ id: sqlText, name: sqlText }),
       "SELECT id, name FROM channel WHERE agent_id = ? ORDER BY created_at",
       agentId,
     );
-    if (channels.length > 0)
+    if (channels.length > 0) {
       throw new Refusal(
         "agent_in_use",
         `${agent.name} is assigned to ${channels.map((one) => one.name).join(", ")}. Reassign or remove ${channels.length === 1 ? "the channel" : "those channels"} first.`,
@@ -509,12 +535,15 @@ export class Agents {
           channels: channels.map((one) => one.name).join(","),
         },
       );
-    if (agentHasWork(this.#store, agentId))
+    }
+    if (agentHasWork(this.#store, agentId)) {
       throw new Refusal(
         "agent_in_use",
         `${agent.name} is currently working on a chat or task. Wait for it to finish or stop its work first.`,
         { reason: "busy", agentId },
       );
+    }
+    requireScheduleGuard(this.#store, "agent", agentId, "delete");
     const now = this.#now();
     this.#store.run(
       "UPDATE agent SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
@@ -536,34 +565,38 @@ export class Agents {
     const had = <T>(value: T | undefined, fallback: T): T =>
       value === undefined ? fallback : value;
     const name = had(fields.name, current?.name ?? "").trim();
-    if (name === "")
+    if (name === "") {
       throw new Refusal("name_required", "an agent needs a name");
-    if (name.length > MAX_NAME)
+    }
+    if (name.length > MAX_NAME) {
       throw new Refusal(
         "name_long",
         `a name is at most ${MAX_NAME} characters`,
       );
+    }
     // Names are how members address each other in a conversation (`@name`), so two agents do not
     // share one, whatever the case.
-    const taken = this.#store.get<Row>(
+    const taken = this.#store.get(
       "SELECT id FROM agent WHERE lower(name) = lower(?) AND id <> ? AND deleted_at IS NULL",
       name,
       current?.id ?? "",
     );
-    if (taken !== undefined)
+    if (taken !== undefined) {
       throw new Refusal(
         "name_taken",
         `another agent is already called ${name}`,
         { name },
       );
+    }
     const instructions = had(fields.instructions, current?.instructions ?? "");
-    if (had(fields.persona, current?.persona ?? "") !== "")
+    if (had(fields.persona, current?.persona ?? "") !== "") {
       throw new Refusal(
         "no_persona",
         "an agent on an external runtime wears no persona card; give it instructions",
       );
+    }
     const plugins = had(fields.plugins, []);
-    if (plugins.length > 0)
+    if (plugins.length > 0) {
       throw new Refusal(
         "no_plugins",
         "this host has no plugins; an agent runs its runtime's tools",
@@ -571,26 +604,28 @@ export class Agents {
           plugins: plugins.length,
         },
       );
+    }
     // Where it runs: this machine, the primary, or an SSH host of this host's. The machine is
     // settled first (and has to be linked: `machine_offline`), then what it has.
     const machineId =
-      had(fields.machineId, current?.machineId ?? this.#primary.id) ??
-      this.#primary.id;
+      had(fields.machineId, current?.machineId ?? this.#primaryId) ??
+      this.#primaryId;
     // An agent's machine never changes: its directory and its chats are there.
     if (
       current !== undefined &&
-      machineId !== (current.machineId ?? this.#primary.id)
-    )
+      machineId !== (current.machineId ?? this.#primaryId)
+    ) {
       throw new Refusal(
         "machine_fixed",
         "an agent's machine does not change: its directory, its chats and its sessions are there. Make another agent on that machine instead",
         {
           agentId: current.id,
-          machineId: current.machineId ?? this.#primary.id,
+          machineId: current.machineId ?? this.#primaryId,
         },
       );
-    if (machineId !== this.#primary.id) {
-      if (this.#ssh === undefined || !this.#ssh.isMachine(machineId))
+    }
+    if (machineId !== this.#primaryId) {
+      if (this.#ssh === undefined || !this.#ssh.isMachine(machineId)) {
         throw new Refusal(
           "unknown_machine",
           this.#ssh === undefined
@@ -598,28 +633,31 @@ export class Agents {
             : `no SSH host of this host's is the machine ${machineId}`,
           { machineId },
         );
+      }
       this.#ssh.requireRuntimes(machineId);
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
-    if (machineId === this.#primary.id) {
+    if (machineId === this.#primaryId) {
       if (
         !this.#installed(runtime) ||
         (!isAgentRuntime(runtime) && !this.#hasBrokerRuntime(runtime))
-      )
+      ) {
         throw new Refusal(
           "unknown_runtime",
           `this machine has no runtime ${runtime}`,
           { runtime },
         );
+      }
     } else if (
       // What a client may name is the clients' vocabulary here; there, it is what the machine has.
       this.#ssh?.requireRuntimes(machineId).get(runtime) === undefined
-    )
+    ) {
       throw new Refusal(
         "unknown_runtime",
         `that SSH host has no runtime ${runtime}`,
         { runtime, machineId },
       );
+    }
     const switching = runtime !== current?.runtime;
     const asked = had(
       fields.model,
@@ -627,17 +665,18 @@ export class Agents {
     );
     // An empty string clears it too, as a form that was emptied sends.
     const model = asked === null || asked === "" ? null : asked;
-    if (model !== null && !isModelOf(runtime, model))
+    if (model !== null && !isModelOf(runtime, model)) {
       throw new Refusal(
         "model_mismatch",
         "a model is written `runtime:modelId`, in that runtime's own names",
         { runtime },
       );
+    }
     const thinkingLevel = had(
       fields.thinkingLevel,
       switching ? null : (current?.thinkingLevel ?? null),
     );
-    if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
+    if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
       throw new Refusal(
         "unknown_level",
         `${thinkingLevel} is not a thinking level`,
@@ -645,6 +684,7 @@ export class Agents {
           level: thinkingLevel,
         },
       );
+    }
     const askedProfile = had(
       fields.profileId,
       switching ? null : (current?.profileId ?? null),

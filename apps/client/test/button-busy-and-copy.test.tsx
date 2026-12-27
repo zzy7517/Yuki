@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/button-busy-and-copy.tsx";
@@ -20,13 +21,13 @@ test("busy button preserves width and keyboard reachability while preventing dou
   expect(app.shows("text:saves:1")).toBe(true);
 
   // Even after the 300ms spinner reveal, the button keeps its exact width.
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   const during = app.layout("label:Save changes");
   expect(during?.width).toBe(before?.width);
   expect(app.enabled("label:Save changes")).toBe(true);
 
   await app.press("label:Finish save");
-  await app.clock!.runFor(550);
+  await expectPresent(app.clock).runFor(550);
   await app.press("label:Save changes");
   expect(app.shows("text:saves:2")).toBe(true);
 });
@@ -46,7 +47,7 @@ test("spinning refresh icon prevents double-submit and confirms off-screen resul
 
   await app.press("label:Finish refresh");
   expect(app.shows("id:toast")).toBe(true);
-  await app.clock!.runFor(3100);
+  await expectPresent(app.clock).runFor(3100);
   expect(app.shows("id:toast")).toBe(false);
 });
 
@@ -61,6 +62,6 @@ test("copy action writes to clipboard and displays a short Copied confirmation t
   await app.press("label:Copy code");
   expect(app.clipboard()).toBe("eta-secret-code");
   expect(app.shows("text:Copied")).toBe(true);
-  await app.clock!.runFor(3100);
+  await expectPresent(app.clock).runFor(3100);
   expect(app.shows("text:Copied")).toBe(false);
 });

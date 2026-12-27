@@ -1,5 +1,3 @@
-import type { ImageAsset, JSX, ViewRef, ViewStyle } from "nsh";
-import { Image, View } from "nsh";
 import {
   ActionMenu,
   colors,
@@ -7,18 +5,26 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { StatusDot } from "../../components/status-dot";
-import {
+  hoverFade,
+  StatusDot,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import {
+  type ImageAsset,
+  type JSX,
+  type ViewRef,
+  type ViewStyle,
+  Image,
+  View,
+} from "nsh";
+
+import { canHover } from "../../ui/pointer";
+
 import { logoSource } from "../../components/model-logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
@@ -46,7 +52,10 @@ export interface EntityStatus {
 }
 
 /** The 100px status lane of an entity row: a 6px square and a short label. */
-export function StatusLane(props: { status?: EntityStatus; width?: number }) {
+export function StatusLane(props: {
+  status?: EntityStatus;
+  width?: number;
+}): JSX.Element {
   return (
     <View
       style={{
@@ -76,7 +85,7 @@ export function StatusLane(props: { status?: EntityStatus; width?: number }) {
 }
 
 /** The phone's status line under an entity's name: a 6px square and a short label. */
-export function StatusLine(props: { status: EntityStatus }) {
+export function StatusLine(props: { status: EntityStatus }): JSX.Element {
   return (
     <View style={{ ...row, height: space[16], gap: space[4], flexShrink: 0 }}>
       <StatusDot
@@ -123,17 +132,17 @@ export function EntityRow(props: {
   controlRef?: (node: ViewRef) => void;
   /** Read instead of the title, when the row says more than its name. */
   accessibilityLabel?: string;
-}) {
+}): JSX.Element {
   const c = colors();
-  const hasMenu = () => Boolean(props.menu && !props.stacked);
-  const trailingHeight = () => (props.stacked ? 28 : 24);
-  const title = () => (
+  const hasMenu = (): boolean => Boolean(props.menu) && props.stacked !== true;
+  const trailingHeight = (): 24 | 28 => (props.stacked === true ? 28 : 24);
+  const title = (): JSX.Element => (
     <Label
       weight={weight.regular}
       tone={props.titleTone ?? "ink"}
       style={{
-        ...(props.wideMeta ? { flexShrink: 1 } : {}),
-        ...(props.strike
+        ...(props.wideMeta === true ? { flexShrink: 1 } : {}),
+        ...(props.strike === true
           ? { textDecorationLine: "line-through" as const }
           : {}),
       }}
@@ -152,7 +161,7 @@ export function EntityRow(props: {
       }
       style={{
         flexShrink: 0,
-        borderBottomWidth: props.grouped ? 0 : 1,
+        borderBottomWidth: props.grouped === true ? 0 : 1,
         borderColor: c().border,
         ...hoverFade(),
       }}
@@ -203,7 +212,7 @@ export function EntityRow(props: {
               </If>
             </View>
           </If>
-          <If when={props.stacked ? props.status : undefined}>
+          <If when={props.stacked === true ? props.status : undefined}>
             {(status) => <StatusLine status={status()} />}
           </If>
           <If when={typeof props.meta === "string"}>
@@ -215,10 +224,16 @@ export function EntityRow(props: {
             {props.meta}
           </If>
         </View>
-        <If when={props.lane !== false && !props.stacked && !props.wideMeta}>
+        <If
+          when={
+            props.lane !== false &&
+            props.stacked !== true &&
+            props.wideMeta !== true
+          }
+        >
           <StatusLane status={props.status} width={props.laneWidth} />
         </If>
-        <If when={!hasMenu() && (!props.stacked || props.caret)}>
+        <If when={!hasMenu() && (props.stacked !== true || props.caret)}>
           <View
             style={{
               width: space[24],
@@ -262,21 +277,21 @@ export function EntityRow(props: {
 export function LibraryGlyph(props: {
   kind: "terminal" | "globe" | "book";
   size?: "sm" | "md" | "lg";
-}) {
+}): JSX.Element {
   const c = colors();
-  const box = () =>
+  const box = (): 24 | 32 | 40 =>
     props.size === "lg"
       ? space[40]
       : props.size === "md"
         ? space[32]
         : space[24];
-  const corner = () =>
+  const corner = (): 16 | 6 | 10 =>
     props.size === "lg"
       ? radius.lg
       : props.size === "md"
         ? radius.md
         : radius.sm;
-  const glyph = () => (props.size === "lg" ? icon.lg : icon.md);
+  const glyph = (): 16 | 20 => (props.size === "lg" ? icon.lg : icon.md);
   return (
     <View
       style={{
@@ -302,9 +317,9 @@ export function LetterBox(props: {
   name: string;
   size?: number;
   logo?: string | ImageAsset | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
-  const size = () => props.size ?? 24;
+  const size = (): number => props.size ?? 24;
   return (
     <View
       style={{
@@ -313,10 +328,10 @@ export function LetterBox(props: {
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
-        borderWidth: props.bare ? 0 : border.hair,
+        borderWidth: props.bare === true ? 0 : border.hair,
         borderColor: c().border,
-        borderRadius: props.bare ? undefined : radius.sm,
-        backgroundColor: props.bare ? undefined : c().surface,
+        borderRadius: props.bare === true ? undefined : radius.sm,
+        backgroundColor: props.bare === true ? undefined : c().surface,
       }}
     >
       <If
@@ -332,8 +347,8 @@ export function LetterBox(props: {
             src={logoSource(logo(), c().ink)}
             fadeDuration={0}
             style={{
-              width: props.bare ? size() : Math.round(size() * 0.6),
-              height: props.bare ? size() : Math.round(size() * 0.6),
+              width: props.bare === true ? size() : Math.round(size() * 0.6),
+              height: props.bare === true ? size() : Math.round(size() * 0.6),
             }}
           />
         )}

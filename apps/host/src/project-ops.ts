@@ -1,15 +1,10 @@
-import {
-  type PlaceListing,
-  type PlaceRef,
-  type PlaceResolved,
-  type ProjectView,
-} from "@yuki/client-contracts";
+import { type PlaceListing, type ProjectView } from "@yuki/client-contracts";
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
 import { type HostSchedules } from "./schedules";
 import { PlaceError } from "@yuki/places";
 import { basename } from "node:path";
 import { type Agents } from "./agents";
-import { type Args, op, Refusal } from "./wire";
+import { type Args, op, Refusal } from "@yuki/host-core/wire";
 import { createRepository } from "./git";
 import { type Machine, type MachineOf } from "./machine-work";
 import { type MachineRecord } from "./machines";
@@ -25,8 +20,8 @@ import { type Settings } from "./settings";
 import { type LeaderMemory } from "./memory";
 import { registerProjectUpdate } from "./project-update";
 import { type SshHosts } from "./ssh/hosts";
-import { messageOf, type Store } from "./store";
-import { type Wire } from "./pipe/wire-service";
+import { messageOf, type Store, sqlText, rowOf } from "@yuki/host-core/store";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 import type { AgentPlacementsHook } from "./agent-ops";
 
 interface ProjectOpsDeps {
@@ -66,8 +61,9 @@ const UNASKED = new Set([
 
 /** What a failed step said of itself, for the detail a page shows underneath its own sentence. */
 function detailOf(error: unknown): string {
-  if (error instanceof PlaceError)
+  if (error instanceof PlaceError) {
     return error.failure.detail ?? error.failure.code;
+  }
   return messageOf(error);
 }
 
@@ -81,7 +77,9 @@ function stepFailed(
   error: unknown,
   params: Record<string, string>,
 ): Refusal {
-  if (error instanceof Refusal && UNASKED.has(error.problem.code)) return error;
+  if (error instanceof Refusal && UNASKED.has(error.problem.code)) {
+    return error;
+  }
   return new Refusal(code, text, { ...params, detail: detailOf(error) });
 }
 
@@ -101,37 +99,43 @@ async function freshProject(
 ): Promise<{ record: ProjectRecord; existed: boolean }> {
   const name = input.name;
   const rules = await machine.rules();
-  if (!folderNameOk(name, rules))
+  if (!folderNameOk(name, rules)) {
     throw new Refusal("name_invalid", NAME_INVALID, { name });
-  const parent = await machine.place<PlaceResolved>({
+  }
+  const parent = await machine.place({
     op: "resolve",
     path: input.parent,
   });
-  if (!parent.exists)
+  if (!parent.exists) {
     throw new Refusal("not_found", "there is nothing at that path", {
       path: parent.path,
     });
-  if (!parent.directory)
+  }
+  if (!parent.directory) {
     throw new Refusal("not_directory", `${parent.path} is not a directory`, {
       path: parent.path,
     });
+  }
   const target = rules.join(parent.path, name);
   const known = await machine.projectAt(target);
-  if (known !== undefined) return { record: known, existed: true };
-  const there = await machine.place<PlaceResolved>({
+  if (known !== undefined) {
+    return { record: known, existed: true };
+  }
+  const there = await machine.place({
     op: "resolve",
     path: target,
   });
   let made = false;
   if (there.exists) {
-    if (!there.directory)
+    if (!there.directory) {
       throw new Refusal("not_directory", `${target} is not a directory`, {
         path: target,
       });
+    }
     let entries: PlaceListing["entries"];
     try {
       entries = (
-        await machine.place<PlaceListing>({
+        await machine.place({
           op: "list",
           path: target,
           files: true,
@@ -145,15 +149,16 @@ async function freshProject(
         { path: target },
       );
     }
-    if (entries.length > 0)
+    if (entries.length > 0) {
       throw new Refusal(
         "target_not_empty",
         `${name} already exists at this location and is not empty`,
         { name, path: target },
       );
+    }
   } else {
     try {
-      await machine.place<PlaceRef>({
+      await machine.place({
         op: "mkdir",
         parent: parent.path,
         name,
@@ -176,7 +181,7 @@ async function freshProject(
     await machine.discard(made ? target : rules.join(target, ".git"));
     throw error;
   }
-  return await machine.addProject({ path: target, name });
+  return machine.addProject({ path: target, name });
 }
 export function registerProjectOps({
   primary,
@@ -194,25 +199,28 @@ export function registerProjectOps({
   deps,
   sessions,
   agents,
-}: ProjectOpsDeps) {
+}: ProjectOpsDeps): void {
   /** This host has one machine: a call that names another is refused, as for a conversation. */
   const onPrimary = (args: Args): string => {
     const machineId = args.nullableString("machineId") ?? primary.id;
-    if (machineId !== primary.id)
+    if (machineId !== primary.id) {
       throw new Refusal("unknown_machine", "this host has one machine", {
         machineId,
       });
+    }
     return machineId;
   };
   /** A project that moved the lists: the recent places show it, and so does the page. */
   const projectMoved = (directoryChange?: string): void => {
     listsMoved();
-    if (directoryChange)
-      for (const row of store.all<{ id: string }>(
+    if (directoryChange !== undefined && directoryChange !== "") {
+      for (const row of store.readAll(
+        rowOf({ id: sqlText }),
         "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id IS NOT NULL",
         directoryChange,
       ))
         wire.pushNow(`conversations.${row.id}`);
+    }
     wire.pushNow("places");
   };
   /**
@@ -238,7 +246,7 @@ export function registerProjectOps({
       const found = projects.ensure({
         machineId: primary.id,
         path,
-        name: args.optionalString("name")?.trim() || basename(path),
+        name: (args.optionalString("name")?.trim() ?? "") || basename(path),
         git: keptOf(await projects.probe(path)),
       });
       // A project is a place that was used: the list of recent places shows it.
@@ -259,7 +267,7 @@ export function registerProjectOps({
         const path = args.string("path");
         const name = args.optionalString("name");
         if (args.optionalBoolean("asGit") === true) {
-          return await addGitProject(
+          return addGitProject(
             { projects, ssh, primary, machineOf, projectMoved },
             { machineId, path, name },
           );
@@ -290,8 +298,9 @@ export function registerProjectOps({
       async (args) => {
         const machineId = args.nullableString("machineId") ?? primary.id;
         const name = (args.optionalString("name") ?? "").trim();
-        if (name === "")
+        if (name === "") {
           throw new Refusal("name_required", "a new project needs a name");
+        }
         const found = await freshProject(machineOf(machineId), {
           parent: args.string("parent"),
           name,
@@ -319,7 +328,7 @@ export function registerProjectOps({
       settings,
       memory,
       projectMoved,
-      onArchived: (projectId) => void schedules.onProjectArchived(projectId),
+      schedules,
       now: deps.now ?? Date.now,
     }),
   );
@@ -331,14 +340,17 @@ export function registerProjectOps({
       const beforeById = new Map<string, ProjectRecord>();
       for (const id of ids) {
         const record = projects.get(id);
-        if (record !== undefined) beforeById.set(id, record);
+        if (record !== undefined) {
+          beforeById.set(id, record);
+        }
       }
-      const deleted = settings.transaction(() => {
+      const deleted = await schedules.changeProjects(ids, "delete", () => {
         const removed = projects.delete(ids);
-        for (const id of removed) memory.discardProject(id);
+        for (const id of removed) {
+          memory.discardProject(id);
+        }
         return removed;
       });
-      void schedules.onProjectDeleted(deleted);
       await Promise.all(
         deleted.flatMap((id) => {
           const record = beforeById.get(id);
@@ -374,11 +386,12 @@ export function registerProjectOps({
           );
         }
         const machineId = args.nullableString("machineId") ?? project.machineId;
-        if (machineId !== project.machineId)
+        if (machineId !== project.machineId) {
           throw directoryOtherMachine(
             { id: "", path: args.string("path") },
             project.machineId,
           );
+        }
         const found = await machineOf(machineId).directoryAt(
           args.string("path"),
         );
@@ -467,7 +480,7 @@ export function registerProjectOps({
               { projectId: record.id },
             );
           }
-          return await machineOf(checkout.machineId).files(
+          return machineOf(checkout.machineId).files(
             checkout.directory.path,
             args.optionalInteger("limit"),
           );
@@ -476,19 +489,24 @@ export function registerProjectOps({
           named === undefined
             ? projects.requirePrimary(record)
             : projects.directory(named);
-        if (directory === undefined || directory.machineId !== record.machineId)
+        if (
+          directory === undefined ||
+          directory.machineId !== record.machineId
+        ) {
           throw new Refusal(
             "directory_not_in_project",
             `${named ?? ""} is not one of ${record.name}'s directories`,
             { projectId: record.id, directoryId: named ?? "" },
           );
-        if (!record.directories.some((one) => one.id === directory.id))
+        }
+        if (!record.directories.some((one) => one.id === directory.id)) {
           throw new Refusal(
             "directory_not_in_project",
             `${directory.path} is not one of ${record.name}'s directories`,
             { projectId: record.id, directoryId: directory.id },
           );
-        return await machineOf(record.machineId!).files(
+        }
+        return machineOf(record.machineId).files(
           directory.path,
           args.optionalInteger("limit"),
         );
@@ -519,7 +537,7 @@ export function registerProjectOps({
       "scanNested",
       async (args) => {
         const machineId = args.nullableString("machineId") ?? primary.id;
-        return await machineOf(machineId).scanNested(args.string("path"));
+        return machineOf(machineId).scanNested(args.string("path"));
       },
       { unordered: true },
     ),

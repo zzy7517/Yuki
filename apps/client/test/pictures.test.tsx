@@ -1,5 +1,5 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { expectPresent } from "../../../test/expect-present";
+import { type App, expect, open, test } from "nsh/test";
 
 const SHOT = "6a0d3f0e-0000-4000-8000-000000000001";
 const PHOTO = "6a0d3f0e-0000-4000-8000-000000000002";
@@ -45,20 +45,26 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
       .map((id) => `http://example.invalid/attachments/${id}`)
       .sort(),
   );
-  for (const request of requests)
+  for (const request of requests) {
     expect(request.headers.authorization).toBe("Bearer secret");
+  }
   expect(app.shows(notesChip)).toBe(true);
   expect(app.shows("label:View picture notes.txt · 1.0 KB")).toBe(false);
   expect(app.shows(shotChip)).toBe(true);
   const boxes = [shotChip, notesChip, photoChip].map((chip) => {
     const box = app.layout(chip);
     expect(box).toBeTruthy();
-    return box!;
+    return expectPresent(box);
   });
-  for (let i = 0; i < boxes.length; i++)
+  // All three compact attachments fit on one line on a desktop.
+  const [first, second, third] = boxes;
+  expect(first.y).toBe(second.y);
+  expect(second.y).toBe(third.y);
+  expect(first.x < second.x && second.x < third.x).toBe(true);
+  for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
-      const a = boxes[i]!;
-      const b = boxes[j]!;
+      const a = expectPresent(boxes[i]);
+      const b = expectPresent(boxes[j]);
       const over =
         a.x < b.x + b.width &&
         b.x < a.x + a.width &&
@@ -66,6 +72,7 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
         b.y < a.y + a.height;
       expect(over).toBe(false);
     }
+  }
   // Opening and previewing read the copy the chip fetched: nothing is asked for again.
   await app.hover(shotChip);
   await app.wait(350);
@@ -222,41 +229,63 @@ test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport
     expect(dialog).toBeTruthy();
     // Dialog frame must stay inset from all four viewport edges (leaving clickable scrim
     // and clearing the 32px macOS traffic-light bar at the top).
-    expect(dialog!.x).toBeGreaterThanOrEqual(24);
-    expect(dialog!.y).toBeGreaterThanOrEqual(32);
-    expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width - 24);
-    expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height - 24);
+    expect(expectPresent(dialog).x).toBeGreaterThanOrEqual(24);
+    expect(expectPresent(dialog).y).toBeGreaterThanOrEqual(32);
+    expect(
+      expectPresent(dialog).x + expectPresent(dialog).width,
+    ).toBeLessThanOrEqual(width - 24);
+    expect(
+      expectPresent(dialog).y + expectPresent(dialog).height,
+    ).toBeLessThanOrEqual(height - 24);
 
     const closeBtn = app.layout("label:Close");
     expect(closeBtn).toBeTruthy();
-    expect(closeBtn!.x).toBeGreaterThanOrEqual(dialog!.x);
-    expect(closeBtn!.y).toBeGreaterThanOrEqual(32);
-    expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(
-      dialog!.x + dialog!.width,
+    expect(expectPresent(closeBtn).x).toBeGreaterThanOrEqual(
+      expectPresent(dialog).x,
     );
-    expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(
-      dialog!.y + dialog!.height,
+    expect(expectPresent(closeBtn).y).toBeGreaterThanOrEqual(32);
+    expect(
+      expectPresent(closeBtn).x + expectPresent(closeBtn).width,
+    ).toBeLessThanOrEqual(
+      expectPresent(dialog).x + expectPresent(dialog).width,
+    );
+    expect(
+      expectPresent(closeBtn).y + expectPresent(closeBtn).height,
+    ).toBeLessThanOrEqual(
+      expectPresent(dialog).y + expectPresent(dialog).height,
     );
 
     const stage = app.layout("id:picture-stage");
     expect(stage).toBeTruthy();
-    expect(stage!.x).toBeGreaterThanOrEqual(24);
-    expect(stage!.y).toBeGreaterThanOrEqual(32);
-    expect(stage!.x + stage!.width).toBeLessThanOrEqual(width - 24);
-    expect(stage!.y + stage!.height).toBeLessThanOrEqual(height - 24);
+    expect(expectPresent(stage).x).toBeGreaterThanOrEqual(24);
+    expect(expectPresent(stage).y).toBeGreaterThanOrEqual(32);
+    expect(
+      expectPresent(stage).x + expectPresent(stage).width,
+    ).toBeLessThanOrEqual(width - 24);
+    expect(
+      expectPresent(stage).y + expectPresent(stage).height,
+    ).toBeLessThanOrEqual(height - 24);
 
     const img = app.layout("id:picture-stage >> id:picture-image");
     expect(img).toBeTruthy();
-    expect(img!.width).toBeGreaterThan(0);
-    expect(img!.height).toBeGreaterThan(0);
-    expect(img!.width).toBeLessThanOrEqual(stage!.width);
-    expect(img!.height).toBeLessThanOrEqual(stage!.height);
-    expect(img!.x).toBeGreaterThanOrEqual(stage!.x);
-    expect(img!.y).toBeGreaterThanOrEqual(stage!.y);
-    expect(img!.x + img!.width).toBeLessThanOrEqual(stage!.x + stage!.width);
-    expect(img!.y + img!.height).toBeLessThanOrEqual(stage!.y + stage!.height);
+    expect(expectPresent(img).width).toBeGreaterThan(0);
+    expect(expectPresent(img).height).toBeGreaterThan(0);
+    expect(expectPresent(img).width).toBeLessThanOrEqual(
+      expectPresent(stage).width,
+    );
+    expect(expectPresent(img).height).toBeLessThanOrEqual(
+      expectPresent(stage).height,
+    );
+    expect(expectPresent(img).x).toBeGreaterThanOrEqual(expectPresent(stage).x);
+    expect(expectPresent(img).y).toBeGreaterThanOrEqual(expectPresent(stage).y);
+    expect(expectPresent(img).x + expectPresent(img).width).toBeLessThanOrEqual(
+      expectPresent(stage).x + expectPresent(stage).width,
+    );
+    expect(
+      expectPresent(img).y + expectPresent(img).height,
+    ).toBeLessThanOrEqual(expectPresent(stage).y + expectPresent(stage).height);
     if (expectedRatio !== undefined) {
-      const ratio = img!.width / img!.height;
+      const ratio = expectPresent(img).width / expectPresent(img).height;
       expect(Math.abs(ratio - expectedRatio) / expectedRatio).toBeLessThan(
         0.05,
       );
@@ -273,8 +302,10 @@ test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport
   await app.wait(50);
   const zoomedClose = app.layout("label:Close");
   expect(zoomedClose).toBeTruthy();
-  expect(zoomedClose!.y).toBeGreaterThanOrEqual(32);
-  expect(zoomedClose!.x + zoomedClose!.width).toBeLessThanOrEqual(width);
+  expect(expectPresent(zoomedClose).y).toBeGreaterThanOrEqual(32);
+  expect(
+    expectPresent(zoomedClose).x + expectPresent(zoomedClose).width,
+  ).toBeLessThanOrEqual(width);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:picture-stage"));
 
@@ -318,21 +349,21 @@ test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport
   await app.wait(50);
   const tallZoomedDialog = app.layout("id:lightbox-dialog");
   const tallZoomedClose = app.layout("label:Close");
-  expect(tallZoomedDialog!.y + tallZoomedDialog!.height).toBeLessThanOrEqual(
-    height - 24,
-  );
-  expect(tallZoomedClose!.y).toBeGreaterThanOrEqual(32);
-  expect(tallZoomedClose!.x + tallZoomedClose!.width).toBeLessThanOrEqual(
-    width - 24,
-  );
+  expect(
+    expectPresent(tallZoomedDialog).y + expectPresent(tallZoomedDialog).height,
+  ).toBeLessThanOrEqual(height - 24);
+  expect(expectPresent(tallZoomedClose).y).toBeGreaterThanOrEqual(32);
+  expect(
+    expectPresent(tallZoomedClose).x + expectPresent(tallZoomedClose).width,
+  ).toBeLessThanOrEqual(width - 24);
   // Degenerate 0×0 metadata falls back to a visible bounded box instead of 1×1 or NaN.
   await app.press("label:Next");
   await app.waitFor(bar("4 / 4 · sized-zero.png · 0×0"));
   await app.wait(50);
   const zeroImg = app.layout("id:picture-stage >> id:picture-image");
   expect(zeroImg).toBeTruthy();
-  expect(zeroImg!.width).toBeGreaterThan(100);
-  expect(zeroImg!.height).toBeGreaterThan(100);
+  expect(expectPresent(zeroImg).width).toBeGreaterThan(100);
+  expect(expectPresent(zeroImg).height).toBeGreaterThan(100);
   // Bottom-right backdrop corner also dismisses cleanly without any wrapper blocking hit-tests.
   await app.press("id:lightbox-backdrop", {
     position: { x: width - 8, y: height - 8 },
@@ -356,17 +387,25 @@ test("tiny window clamps outer margins so the dialog and Close button stay usabl
 
   const dialog = app.layout("id:lightbox-dialog");
   expect(dialog).toBeTruthy();
-  expect(dialog!.x).toBeGreaterThanOrEqual(0);
-  expect(dialog!.y).toBeGreaterThanOrEqual(0);
-  expect(dialog!.width).toBeGreaterThanOrEqual(200);
-  expect(dialog!.height).toBeGreaterThanOrEqual(200);
-  expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width);
-  expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height);
+  expect(expectPresent(dialog).x).toBeGreaterThanOrEqual(0);
+  expect(expectPresent(dialog).y).toBeGreaterThanOrEqual(0);
+  expect(expectPresent(dialog).width).toBeGreaterThanOrEqual(200);
+  expect(expectPresent(dialog).height).toBeGreaterThanOrEqual(200);
+  expect(
+    expectPresent(dialog).x + expectPresent(dialog).width,
+  ).toBeLessThanOrEqual(width);
+  expect(
+    expectPresent(dialog).y + expectPresent(dialog).height,
+  ).toBeLessThanOrEqual(height);
 
   const closeBtn = app.layout("label:Close");
   expect(closeBtn).toBeTruthy();
-  expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(width);
-  expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(height);
+  expect(
+    expectPresent(closeBtn).x + expectPresent(closeBtn).width,
+  ).toBeLessThanOrEqual(width);
+  expect(
+    expectPresent(closeBtn).y + expectPresent(closeBtn).height,
+  ).toBeLessThanOrEqual(height);
   await app.press("label:Close");
   await app.waitUntil(() => !app.shows("id:picture-stage"));
 });
@@ -411,14 +450,22 @@ test("phone lightbox keeps ultra-tall images bounded with visible Close button a
 
   const dialog = app.layout("id:lightbox-dialog");
   expect(dialog).toBeTruthy();
-  expect(dialog!.x).toBeGreaterThanOrEqual(8);
-  expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width - 8);
-  expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height - 8);
+  expect(expectPresent(dialog).x).toBeGreaterThanOrEqual(8);
+  expect(
+    expectPresent(dialog).x + expectPresent(dialog).width,
+  ).toBeLessThanOrEqual(width - 8);
+  expect(
+    expectPresent(dialog).y + expectPresent(dialog).height,
+  ).toBeLessThanOrEqual(height - 8);
 
   const closeBtn = app.layout("label:Close");
   expect(closeBtn).toBeTruthy();
-  expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(width);
-  expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(height);
+  expect(
+    expectPresent(closeBtn).x + expectPresent(closeBtn).width,
+  ).toBeLessThanOrEqual(width);
+  expect(
+    expectPresent(closeBtn).y + expectPresent(closeBtn).height,
+  ).toBeLessThanOrEqual(height);
 
   await app.press("id:lightbox-backdrop", { position: { x: 4, y: 4 } });
   await app.waitUntil(() => !app.shows("id:picture-stage"));

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { layerArchive } from "./fixtures/layerfs-package";
 import { createHash } from "node:crypto";
 import {
@@ -59,7 +60,7 @@ it.skipIf(process.platform === "win32")(
     expect(await layerBinary(root)).toBeUndefined();
     expect(await layerBinary(root, true)).toBe(bin);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -81,11 +82,11 @@ it.skipIf(process.platform === "win32")(
   "checks pinned bytes before extracting and activates the tested executable only",
   async () => {
     vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
-    vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+    vi.stubEnv("PATH", `${dirname(process.execPath)}:/usr/bin:/bin`);
     const archive = layerArchive(root);
     const fetcher = vi.fn(async () => new Response(new Uint8Array(archive)));
     vi.stubGlobal("fetch", fetcher);
-    const key = process.platform + "-" + process.arch;
+    const key = `${process.platform}-${process.arch}`;
     const pkg = {
       url: "https://packages.example.invalid/v2.tar.gz",
       sha256: "0".repeat(64),
@@ -118,7 +119,7 @@ it.skipIf(process.platform === "win32")(
       "enabled",
     );
     const offline = join(root, "offline");
-    writeFileSync(join(root, pkg.sha256 + ".tar.gz"), archive);
+    writeFileSync(join(root, `${pkg.sha256}.tar.gz`), archive);
     pkg.url = "";
     expect(
       await manageLayer(
@@ -131,11 +132,10 @@ it.skipIf(process.platform === "win32")(
     ).toBe("enabled");
     expect(await layerBinary(offline, true)).toContain(pkg.sha256);
     expect(fetcher).toHaveBeenCalledTimes(3);
-    expect(readFileSync((await layerBinary(root, true))!, "utf8")).toContain(
-      "host CLI",
-    );
+    const active = expectPresent(await layerBinary(root, true));
+    expect(readFileSync(active, "utf8")).toContain("host CLI");
   },
-  20000,
+  20_000,
 );
 
 it("rejects untrusted package URLs and reports missing prerequisites", async () => {
@@ -181,7 +181,7 @@ it("uses Yuki's reviewed pins only on a clean host and honors offline policy", a
   const dir = join(root, "tools/layerfs");
   expect(existsSync(dir)).toBe(false);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, pin.sha256 + ".tar.gz"), "offline");
+  writeFileSync(join(dir, `${pin.sha256}.tar.gz`), "offline");
   expect(await layerPackages(root, release)).toEqual({
     "darwin-arm64": { ...pin, url: "" },
   });
@@ -209,12 +209,12 @@ it("keeps the administrator lock and rejects unsupported machines before fetchin
 it.skipIf(process.platform !== "linux")(
   "rejects an incomplete Linux bundle even with a matching archive digest",
   async () => {
-    vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+    vi.stubEnv("PATH", `${dirname(process.execPath)}:/usr/bin:/bin`);
     vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
     const bytes = layerArchive(root, false);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    writeFileSync(join(root, sha256 + ".tar.gz"), bytes);
-    const packages = { ["linux-" + process.arch]: { url: "", sha256 } };
+    writeFileSync(join(root, `${sha256}.tar.gz`), bytes);
+    const packages = { [`linux-${process.arch}`]: { url: "", sha256 } };
     expect(
       await manageLayer(root, "install", packages, async () => undefined, root),
     ).toBe("checksumFailed");
@@ -259,8 +259,8 @@ it.skipIf(process.platform === "win32")(
     chmodSync(join(target, "bin/layerfs-daemon"), 0o700);
     if (process.platform === "linux") {
       const arch = process.arch === "x64" ? "x86_64" : "aarch64";
-      const srcBundle = join(staging, "bundle", "linux-" + arch);
-      const dstBundle = join(target, "bundle", "linux-" + arch);
+      const srcBundle = join(staging, "bundle", `linux-${arch}`);
+      const dstBundle = join(target, "bundle", `linux-${arch}`);
       mkdirSync(dstBundle, { recursive: true });
       for (const name of [
         "layerfs",
@@ -270,7 +270,9 @@ it.skipIf(process.platform === "win32")(
         "sandbox-image.tar",
       ]) {
         copyFileSync(join(srcBundle, name), join(dstBundle, name));
-        if (!name.includes(".")) chmodSync(join(dstBundle, name), 0o700);
+        if (!name.includes(".")) {
+          chmodSync(join(dstBundle, name), 0o700);
+        }
       }
     }
 
@@ -293,7 +295,7 @@ it.skipIf(process.platform === "win32")(
     expect(outcome.status).toBe("verifyFailed");
     expect(outcome.detail).toBeTruthy();
   },
-  20000,
+  20_000,
 );
 
 it("isolates in-progress state when separate LayerGuard instances are supplied", async () => {
@@ -301,7 +303,9 @@ it("isolates in-progress state when separate LayerGuard instances are supplied",
   const secondGuard = createLayerGuard();
   let release!: () => void;
   const hold = new Promise<undefined>((resolve) => {
-    release = () => resolve(undefined);
+    release = () => {
+      resolve(undefined);
+    };
   });
   const pending = manageLayer(
     root,

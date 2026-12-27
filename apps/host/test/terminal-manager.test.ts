@@ -7,9 +7,10 @@
  * the spawn, the ownership, the targets. The binding itself is handed in as `where` answers
  * it, the way `task-workspace.ts` resolves it.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
-import type { Wire } from "../src/pipe/wire-service";
-import { Refusal } from "../src/wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Refusal } from "@yuki/host-core/wire";
 import type { BoundCheckout, Owner } from "../src/tasks/task-workspace";
 import { TaskTerminals } from "../src/tasks/terminal";
 import type { LivePty, OpenPty } from "../src/terminal/pty";
@@ -41,9 +42,17 @@ function fakeOpener() {
   const open = (input: OpenPty): LivePty => {
     opened.push(input);
     return {
-      write: (data) => opened[opened.length - 1] && writes.push(data),
-      resize: (cols, rows) => resizes.push([cols, rows]),
-      kill: () => kills.push(true),
+      write: (data) => {
+        if (opened.length > 0) {
+          writes.push(data);
+        }
+      },
+      resize: (cols, rows) => {
+        resizes.push([cols, rows]);
+      },
+      kill: () => {
+        kills.push(true);
+      },
     };
   };
   const writes: string[] = [];
@@ -104,7 +113,9 @@ function manager(options: {
       where: async (owner: Owner) => {
         const key = typeof owner === "string" ? owner : owner.conversationId;
         const found = options.bindings[key];
-        if (found === undefined) throw new Refusal("no_workspace", "none");
+        if (found === undefined) {
+          throw new Refusal("no_workspace", "none");
+        }
         return found;
       },
     } as never,
@@ -128,7 +139,7 @@ describe("TaskTerminals", () => {
     const { terminals, opener, states } = manager({ bindings: twoBindings() });
     const { terminalId } = await terminals.open("taskA", undefined, 100, 40);
     expect(opener.opened.length).toBe(1);
-    const spawn = opener.opened[0]!;
+    const spawn = expectPresent(opener.opened[0]);
     // The person's shell ($SHELL here), as a login shell, in the bound directory.
     expect(spawn.file).toBe("/bin/bash");
     expect(spawn.args).toEqual(["-l"]);
@@ -167,13 +178,13 @@ describe("TaskTerminals", () => {
       ssh: { terminal: async () => seed },
     });
     await terminals.open("taskA", undefined, 80, 24);
-    const spawn = opener.opened[0]!;
+    const spawn = expectPresent(opener.opened[0]);
     expect(spawn.file).toBe("/usr/bin/ssh");
     expect(spawn.args).toContain("-tt");
     expect(spawn.args).toContain("-F");
     expect(spawn.args).toContain("/tmp/test-config");
     // The remote command cds to the quoted directory and execs the login shell there.
-    const command = spawn.args[spawn.args.length - 1]!;
+    const command = expectPresent(spawn.args.at(-1));
     expect(command).toContain("sh -c");
     expect(command).toContain("'/ws/dir with spaces'");
     expect(command).toContain('exec "${SHELL:-/bin/sh}" -l');
@@ -229,18 +240,20 @@ describe("TaskTerminals", () => {
     await terminals.open("taskB", undefined, 80, 24);
     const listA = await terminals.list("taskA", undefined);
     expect(listA.terminals.map((t) => t.terminalId)).toEqual([a.terminalId]);
-    expect(listA.terminals[0]!.kind).toBe("local");
-    expect(listA.terminals[0]!.machineId).toBe(PRIMARY);
+    expect(expectPresent(listA.terminals[0]).kind).toBe("local");
+    expect(expectPresent(listA.terminals[0]).machineId).toBe(PRIMARY);
     terminals.dispose();
   });
 
   it("sends output and exit to the terminal's own target", async () => {
     const { terminals, events, opener } = manager({ bindings: twoBindings() });
     const { terminalId } = await terminals.open("taskA", undefined, 80, 24);
-    const input = opener.opened[0]!;
+    const input = expectPresent(opener.opened[0]);
     input.onData("hello\n");
     // Coalesced output goes out on the flush timer.
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
     const data = events.find((e) => e.name === "data");
     expect(data?.target).toBe(`taskWorkspace.terminals.${terminalId}`);
     expect(data?.data).toMatchObject({ text: "hello\n" });
@@ -264,7 +277,9 @@ describe("TaskTerminals", () => {
       ok: true,
     });
     // Keys are held for the turn and reach the program as one batch on the next turn.
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
     expect(opener.writes).toEqual(["ls\n"]);
     expect(
       await terminals.resize("taskA", undefined, terminalId, 120, 40),

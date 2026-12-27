@@ -1,13 +1,32 @@
+import {
+  type Layout,
+  Button,
+  Label,
+  Fonts,
+  Palette,
+  Screen,
+} from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import type {
   UpgradeCheckView,
   UpgradeStatusView,
 } from "@yuki/client-contracts";
-import type { WireSocketEvents } from "@yuki/client-contracts/wire";
-import type { Layout } from "../../src/components";
-import { appInfo, colorScheme, mount, signal, Storage, View } from "nsh";
-import { Button, Label } from "../../src/components";
+import type { WireSocketEvents } from "@yuki/client-transport";
+import { palette } from "../../src/components";
+import {
+  appInfo,
+  cleanup,
+  colorScheme,
+  effect,
+  mount,
+  signal,
+  Storage,
+  View,
+} from "nsh";
+
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Fonts, Palette, Screen } from "../../src/components";
+
 import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { UpdateSettings } from "../../src/pages/settings/updates/update";
 import { createHost, Host } from "../../src/services/host";
@@ -165,7 +184,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
   const sockets: WireSocketEvents[] = [];
   const mac = stored.mac;
   let started = false;
-  const record = (event: string) => sent.update((all) => [...all, event]);
+  const record = (event: string) => {
+    sent.update((all) => [...all, event]);
+  };
   const host = createHost({
     ...(mac
       ? {
@@ -174,10 +195,17 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
             commit: mac === "reopened" ? second : first,
             async check() {
               record("manifest");
-              if (mac === "slow")
-                await new Promise((resolve) => setTimeout(resolve, 4000));
-              if (mac === "signature") throw new Error("Invalid signature");
-              if (mac === "current") return null;
+              if (mac === "slow") {
+                await new Promise((resolve) => {
+                  setTimeout(resolve, 4000);
+                });
+              }
+              if (mac === "signature") {
+                throw new Error("Invalid signature");
+              }
+              if (mac === "current") {
+                return null;
+              }
               const base =
                 mac === "both"
                   ? "https://github.com/example/yuki-downloads/releases/download"
@@ -191,13 +219,20 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
             },
             async download() {
               record("download");
-              if (mac === "slow-download")
-                await new Promise((resolve) => setTimeout(resolve, 4000));
-              if (mac === "corrupt") throw new Error("Wrong hash");
+              if (mac === "slow-download") {
+                await new Promise((resolve) => {
+                  setTimeout(resolve, 4000);
+                });
+              }
+              if (mac === "corrupt") {
+                throw new Error("Wrong hash");
+              }
             },
             async install() {
               record("restart");
-              if (mac === "install") throw new Error("Install refused");
+              if (mac === "install") {
+                throw new Error("Install refused");
+              }
               await new Promise<void>(() => {});
             },
           },
@@ -205,18 +240,37 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       : {}),
     openSocket: (_address, events) => {
       sockets.push(events);
-      if (mac === "both" && sockets.length > 1) setTimeout(greet, 2000);
+      events.open();
+      if (mac === "both" && sockets.length > 1) {
+        setTimeout(greet, 2000);
+      }
+      if (mac.startsWith("proof-") && sockets.length > 1) {
+        setTimeout(() => {
+          events.message(
+            JSON.stringify({
+              type: "error",
+              code: "protocol_mismatch",
+              protocolVersion: PROTOCOL_VERSION + 1,
+              message: "Update required",
+            }),
+          );
+        }, 100);
+      }
       return {
         close: () => {},
         send: (raw) => {
           const { target, action, requestId, args } = JSON.parse(raw);
-          if (target !== "upgrade") return;
+          if (target !== "upgrade") {
+            return;
+          }
           record(
             mac && action === "start"
               ? `start ${args.release} ${args.force}`
               : action,
           );
-          if (action === "start") started = true;
+          if (action === "start") {
+            started = true;
+          }
           const old =
             mac &&
             !started &&
@@ -264,17 +318,34 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       };
     },
   });
+  let edited = false;
+  effect(() => {
+    if (mac === "proof-draft" && host.mac.installing()) {
+      const timer = setTimeout(() => {
+        edited = true;
+      }, 200);
+      cleanup(() => {
+        clearTimeout(timer);
+      });
+    }
+  });
   host.mac.setGuard(
-    async () => mac !== "dirty" && !(mac === "late-draft" && started),
+    async () =>
+      !edited && mac !== "dirty" && !(mac === "late-draft" && started),
   );
   const greet = () =>
     sockets.at(-1)?.message(
       JSON.stringify({
         type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
         state: {},
         mounted: [],
         ops: ["upgrade.check", "upgrade.start", "upgrade.cancel"].map(
-          (name) => ({ name }),
+          (name) => ({
+            name,
+            target: name.slice(0, name.lastIndexOf(".")),
+            action: name.slice(name.lastIndexOf(".") + 1),
+          }),
         ),
       }),
     );
@@ -289,7 +360,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
         ...all,
         `${target}.${action} ${JSON.stringify(args)}`,
       ]);
-      if (target === "upgrade" && action === "start") return { id: "u1" };
+      if (target === "upgrade" && action === "start") {
+        return { id: "u1" };
+      }
       return {};
     }) as typeof host.call;
   }
@@ -297,13 +370,14 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
     host.start({ origin: "http://fixture.invalid", token: "private-token" });
     greet();
     host.upgradeCheck.set(
-      mac ? { ...views.behind!, releasePin: true } : views.behind,
+      mac ? { ...expectPresent(views.behind), releasePin: true } : views.behind,
     );
   } else if (page === "watch") {
     host.watchUpgrade({ origin: "http://example.invalid" });
   } else if (page === "settings") {
-    if (stored.standing !== "none")
+    if (stored.standing !== "none") {
       host.upgradeCheck.set(views[stored.standing ?? "up-to-date"]);
+    }
   } else {
     const state = (stored.state || "running") as UpgradeStatusView["state"];
     const phase = (stored.phase || "installing") as UpgradeStatusView["phase"];
@@ -324,7 +398,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       ],
     };
     host.upgrade.set(status);
-    if (state !== "running") host.upgradeOutcome.set(status);
+    if (state !== "running") {
+      host.upgradeOutcome.set(status);
+    }
     host.upgradeUnreachable.set(stored.unreachable === "1");
   }
   const c = () => palette(colorScheme(), paletteId());

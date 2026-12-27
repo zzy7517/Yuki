@@ -1,19 +1,23 @@
-import type { ProgressHandle } from "../../src/components/progress-notification";
-import { mount, signal, View } from "nsh";
 import {
   Button,
   Label,
-  palette,
   Palette,
   SafeArea,
   Screen,
-} from "../../src/components";
+  icon,
+  space,
+} from "../../src/ui";
+import {
+  type ProgressHandle,
+  startProgress,
+} from "../../src/components/progress-notification";
+import { mount, signal, View } from "nsh";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { settled, shownWhile } from "../../src/ui/pending";
-import { startProgress } from "../../src/components/progress-notification";
+
 import { SpinningIcon } from "../../src/ui/spinner";
 import { showToast } from "../../src/components/toast";
-import { icon, space } from "../../src/components/tokens";
 
 function Fixture() {
   const c = () => palette("light");
@@ -25,7 +29,9 @@ function Fixture() {
   const isSettled = settled(ready);
   let activeProgress: ProgressHandle | undefined;
 
-  const log = (entry: string) => events.update((all) => [...all, entry]);
+  const log = (entry: string) => {
+    events.update((all) => [...all, entry]);
+  };
 
   return (
     <Palette.Provider value={c}>
@@ -62,26 +68,40 @@ function Fixture() {
                 size={icon.md}
               />
             </View>
-            <Button label="Start spin" onPress={() => spinRunning.set(true)} />
-            <Button label="Stop spin" onPress={() => spinRunning.set(false)} />
+            <Button
+              label="Start spin"
+              onPress={() => {
+                spinRunning.set(true);
+              }}
+            />
+            <Button
+              label="Stop spin"
+              onPress={() => {
+                spinRunning.set(false);
+              }}
+            />
 
             {/* Toasts */}
             <Button
               label="Short toast"
-              onPress={() => showToast({ title: "Copied" })}
+              onPress={() => {
+                showToast({ title: "Copied" });
+              }}
             />
             <Button
               label="Undo toast"
-              onPress={() =>
+              onPress={() => {
                 showToast({
                   title: "Archived task",
                   action: { label: "Undo", onPress: () => log("undo") },
-                })
-              }
+                });
+              }}
             />
             <Button
               label="Custom toast"
-              onPress={() => showToast({ title: "Quick note", duration: 1200 })}
+              onPress={() => {
+                showToast({ title: "Quick note", duration: 1200 });
+              }}
             />
 
             {/* ProgressNotification */}
@@ -92,7 +112,9 @@ function Fixture() {
                   id: "export",
                   title: "Exporting PDF",
                   progress: 0.25,
-                  onCancel: () => log("export:cancelled"),
+                  onCancel: () => {
+                    log("export:cancelled");
+                  },
                 });
               }}
             />
@@ -111,7 +133,9 @@ function Fixture() {
                 activeProgress?.complete({
                   title: "PDF exported",
                   detail: "report.pdf",
-                  onOpen: () => log("export:opened"),
+                  onOpen: () => {
+                    log("export:opened");
+                  },
                 });
               }}
             />
@@ -121,7 +145,9 @@ function Fixture() {
                 activeProgress = startProgress({
                   id: "clone",
                   title: "Cloning repository",
-                  onCancel: () => log("clone:cancelled"),
+                  onCancel: () => {
+                    log("clone:cancelled");
+                  },
                 });
               }}
             />
@@ -131,7 +157,9 @@ function Fixture() {
                 activeProgress?.fail({
                   title: "Export failed",
                   detail: "Disk full",
-                  onRetry: () => log("export:retried"),
+                  onRetry: () => {
+                    log("export:retried");
+                  },
                 });
               }}
             />

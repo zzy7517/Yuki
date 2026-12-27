@@ -22,7 +22,7 @@
 | 中英文一体的单一家族       | Maple Mono CN（7.900）、Noto Sans Mono CJK SC（2.004）、更纱黑体等宽 Sarasa Mono SC（1.0.44）、霞鹜文楷等宽 LXGW WenKai Mono（1.530） |
 | 排除                       | 阿里巴巴普惠体、MiSans、HarmonyOS Sans、OPPO Sans 等厂商字体：不是 OFL，许可不允许随应用再分发                                        |
 
-客户端只用两个字重：Regular 400，以及 600（用 Bold 画），见 `apps/client/src/components/tokens.ts` 的 `weight`。所以每个候选只看 Regular 和 Bold。
+客户端只用两个字重：Regular 400，以及 600（用 Bold 画），见 `apps/client/src/ui/tokens.ts` 的 `weight`。所以每个候选只看 Regular 和 Bold。
 
 ## 体积
 

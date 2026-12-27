@@ -29,7 +29,7 @@ export function filesOfRow(message: MessageView): readonly AttachmentView[] {
 /** The most earlier rows a briefing carries; a long backlog is cut to its newest part. */
 const MAX_EARLIER = 100;
 /** The most of one row's text a briefing carries. */
-const MAX_TEXT = 2_000;
+const MAX_TEXT = 2000;
 
 const BACKGROUND =
   "(The above is background: handled already, or not for you. Answer only the message below, unless it asks you to take up something above.)";
@@ -108,7 +108,9 @@ export function briefing(input: {
       row.data.event === "context_cleared" &&
       clearsContext(row, input.me)
     ) {
-      if (!blocked) seen = Math.max(seen, row.seq);
+      if (!blocked) {
+        seen = Math.max(seen, row.seq);
+      }
       continue;
     }
     const own = row.author === "agent" && row.agentId === input.me;
@@ -120,7 +122,9 @@ export function briefing(input: {
     // very reply, or one queued behind it: never its past.
     const mine = own && (IN_FLIGHT.includes(row.status) || (!report && !fresh));
     if (row.id === input.trigger.id || mine) {
-      if (!blocked) seen = Math.max(seen, row.seq);
+      if (!blocked) {
+        seen = Math.max(seen, row.seq);
+      }
       continue;
     }
     if (IN_FLIGHT.includes(row.status)) {
@@ -128,7 +132,9 @@ export function briefing(input: {
       // Its text is not final, but that it is being written is news: left out, a question being
       // answered right now reads as one nobody took up. Not for another agent answering the same
       // message as this one: that is not an earlier message.
-      if (row.replyToId === input.trigger.id) continue;
+      if (row.replyToId === input.trigger.id) {
+        continue;
+      }
       const to = activeRows.find((other) => other.id === row.replyToId);
       earlier.push(
         `- ${input.nameOf(row)} is still writing a reply${
@@ -139,7 +145,9 @@ export function briefing(input: {
       );
       continue;
     }
-    if (!blocked) seen = Math.max(seen, row.seq);
+    if (!blocked) {
+      seen = Math.max(seen, row.seq);
+    }
     // A reply that ended with nothing to say (stopped before it began) is not news. A message
     // that said nothing but carried a file did say something, and is passed on as one.
     const rowFiles = input.filesOf?.(row) ?? [];
@@ -150,8 +158,9 @@ export function briefing(input: {
       carried === 0 &&
       rowFiles.length === 0 &&
       rowArtifacts.length === 0
-    )
+    ) {
       continue;
+    }
     const to = addressee(row, { ...input, rows: activeRows });
     const text = clip(row.text, report, report ? taskNumberOf(row) : undefined);
     const fallbackFiles =
@@ -170,7 +179,9 @@ export function briefing(input: {
   const lines = omitted > 0 ? earlier.slice(omitted) : earlier;
   const parts = [`[conversation: ${input.conversation}]`];
   if (lines.length > 0) {
-    if (fresh) parts.push(FRESH);
+    if (fresh) {
+      parts.push(FRESH);
+    }
     parts.push(
       // Told back its own words, an agent reads them as something said to it unless the header
       // says otherwise; in a session it never spoke in, it has not looked at any of this.
@@ -191,21 +202,23 @@ export function briefing(input: {
   // What came with it: a message that names a file and hands over nothing reads as one without
   // files, so the files are said either way — with where they are, or why there is no path.
   const carried = input.filesOf?.(input.trigger) ?? [];
-  if (carried.length > 0)
+  if (carried.length > 0) {
     parts.push(
       carried.length === 1
         ? "It carries this file:"
         : "It carries these files:",
       ...carried,
     );
+  }
   const cited = input.artifactsOf?.(input.trigger) ?? [];
-  if (cited.length > 0)
+  if (cited.length > 0) {
     parts.push(
       cited.length === 1
         ? "It cites this artifact:"
         : "It cites these artifacts:",
       ...cited,
     );
+  }
   return { text: parts.join("\n"), seen };
 }
 
@@ -224,21 +237,32 @@ function who(
   report: boolean,
 ): string {
   const wakeup = wakeupLabel(row);
-  if (wakeup !== undefined) return wakeup;
+  if (wakeup !== undefined) {
+    return wakeup;
+  }
   const own = row.author === "agent" && row.agentId === input.me;
   const name = input.nameOf(row);
-  if (own && (fresh || report))
+  if (own && (fresh || report)) {
     return `you (${name}${report ? ", task result" : ""})`;
+  }
   return report ? `${name} (task result)` : name;
 }
 
 /** Label for non-user agent/worker wakeup events so they never wear a privileged `system says:` prefix. */
 function wakeupLabel(row: MessageView): string | undefined {
   const event = row.data.event;
-  if (event === "worker_report") return "Worker report";
-  if (event === "worker_question") return "Worker question";
-  if (event === "worker_batch") return "Worker updates";
-  if (event === "agent_request_result") return "Agent reply";
+  if (event === "worker_report") {
+    return "Worker report";
+  }
+  if (event === "worker_question") {
+    return "Worker question";
+  }
+  if (event === "worker_batch") {
+    return "Worker updates";
+  }
+  if (event === "agent_request_result") {
+    return "Agent reply";
+  }
   return undefined;
 }
 
@@ -262,8 +286,11 @@ function addressee(
         )
       : [];
   const targets = [...new Set([...ids("woke"), ...ids("joined")])];
-  if (targets.length === 0) return "";
-  const name = (id: string) => (id === input.me ? "you" : input.agentName(id));
+  if (targets.length === 0) {
+    return "";
+  }
+  const name = (id: string): string =>
+    id === input.me ? "you" : input.agentName(id);
   const to = targets.map((id) =>
     id === input.me ? `${input.agentName(id)} — you` : input.agentName(id),
   );
@@ -292,9 +319,12 @@ function addressee(
       ),
   );
   const notes = [`to ${to.join(", ")}`];
-  if (replied.length > 0) notes.push(`${replied.map(name).join(", ")} replied`);
-  if (answering.length > 0)
+  if (replied.length > 0) {
+    notes.push(`${replied.map((item) => name(item)).join(", ")} replied`);
+  }
+  if (answering.length > 0) {
     notes.push(`${answering.map(name).join(", ")} still answering`);
+  }
   return `(${notes.join("; ")})`;
 }
 
@@ -303,13 +333,17 @@ function possessive(name: string): string {
 }
 
 function taskNumberOf(row: MessageView): number | undefined {
-  if (typeof row.data.taskNumber === "number") return row.data.taskNumber;
-  const matched = /^#(\d+)\b/.exec(row.text.trimStart());
+  if (typeof row.data.taskNumber === "number") {
+    return row.data.taskNumber;
+  }
+  const matched = /^#(\d+)\b/u.exec(row.text.trimStart());
   return matched?.[1] !== undefined ? Number(matched[1]) : undefined;
 }
 
 function clip(text: string, report: boolean, taskNumber?: number): string {
-  if (text.length <= MAX_TEXT) return text;
+  if (text.length <= MAX_TEXT) {
+    return text;
+  }
   const note = report
     ? taskNumber !== undefined
       ? ` (truncated; call get_task #${taskNumber} for full output)`

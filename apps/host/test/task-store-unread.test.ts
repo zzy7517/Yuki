@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { TaskStore } from "../src/tasks/store";
 import { projectRows } from "./project-rows";
 
@@ -37,7 +37,9 @@ it("shows a description's files, and an entry's data, as none when the column ho
       VALUES ('a2','t3',NULL,'comment','user',NULL,'Hi','{"a":1}',1,NULL);
   `);
   const said: string[] = [];
-  const tasks = new TaskStore(store, (line) => said.push(line));
+  const tasks = new TaskStore(store, (line) => {
+    said.push(line);
+  });
   const none = { descriptionAttachments: [] };
   expect(tasks.get("t1")).toMatchObject(none);
   expect(tasks.get("t2")).toMatchObject(none);
@@ -80,7 +82,9 @@ it("degrades malformed linked message data gracefully without crashing activity 
       VALUES ('a1','t1',NULL,'comment','agent','ada',NULL,'{}',1,'m1');
   `);
   const said: string[] = [];
-  const tasks = new TaskStore(store, (line) => said.push(line));
+  const tasks = new TaskStore(store, (line) => {
+    said.push(line);
+  });
   expect(tasks.activity("t1")).toMatchObject([
     { id: "a1", body: "Working", data: {} },
   ]);
