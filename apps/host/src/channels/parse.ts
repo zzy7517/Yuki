@@ -294,7 +294,10 @@ function dingParts(
   if (String(data.conversationType) !== "1") {
     return undefined;
   }
-  if (type !== undefined && !DING_TYPES.has(String(type))) {
+  if (
+    type !== undefined &&
+    (typeof type !== "string" || !DING_TYPES.has(type))
+  ) {
     return undefined;
   }
   const robot = typeof data.robotCode === "string" ? data.robotCode : "";

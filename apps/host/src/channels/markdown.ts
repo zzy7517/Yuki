@@ -48,7 +48,9 @@ export function closesFence(line: string, fence: Fence): boolean {
     return false;
   }
   for (const one of trimmed) {
-    if (one !== ch) return false;
+    if (one !== ch) {
+      return false;
+    }
   }
   return true;
 }

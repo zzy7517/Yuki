@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * Telegram: long-poll `getUpdates` for private messages, and send the reply back
  * as HTML, in pieces, with its files. The bot token is a path segment, so a
@@ -39,10 +40,15 @@ export async function openTelegram(
     { signal },
     channel.token,
   );
-  const id = (bot as { result?: { id?: unknown } } | null)?.result?.id;
-  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number") {
+  if (
+    !isRecord(bot) ||
+    bot.ok !== true ||
+    !isRecord(bot.result) ||
+    typeof bot.result.id !== "number"
+  ) {
     throw new ChannelError("Telegram could not verify the bot");
   }
+  const { id } = bot.result;
   const closed = new AbortController();
   return {
     account: String(id),

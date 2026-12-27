@@ -57,7 +57,7 @@ export function splitMarkdown(
     const cuts = [0];
     for (let at = 0; at < line.length; ) {
       const point = line.codePointAt(at) ?? 0;
-      at += point > 0xff_ff ? 2 : 1;
+      at += point > 65_535 ? 2 : 1;
       cuts.push(at);
     }
     return cuts;
@@ -130,5 +130,5 @@ function firstPoint(line: string): number {
     return 0;
   }
   const point = line.codePointAt(0) ?? 0;
-  return point > 0xff_ff ? 2 : 1;
+  return point > 65_535 ? 2 : 1;
 }

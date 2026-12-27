@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * Slack socket mode: an app-level token opens the socket, a bot token posts the reply.
  * Only a direct message is read. The socket acks every envelope so Slack does not resend it.
@@ -301,26 +302,26 @@ async function connect(
     channel.token,
   );
   refuseSlack(identity);
-  const verified = identity as {
-    ok?: boolean;
-    user_id?: string;
-    team_id?: string;
-  } | null;
   if (
-    verified?.ok !== true ||
-    verified.user_id === undefined ||
-    verified.user_id === "" ||
-    verified.team_id === undefined ||
-    verified.team_id === ""
+    !isRecord(identity) ||
+    identity.ok !== true ||
+    typeof identity.user_id !== "string" ||
+    identity.user_id === "" ||
+    typeof identity.team_id !== "string" ||
+    identity.team_id === ""
   ) {
     throw new ChannelError("Slack could not verify the bot");
   }
-  const url = (opened as { ok?: unknown; url?: unknown }).url;
-  if ((opened as { ok?: unknown }).ok !== true || typeof url !== "string") {
+  if (
+    !isRecord(opened) ||
+    opened.ok !== true ||
+    typeof opened.url !== "string"
+  ) {
     throw new ChannelError("Slack did not open a socket");
   }
-  const account = `${verified.team_id}/${verified.user_id}`;
-  const teamId = verified.team_id;
+  const { url } = opened;
+  const account = `${identity.team_id}/${identity.user_id}`;
+  const teamId = identity.team_id;
   return connectSocket({
     url,
     signal,

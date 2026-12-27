@@ -237,7 +237,7 @@ export class ChannelService {
     for (const id of this.#pairings.keys()) {
       this.#forget(id);
     }
-    for (const id of [...this.#lives.keys()]) {
+    for (const id of this.#lives.keys()) {
       this.#retire(id);
     }
   }
@@ -575,6 +575,7 @@ export class ChannelService {
   }
 
   async #loop(id: string, signal: AbortSignal): Promise<void> {
+    const isAborted = (): boolean => signal.aborted;
     let delay = 2000;
     while (!signal.aborted) {
       const channel = this.#store.get(id);
@@ -585,7 +586,7 @@ export class ChannelService {
         await this.#read(channel, signal);
         return; // Aborted or refused by the identity check. Only transient errors retry.
       } catch (error) {
-        if (signal.aborted || isAbort(error)) {
+        if (isAborted() || isAbort(error)) {
           return;
         }
         if (error instanceof ChannelAuthError) {
@@ -615,6 +616,7 @@ export class ChannelService {
   }
 
   async #read(channel: ChannelRecord, signal: AbortSignal): Promise<void> {
+    const isAborted = (): boolean => signal.aborted;
     this.#store.update(channel.id, { status: "connecting", lastError: null });
     this.#changed();
     const session = await this.#open(channel, signal);
@@ -647,11 +649,11 @@ export class ChannelService {
       while (!signal.aborted) {
         const polled = await session.poll(cursor, signal);
         for (const message of polled.messages) {
-          if (signal.aborted) {
+          if (isAborted()) {
             return;
           }
           await this.#accept(channel.id, message, signal);
-          if (signal.aborted) {
+          if (isAborted()) {
             return;
           }
           cursor = message.cursor;

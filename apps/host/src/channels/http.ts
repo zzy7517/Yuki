@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * One request to a platform. The token never goes into the error: a URL that carries it
  * (Telegram's) would otherwise be the message a log keeps.
@@ -88,14 +89,15 @@ export async function platformBytes(
 }
 
 function told(body: unknown, token: string): boolean {
-  const description = (
-    body as { description?: unknown; error?: unknown } | null
-  )?.description;
-  const error = (body as { ok?: unknown; error?: unknown } | null)?.error;
+  const { description, error } = isRecord(body) ? body : {};
   if (typeof description === "string" && /unauthorized/iu.test(description)) {
     return true;
   }
-  if (body && token !== "" && JSON.stringify(body).includes(token)) {
+  if (
+    body !== undefined &&
+    token !== "" &&
+    JSON.stringify(body).includes(token)
+  ) {
     return true;
   }
   return error === "invalid_auth" || error === "not_authed";

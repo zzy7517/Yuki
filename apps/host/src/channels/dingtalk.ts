@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * DingTalk's stream: the host opens the platform's WebSocket, so no public address is needed.
  * A robot message carries a `sessionWebhook` that answers that one chat. The webhook takes a
@@ -56,7 +57,7 @@ export async function sendDingtalk(
       },
       "",
     );
-    if ((response as { errcode?: number } | null)?.errcode !== 0) {
+    if (!isRecord(response) || response.errcode !== 0) {
       throw new ChannelError(
         "DingTalk refused the reply. Check the session webhook.",
       );
