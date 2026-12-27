@@ -1,4 +1,5 @@
 import { context } from "nsh";
+import { isList, isRecord, parseJson } from "@yuki/json";
 import { createStoredSignal } from "./stored";
 
 // Settings › Notifications, and a chat's mute, kept on this device. The host's unread counts
@@ -14,14 +15,6 @@ interface NotificationState {
   muted: readonly string[];
 }
 
-interface Stored {
-  system?: boolean;
-  sound?: boolean;
-  badge?: boolean;
-  island?: boolean;
-  muted?: string[];
-}
-
 const defaults: NotificationState = {
   system: false,
   sound: false,
@@ -34,8 +27,8 @@ const defaults: NotificationState = {
 
 function parseNotifications(raw: string): NotificationState | undefined {
   try {
-    const saved = JSON.parse(raw) as Stored;
-    if (!saved || typeof saved !== "object") {
+    const saved = parseJson(raw);
+    if (!isRecord(saved)) {
       return undefined;
     }
     return {
@@ -45,7 +38,7 @@ function parseNotifications(raw: string): NotificationState | undefined {
       badge: typeof saved.badge === "boolean" ? saved.badge : defaults.badge,
       island:
         typeof saved.island === "boolean" ? saved.island : defaults.island,
-      muted: Array.isArray(saved.muted)
+      muted: isList(saved.muted)
         ? saved.muted.filter((id): id is string => typeof id === "string")
         : defaults.muted,
     };

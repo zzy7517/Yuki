@@ -109,6 +109,19 @@ interface SerializedChatEntry {
   positionJson?: string;
 }
 
+async function persist(
+  previous: Promise<void>,
+  key: string,
+  value: string,
+): Promise<void> {
+  try {
+    await previous;
+    await Storage.setItem(key, value);
+  } catch {
+    // A preview can be rebuilt from the next host snapshot.
+  }
+}
+
 export function createChatCache(address: HostAddress) {
   const key = keyFor(address);
   let saved: Snapshot | undefined;
@@ -214,7 +227,7 @@ export function createChatCache(address: HostAddress) {
     }
   }
 
-  function flush(): Promise<void> {
+  async function flush(): Promise<void> {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
@@ -281,8 +294,8 @@ export function createChatCache(address: HostAddress) {
       }
     }
     const value = `${machinePrefix}${listPart},"recent":[${recentJsons.join(",")}]}`;
-    writes = writes.then(() => Storage.setItem(key, value)).catch(() => {});
-    return writes;
+    writes = persist(writes, key, value);
+    await writes;
   }
 
   function scheduleIdle(): void {
@@ -352,12 +365,12 @@ export function createChatCache(address: HostAddress) {
         machine === "" ||
         machine !== current?.machine
       ) {
-        current =
-          machine === undefined || machine === ""
-            ? undefined
-            : saved?.machine === machine
-              ? saved
-              : { machine, recent: [] };
+        if (machine === undefined || machine === "") {
+          current = undefined;
+        } else {
+          current =
+            saved?.machine === machine ? saved : { machine, recent: [] };
+        }
         saved = undefined;
         serializedChats.clear();
         cachedListRef = undefined;

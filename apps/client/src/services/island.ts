@@ -151,7 +151,7 @@ export function islandView(input: {
 }): IslandView | undefined {
   const groups: IslandGroup[] = [];
   const add = (phase: IslandPhase, rows: readonly IslandRow[]): void => {
-    if (!rows.length) {
+    if (rows.length === 0) {
       return;
     }
     groups.push({
@@ -162,7 +162,7 @@ export function islandView(input: {
   };
   add("tasks", unreadTasks(input.inbox, input.now));
   add("chats", unreadChats(input.conversations));
-  const [lead] = groups;
+  const lead = groups.at(0);
   if (!lead) {
     return undefined;
   }

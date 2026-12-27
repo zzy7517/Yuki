@@ -1,3 +1,4 @@
+import { isList, isRecord } from "@yuki/json";
 import type { WireState } from "@yuki/client-transport";
 
 /**
@@ -27,14 +28,14 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
     const now = after[name]?.sections ?? {};
     for (const key of Object.keys(now)) {
       const rows = now[key];
-      if (!Array.isArray(rows)) {
+      if (!isList(rows)) {
         continue;
       }
       const older = was[key];
       if (older === rows) {
         continue;
       }
-      if (!Array.isArray(older) || older.length !== rows.length) {
+      if (!isList(older) || older.length !== rows.length) {
         return true;
       }
       for (let index = 0; index < rows.length; index++) {
@@ -49,7 +50,7 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
 
 /** What a listed row is called, for `rowsMoved`. */
 export function rowId(row: unknown): unknown {
-  return (row as { id?: unknown } | null)?.id;
+  return isRecord(row) ? row.id : undefined;
 }
 
 /** A patch to an unrelated target keeps the same task list reference. */
@@ -60,17 +61,21 @@ export function noteDone(
 ): void {
   const before = previous.targets?.tasks?.sections?.list;
   const after = next.targets?.tasks?.sections?.list;
-  if (before === after || !Array.isArray(before) || !Array.isArray(after)) {
+  if (before === after || !isList(before) || !isList(after)) {
     return;
   }
   const done = new Set<string>();
   for (const task of before) {
-    if (task?.status === "done") {
+    if (
+      isRecord(task) &&
+      task.status === "done" &&
+      typeof task.id === "string"
+    ) {
       done.add(task.id);
     }
   }
   for (const task of after) {
-    if (task?.status !== "done" || task.archivedAt) {
+    if (!isRecord(task) || task.status !== "done" || Boolean(task.archivedAt)) {
       continue;
     }
     const id = task.id;

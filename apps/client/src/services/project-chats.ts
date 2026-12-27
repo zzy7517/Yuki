@@ -23,8 +23,8 @@ export function coordinationMachines(
   if (
     !singleLeader(host) ||
     project?.leaderAgentId === undefined ||
-    project?.leaderAgentId === null ||
-    project?.leaderAgentId === "" ||
+    project.leaderAgentId === null ||
+    project.leaderAgentId === "" ||
     project.machineId === null ||
     project.machineId === ""
   ) {

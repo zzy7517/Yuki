@@ -44,7 +44,9 @@ export function chatUnreadTotal(
 ): number {
   let total = 0;
   for (const row of rows) {
-    if (!row.archived) total += row.unread;
+    if (!row.archived) {
+      total += row.unread;
+    }
   }
   return total;
 }

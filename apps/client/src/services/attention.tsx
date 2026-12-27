@@ -1,7 +1,4 @@
-import type {
-  ConversationSummary,
-  InboxItemView,
-} from "@yuki/client-contracts";
+import type { InboxItemView } from "@yuki/client-contracts";
 import { cleanup, effect, lifecycle, Notifications, platform } from "nsh";
 import { currentWindow } from "nsh/desktop";
 import { PRODUCT } from "../product";
@@ -127,7 +124,7 @@ export function Attention(props: {
     }
     const badgeOn = notes.badge();
     quietly(() => Notifications.setBadge(badgeOn ? total : 0));
-    if (host.state().status !== "open" || !host.state().targets.conversations) {
+    if (host.state().status !== "open" || !host.hasTarget("conversations")) {
       return;
     }
     const nextOrigin = hostIdentity(host.address()) ?? "";
@@ -150,44 +147,24 @@ export function Attention(props: {
     const system = notes.system();
     const sound = notes.sound();
     let chime = false;
+    // Record every row, even after one of them has already requested the sound.
     for (const row of rows) {
-      announce(row, active, system, sound);
-    }
-    for (const item of items) {
-      announceInbox(item, active, system, sound);
-    }
-    if (chime) {
-      playChime();
-    }
-
-    function announce(
-      row: ConversationSummary,
-      inFront: boolean,
-      banners: boolean,
-      chimes: boolean,
-    ): void {
       const before = seen.get(row.id) ?? 0;
       seen.set(row.id, row.unread);
-      if (row.archived || inFront || row.unread <= before) {
-        return;
+      if (
+        active ||
+        row.archived ||
+        row.unread <= before ||
+        notes.muted(row.id)
+      ) {
+        continue;
       }
-      if (notes.muted(row.id)) {
-        return;
-      }
-      if (banners) {
+      if (system) {
         raise(`chat:${row.id}`, row.name, row.preview);
       }
-      if (chimes) {
-        chime = true;
-      }
+      chime = true;
     }
-
-    function announceInbox(
-      item: InboxItemView,
-      inFront: boolean,
-      banners: boolean,
-      chimes: boolean,
-    ): void {
+    for (const item of items) {
       const before = seenInbox.get(item.id);
       const next = stamp(item);
       seenInbox.set(item.id, next);
@@ -195,20 +172,20 @@ export function Attention(props: {
         item.unread &&
         !item.archived &&
         (item.snoozeUntil === null || item.snoozeUntil <= Date.now());
-      if (!waiting || inFront || before === next) {
-        return;
+      if (active || !waiting || before === next || !inboxAlert.has(item.kind)) {
+        continue;
       }
-      if (!inboxAlert.has(item.kind)) {
-        return;
+      if (system) {
+        const inboxTitle =
+          typeof item.number === "number"
+            ? `#${item.number} ${item.title}`
+            : item.title;
+        raise(`inbox:${item.id}`, inboxTitle, item.detail);
       }
-      const title =
-        item.number == null ? item.title : `#${item.number} ${item.title}`;
-      if (banners) {
-        raise(`inbox:${item.id}`, title, item.detail);
-      }
-      if (chimes) {
-        chime = true;
-      }
+      chime = true;
+    }
+    if (sound && chime) {
+      playChime();
     }
   });
   return null;

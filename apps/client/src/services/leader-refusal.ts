@@ -126,7 +126,7 @@ export function busyAgents(problem: unknown): string[] {
   if (refused?.code !== "agent_busy") {
     return [];
   }
-  if (refused.agentIds.length) {
+  if (refused.agentIds.length > 0) {
     return refused.agentIds;
   }
   const params =
