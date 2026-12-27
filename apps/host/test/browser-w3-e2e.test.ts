@@ -68,6 +68,7 @@ import { Store } from "@yuki/host-core/store";
 import { TaskBrowsers } from "../src/tasks/browser";
 import type { BoundCheckout, Owner } from "../src/tasks/task-workspace";
 import { Refusal } from "@yuki/host-core/wire";
+import { FakeCdpSocket } from "./browser-fake-socket";
 
 /* --------------------------------------------------- Rich mock CDP server */
 
@@ -92,7 +93,7 @@ class RichFakeCdpServer {
       select: MockSelectState;
     }
   >();
-  readonly #sockets = new Set<RichFakeCdpSocket>();
+  readonly #sockets = new Set<FakeCdpSocket>();
   public launchedManaged = 0;
   public closedManaged = 0;
   public downloadDir: string | null = null;
@@ -100,7 +101,7 @@ class RichFakeCdpServer {
   public pastedTexts: string[] = [];
 
   public connect = async (_wsUrl: string): Promise<CdpSocket> => {
-    const socket = new RichFakeCdpSocket(this);
+    const socket = new FakeCdpSocket(this);
     this.#sockets.add(socket);
     return socket;
   };
@@ -120,8 +121,9 @@ class RichFakeCdpServer {
         }
         closed = true;
         this.closedManaged += 1;
-        for (const s of [...this.#sockets]) {
-          s.close();
+        const sockets = [...this.#sockets];
+        for (const socket of sockets) {
+          socket.close();
         }
       },
     };
@@ -153,7 +155,7 @@ class RichFakeCdpServer {
     }
   }
 
-  public handleCommand(socket: RichFakeCdpSocket, raw: string): void {
+  public handleCommand(socket: FakeCdpSocket, raw: string): void {
     const req = JSON.parse(raw) as {
       id: number;
       method: string;
@@ -384,69 +386,6 @@ class RichFakeCdpServer {
   }
 }
 
-class RichFakeCdpSocket implements CdpSocket {
-  readonly #server: RichFakeCdpServer;
-  readonly #onMsg = new Set<(data: string) => void>();
-  readonly #onClose = new Set<(code: number, reason: string) => void>();
-  readonly #onErr = new Set<(error: Error) => void>();
-  #closed = false;
-
-  public constructor(server: RichFakeCdpServer) {
-    this.#server = server;
-  }
-
-  public send(data: string): void {
-    if (this.#closed) {
-      return;
-    }
-    queueMicrotask(() => {
-      if (!this.#closed) {
-        this.#server.handleCommand(this, data);
-      }
-    });
-  }
-
-  public deliver(data: string): void {
-    if (this.#closed) {
-      return;
-    }
-    for (const fn of [...this.#onMsg]) {
-      fn(data);
-    }
-  }
-
-  public close(code = 1000, reason = ""): void {
-    if (this.#closed) {
-      return;
-    }
-    this.#closed = true;
-    for (const fn of [...this.#onClose]) {
-      fn(code, reason);
-    }
-  }
-
-  public onMessage(handler: (data: string) => void): () => void {
-    this.#onMsg.add(handler);
-    return () => {
-      this.#onMsg.delete(handler);
-    };
-  }
-
-  public onClose(handler: (code: number, reason: string) => void): () => void {
-    this.#onClose.add(handler);
-    return () => {
-      this.#onClose.delete(handler);
-    };
-  }
-
-  public onError(handler: (error: Error) => void): () => void {
-    this.#onErr.add(handler);
-    return () => {
-      this.#onErr.delete(handler);
-    };
-  }
-}
-
 function makeJpegBase64(bytes = 64): string {
   return Buffer.concat([
     Buffer.from([0xff, 0xd8, 0xff]),
@@ -483,8 +422,8 @@ async function waitFor<T>(
     if (val !== undefined) {
       return val;
     }
-    await new Promise((r) => {
-      setTimeout(r, 10);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
     });
   }
   throw new Error("Timed out waiting for condition");
@@ -1186,7 +1125,7 @@ describe("Chain 2 — SshBrowsers <-> BrowserNodeRegistry <-> TaskBrowsers <-> y
         }
         set.add(handler);
         return () => {
-          set?.delete(handler);
+          set.delete(handler);
         };
       },
       onChange: (handler) => {
@@ -1198,7 +1137,8 @@ describe("Chain 2 — SshBrowsers <-> BrowserNodeRegistry <-> TaskBrowsers <-> y
     };
 
     const emitSshChange = (machineId: string) => {
-      for (const fn of [...changeListeners]) {
+      const handlers = [...changeListeners];
+      for (const fn of handlers) {
         fn(machineId);
       }
     };

@@ -20,26 +20,16 @@ import {
   browserEventTarget,
   browserHostCommandTarget,
   type BrowserCommandResult,
-  type BrowserHostCommandEvent,
   type BrowserTabState,
-  type WorkspaceBrowserEvent,
 } from "@yuki/client-contracts";
-import type { EventFrame } from "@yuki/client-wire-proto";
 import type {
   BrowserMethodName,
   DaemonNotificationName,
   ParamsOf,
   ReplyOf,
 } from "@yuki/remote-protocol";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerBrowserOps } from "../src/pipe/browser-ops";
-import {
-  createWire,
-  type WireTransport,
-} from "@yuki/host-core/pipe/wire-service";
+import { browserTestWire } from "./browser-test-wire";
 import {
   TaskBrowsers,
   type SshBrowserRpcClient,
@@ -47,6 +37,7 @@ import {
 } from "../src/tasks/browser";
 import type { BoundCheckout, Owner } from "../src/tasks/task-workspace";
 import { Refusal } from "@yuki/host-core/wire";
+import { FakeCdpSocket } from "./browser-fake-socket";
 
 /* ----------------------------------------------------- Minimal fake CDP */
 
@@ -92,10 +83,12 @@ class FakeCdpServer {
         }
         closed = true;
         this.closedProcesses += 1;
-        for (const s of [...this.#sockets]) {
-          s.close();
+        const sockets = [...this.#sockets];
+        for (const socket of sockets) {
+          socket.close();
         }
-        for (const fn of [...exitListeners]) {
+        const handlers = [...exitListeners];
+        for (const fn of handlers) {
           fn(0, null);
         }
       },
@@ -274,69 +267,6 @@ class FakeCdpServer {
   }
 }
 
-class FakeCdpSocket implements CdpSocket {
-  readonly #server: FakeCdpServer;
-  readonly #onMsg = new Set<(data: string) => void>();
-  readonly #onClose = new Set<(code: number, reason: string) => void>();
-  readonly #onErr = new Set<(error: Error) => void>();
-  #closed = false;
-
-  public constructor(server: FakeCdpServer) {
-    this.#server = server;
-  }
-
-  public send(data: string): void {
-    if (this.#closed) {
-      return;
-    }
-    queueMicrotask(() => {
-      if (!this.#closed) {
-        this.#server.handleCommand(this, data);
-      }
-    });
-  }
-
-  public deliver(data: string): void {
-    if (this.#closed) {
-      return;
-    }
-    for (const fn of [...this.#onMsg]) {
-      fn(data);
-    }
-  }
-
-  public close(code = 1000, reason = ""): void {
-    if (this.#closed) {
-      return;
-    }
-    this.#closed = true;
-    for (const fn of [...this.#onClose]) {
-      fn(code, reason);
-    }
-  }
-
-  public onMessage(handler: (data: string) => void): () => void {
-    this.#onMsg.add(handler);
-    return () => {
-      this.#onMsg.delete(handler);
-    };
-  }
-
-  public onClose(handler: (code: number, reason: string) => void): () => void {
-    this.#onClose.add(handler);
-    return () => {
-      this.#onClose.delete(handler);
-    };
-  }
-
-  public onError(handler: (error: Error) => void): () => void {
-    this.#onErr.add(handler);
-    return () => {
-      this.#onErr.delete(handler);
-    };
-  }
-}
-
 function makeJpegBase64(bytes = 64): string {
   return Buffer.concat([
     Buffer.from([0xff, 0xd8, 0xff]),
@@ -363,13 +293,14 @@ function makeBoundCheckout(input: {
   };
 }
 
-interface Harness {
-  wire: WireTransport;
+interface Harness
+  extends Pick<
+    ReturnType<typeof browserTestWire>,
+    "wire" | "events" | "tempDir"
+  > {
   browsers: TaskBrowsers;
   cdp: FakeCdpServer;
-  events: { socketId: number | undefined; frame: EventFrame }[];
   clock: { now: number; advance: (ms: number) => void };
-  tempDir: string;
   cleanup: () => Promise<void>;
 }
 
@@ -377,14 +308,8 @@ function createHarness(options?: {
   limits?: TaskBrowsersDeps["limits"];
   workspaces?: Record<string, BoundCheckout>;
 }): Harness {
-  const tempDir = mkdtempSync(join(tmpdir(), "yuki-browser-unit-"));
-  const wire = createWire();
-  const events: { socketId: number | undefined; frame: EventFrame }[] = [];
-  wire.attachSink(({ frame, socketId }) => {
-    if (frame.type === "event") {
-      events.push({ socketId, frame });
-    }
-  });
+  const testWire = browserTestWire();
+  const { tempDir, wire, events } = testWire;
   const cdp = new FakeCdpServer();
   let now = 1_700_000_000_000;
   const clock = {
@@ -399,13 +324,13 @@ function createHarness(options?: {
   const defaultWorkspaces: Record<string, BoundCheckout> = {
     "task-a": makeBoundCheckout({
       scope: "scope:task-a",
-      path: join(tempDir, "ws-a"),
+      path: testWire.path("ws-a"),
       machineId: "primary-1",
       local: true,
     }),
     "task-b": makeBoundCheckout({
       scope: "scope:task-b",
-      path: join(tempDir, "ws-b"),
+      path: testWire.path("ws-b"),
       machineId: "primary-1",
       local: true,
     }),
@@ -466,7 +391,6 @@ function createHarness(options?: {
         },
       }),
   });
-  const unreg = registerBrowserOps(wire, browsers);
 
   return {
     wire,
@@ -475,12 +399,7 @@ function createHarness(options?: {
     events,
     clock,
     tempDir,
-    cleanup: async () => {
-      unreg();
-      await browsers.dispose();
-      wire.dispose();
-      rmSync(tempDir, { recursive: true, force: true });
-    },
+    cleanup: testWire.register(browsers),
   };
 }
 
@@ -830,8 +749,8 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
       mode: "attach",
       attachPort: 9222,
     });
-    await new Promise((r) => {
-      setTimeout(r, 10);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
     });
 
     const cmdEvent = h.events.find(
@@ -840,10 +759,17 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
         ev.frame.target === reg.commandTarget &&
         ev.frame.name === BROWSER_HOST_COMMAND_EVENT_NAME,
     );
-    expect(cmdEvent).toBeDefined();
-    const cmdPayload = expectPresent(cmdEvent).frame
-      .data as BrowserHostCommandEvent;
-    expect(cmdPayload.command.kind).toBe("open");
+
+    const cmdPayload = expectPresent(cmdEvent).frame.data;
+    expect(cmdPayload).toMatchObject({ command: { kind: "open" } });
+    if (
+      cmdPayload === null ||
+      typeof cmdPayload !== "object" ||
+      !("commandId" in cmdPayload) ||
+      typeof cmdPayload.commandId !== "string"
+    ) {
+      throw new TypeError("Expected an open command identifier");
+    }
 
     const openState: BrowserTabState = {
       browserId: "client-tab-1",
@@ -973,35 +899,27 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
     );
     expect(framesFor1.length).toBeGreaterThanOrEqual(1);
     expect(framesFor2.length).toBeGreaterThanOrEqual(1);
-    expect(
-      (
-        expectPresent(framesFor1[0]).frame.data as WorkspaceBrowserEvent & {
-          kind: "frame";
-        }
-      ).viewerId,
-    ).toBe("v1");
-    expect(
-      (
-        expectPresent(framesFor2[0]).frame.data as WorkspaceBrowserEvent & {
-          kind: "frame";
-        }
-      ).viewerId,
-    ).toBe("v2");
+    expect(expectPresent(framesFor1[0]).frame.data).toHaveProperty(
+      "viewerId",
+      "v1",
+    );
+    expect(expectPresent(framesFor2[0]).frame.data).toHaveProperty(
+      "viewerId",
+      "v2",
+    );
 
     // Client 1 disconnects -> viewerCount drops to 1, tab stays alive!
     h.wire.dropSocket(1);
-    await new Promise((r) => {
-      setTimeout(r, 10);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
     });
-    expect(
-      expectPresent((await h.browsers.list("task-a", undefined)).browsers[0])
-        .viewerCount,
-    ).toBe(1);
+    const afterClose = await h.browsers.list("task-a", undefined);
+    expect(expectPresent(afterClose.browsers[0]).viewerCount).toBe(1);
 
     // Client 2 disconnects -> viewerCount drops to 0, tab STILL stays alive!
     h.wire.dropSocket(2);
-    await new Promise((r) => {
-      setTimeout(r, 10);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
     });
     const listed = await h.browsers.list("task-a", undefined);
     expect(listed.browsers).toHaveLength(1);

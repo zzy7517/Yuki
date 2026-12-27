@@ -568,7 +568,7 @@ describeWithChrome(
           .split("\n")
           .find((row) => row.includes(label) && /\[ref=@e\d+\b/u.test(row));
         const match = line?.match(/\[ref=(@e\d+)\b/u);
-        if (match?.[1] === undefined || match?.[1] === "") {
+        if (match?.[1] === undefined || match[1] === "") {
           throw new Error(
             `Could not find ref for "${label}" in:\n${snap.tree}`,
           );
