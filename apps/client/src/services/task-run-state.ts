@@ -1,5 +1,5 @@
 import type { TaskRunStatus } from "@yuki/client-contracts";
-import { uiText } from "../../i18n";
+import { uiText } from "../i18n";
 
 /** A message key naming a state. */
 type Word = Parameters<typeof uiText>[0];

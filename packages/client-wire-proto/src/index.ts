@@ -45,13 +45,14 @@ export interface CallFrame {
  * Subscribe to a target's state and events (idempotent).
  *
  * `filter` narrows the *events* a subscriber receives (a substring of the event name, so
- * `tool` catches the `tool:*` family); state is never filtered, because a panel that asked for
- * a target's state asked for the whole of it. Absent means everything.
+ * `tool` catches the `tool:*` family). State is independent of this filter.
  */
 interface SubscribeFrame {
   op: "subscribe";
   target: string;
   filter?: string;
+  /** Request the target's compact state if supported. Older hosts send the full state. */
+  compact?: boolean;
 }
 
 interface UnsubscribeFrame {

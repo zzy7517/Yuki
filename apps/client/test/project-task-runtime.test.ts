@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { taskExecutorRuntime } from "../src/pages/tasks/facts";
+import { taskExecutorRuntime } from "../src/services/task-facts";
 
 const agents = new Map([
   ["ada", { runtime: "codex" }],

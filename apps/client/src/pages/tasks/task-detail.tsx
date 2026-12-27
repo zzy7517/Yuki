@@ -113,7 +113,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     onAccessLost={props.onClose}
                     onCloseTask={props.onClose}
                     taskSession={{
-                      taskId: id().taskId,
+                      taskId: () => id().taskId,
                       header,
                       title: () => `#${state.task()?.number}`,
                       runStarts: state.runStarts,

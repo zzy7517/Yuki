@@ -19,6 +19,7 @@ import { stateDiff } from "@yuki/client-wire-proto";
 
 /** What one subscriber holds, as far as this sender knows. */
 interface Baseline {
+  compact: boolean;
   revisions: Record<string, string> | undefined;
   /** The event-name filter this subscriber asked for, if any. */
   filter?: string | undefined;
@@ -26,7 +27,7 @@ interface Baseline {
 
 interface StateSenderOptions {
   /** Look one target's state up. Undefined means the target shows nothing (any more). */
-  snapshot: (target: string) => StateSnapshot | undefined;
+  snapshot: (target: string, compact: boolean) => StateSnapshot | undefined;
   /** Diagnostics: a push for a target nobody has. */
   warn?: (message: string) => void;
   /**
@@ -56,6 +57,7 @@ export interface StateSender {
     socketId: number,
     target: string,
     filter?: string,
+    compact?: boolean,
   ) => ServerFrame[];
   /** The event filter a socket asked for on a target. */
   filterOf: (socketId: number, target: string) => string | undefined;
@@ -66,6 +68,11 @@ export interface StateSender {
   subscriptions: (socketId: number) => string[];
   /** Say that a target's state may have moved: whoever is behind gets what it is missing. */
   push: (target: string) => AddressedFrame[];
+  /** Share a projection only among subscribers ready in this synchronous push. */
+  forEachSubscriber: (
+    target: string,
+    visit: (socketId: number) => void,
+  ) => void;
   /**
    * What one socket is owed for one target, right now — the same decision `push` makes,
    * for one subscriber, without advancing its baseline until `commit()` runs. `undefined`
@@ -94,6 +101,9 @@ export interface StateSender {
 export function createStateSender(options: StateSenderOptions): StateSender {
   /** socket → target → what that socket holds. */
   const subscriptions = new Map<number, Map<string, Baseline>>();
+  let batch:
+    | { target: string; snapshots: Map<boolean, StateSnapshot | undefined> }
+    | undefined = undefined;
 
   const diffFor = (
     socketId: number,
@@ -137,30 +147,21 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     return computed.addressed;
   };
 
-  return {
-    subscribe(socketId, target, filter): ServerFrame[] {
+  const sender: StateSender = {
+    subscribe(socketId, target, filter, compact = false): ServerFrame[] {
       const held = subscriptions.get(socketId) ?? new Map<string, Baseline>();
       subscriptions.set(socketId, held);
-      // Already watching: if it already holds a baseline it is current by construction, so
-      // nothing is owed. If its baseline is still undefined (subscribed before registration or
-      // reset after unregister), try delivering the initial snapshot now.
       const watching = held.get(target);
-      if (watching !== undefined) {
+      if (watching?.compact === compact && watching.revisions !== undefined) {
         watching.filter = filter;
-        if (watching.revisions !== undefined) return [];
-        const snapshot = options.snapshot(target);
-        if (snapshot === undefined) return [];
-        const addressed = frameFor(socketId, target, 1, snapshot, watching);
-        return addressed === undefined ? [] : [addressed.frame];
+        return [];
       }
-      const baseline: Baseline = {
-        revisions: undefined,
-        ...(filter === undefined ? {} : { filter }),
-      };
+      // Changing the view replaces the whole state, including any sections now omitted.
+      const baseline: Baseline = { revisions: undefined, filter, compact };
       held.set(target, baseline);
-      const snapshot = options.snapshot(target);
+      const snapshot = options.snapshot(target, compact);
       if (snapshot === undefined) {
-        if (options.warnOnMissingState !== false)
+        if (watching === undefined && options.warnOnMissingState !== false)
           options.warn?.(
             `[pipe] subscribe to a target with no state: ${target}`,
           );
@@ -189,25 +190,41 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     },
 
     push(target): AddressedFrame[] {
-      const snapshot = options.snapshot(target);
-      if (snapshot === undefined) {
-        options.warn?.(`[pipe] state push for a target nobody has: ${target}`);
-        return [];
-      }
       const out: AddressedFrame[] = [];
-      for (const [socketId, targets] of subscriptions) {
-        const baseline = targets.get(target);
-        if (baseline === undefined) continue;
-        const addressed = frameFor(socketId, target, 1, snapshot, baseline);
-        if (addressed !== undefined) out.push(addressed);
-      }
+      sender.forEachSubscriber(target, (socketId) => {
+        const delivery = sender.pending(socketId, target);
+        if (delivery !== undefined) {
+          out.push({ socketId, frame: delivery.frame });
+          delivery.commit();
+        }
+      });
       return out;
+    },
+
+    forEachSubscriber(target, visit): void {
+      // A nested push supersedes this read. Never restore an older snapshot.
+      batch = { target, snapshots: new Map() };
+      try {
+        for (const { socketId } of sender.watchersOf(target)) {
+          if (sender.watches(socketId, target)) {
+            visit(socketId);
+          }
+        }
+      } finally {
+        batch = undefined;
+      }
     },
 
     pending(socketId, target): PendingFrame | undefined {
       const baseline = subscriptions.get(socketId)?.get(target);
       if (baseline === undefined) return undefined;
-      const snapshot = options.snapshot(target);
+      const { compact } = baseline;
+      const snapshots = batch?.target === target ? batch.snapshots : undefined;
+      const snapshot =
+        snapshots?.has(compact) === true
+          ? snapshots.get(compact)
+          : options.snapshot(target, compact);
+      snapshots?.set(compact, snapshot);
       if (snapshot === undefined) return undefined;
       const computed = diffFor(socketId, target, 1, snapshot, baseline);
       if (computed === undefined) return undefined;
@@ -222,9 +239,13 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     },
 
     resetTarget(target): void {
+      batch = undefined;
       for (const targets of subscriptions.values()) {
         const baseline = targets.get(target);
-        if (baseline !== undefined) baseline.revisions = undefined;
+        if (baseline !== undefined) {
+          // An older delivery still in the sink must not commit after this reset.
+          targets.set(target, { ...baseline, revisions: undefined });
+        }
       }
     },
 
@@ -252,4 +273,5 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       return count;
     },
   };
+  return sender;
 }

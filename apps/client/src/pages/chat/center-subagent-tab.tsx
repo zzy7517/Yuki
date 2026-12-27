@@ -46,7 +46,7 @@ import {
   nativeChildStatusKind,
   nativeChildStatusLabel,
   nativeChildStatusTone,
-} from "./children";
+} from "../../services/native-child-status";
 import {
   ConversationOutline,
   createConversationOutline,

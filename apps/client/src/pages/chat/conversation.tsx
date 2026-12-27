@@ -109,7 +109,10 @@ import { InsertMessage } from "./insert-message";
 import { type AgentPicker, InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
 import { HomeLeaderUnsupported } from "./leader-unsupported";
-import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
+import {
+  ResetProjectDialog,
+  resetRefusalText,
+} from "../../components/reset-project-dialog";
 import {
   conversationQuestions,
   questionRowIndex,
@@ -222,7 +225,7 @@ export function Conversation(props: {
   focusComposer?: boolean;
   /** Execution chats and historical task notes share the same header and run state. */
   taskSession?: {
-    taskId: string;
+    taskId: () => string;
     header: () => JSX.Element;
     title: () => string;
     runStarts: () => ReadonlyMap<string, number>;
@@ -581,7 +584,7 @@ export function Conversation(props: {
       props.taskSession ? host.pending() : sourceQuestions(host, props.id),
       props.id,
       props.taskSession?.questionRuns(),
-      props.taskSession?.taskId,
+      props.taskSession?.taskId(),
     ),
   );
   const asking = () => questions().strip;

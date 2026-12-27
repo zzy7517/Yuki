@@ -30,7 +30,6 @@ import type { InputImage, InputOrigin } from "@botiverse/oar";
 import {
   isPictureType,
   messageArtifactCitationsOf,
-  type ChatAsk,
   type MessageArtifactCitation,
   type MessageView,
   type SendResult,
@@ -54,15 +53,11 @@ import {
   Sessions,
   Unavailable,
   type HeldLanding,
-  type Live,
   type SessionRecord,
 } from "../sessions";
 import {
-  INTERRUPTED_TURN_CONTINUATION_EVENT,
   INTERRUPTED_TURN_CONTINUATION_TEXT,
-  interruptedTurnContinuationId,
   isInterruptedTurnContinuationMessage,
-  planChatInterruptedContinuation,
 } from "../sessions/interrupted-turn-continuation";
 import { explain } from "../sessions/failure";
 import {
@@ -76,7 +71,6 @@ import type {
   HeldTurn,
   RunOutcome,
   StoredTurnContextSources,
-  TurnOptions,
 } from "../sessions";
 import { laneKey, messageOf, newId, type Store } from "../store";
 import { Refusal } from "../wire";
@@ -99,11 +93,9 @@ import { TurnQueue } from "./turn-queue";
 import { ConversationRecipients } from "./recipients";
 import { joinedReplyOf } from "./joined-replies";
 import { SteerDeliveries } from "./steers";
-import {
-  Running,
-  type ConversationSchedule,
-  type Execution,
-} from "./execution";
+import type { Running, ConversationSchedule, Execution } from "./execution";
+import { ReplyRuns, type TurnDestination, type TurnInput } from "./reply-runs";
+import { ReplyRecovery } from "./reply-recovery";
 import { replyOf } from "./reply";
 import {
   type ConversationRecord,
@@ -377,19 +369,7 @@ export class Engine {
         daemonHosted?(machineId: string | null): boolean;
       }
     | undefined;
-  /** Ordinary chat replies left running on a daemon-hosted machine when the host restarted. */
-  readonly #awayChats = new Map<
-    string,
-    {
-      conversationId: string;
-      agentId: string;
-      machineId: string;
-      sessionId: string;
-      ready: PromiseWithResolvers<
-        { standing: "online" } | { standing: "down" } | { standing: "closing" }
-      >;
-    }
-  >();
+  readonly #recovery: ReplyRecovery;
   /** Conversations currently resetting, rewinding, or switching sessions: concurrent sends wait. */
   readonly #clearing = new Map<string, Promise<void>>();
   /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
@@ -417,8 +397,7 @@ export class Engine {
       conversationId: string | null;
     }
   >();
-  /** The reply each lane has under way. */
-  readonly #running = new Map<string, Running>();
+  readonly #runs: ReplyRuns;
   /** Native fork anchors carried from a committed fork draft to its first turn. */
   readonly #pendingForks = new Map<string, ForkDraftSpec>();
   readonly #globalLeader: EngineDeps["globalLeader"];
@@ -454,6 +433,17 @@ export class Engine {
       this.#conversations,
     );
     this.#steers.recover();
+    this.#recovery = new ReplyRecovery(this, {
+      ...deps,
+      scheduleOf: (row): ConversationSchedule | undefined =>
+        this.#scheduleOf(row),
+      schedule: (chat, agent, reply): void => {
+        this.#schedule(chat, agent, reply);
+      },
+      ended: (id): void => {
+        this.#ended(id);
+      },
+    });
     this.#agents = deps.agents;
     this.#projects = deps.projects;
     this.#sessions = deps.sessions;
@@ -475,11 +465,12 @@ export class Engine {
       timeline: deps.timeline,
       conversations: deps.conversations,
       sessions: deps.sessions,
-      sessionId: (chat, agent) =>
-        this.#running.get(laneKey(chat, agent))?.sessionId,
+      sessionId: (chat, agent): string | undefined =>
+        this.#runs.current(chat, agent)?.sessionId,
       changed: deps.changed,
       onAsks: deps.onAsks,
     });
+    this.#runs = new ReplyRuns(deps, this.#steers, this.questions);
     this.#globalLeader = deps.globalLeader;
     this.#leaderInstructions = deps.leaderInstructions;
     this.#memoryNote = deps.memoryNote;
@@ -591,7 +582,7 @@ export class Engine {
 
   /** Latest model response boundary in the active lane, if exposed by the runtime. */
   lookupWaveSeq(conversationId: string, agentId: string): number | undefined {
-    const running = this.#running.get(laneKey(conversationId, agentId));
+    const running = this.#runs.current(conversationId, agentId);
     return running && this.#sessions.live(running.sessionId)?.lookupWaveSeq;
   }
 
@@ -607,11 +598,10 @@ export class Engine {
    * conversation reset/switch (`#clearing`). Used by non-interrupting delivery batchers.
    */
   isLaneBusy(conversationId: string, agentId: string): boolean {
-    const key = laneKey(conversationId, agentId);
     return (
       this.#clearing.has(conversationId) ||
       this.#chatTurns.has(conversationId, agentId) ||
-      this.#running.has(key) ||
+      this.#runs.current(conversationId, agentId) !== undefined ||
       this.#timeline
         .active(conversationId)
         .some((row) => row.agentId === agentId)
@@ -1047,7 +1037,7 @@ export class Engine {
   /** A submitted report closes the turn to new input, even while the
    * runtime is finishing its last output. */
   #joinable(conversationId: string, agentId: string): Running | undefined {
-    const running = this.#running.get(laneKey(conversationId, agentId));
+    const running = this.#runs.current(conversationId, agentId);
     if (!running || running.stopped) return;
     const reply = this.#timeline.get(running.replyId);
     // Steering a local follow-up into a mirrored reply would send it off the host.
@@ -1065,377 +1055,12 @@ export class Engine {
     return;
   }
 
-  /** Whether an in-flight non-task chat reply can be rejoined on a daemon-hosted machine after restart. */
-  #canRejoinChat(row: MessageRecord): {
-    conversationId: string;
-    agentId: string;
-    machineId: string;
-    sessionId: string;
-  } | null {
-    if (
-      (row.status !== "working" && row.status !== "waiting_for_input") ||
-      row.agentId === null ||
-      this.#scheduleOf(row)
-    )
-      return null;
-    const agent = this.#agents.get(row.agentId);
-    if (!agent) return null;
-    const machineId = agent.machineId ?? this.#machines?.primaryId ?? null;
-    if (
-      machineId === null ||
-      this.#machines?.daemonHosted?.(machineId) !== true
-    )
-      return null;
-    const participant = this.#conversations.participant(
-      row.conversationId,
-      row.agentId,
-    );
-    const session =
-      participant?.sessionId == null
-        ? undefined
-        : this.#sessions.get(participant.sessionId);
-    if (!session || session.retired || session.nativeId === null) return null;
-    return {
-      conversationId: row.conversationId,
-      agentId: row.agentId,
-      machineId,
-      sessionId: session.id,
-    };
+  recover(): void {
+    this.#recovery.recover();
   }
 
-  /** A queued input, a scheduler, or a daemon-hosted chat reply may still own the reply. Apply the
-   * same recovery rule on graceful shutdown and after an abrupt exit. */
-  #failInterrupted() {
-    return this.#timeline.failInterrupted(
-      RESTART_TEXT,
-      (row) =>
-        (row.status === "queued" && this.queue.pending(row.id)) ||
-        (this.#scheduleOf(row)?.recovers(row) ?? false) ||
-        this.#canRejoinChat(row) !== null,
-    );
-  }
-
-  /** Recover explicit single-agent queue entries and register daemon-hosted chat replies for reattach. */
-  recover() {
-    // Capture in-flight non-rejoinable working turns (already accepted by a runtime via `runFrom`)
-    // before `#failInterrupted()` settles them, for one-shot crash continuation.
-    const crashedReplies: string[] = [];
-    for (const row of this.#timeline.active()) {
-      if (
-        row.author === "agent" &&
-        row.status === "working" &&
-        typeof row.data.runFrom === "number" &&
-        this.#canRejoinChat(row) === null &&
-        !this.#scheduleOf(row)
-      ) {
-        crashedReplies.push(row.id);
-      }
-    }
-    const touched = this.#failInterrupted();
-    if (touched.length) this.#changed(touched);
-    for (const row of this.#timeline.active()) {
-      const info = this.#canRejoinChat(row);
-      if (info !== null) {
-        const ready = Promise.withResolvers<
-          | { standing: "online" }
-          | { standing: "down" }
-          | { standing: "closing" }
-        >();
-        const entry = { ...info, ready };
-        this.#awayChats.set(row.id, entry);
-        void this.#rejoinChatReply(row.id, entry).catch((error: unknown) =>
-          this.#warn(
-            `[conversations] could not rejoin chat reply ${row.id}: ${messageOf(error)}`,
-          ),
-        );
-      }
-    }
-    for (const row of this.queue.replies())
-      this.#schedule(row.conversation_id, row.agent_id, row.id);
-    for (const replyId of crashedReplies) {
-      this.#maybeContinueInterruptedChat(replyId);
-    }
-  }
-
-  /** Rejoin any ordinary chat turns left running on `machineId` once its daemon is online. */
   rejoinMachine(machineId: string): void {
-    if (this.#closing) return;
-    const standing =
-      this.#machines?.standing?.(machineId) ??
-      (this.#machines?.online(machineId) ? "online" : "down");
-    if (standing === "trying") return;
-    for (const [replyId, info] of [...this.#awayChats]) {
-      if (info.machineId !== machineId) continue;
-      this.#awayChats.delete(replyId);
-      info.ready.resolve({ standing });
-    }
-  }
-
-  #stopAwayReply(reply: MessageRecord): void {
-    this.questions.drop(reply.id);
-    if (this.#timeline.transition(reply.id, ["stopping"], "stopped")) {
-      this.#ended(reply.id);
-      this.#changed([reply.conversationId]);
-    }
-  }
-
-  #failRestart(reply: MessageRecord): void {
-    const current = this.#timeline.get(reply.id);
-    this.questions.drop(reply.id);
-    if (current === undefined || ENDED.has(current.status)) return;
-    const base = { ...current.data };
-    delete base.ask;
-    this.#timeline.finish(reply.id, {
-      status: "failed",
-      text: current.text || RESTART_TEXT,
-      data: { ...base, code: "restart" },
-    });
-    this.#ended(reply.id);
-  }
-
-  #maybeContinueInterruptedChat(replyId: string): void {
-    if (this.#closing) return;
-    const reply = this.#timeline.get(replyId);
-    if (reply === undefined || reply.agentId === null) return;
-    const agentId = reply.agentId;
-    const conversation = this.#conversations.get(reply.conversationId);
-    const project =
-      conversation === undefined
-        ? undefined
-        : this.#projects.get(conversation.projectId);
-    const agent = this.#agents.get(agentId);
-    const participant =
-      conversation === undefined
-        ? undefined
-        : this.#conversations.participant(conversation.id, agentId);
-    const session =
-      participant?.sessionId == null
-        ? undefined
-        : this.#sessions.get(participant.sessionId);
-    const hasNativeSession =
-      session !== undefined && !session.retired && session.nativeId !== null;
-    const agentAvailable =
-      agent !== undefined &&
-      participant !== undefined &&
-      (conversation?.directAgentId === undefined ||
-        directRecipient(conversation) === agentId);
-    const triggerId = reply.replyToId;
-    const trigger =
-      triggerId === null ? undefined : this.#timeline.get(triggerId);
-    const direct =
-      conversation !== undefined &&
-      isSoloChat(
-        conversation,
-        project,
-        this.#conversations.participants(conversation.id).length,
-      );
-    const isSlashCommand =
-      trigger !== undefined &&
-      direct &&
-      filesOfRow(trigger).length === 0 &&
-      runtimeSlash(trigger.text) !== undefined;
-    const continuationId = interruptedTurnContinuationId(reply.id);
-    const continuationExists = this.#timeline.get(continuationId) !== undefined;
-    const hasNewerUserMessage =
-      conversation !== undefined && trigger !== undefined
-        ? this.#timeline
-            .after(conversation.id, trigger.seq)
-            .some(
-              (row) =>
-                row.author === "user" &&
-                row.kind === "message" &&
-                joinedReplyOf(row.data, agentId) !== reply.id,
-            )
-        : false;
-    const queuedCount =
-      conversation === undefined
-        ? 0
-        : this.#timeline
-            .active(conversation.id)
-            .filter(
-              (row) =>
-                row.id !== reply.id &&
-                row.agentId === agentId &&
-                row.status === "queued",
-            ).length +
-          (this.queue
-            .replies()
-            .some(
-              (queued) =>
-                queued.conversation_id === conversation.id &&
-                queued.agent_id === agentId,
-            )
-            ? 1
-            : 0);
-    const plan = planChatInterruptedContinuation({
-      interruptedReplyId: reply.id,
-      interruptedTriggerId: triggerId,
-      interruptedByProcessEnd: true,
-      hasNativeSession,
-      trigger:
-        trigger === undefined
-          ? undefined
-          : {
-              id: trigger.id,
-              author: trigger.author,
-              kind: trigger.kind,
-              seq: trigger.seq,
-              isSlashCommand,
-              data: trigger.data,
-            },
-      reply: {
-        id: reply.id,
-        agentId: reply.agentId,
-        seq: reply.seq,
-        data: reply.data,
-      },
-      conversation:
-        conversation === undefined
-          ? undefined
-          : {
-              id: conversation.id,
-              archived: conversation.archived,
-              scope: conversation.scope,
-              kind: conversation.kind,
-            },
-      projectArchived: project === undefined || project.archived,
-      agentAvailable,
-      continuationExists,
-      hasNewerUserMessage,
-      queuedCount,
-    });
-    if (plan.kind !== "continue") return;
-    const placed = this.#store.transaction(() => {
-      if (this.#timeline.get(plan.continuationId) !== undefined)
-        return undefined;
-      const systemRow = this.#timeline.append({
-        id: plan.continuationId,
-        conversationId: reply.conversationId,
-        kind: "system",
-        author: "system",
-        text: plan.text,
-        rootMessageId: plan.continuationId,
-        data: {
-          event: INTERRUPTED_TURN_CONTINUATION_EVENT,
-          interruptedTurnId: plan.interruptedReplyId,
-          woke: [plan.agentId],
-          joined: [],
-        },
-      });
-      return this.#timeline.append({
-        conversationId: reply.conversationId,
-        kind: "message",
-        author: "agent",
-        agentId: plan.agentId,
-        status: "queued",
-        rootMessageId: systemRow.id,
-        replyToId: systemRow.id,
-        data: {
-          continuationOf: plan.interruptedReplyId,
-        },
-      });
-    });
-    if (placed === undefined) return;
-    this.#schedule(reply.conversationId, plan.agentId, placed.id);
-    this.#changed([reply.conversationId]);
-  }
-
-  async #rejoinChatReply(
-    replyId: string,
-    info: {
-      conversationId: string;
-      agentId: string;
-      machineId: string;
-      sessionId: string;
-      ready: PromiseWithResolvers<
-        { standing: "online" } | { standing: "down" } | { standing: "closing" }
-      >;
-    },
-  ): Promise<void> {
-    await this.inSequence(info.conversationId, info.agentId, async () => {
-      const state = await info.ready.promise;
-      if (state.standing === "closing" || this.#closing) return;
-      const reply = this.#timeline.get(replyId);
-      if (reply === undefined) return;
-      if (state.standing === "down") {
-        if (reply.status === "stopping") {
-          this.#stopAwayReply(reply);
-          return;
-        }
-        if (
-          reply.status === "working" ||
-          reply.status === "waiting_for_input"
-        ) {
-          const continuable =
-            reply.status === "working" &&
-            typeof reply.data.runFrom === "number" &&
-            info.machineId === this.#machines?.primaryId;
-          this.#failRestart(reply);
-          this.#changed([reply.conversationId]);
-          if (continuable) this.#maybeContinueInterruptedChat(reply.id);
-        }
-        return;
-      }
-      if (
-        reply.status !== "working" &&
-        reply.status !== "waiting_for_input" &&
-        reply.status !== "stopping"
-      )
-        return;
-      const conversation = this.#conversations.get(info.conversationId);
-      const agent = this.#agents.get(info.agentId);
-      const session = this.#sessions.get(info.sessionId);
-      if (!conversation || !agent || !session) {
-        if (reply.status === "stopping") this.#stopAwayReply(reply);
-        else {
-          this.#failRestart(reply);
-          this.#changed([reply.conversationId]);
-        }
-        return;
-      }
-      const taken = await this.#sessions.resumeChat(session, agent);
-      if ("gone" in taken) {
-        const current = this.#timeline.get(replyId) ?? reply;
-        if (current.status === "stopping") this.#stopAwayReply(current);
-        else {
-          const continuable =
-            current.status === "working" &&
-            typeof current.data.runFrom === "number";
-          this.#failRestart(current);
-          this.#changed([conversation.id]);
-          if (continuable) this.#maybeContinueInterruptedChat(current.id);
-        }
-        return;
-      }
-      const direct = isSoloChat(
-        conversation,
-        this.#projects.get(conversation.projectId),
-        this.#conversations.participants(conversation.id).length,
-      );
-      await this.turn(
-        {
-          agent,
-          name: conversation.name,
-          session,
-          live: taken.live,
-          resumed: taken.outcome,
-        },
-        {
-          prompt: "",
-          images: [],
-          options: { hostQuestions: direct },
-          go: () =>
-            !this.#closing &&
-            this.#timeline.get(replyId)?.status !== "stopping",
-        },
-        {
-          reply: this.#timeline.get(replyId) ?? reply,
-          conversation,
-          agent,
-          seen: undefined,
-        },
-      );
-    });
+    this.#recovery.rejoinMachine(machineId);
   }
 
   /** Recheck the same turn after loading files. A report, stop, or new
@@ -1865,7 +1490,9 @@ export class Engine {
     if (withdrawals.length) {
       // A steer can be rejected while the runtime takes back held inputs. The
       // stop already covers it, even though the session must not be aborted yet.
-      for (const row of rows) this.#runningFor(row)?.markStopping();
+      for (const row of rows) {
+        this.#runs.forReply(row)?.markStopping();
+      }
       await settlesWithin(Promise.all(withdrawals), this.#stopGraceMs);
     }
     return rows.flatMap(
@@ -1903,14 +1530,8 @@ export class Engine {
       ["working", "waiting_for_input"],
       "stopping",
     );
-    this.#runningFor(row)?.stop(this.#closing ? "closing" : "interrupt");
+    this.#runs.forReply(row)?.stop(this.#closing ? "closing" : "interrupt");
     return [this.#timeline.get(row.id) ?? row];
-  }
-
-  #runningFor(row: MessageRecord): Running | undefined {
-    if (row.agentId === null) return;
-    const running = this.#running.get(laneKey(row.conversationId, row.agentId));
-    return running?.replyId === row.id ? running : undefined;
   }
 
   /* ---------------------------------------------------------------- running */
@@ -1967,10 +1588,6 @@ export class Engine {
         onStart: ({ runFrom, sessionId }) => {
           this.#nativeHeldReplies.delete(reply.id);
           const key = laneKey(conversation.id, agentId);
-          const previous = this.#running.get(key);
-          if (previous !== undefined && previous.replyId !== reply.id) {
-            void previous.finish();
-          }
           const row = this.#timeline.get(reply.id);
           if (row === undefined || row.status !== "queued") {
             void this.#sessions.stop(sessionId);
@@ -1983,12 +1600,7 @@ export class Engine {
             this.#timeline.get(reply.id) ?? reply,
             conversation,
           );
-          this.#running.set(
-            key,
-            new Running(this.#sessions, reply.id, sessionId, {
-              withdraw: (id) => this.#steers.withdraw(id),
-            }),
-          );
+          this.#runs.startHeld(key, reply.id, sessionId);
           this.#changed([conversation.id]);
         },
         onAsk: (ask) => this.questions.observe(conversation.id, reply.id, ask),
@@ -2059,11 +1671,7 @@ export class Engine {
       } finally {
         this.#nativeHeldReplies.delete(replyId);
         this.#recalls.finish(key, replyId);
-        const running = this.#running.get(key);
-        if (running?.replyId === replyId) {
-          this.#running.delete(key);
-          await running.finish();
-        }
+        await this.#runs.finishHeld(key, replyId);
         this.#changed([conversationId]);
       }
     });
@@ -2344,7 +1952,7 @@ export class Engine {
       landed = await this.#sessions.sendHeld(sessionId, reply.id);
       if (landed === "rejected") return "rejected";
       if (landed !== "steered") continue;
-      const running = this.#running.get(laneKey(conversationId, agentId));
+      const running = this.#runs.current(conversationId, agentId);
       if (running !== undefined && running.replyId !== reply.id) {
         const current = this.#timeline.get(message.id) ?? message;
         this.#timeline.setData(message.id, {
@@ -2866,7 +2474,7 @@ export class Engine {
       };
 
       // Open the session before preparing ordinary turns so `live.takesImages` is authoritative
-      // and `#running` is registered before slow open, memory, or upload awaits. Only a slash
+      // and the reply is registered before slow open, memory, or upload awaits. Only a slash
       // command needs `verbatim`/`compact` decided before `turn()` dispatches to `compact()`.
       let eager: Awaited<ReturnType<typeof compose>> | undefined;
       if (isContinuation && !fresh) {
@@ -3053,213 +2661,32 @@ export class Engine {
    * chat row. All visible replies share the same state transitions. */
   async turn(
     work: Execution,
-    input: {
-      prompt: string;
-      images: readonly InputImage[];
-      /** Build prompt and images after opening the session when image support is negotiated at open. */
-      prepare?: (live: Live) => Promise<{
-        prompt: string;
-        images: readonly InputImage[];
-        contextSources?: StoredTurnContextSources | undefined;
-        seen?: number | undefined;
-        accepted?: (() => void) | undefined;
-      }>;
-      go: () => boolean;
-      compact?: boolean;
-      finalAnswerPrompt?: (rows: RunOutcome["rows"]) => string | undefined;
-      options: TurnOptions;
-      /** Said when the runtime begins the turn: what its prompt told of is taken as told. */
-      accepted?: (() => void) | undefined;
-    },
-    destination:
-      | { privateId: string }
-      | {
-          conversation: ConversationRecord;
-          reply: MessageRecord;
-          agent: AgentSnapshot;
-          seen: number | undefined;
-          /** Called synchronously once the reply is `working` and `work.active` is registered, before broadcasting. */
-          onWorking?: (() => void) | undefined;
-        },
+    input: TurnInput,
+    destination: TurnDestination,
   ): Promise<RunOutcome & { failureText?: string }> {
-    const { session, agent, name } = work;
-    const target = "reply" in destination ? destination : undefined;
-    const replyId =
-      "reply" in destination ? destination.reply.id : destination.privateId;
-    let resolvedSeen = target?.seen;
-    let resolvedAccepted = input.accepted;
-    if (target) {
-      // A stop may arrive while files are loading. A reattached turn is
-      // already running and must be drained even if a stop is pending.
-      if (
-        !this.#timeline.transition(replyId, ["queued"], "working") &&
-        work.resumed === undefined
-      )
-        return { end: { status: "aborted" }, rows: [] };
-      this.#conversations.attachSession(
-        target.conversation.id,
-        agent.id,
-        session.id,
-      );
-      // An unsuccessful first launch must still hand off history on retry.
-      if (
-        resolvedSeen !== undefined &&
-        (!target.conversation.directAgentId ||
-          !target.conversation.ownContext ||
-          work.resumed !== undefined)
-      )
-        this.#conversations.setSeen(
-          target.conversation.id,
-          agent.id,
-          resolvedSeen,
-        );
+    const turn = this.#runs.begin(work, destination);
+    if (!turn) {
+      return { end: { status: "aborted" }, rows: [] };
     }
-    const running = new Running(this.#sessions, replyId, session.id, {
-      started: work.resumed !== undefined,
-      withdraw: (id) => this.#steers.withdraw(id),
-    });
-    work.active = running;
-    const key = target && laneKey(target.conversation.id, agent.id);
-    if (target && key) {
-      const previous = this.#running.get(key);
-      if (previous !== undefined && previous.replyId !== replyId) {
-        void previous.finish();
-      }
-      this.#running.set(key, running);
-      target.onWorking?.();
-      this.#changed([target.conversation.id]);
-      if (!this.#scheduleFor(target.conversation))
-        this.#product?.onWorking(
-          this.#timeline.get(running.replyId) ?? target.reply,
-          target.conversation,
-        );
-    }
+    const { target, onAsk } = turn;
     try {
-      const hooks = {
-        go: input.go,
-        onStart: ({
-          sessionId,
-          runFrom,
-        }: {
-          sessionId: string;
-          runFrom: number;
-        }) => {
-          running.sessionId = sessionId;
-          resolvedAccepted?.();
-          // A runtime can reopen in a replacement session between turns.
-          const opened = this.#sessions.live(sessionId);
-          if (opened) {
-            work.live = opened;
-            work.session = opened.record;
-          }
-          work.onStart?.(work.session);
-          if (target) {
-            if (
-              resolvedSeen !== undefined &&
-              target.conversation.directAgentId &&
-              target.conversation.ownContext
-            )
-              this.#conversations.setSeen(
-                target.conversation.id,
-                agent.id,
-                resolvedSeen,
-              );
-            const row = this.#timeline.get(running.replyId);
-            if (row) {
-              this.#conversations.attachSession(
-                row.conversationId,
-                agent.id,
-                sessionId,
-              );
-              this.#timeline.setData(row.id, { ...row.data, runFrom });
-              this.#changed([row.conversationId]);
-            }
-          }
-          running.markStarted(sessionId);
-        },
-        images: input.images,
-        ...input.options,
-        ...(target
-          ? {
-              onAsk: (ask: ChatAsk | null) =>
-                this.questions.observe(
-                  target.conversation.id,
-                  running.replyId,
-                  ask,
-                ),
-            }
-          : {}),
-      };
-      let outcome: RunOutcome;
-      if (work.resumed !== undefined) {
-        work.live?.watchAsk(hooks.onAsk);
-        const resumed = work.resumed;
-        if (resumed && !input.go()) running.stop();
-        work.resumed = undefined;
-        outcome = resumed
-          ? await resumed
-          : { end: { status: "completed" }, rows: [] };
-        // The remote stream starts at the last persisted event. Rebuild the
-        // entire reply, including steps written before the host restarted.
-        const from = target?.reply.data.runFrom;
-        if (typeof from === "number")
-          outcome = {
-            ...outcome,
-            rows: this.#sessions.turnRows(session.id, from),
-          };
-        // If the daemon session is alive with no active turn and `runFrom` was never written,
-        // `onStart` never ran so the prompt never reached the daemon before the host exited.
-        // Settle honestly as interrupted without auto-continuing an unsent prompt.
-        if (
-          resumed === null &&
-          target !== undefined &&
-          !this.#scheduleFor(target.conversation) &&
-          typeof from !== "number"
-        ) {
-          const current = this.#timeline.get(target.reply.id) ?? target.reply;
-          if (current.status === "stopping") {
-            this.#stopAwayReply(current);
-            return { end: { status: "aborted" }, rows: outcome.rows };
-          }
-          if (current.text === "" && outcome.rows.length === 0) {
-            this.#failRestart(current);
-            this.#changed([target.conversation.id]);
-            return { end: { status: "aborted" }, rows: outcome.rows };
-          }
+      if (target) {
+        target.onWorking?.();
+        this.#changed([target.conversation.id]);
+        if (!this.#scheduleFor(target.conversation)) {
+          this.#product?.onWorking(
+            this.#timeline.get(target.reply.id) ?? target.reply,
+            target.conversation,
+          );
         }
-      } else {
-        const promptInput = input.prepare
-          ? async (live: Live) => {
-              const built = await input.prepare!(live);
-              if (built.accepted !== undefined)
-                resolvedAccepted = built.accepted;
-              if (built.seen !== undefined) {
-                resolvedSeen = built.seen;
-                if (
-                  target &&
-                  (!target.conversation.directAgentId ||
-                    !target.conversation.ownContext)
-                )
-                  this.#conversations.setSeen(
-                    target.conversation.id,
-                    agent.id,
-                    built.seen,
-                  );
-              }
-              return {
-                prompt: built.prompt,
-                images: built.images,
-                ...(built.contextSources === undefined
-                  ? {}
-                  : { contextSources: built.contextSources }),
-              };
-            }
-          : input.prompt;
-        const result = await (input.compact
-          ? this.#sessions.compact(session, agent, input.prompt, name, hooks)
-          : this.#sessions.run(session, agent, promptInput, name, hooks));
-        work.session = result.record;
-        outcome = result;
+      }
+      const resumed = work.resumed;
+      let outcome =
+        resumed === undefined
+          ? await this.#runs.prompt(turn, input)
+          : await this.#runs.resume(turn, resumed, input.go);
+      if (resumed === null && target && this.#recovery.unsent(target.reply)) {
+        return { end: { status: "aborted" }, rows: [] };
       }
       // Keep the original reply, process, stop controls and usage attribution.
       // Never open a replacement session or replay the original request.
@@ -3276,7 +2703,7 @@ export class Engine {
       ) {
         const prompt = input.finalAnswerPrompt(outcome.rows);
         if (prompt) {
-          live.watchAsk(hooks.onAsk);
+          live.watchAsk(onAsk);
           const answer = await live.prompt(
             prompt,
             undefined,
@@ -3294,7 +2721,7 @@ export class Engine {
         return outcome;
       const failure =
         outcome.end.status === "failed"
-          ? this.#failure(outcome.end, agent)
+          ? this.#failure(outcome.end, work.agent)
           : undefined;
       if (target)
         this.#settle(
@@ -3309,10 +2736,10 @@ export class Engine {
       if (target) this.#failed(target.reply, error);
       throw error;
     } finally {
-      work.active = undefined;
-      if (key && this.#running.get(key) === running) this.#running.delete(key);
-      await running.finish();
-      if (target) this.#changed([target.conversation.id]);
+      await this.#runs.finish(turn);
+      if (target) {
+        this.#changed([target.conversation.id]);
+      }
     }
   }
 
@@ -4043,10 +3470,7 @@ export class Engine {
   async shutdown(): Promise<void> {
     this.#closing = true;
     this.#editLocks.dispose();
-    for (const [replyId, info] of [...this.#awayChats]) {
-      this.#awayChats.delete(replyId);
-      info.ready.resolve({ standing: "closing" });
-    }
+    this.#recovery.close();
     // What is held for a later turn is taken back from the runtimes before anything is stopped:
     // stopping the turn under way makes a runtime deliver what it holds as the next turn, and
     // none of it is to run, even for a moment in a process that is going away, on work the host
@@ -4059,18 +3483,15 @@ export class Engine {
     this.#sessions.closing();
     const touched = new Set<string>();
     for (const row of this.#timeline.active()) {
-      // Queued inputs belong to their lane. Task runs stop through the scheduler.
-      // Daemon-hosted replies stay alive on their daemon and are rejoined on next startup.
-      if (
-        row.status === "queued" ||
-        this.#scheduleOf(row) ||
-        this.#canRejoinChat(row) !== null
-      )
+      if (!this.#recovery.shouldStop(row)) {
         continue;
+      }
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
     await settlesWithin(this.#chatTurns.drain(), this.#stopGraceMs);
-    for (const id of this.#failInterrupted()) touched.add(id);
+    for (const id of this.#recovery.failInterrupted()) {
+      touched.add(id);
+    }
     if (touched.size > 0) this.#changed([...touched]);
     await this.#sessions.closeAll();
   }

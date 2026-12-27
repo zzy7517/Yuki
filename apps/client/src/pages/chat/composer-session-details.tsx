@@ -23,7 +23,8 @@ import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import { createDismissable } from "../../ui/behaviors";
 import { dialogWidth } from "../../ui/dialog";
-import { AgentTree, effectiveNativeChildStatus } from "./children";
+import { AgentTree } from "./children";
+import { effectiveNativeChildStatus } from "../../services/native-child-status";
 import { AgentPlan } from "./member-steps";
 import { changeGoal, goalDetail } from "./native-goal";
 import type {

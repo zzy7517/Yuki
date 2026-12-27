@@ -23,7 +23,7 @@ import { ConfirmDialog, hint } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
-import { effectiveNativeChildStatus } from "./children";
+import { effectiveNativeChildStatus } from "../../services/native-child-status";
 
 import {
   artifactTabLabel,

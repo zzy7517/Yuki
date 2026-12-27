@@ -107,3 +107,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 052  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](052-deleted-task-branch-reused.md)                                     | #408          |
 | 053  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](053-shared-layer-workspace-collision.md)                            | #408          |
 | 054  | 2026-12-27 | [同名标签让清理误判任务分支已合入](054-tag-shadowed-task-branch.md)                                           | #408          |
+| 055  | 2026-12-27 | [推送时回到原值，窗口仍停在中间状态](055-reentrant-state-delivery.md)                                         | `d7101b53`    |
+| 056  | 2026-12-27 | [回复启动失败后会话仍显示忙碌](056-reply-start-retained-lane.md)                                              | `d7101b53`    |
+| 057  | 2026-12-27 | [任务里新建自由聊天后，草稿立即被丢弃](057-task-chat-draft-discarded.md)                                      | `cc3f45bd`    |

@@ -15,7 +15,7 @@ import { StatusDot } from "../components/status-dot";
 import { icon, radius, space, weight } from "../components/tokens";
 import { DisclosureMark } from "../ui/disclosure";
 import { uiText, useText } from "../i18n";
-import { TaskGlyph } from "../pages/tasks/status";
+import { TaskGlyph } from "../components/task-marks";
 import { openInboxRow, inboxTaskId } from "../services/inbox-trail";
 import { selectOpenRows } from "../services/inbox/order";
 import { inboxSectionFolded } from "../services/inbox/view";

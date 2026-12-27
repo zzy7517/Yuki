@@ -47,10 +47,11 @@ const DEFAULT_BYTES_PER_SECOND = 4_000_000;
 export class FramePacer {
   private readonly options: PacerOptions;
   private readonly now: () => number;
-  private dirty = false;
+  private pending: "mark" | "flush" | undefined;
   private nextAt = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
+  private publishing = false;
 
   constructor(options: PacerOptions) {
     this.options = options;
@@ -59,14 +60,11 @@ export class FramePacer {
 
   /** The state moved. Send now if the floor is up, otherwise coalesce into the next frame. */
   mark(): void {
-    if (this.disposed) return;
-    this.dirty = true;
-    const wait = this.nextAt - this.now();
-    if (wait <= 0) {
-      this.publish(false);
+    if (this.disposed) {
       return;
     }
-    this.arm(wait);
+    this.pending ??= "mark";
+    this.publish();
   }
 
   /**
@@ -74,9 +72,11 @@ export class FramePacer {
    * attached. Still one frame: everything coalesced so far rides out together.
    */
   flush(): void {
-    if (this.disposed) return;
-    this.dirty = true;
-    this.publish(true);
+    if (this.disposed) {
+      return;
+    }
+    this.pending = "flush";
+    this.publish();
   }
 
   /** Forget the accumulated quiet: the next frame goes out as soon as there is one. */
@@ -99,57 +99,69 @@ export class FramePacer {
   }
 
   dispose(): void {
-    if (this.timer !== undefined) this.clearTimer();
+    this.clearTimer();
+    this.pending = undefined;
     this.disposed = true;
   }
 
-  private publish(forced: boolean): void {
-    if (this.timer !== undefined) this.clearTimer();
-    if (!this.dirty) return;
-    const wait = this.nextAt - this.now();
-    if (!forced && wait > 0) {
-      this.arm(wait);
+  private publish(): void {
+    // A synchronous sink can mark this socket again. Compute that diff only
+    // after the frame already in the sink has committed its baseline.
+    if (this.publishing) {
       return;
     }
-    let owed:
-      | { frame: ServerFrame; bytes: number; commit?: () => void }
-      | undefined;
+    this.publishing = true;
     try {
-      owed = this.options.next();
-    } catch {
-      // A projection that throws must not take the event dispatch down with it: stay dirty
-      // and try again on the next change.
-      this.arm(this.options.minIntervalMs());
-      return;
+      while (this.pending !== undefined) {
+        const wait = this.nextAt - this.now();
+        if (this.pending === "mark" && wait > 0) {
+          this.arm(wait);
+          return;
+        }
+        this.clearTimer();
+        this.pending = undefined;
+        let owed: ReturnType<PacerOptions["next"]> = undefined;
+        try {
+          owed = this.options.next();
+        } catch {
+          // Failed projection or encoding leaves the subscription's baseline intact.
+          if (!this.disposed) {
+            this.pending = "mark";
+            this.arm(this.options.minIntervalMs());
+          }
+          return;
+        }
+        if (owed === undefined || this.disposed) {
+          continue;
+        }
+        this.spent(owed.bytes);
+        this.options.deliver(owed.frame);
+        owed.commit?.();
+      }
+    } finally {
+      this.publishing = false;
     }
-    this.dirty = false;
-    if (owed === undefined) return;
-    const delivered = this.now();
-    const budget =
-      this.options.targetBytesPerSecond ?? DEFAULT_BYTES_PER_SECOND;
-    this.nextAt =
-      delivered +
-      Math.max(this.options.minIntervalMs(), (owed.bytes * 1000) / budget);
-    this.options.deliver(owed.frame);
-    owed.commit?.();
   }
 
   private arm(ms: number): void {
-    if (this.timer !== undefined) return;
-    const schedule =
-      this.options.schedule ?? ((run, delay) => setTimeout(run, delay));
+    if (this.timer !== undefined) {
+      return;
+    }
+    const schedule = this.options.schedule ?? setTimeout;
     this.timer = schedule(() => {
       this.timer = undefined;
-      this.publish(false);
+      this.publish();
     }, ms);
   }
 
   private clearTimer(): void {
     const timer = this.timer;
     this.timer = undefined;
-    if (timer === undefined) return;
-    if (this.options.unschedule !== undefined) this.options.unschedule(timer);
-    else clearTimeout(timer);
+    if (timer === undefined) {
+      return;
+    }
+    const unschedule = this.options.unschedule ?? clearTimeout;
+    unschedule(timer);
   }
 }
 

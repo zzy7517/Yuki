@@ -1051,6 +1051,43 @@ async function resolveBaseSync(
   };
 }
 
+/** Resolve the project's location within its repository before allocating any checkout. */
+async function projectPrefix(
+  runner: GitRunner,
+  directory: string,
+): Promise<string> {
+  if (!(await isDirectory(directory))) {
+    throw new WorktreeFailure(
+      DIRECTORY_MISSING,
+      `no such directory: ${directory}`,
+    );
+  }
+  // Git also exits successfully inside .git, with "false" on stdout.
+  const inside = await runner.ask(
+    ["rev-parse", "--is-inside-work-tree"],
+    directory,
+    "could not make the worktree (rev-parse --is-inside-work-tree)",
+  );
+  if (!inside.ok && !NOT_A_REPOSITORY.test(inside.said)) {
+    throw failed(runner, inside);
+  }
+  if (!inside.ok || inside.stdout.trim() !== "true") {
+    throw new WorktreeFailure(
+      NO_REPOSITORY,
+      `${directory} is not a git repository`,
+    );
+  }
+  const prefix = await runner.ask(
+    ["rev-parse", "--show-prefix"],
+    directory,
+    "could not make the worktree (rev-parse --show-prefix)",
+  );
+  if (!prefix.ok) {
+    throw failed(runner, prefix);
+  }
+  return prefix.stdout.trim().replace(/\/$/u, "");
+}
+
 /**
  * Make the worktree of a task, or find the one an earlier run made (`WorktreeInput`). The
  * worktree is on an unused branch and starts at the commit the project's checkout is on unless
@@ -1080,39 +1117,7 @@ export async function prepareWorktree(
     if (answer.ok) return answer.stdout;
     throw failed(runner, answer);
   };
-  if (!(await isDirectory(input.projectPath)))
-    throw new WorktreeFailure(
-      DIRECTORY_MISSING,
-      `no such directory: ${input.projectPath}`,
-    );
-  // Whether the project is in a work tree, by git's own word of it: a directory inside the `.git`
-  // of a repository is answered `false`. git's own "no" is a directory that is not in one; any
-  // other way the question fails is the failure it is (a git that is not there, that did not
-  // answer in time, that refused the directory).
-  const question = await runner.ask(
-    ["rev-parse", "--is-inside-work-tree"],
-    input.projectPath,
-    "could not make the worktree (rev-parse --is-inside-work-tree)",
-  );
-  let inside: boolean;
-  if (question.ok) inside = question.stdout.trim() === "true";
-  else if (NOT_A_REPOSITORY.test(question.said)) inside = false;
-  else throw failed(runner, question);
-  if (!inside)
-    throw new WorktreeFailure(
-      NO_REPOSITORY,
-      `${input.projectPath} is not a git repository`,
-    );
-  // The project may be a directory of the repository: the worktree has the same one.
-  const prefix = (
-    await ask(
-      ["rev-parse", "--show-prefix"],
-      input.projectPath,
-      "could not make the worktree (rev-parse --show-prefix)",
-    )
-  )
-    .trim()
-    .replace(/\/$/, "");
+  const prefix = await projectPrefix(runner, input.projectPath);
   const allocated = worktreePath(
     input.root,
     input.number,

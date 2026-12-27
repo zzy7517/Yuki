@@ -8,6 +8,7 @@ import type {
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
 import { Button, palette, Palette, row, sizes } from "../../src/components";
+import { createTaskLinks } from "../../src/app/task-links";
 import { ChatList } from "../../src/navigation/chat-list";
 import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
 import { createHost, Host } from "../../src/services/host";
@@ -273,7 +274,7 @@ function Fixture() {
               onOpenContact={(projectId, agentId) => {
                 opened.set(`${projectId}:${agentId}`);
               }}
-              onOpenTask={() => {}}
+              taskLinks={createTaskLinks(host, () => {})}
             />
           </View>
         </View>

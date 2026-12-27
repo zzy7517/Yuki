@@ -109,10 +109,15 @@ function appImports(file: string, contents: string): string[] {
       ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name))
       : name.replace(/^@yuki\//u, "apps/");
     const dest = /^apps\/([^/]+)/u.exec(target)?.[1];
-    if (dest === undefined || dest === app || !apps.has(dest)) {
-      return;
-    }
-    if (app === "host" && publicEntries.has(name)) {
+    const privateApp =
+      dest !== undefined &&
+      dest !== app &&
+      apps.has(dest) &&
+      !(app === "host" && publicEntries.has(name));
+    const navigationUsesPage =
+      file.startsWith("apps/client/src/navigation/") &&
+      target.startsWith("apps/client/src/pages/");
+    if (!privateApp && !navigationUsesPage) {
       return;
     }
     const line =
@@ -201,7 +206,26 @@ test("cross-app guard checks type imports, re-exports and lazy imports", () => {
   ).toHaveLength(1);
 });
 
-test("applications do not import other applications' private sources", () => {
+test("navigation can use shared code but cannot import page implementations", () => {
+  const file = "apps/client/src/navigation/menu.ts";
+  expect(
+    appImports(
+      file,
+      `import "../components/icon";
+    import type { Task } from "../pages/tasks/model";
+    export * from "../pages/chat";
+    const load = () => import("../pages/chat");
+    type Page = import("../pages/chat").Page;`,
+    ),
+  ).toEqual([
+    `${file}:2 type ../pages/tasks/model`,
+    `${file}:3 value ../pages/chat`,
+    `${file}:4 value ../pages/chat`,
+    `${file}:5 type ../pages/chat`,
+  ]);
+});
+
+test("applications respect private sources and navigation stays independent of pages", () => {
   let scanned = 0;
   const violations: string[] = [];
   for (const root of ["apps", "packages"]) {

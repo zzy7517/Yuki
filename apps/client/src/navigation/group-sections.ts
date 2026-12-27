@@ -6,7 +6,7 @@ import type {
   InteractionView,
   MemberStatus,
 } from "@yuki/client-contracts";
-import { taskNeedsAttention } from "../pages/tasks/status";
+import { taskNeedsAttention } from "../services/task-facts";
 import { activityOf, arrangeGroups, compareGroupNames } from "./group-sort";
 import type { GroupSortMode } from "./group-sort";
 

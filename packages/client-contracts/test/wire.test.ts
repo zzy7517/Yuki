@@ -57,7 +57,7 @@ const snapshot = (value: unknown, revision = "1") => ({
 function setup(
   timing: Pick<
     WireOptions,
-    "heartbeatMs" | "heartbeatTimeoutMs" | "retryDelayMs"
+    "heartbeatMs" | "heartbeatTimeoutMs" | "retryDelayMs" | "compactState"
   > = {},
 ) {
   let state = initialWireState();
@@ -101,6 +101,28 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("shares a task subscription and requests its compact state again on reconnect", () => {
+  const { wire, last } = setup({
+    compactState: (target): boolean => target.startsWith("tasks."),
+  });
+  last().events.open();
+  last().receive(hello());
+  const leave = wire.subscribe("tasks.t");
+  wire.subscribe("tasks.t");
+  wire.subscribe("conversations.c");
+  leave();
+  const expected = [
+    { op: "subscribe", target: "tasks.t", compact: true },
+    { op: "subscribe", target: "conversations.c" },
+  ];
+  expect(last().sent).toEqual(expected);
+  last().events.close();
+  vi.advanceTimersByTime(100);
+  last().events.open();
+  expect(last().sent).toEqual(expected);
+  wire.close();
 });
 
 it("accepts a replacement operation list only from a greeted connection and resets it on reconnect", () => {

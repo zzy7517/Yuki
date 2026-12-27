@@ -137,6 +137,8 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 ### 任务自由聊天与首发落库
 
+[任务页](../../apps/client/src/pages/tasks/task-detail.tsx)让会话按需读取提问所属的任务 ID。新建自由聊天时，即使主机先刷新同一任务再返回草稿，[新建菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)也要保留本次请求并打开标签。切换到别的任务时仍会清理迟到的草稿。见[中心标签回归](../../apps/client/test/center-tabs.test.tsx)。
+
 点任务标题栏「＋」里的「自由聊天」（以及顶栏「＋」、项目行「＋」和自由聊天回复上的分叉入口）后，主机返回带 `draft: true` 的内存草稿（`conversations.create` / `conversations.openProjectChat` / `sessions.fork`）。未发出首条消息前不落库、不进会话列表，输入内容只留在[客户端内存](../../apps/client/src/pages/chat/composer-draft.ts)。草稿与已保存的自由聊天都可在输入框中通过 `<RuntimeButton purpose="switch" />` 双向切换自定义智能体与运行方式。切换中央标签保留草稿；关闭标签或离开对话时，客户端通过 `conversations.discardDraft` 释放未发送草稿。直接退出应用也没有会话记录，主机定期释放超过一天且无人订阅的草稿。
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)在接受首条用户消息的事务里写入会话、成员、附件归属、消息和待回复记录。只有附件也可以发送。拒收时一起回滚，留在标签里可以重试，重试沿用消息 ID。在途关闭不撤销投递，也不因迟到的回执重开标签。主机重启后，仍打开的任务自由聊天草稿可按原 ID 和绑定重新校验，未发送的附件可能需要重新添加。

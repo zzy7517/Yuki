@@ -13,6 +13,7 @@ import { colorScheme, mount, signal, Storage, UrlScheme, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Label, Fonts, Palette, palette, row } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
+import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
@@ -275,7 +276,13 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 collapsed={collapsed()}
                 onToggle={() => collapsed.set(!collapsed())}
                 taskId={task()}
-                onOpenTask={singleLeader ? task.set : undefined}
+                taskLinks={
+                  singleLeader
+                    ? createTaskLinks(host, (id) => {
+                        task.set(id);
+                      })
+                    : undefined
+                }
                 onOpenInboxTask={(id) => {
                   task.set(id);
                   page.set("tasks");

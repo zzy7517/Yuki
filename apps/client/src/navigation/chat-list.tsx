@@ -58,7 +58,7 @@ import {
 } from "./project-folder";
 import { FreeChatsControl } from "./free-chats";
 import { ProjectWork, TaskL2Children, WorkingAgents } from "./project-work";
-import { MAIN_TAB_ID, taskTabs } from "../pages/chat/center-tabs-state";
+import type { TaskLinks } from "./task-links";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
@@ -154,7 +154,7 @@ export interface ChatListProps {
   onConversation: (id: string) => void;
   onGlobalLeader?: () => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
-  onOpenTask?: ((id: string) => void) | undefined;
+  taskLinks?: TaskLinks | undefined;
   onCreate: CreateChat;
   /** A repeated jump to the same conversation still reveals its folder. */
   locate?: { id: string };
@@ -330,7 +330,7 @@ export function ChatList(
     folder.project ? projectContacts(host, folder.project, folder.chats) : [];
   const projectTasks = computed(() => {
     const result = new Map<string, BoardTaskView[]>();
-    if (singleLeader(host) && props.onOpenTask) {
+    if (singleLeader(host) && props.taskLinks) {
       for (const task of host.tasks()) {
         if (
           !task.projectId ||
@@ -349,7 +349,8 @@ export function ChatList(
     return result;
   });
   const work = createWorkList(
-    () => props.layout === "desktop" && direct() && !!props.onOpenTask,
+    () =>
+      props.layout === "desktop" && direct() && props.taskLinks !== undefined,
     () => props.selectedTask,
     folders,
     projectTasks,
@@ -762,7 +763,7 @@ export function ChatList(
                   layout={work.layout()}
                   tasks={tasks()}
                   selectedTask={props.selectedTask}
-                  onOpenTask={(id) => props.onOpenTask?.(id)}
+                  taskLinks={props.taskLinks}
                   onChatMenu={(chatId, at) => menu.set({ id: chatId, at })}
                 />
               </If>
@@ -788,8 +789,7 @@ export function ChatList(
                             justifyContent: "flex-start",
                           }}
                           onPress={() => {
-                            taskTabs(host, task().id).select(MAIN_TAB_ID);
-                            props.onOpenTask?.(task().id);
+                            props.taskLinks?.open(task().id, "main");
                           }}
                         />
                       </View>
@@ -798,7 +798,7 @@ export function ChatList(
                         selectedTask={props.selectedTask}
                         phone={phone()}
                         indent={space[32] + space[8]}
-                        onOpenTask={(id) => props.onOpenTask?.(id)}
+                        taskLinks={props.taskLinks}
                         onChatMenu={(chatId, at) =>
                           menu.set({ id: chatId, at })
                         }
@@ -921,7 +921,7 @@ export function ChatList(
                 }
               >
                 <FreeChatsControl
-                  onOpenTask={props.onOpenTask}
+                  taskLinks={props.taskLinks}
                   layout="phone"
                   selected={props.selected}
                   onConversation={props.onConversation}
@@ -932,7 +932,7 @@ export function ChatList(
             </If>
             <If when={!phone()}>
               <FreeChatsControl
-                onOpenTask={props.onOpenTask}
+                taskLinks={props.taskLinks}
                 layout="tablet"
                 selected={props.selected}
                 onConversation={props.onConversation}
@@ -983,7 +983,7 @@ export function ChatList(
                 <>
                   <If when={props.layout === "desktop" && !props.inSidebar}>
                     <FreeChatsControl
-                      onOpenTask={props.onOpenTask}
+                      taskLinks={props.taskLinks}
                       layout="desktop"
                       align="start"
                       selected={props.selected}
@@ -1048,7 +1048,7 @@ export function ChatList(
               }
             >
               <FreeChatsControl
-                onOpenTask={props.onOpenTask}
+                taskLinks={props.taskLinks}
                 layout="desktop"
                 collapsed
                 selected={props.selected}
@@ -1142,7 +1142,7 @@ export function ChatList(
                 chats={live()}
                 selected={props.selected}
                 selectedTask={props.selectedTask}
-                onOpenTask={props.onOpenTask}
+                onOpenTask={props.taskLinks?.open}
                 onConversation={props.onConversation}
               />
             </If>

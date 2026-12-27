@@ -9,10 +9,7 @@ import {
   Selectable,
 } from "../../components";
 import { canHover, touchScreen } from "../../ui/pointer";
-import {
-  LinearStatusIcon,
-  type LinearStatusKind,
-} from "../../components/status-dot";
+import { LinearStatusIcon } from "../../components/status-dot";
 import {
   border,
   control,
@@ -23,66 +20,13 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { CopyButton } from "../../ui/copy-button";
-import { Disclosure } from "../../ui/disclosure";
+import { CopyButton, Disclosure } from "../../ui";
 
-const STATUS_KEYS = {
-  running: "centerSubagentStatusRunning",
-  pending: "centerSubagentStatusPending",
-  paused: "centerSubagentStatusPaused",
-  completed: "centerSubagentStatusCompleted",
-  failed: "centerSubagentStatusFailed",
-  stopped: "centerSubagentStatusStopped",
-} as const;
-
-export function effectiveNativeChildStatus(
-  child: Pick<NativeChildView, "status" | "noTerminalEvent">,
-  parentRunning?: boolean,
-  fallbackTerminal: "completed" | "stopped" = "completed",
-): NativeChildView["status"] {
-  if (
-    child.status === "running" &&
-    child.noTerminalEvent === true &&
-    parentRunning === false
-  ) {
-    return fallbackTerminal;
-  }
-  return child.status;
-}
-
-export function nativeChildStatusLabel(
-  status: NativeChildView["status"],
-): string {
-  return uiText(STATUS_KEYS[status]);
-}
-
-export function nativeChildStatusKind(
-  status: NativeChildView["status"],
-): LinearStatusKind {
-  switch (status) {
-    case "running":
-      return "running";
-    case "completed":
-      return "done";
-    case "failed":
-      return "failed";
-    case "stopped":
-      return "stopped";
-    case "paused":
-      return "paused";
-    case "pending":
-      return "queued";
-  }
-}
-
-export function nativeChildStatusTone(
-  status: NativeChildView["status"],
-): "blue" | "green" | "red" | "muted" {
-  if (status === "failed") return "red";
-  if (status === "running") return "blue";
-  if (status === "completed") return "green";
-  return "muted";
-}
+import {
+  nativeChildStatusKind,
+  nativeChildStatusLabel,
+  nativeChildStatusTone,
+} from "../../services/native-child-status";
 
 function childMeta(child: NativeChildView) {
   return [

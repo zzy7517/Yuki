@@ -34,6 +34,7 @@ import type {
   TaskListSections,
   TaskResults,
   TaskRunView,
+  TimelineSection,
 } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
@@ -451,6 +452,28 @@ interface Yard {
   conversation: ConversationSummary;
   /** A task for the agent in the project, in a worktree unless the call says otherwise. */
   task: (fields: Record<string, unknown>) => Promise<BoardTaskDetail>;
+}
+
+async function uploadTaskFile(world: World, id: string, name: string) {
+  const result = await world.call<ConversationResults["attach"]>(
+    "conversations",
+    "attach",
+    {
+      conversationId: id,
+      uploadId: crypto.randomUUID(),
+      name,
+      contentType: "text/plain",
+      index: 0,
+      last: true,
+      data: Buffer.from("payload").toString("base64"),
+    },
+  );
+  assert.isNotNull(result.attachment);
+  return result.attachment;
+}
+
+function bytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
 }
 
 /** A host, an agent on `claude`, and a project for a directory of its own. */
@@ -1103,6 +1126,25 @@ describe("a task's execution chat", () => {
         "Old note",
         "Keep this history.",
       ]);
+      const reader = connect(
+        `${next.host.url.replace("http://", "ws://")}/ws`,
+        {},
+        () => true,
+      );
+      try {
+        await reader.greeted;
+        const target = `tasks.${note.id}`;
+        reader.wire.subscribe(target);
+        await until(
+          () => section(reader, target, "task") !== undefined,
+          "the compact projectless note",
+        );
+        expect(section(reader, target, "timeline")).toEqual(history);
+        expect(section(reader, target, "runStarts")).toEqual({});
+        expect(section(reader, target, "activity")).toBeUndefined();
+      } finally {
+        reader.close();
+      }
       expect(ada.told).toHaveLength(0);
     } finally {
       await next?.halt();
@@ -1192,23 +1234,7 @@ describe("a task's execution chat", () => {
       ).tasks[0]!;
       const id = (await page(world, made.id)).executionConversationId!;
       await world.follow(`conversations.${id}`);
-      const upload = async (name: string) =>
-        (
-          await world.call<ConversationResults["attach"]>(
-            "conversations",
-            "attach",
-            {
-              conversationId: id,
-              uploadId: crypto.randomUUID(),
-              name,
-              contentType: "text/plain",
-              index: 0,
-              last: true,
-              data: Buffer.from("payload").toString("base64"),
-            },
-          )
-        ).attachment!;
-      const draft = await upload("draft.txt");
+      const draft = await uploadTaskFile(world, id, "draft.txt");
       const remove = (conversationId: string) =>
         world.call<ConversationResults["unattach"]>(
           "conversations",
@@ -1217,7 +1243,7 @@ describe("a task's execution chat", () => {
         );
       expect((await remove(conversation.id)).removed).toBe(false);
       expect((await remove(id)).removed).toBe(true);
-      const first = await upload("first.txt");
+      const first = await uploadTaskFile(world, id, "first.txt");
       const finishUpload = {
         taskId: made.id,
         description: "Read this file.",
@@ -1251,7 +1277,7 @@ describe("a task's execution chat", () => {
         text: "Read this file.",
         data: { attachments: [first] },
       });
-      const second = await upload("second.txt");
+      const second = await uploadTaskFile(world, id, "second.txt");
       const sent = await world.send({
         conversationId: id,
         text: "Another.",
@@ -2344,6 +2370,105 @@ describe("a task's run", () => {
         runStatus: "completed",
       });
     } finally {
+      await world.stop();
+    }
+  });
+
+  it("opens a long task without duplicating its comments and pages back to the report", async () => {
+    const ada = model(async (turn, tools) => {
+      await turn.tool("inspect", "{}", () => "result".repeat(1500));
+      await served(tools).call("finish_task", { summary: "Ready." });
+    }, finishes("Updated."));
+    const fixture = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    const { world } = fixture;
+    const reader = connect(
+      `${world.host.url.replace("http://", "ws://")}/ws`,
+      {},
+      (target) => target.startsWith("tasks."),
+    );
+    try {
+      await reader.greeted;
+      const { id } = await fixture.task({ title: "Long discussion" });
+      const { executionConversationId: chat } = await page(world, id);
+      assert.isDefined(chat);
+      await runIs(world, id, "completed");
+      const file = await uploadTaskFile(world, chat, "notes.txt");
+      await world.sendTask(id, { text: "Read notes", attachments: [file.id] });
+      await runIs(world, id, "completed", 1);
+      const board = world.host.product.tasks.board;
+      const comments = Array.from(
+        { length: 48 },
+        (_, n) => `Note ${n}: ${"字".repeat(2048)}`,
+      );
+      for (const text of comments) {
+        await board.postMessage(
+          id,
+          text,
+          { kind: "user", agentId: null },
+          { delivery: "record" },
+        );
+      }
+      const target = `tasks.${id}`;
+      const conversation = `conversations.${chat}`;
+      reader.wire.subscribe(target);
+      reader.wire.subscribe(conversation);
+      const tail = () =>
+        section<TimelineSection>(reader, conversation, "timeline");
+      await until(
+        () =>
+          tail() !== undefined &&
+          section(reader, target, "task") !== undefined &&
+          logOf(world, id).some((row) => row.body === comments.at(-1)),
+        "both views of the same long task",
+      );
+      const full = world.client.state().targets[target]?.sections;
+      const compact = reader.state().targets[target]?.sections;
+      assert.isDefined(full);
+      assert.isDefined(compact);
+      expect(compact.task).toEqual(full.task);
+      expect(compact.usage).toEqual(full.usage);
+      expect(bytes(compact)).toBeLessThan(bytes(full) - bytes(comments));
+      expect(compact.activity).toBeUndefined();
+      const starts = logOf(world, id).filter(
+        (event) => event.kind === "run_started",
+      );
+      expect(starts).toHaveLength(2);
+      expect(compact.runStarts).toEqual(
+        Object.fromEntries(starts.map((row) => [row.runId, row.createdAt])),
+      );
+      const latest = tail();
+      assert.isDefined(latest);
+      const first = latest.messages[0];
+      assert.isDefined(first);
+      expect(latest.hasMore).toBe(true);
+      const earlier = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        { conversationId: chat, beforeSeq: first.seq },
+      );
+      const rows = [...earlier.messages, ...latest.messages];
+      expect(earlier.hasMore).toBe(false);
+      expect(rows.map((row) => row.seq)).toEqual(
+        Array.from({ length: comments.length + 4 }, (_, i) => i + 1),
+      );
+      expect(rows.slice(4).map((row) => row.text)).toEqual(comments);
+      expect(rows[1]).toMatchObject({
+        text: "Ready.",
+        data: { taskReport: true },
+      });
+      expect(rows[2]?.data.attachments).toEqual([file]);
+      await world.call("tasks", "update", { taskId: id, title: "Renamed" });
+      await until(
+        () =>
+          section<BoardTaskDetail>(reader, target, "task")?.title === "Renamed",
+        "updated compact task",
+      );
+      expect(section(reader, target, "activity")).toBeUndefined();
+    } finally {
+      reader.close();
       await world.stop();
     }
   });

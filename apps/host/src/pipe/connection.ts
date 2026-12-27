@@ -106,7 +106,12 @@ export function createConnection(
   ): Promise<void> => {
     if (closed) return;
     if (frame.op === "subscribe") {
-      deps.wire.subscribe(socket.id, frame.target, frame.filter);
+      deps.wire.subscribe(
+        socket.id,
+        frame.target,
+        frame.filter,
+        frame.compact === true,
+      );
       return;
     }
     if (frame.op === "unsubscribe") {

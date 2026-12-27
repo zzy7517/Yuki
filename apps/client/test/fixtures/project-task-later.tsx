@@ -8,6 +8,7 @@ import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
 import { Button, palette, Palette, row } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
+import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { taskTabs } from "../../src/pages/chat/center-tabs-state";
 import { createHost, Host } from "../../src/services/host";
@@ -199,11 +200,11 @@ function Fixture() {
             onToggle={() => {}}
             taskId={taskId()}
             onOpenInboxTask={() => {}}
-            onOpenTask={(id) => {
+            taskLinks={createTaskLinks(host, (id) => {
               opened.set(id);
               taskId.set(id);
               page.set("tasks");
-            }}
+            })}
           />
           <View style={{ flex: 1, alignItems: "flex-start" }}>
             <Button

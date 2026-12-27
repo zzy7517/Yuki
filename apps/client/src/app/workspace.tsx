@@ -73,7 +73,6 @@ import {
 import {
   chatTabs,
   MAIN_TAB_ID,
-  sessionInputFromConversation,
   taskTabs,
 } from "../pages/chat/center-tabs-state";
 import {
@@ -109,7 +108,8 @@ import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
 import { ArtifactsPage } from "../pages/artifacts/artifacts";
 import { Schedules } from "../pages/schedules/schedules";
-import { NewChatPicker } from "../navigation/new-chat";
+import { NewChatPicker } from "./new-chat";
+import { createTaskLinks } from "./task-links";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
@@ -350,23 +350,17 @@ export function Workspace(props: {
     }
     openChatTask(id, true);
   }
+  const taskLinks = createTaskLinks(host, openChatTask);
   /** Opens a conversation by id, routing task-workspace temp sessions into their task's center tabs. */
   function openConversationTarget(id: string, write = false) {
     const target = host.conversation(id);
     if (target?.workspaceTask) {
       const wt = target.workspaceTask;
       if (features.tasks() && !host.state().missing[`tasks.${wt.taskId}`]) {
-        const t = host.tasks().find((item) => item.id === wt.taskId);
-        const p = t?.projectId
-          ? host.projects().find((item) => item.id === t.projectId)
-          : undefined;
-        const input = sessionInputFromConversation(
-          target,
-          t?.machineId ?? p?.machineId ?? undefined,
-        );
-        if (input) taskTabs(host, wt.taskId).openSession(input);
+        taskLinks.open(wt.taskId, { kind: "session", chat: target });
+      } else {
+        openChatTask(wt.taskId);
       }
-      openChatTask(wt.taskId);
       return;
     }
     chatTabs(host, id).select(MAIN_TAB_ID);
@@ -1315,7 +1309,7 @@ export function Workspace(props: {
                       }
                       onOpenContact={openContact}
                       onGlobalLeader={openGlobalLeader}
-                      onOpenTask={openChatTask}
+                      taskLinks={taskLinks}
                       onCreate={createChat}
                       onArchived={leaveArchived}
                       onPalette={() => palette.set(true)}
@@ -1381,7 +1375,7 @@ export function Workspace(props: {
                         onConversation={open}
                         onOpenContact={openContact}
                         onGlobalLeader={openGlobalLeader}
-                        onOpenTask={openChatTask}
+                        taskLinks={taskLinks}
                         onCreate={createChat}
                         onArchived={leaveArchived}
                         onPalette={() => palette.set(true)}

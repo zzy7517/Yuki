@@ -6,6 +6,10 @@
 
 客户端不执行任务，不起 git，也不伪造一份操作名单来打开主机没有的界面。
 
+[主机推送](../../packages/host-core/src/pipe/wire-service.ts)在同一轮同步通知里为就绪的连接共享一次状态读取和区段版本计算。每个连接按自己的已送达版本计算差异，独立计费和限速。[调度器](../../packages/host-core/src/pipe/pacer.ts)等当前帧送达再处理重入推送，延迟到期时重读最新值。目标注销后，旧帧不能覆盖重新注册的版本。见[多连接与重入回归](../../apps/host/test/pipe-projections.test.ts)。
+
+[导航层](../../apps/client/src/navigation/task-links.ts)只描述想打开的任务和标签，以及如何判断选中状态。[工作区](../../apps/client/src/app/workspace.tsx)装配[标签操作](../../apps/client/src/app/task-links.ts)，让侧栏、任务页和会话跳转使用同一份选中记录。任务标记、[任务状态](../../apps/client/src/services/task-facts.ts)和[子智能体状态](../../apps/client/src/services/native-child-status.ts)由共享组件及服务提供。[依赖守卫](../../apps/host/test/architecture-boundaries.test.ts)检查导航直接引入页面的静态导入、类型导入、再导出和动态导入。
+
 ## 事实来源
 
 - 操作名单由主机维护。[Wire](../../packages/client-contracts/src/wire.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。旧主机只发 `hello`，新连接总以新主机的声明为准。

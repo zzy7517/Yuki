@@ -8,7 +8,7 @@ import { computed } from "nsh";
 import { useContextUsage } from "../../components/context-ring";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
-import { effectiveNativeChildStatus } from "./children";
+import { effectiveNativeChildStatus } from "../../services/native-child-status";
 import type { Goal } from "./native-goal";
 
 export type SessionPillKind = "steps" | "subagents" | "goal";

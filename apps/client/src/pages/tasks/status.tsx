@@ -1,18 +1,20 @@
 import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
-import type { ViewRef } from "nsh";
-import { effect, Image, signal, View } from "nsh";
-import type { light } from "../../components/theme";
+import { View, type ViewRef } from "nsh";
 import { Caption, colors, focusRing, Label, row } from "../../components";
-import { motion, passing } from "../../components/motion";
+import { TaskGlyph, tones, progressColor } from "../../components/task-marks";
 import { icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Badge, Card, Disclosure, Icon } from "../../ui";
-import { sidebarStatusColor, StatusDot } from "../../components/status-dot";
+import { StatusDot } from "../../components/status-dot";
 import { useHost } from "../../services/host";
 import { dispatchLabel } from "./dispatch";
 import { runLine, runTone, runUnderWay } from "./facts";
-import { runStateText } from "./run-state";
+import { runStateText } from "../../services/task-run-state";
 import { UsageLine } from "./usage";
+import { statusName } from "../../services/task-facts";
+
+export { TaskGlyph, tones, progressColor } from "../../components/task-marks";
+export { statusName, taskNeedsAttention } from "../../services/task-facts";
 
 /** A task can stay in the in-progress column after its run ends. */
 export function TaskRunLine(props: {
@@ -45,21 +47,6 @@ export function TaskRunLine(props: {
   );
 }
 
-export const statusKeys = {
-  backlog: "backlog",
-  todo: "taskToDo",
-  in_progress: "taskInProgress",
-  in_review: "taskInReview",
-  later: "taskLater",
-  done: "taskCompleted",
-  blocked: "taskBlocked",
-  cancelled: "taskCancelled",
-} as const satisfies Record<BoardTaskStatus, Parameters<typeof uiText>[0]>;
-
-export function statusName(status: BoardTaskStatus) {
-  return uiText(statusKeys[status]);
-}
-
 const statusHints = {
   backlog: "statusHintBacklog",
   todo: "statusHintTodo",
@@ -81,154 +68,6 @@ export function statusHint(status: BoardTaskStatus, waiting = 0) {
       { count: waiting },
     );
   return uiText(statusHints[status]);
-}
-
-/** Single authoritative tone table per BoardTaskStatus: text/glyph tone and progress bar tone. */
-const statusAppearance = {
-  backlog: { tone: "faint", progress: "strong" },
-  todo: { tone: "ink", progress: "strong" },
-  in_progress: { tone: "blue", progress: "blue" },
-  in_review: { tone: "warning", progress: "warning" },
-  later: { tone: "muted", progress: "strong" },
-  blocked: { tone: "red", progress: "red" },
-  done: { tone: "green", progress: "green" },
-  cancelled: { tone: "muted", progress: "strong" },
-} as const satisfies Record<
-  BoardTaskStatus,
-  { tone: string; progress: string }
->;
-
-export const tones = {
-  backlog: statusAppearance.backlog.tone,
-  todo: statusAppearance.todo.tone,
-  in_progress: statusAppearance.in_progress.tone,
-  in_review: statusAppearance.in_review.tone,
-  later: statusAppearance.later.tone,
-  blocked: statusAppearance.blocked.tone,
-  done: statusAppearance.done.tone,
-  cancelled: statusAppearance.cancelled.tone,
-} as const;
-
-const statusShapes: Record<BoardTaskStatus, string> = {
-  backlog:
-    '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-dasharray="2 2"/>',
-  todo: '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>',
-  in_progress:
-    '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5a6.5 6.5 0 010 13z" fill="currentColor"/>',
-  in_review:
-    '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M3.6 8C5.2 5.2 10.8 5.2 12.4 8 10.8 10.8 5.2 10.8 3.6 8Z" fill="paper"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/>',
-  later:
-    '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.6v3.6l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
-  blocked:
-    '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.5 8h7" stroke="white" stroke-width="1.8"/>',
-  done: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.8 8.2 7 10.4l4.2-4.6" fill="none" stroke="white" stroke-width="1.6"/>',
-  cancelled:
-    '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.5 5.5 5 5m0-5-5 5" stroke="white" stroke-width="1.4"/>',
-};
-
-export function taskNeedsAttention(task: BoardTaskView): boolean {
-  return (
-    !task.archivedAt &&
-    ((task.status === "in_review" &&
-      (!task.subtasks?.total || !!task.runsWithChildren)) ||
-      (task.status === "blocked" &&
-        !!task.waitingOn?.some((edge) => edge.state === "cancelled")))
-  );
-}
-
-export function TaskGlyph(props: {
-  sidebar?: boolean;
-  status: BoardTaskStatus;
-  size?: number;
-  tone?: keyof typeof light | undefined;
-  testID?: string;
-}) {
-  const c = colors();
-  const shape = (status: BoardTaskStatus, tone?: keyof typeof light) =>
-    statusShapes[status]
-      .replaceAll(
-        "currentColor",
-        props.sidebar
-          ? sidebarStatusColor(c(), tone ?? tones[status])
-          : c()[tone ?? tones[status]],
-      )
-      .replaceAll("paper", c().canvas);
-  // A status becoming another: the one leaving fades off the one arriving (`motion.check`), so
-  // a circle turning into a check reads as one mark changing rather than two drawn over each
-  // other. The one arriving is there at once, under the one leaving.
-  const leaving = signal<BoardTaskStatus | undefined>(undefined);
-  // Made when a mark first changes, not before: a board of two hundred cards draws two hundred
-  // of these, and a motion nobody plays is a motion nobody pays for.
-  let fade: ReturnType<typeof passing> | undefined;
-  let shown = props.status;
-  effect(() => {
-    const next = props.status;
-    if (next === shown) return;
-    const previous = shown;
-    shown = next;
-    leaving.set(previous);
-    fade ??= passing();
-    void fade
-      .play(
-        {
-          keyframes: { opacity: [1, 0] },
-          duration: motion.check,
-          easing: motion.close,
-        },
-        true,
-      )
-      .then(() => {
-        if (shown === next) leaving.set(undefined);
-      });
-  });
-  const size = () => props.size ?? icon.sm;
-  return (
-    <View
-      style={{
-        width: size(),
-        height: size(),
-        flexShrink: 0,
-        position: "relative",
-      }}
-    >
-      <ShapeImage
-        shape={shape(props.status, props.tone)}
-        size={size()}
-        testID={props.testID}
-      />
-      <If when={leaving()}>
-        {(status) => (
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              ...fade!.style(),
-            }}
-          >
-            <ShapeImage shape={shape(status())} size={size()} />
-          </View>
-        )}
-      </If>
-    </View>
-  );
-}
-
-function ShapeImage(props: { shape: string; size?: number; testID?: string }) {
-  const src = () =>
-    `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${props.shape}</svg>`)}`;
-  return (
-    <Image
-      testID={props.testID}
-      src={src()}
-      fadeDuration={0}
-      style={{
-        width: props.size ?? icon.sm,
-        height: props.size ?? icon.sm,
-        flexShrink: 0,
-      }}
-    />
-  );
 }
 
 export function TaskStatus(props: { task: BoardTaskView }) {
@@ -352,14 +191,6 @@ export function planNowThen(
   ]
     .filter(Boolean)
     .join(" · ");
-}
-
-/** A subtask's segment in its parent's progress bar: what is not started yet stays neutral. */
-export function progressColor(
-  status: BoardTaskStatus,
-  c: ReturnType<ReturnType<typeof colors>>,
-) {
-  return c[statusAppearance[status].progress];
 }
 
 /**

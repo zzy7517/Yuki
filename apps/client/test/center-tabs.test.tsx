@@ -71,6 +71,8 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   await app.waitFor("role:menuitem[自由聊天]");
   await app.press("role:menuitem[自由聊天]");
   await app.waitUntil(() => sent(app).includes("conversations.create"));
+  // The host publishes the new chat before returning its draft to the menu.
+  expect(sent(app)).not.toContain("conversations.discardDraft");
   await app.waitFor("id:temp-session-bar");
   await app.type(composerInput, "第一轮问题");
   await app.keyboard.press("enter");

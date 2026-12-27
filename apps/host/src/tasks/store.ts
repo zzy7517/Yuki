@@ -1235,6 +1235,18 @@ export class TaskStore {
       });
   }
 
+  /** started_at marks preparation. Only run_started records when execution began. */
+  runStarts(taskId: string): Record<string, number> {
+    const starts = this.#store.all<{ run_id: string; created_at: number }>(
+      `SELECT run_id, created_at FROM task_activity
+       WHERE task_id = ? AND kind = 'run_started' AND run_id IS NOT NULL ORDER BY rowid`,
+      taskId,
+    );
+    return Object.fromEntries(
+      starts.map((row) => [row.run_id, row.created_at]),
+    );
+  }
+
   /** Everything that happened to a task, oldest first. */
   activity(taskId: string): TaskActivityView[] {
     return this.#joinedActivities(taskId).map(({ view }) => view);

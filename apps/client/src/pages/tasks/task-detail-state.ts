@@ -57,14 +57,18 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
 
   // Historical databases may have replies reserved at `run_queued`; `run_started`
   // supplies their true execution start time for display compatibility.
-  const activity = computed(() =>
-    host.section<TaskActivityView[]>(target(), "activity"),
-  );
   const runStarts = computed(() => {
+    const times = host.section<Record<string, number>>(target(), "runStarts");
+    if (times !== undefined) {
+      return new Map(Object.entries(times));
+    }
+    // Older hosts send all task activity, even on compact subscriptions.
+    const activity = host.section<TaskActivityView[]>(target(), "activity");
     const starts = new Map<string, number>();
-    for (const event of activity() ?? []) {
-      if (event.kind === "run_started" && event.runId)
+    for (const event of activity ?? []) {
+      if (event.kind === "run_started" && event.runId !== null) {
         starts.set(event.runId, event.createdAt);
+      }
     }
     return starts;
   });

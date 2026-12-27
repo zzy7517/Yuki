@@ -1406,8 +1406,10 @@ export interface TaskDetailSections {
   /** Read-only transcript for historic tasks with no project to host a conversation. */
   timeline?: TimelineSection;
   task: BoardTaskDetail;
-  /** Oldest first. */
-  activity: TaskActivityView[];
+  /** Full subscriptions receive the activity log in insertion order. */
+  activity?: TaskActivityView[];
+  /** Compact subscriptions receive the actual run_started times instead. */
+  runStarts?: Record<string, number>;
   /**
    * The tokens its runs used, its subtasks' included (`tasks.usage` with `includeSubtasks`). Pushed
    * again when a run ends or a generation of one is counted, here and on every task above it.

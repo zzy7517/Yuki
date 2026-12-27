@@ -143,6 +143,8 @@ export interface WireOptions<Store extends WireStore = WireStore> {
   /** Open a socket that reports to `events`. It may fail by calling `close`. */
   open: (events: WireSocketEvents) => WireSocket;
   store: Store;
+  /** Fixed for all readers of the same target, including after reconnect. */
+  compactState?: (target: string) => boolean;
   /** How long a call waits for its reply. */
   callTimeoutMs?: number;
   /** The pause before the first retry, doubling up to `maxRetryMs`. */
@@ -296,6 +298,7 @@ export class Wire<Store extends WireStore = WireStore> {
   private closed = false;
   private requests = 0;
   private readonly pending = new Map<string, Pending>();
+  private readonly compactState: WireOptions["compactState"];
   /** Per target: how many users want it. The socket is subscribed while this is above zero. */
   private readonly users = new Map<string, number>();
   /** The targets `hello` carried state for: kept when their last user leaves. */
@@ -307,6 +310,7 @@ export class Wire<Store extends WireStore = WireStore> {
 
   constructor(options: WireOptions<Store>) {
     this.store = options.store;
+    this.compactState = options.compactState;
     this.openSocket = options.open;
     this.callTimeoutMs = options.callTimeoutMs ?? 30_000;
     const initial = options.initialRetryMs ?? 500;
@@ -476,7 +480,9 @@ export class Wire<Store extends WireStore = WireStore> {
     if (this.closed) return () => undefined;
     const count = this.users.get(target) ?? 0;
     this.users.set(target, count + 1);
-    if (count === 0) this.send({ op: "subscribe", target });
+    if (count === 0) {
+      this.requestState(target);
+    }
     let released = false;
     return () => {
       if (released) return;
@@ -517,6 +523,14 @@ export class Wire<Store extends WireStore = WireStore> {
     };
   }
 
+  private requestState(target: string): void {
+    this.send({
+      op: "subscribe",
+      target,
+      ...(this.compactState?.(target) === true ? { compact: true } : {}),
+    });
+  }
+
   private send(frame: ClientFrame): void {
     if (this.live) this.socket?.send(JSON.stringify(frame));
   }
@@ -524,8 +538,9 @@ export class Wire<Store extends WireStore = WireStore> {
   /** A fresh socket holds no subscriptions: ask again for everything somebody still reads. */
   private opened(): void {
     this.live = true;
-    for (const target of this.users.keys())
-      this.send({ op: "subscribe", target });
+    for (const target of this.users.keys()) {
+      this.requestState(target);
+    }
   }
 
   private receive(text: string): void {

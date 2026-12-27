@@ -17,6 +17,7 @@ import {
   Screen,
 } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
+import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { LeaderTasks } from "../../src/pages/chat/leader-tasks";
 import { partitionLeaderTasks } from "../../src/pages/chat/leader-tasks-model";
@@ -340,10 +341,10 @@ function Fixture() {
                   onToggle={() => {}}
                   taskId={activeTaskId()}
                   onOpenInboxTask={() => {}}
-                  onOpenTask={(id) => {
+                  taskLinks={createTaskLinks(host, (id) => {
                     activeTaskId.set(id);
                     page.set("tasks");
-                  }}
+                  })}
                 />
                 <View style={{ flex: 1, alignItems: "flex-start" }}>
                   <Button

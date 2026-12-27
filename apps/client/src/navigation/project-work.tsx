@@ -54,23 +54,16 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText } from "../i18n";
-import {
-  MAIN_TAB_ID,
-  sessionInputFromConversation,
-  sessionTabId,
-  subagentTabId,
-  taskTabs,
-} from "../pages/chat/center-tabs-state";
+import type { TaskLinks } from "./task-links";
 import {
   effectiveNativeChildStatus,
   nativeChildStatusKind,
   nativeChildStatusLabel,
   nativeChildStatusTone,
-} from "../pages/chat/children";
-import { taskExecutorRuntime } from "../pages/tasks/facts";
-import { TaskPinMark } from "../pages/tasks/priority-badge";
-import { runStateText } from "../pages/tasks/run-state";
-import { statusName, TaskGlyph } from "../pages/tasks/status";
+} from "../services/native-child-status";
+import { taskExecutorRuntime, statusName } from "../services/task-facts";
+import { TaskPinMark, TaskGlyph } from "../components/task-marks";
+import { runStateText } from "../services/task-run-state";
 import { followSession, useHost } from "../services/host";
 import { projectsOf } from "../services/bindings";
 import { hint, UnreadPill } from "../ui";
@@ -224,12 +217,11 @@ export function TaskL2Children(props: {
   phone?: boolean;
   indent?: number | undefined;
   hideChats?: boolean;
-  onOpenTask: (id: string) => void;
+  taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
 }) {
   const c = colors();
   const host = useHost();
-  const tabs = () => taskTabs(host, props.task.id);
   const taskSessionId = () => {
     const live = props.task.usage?.liveSessionId;
     if (live) return live;
@@ -291,33 +283,6 @@ export function TaskL2Children(props: {
   const hasAny = () => freeChats().length > 0 || subagents().length > 0;
   const leftMargin = () => props.indent ?? space[48] + space[4];
   const rowHeight = () => (props.phone ? control.touch : control.md);
-  function openTaskChat(chat: ConversationSummary) {
-    const project = props.task.projectId
-      ? host.projects().find((one) => one.id === props.task.projectId)
-      : undefined;
-    const input = sessionInputFromConversation(
-      chat,
-      props.task.machineId ?? project?.machineId ?? undefined,
-    );
-    if (input) tabs().openSession(input);
-    props.onOpenTask(props.task.id);
-  }
-  function openTaskSubagent(child: NativeChildView) {
-    const sessionId = taskSessionId();
-    if (!sessionId) return;
-    const detail = host.section<BoardTaskDetail>(
-      `tasks.${props.task.id}`,
-      "task",
-    );
-    tabs().openSubagent({
-      sessionId,
-      childKey: child.id,
-      name: child.name,
-      taskId: props.task.id,
-      conversationId: detail?.executionConversationId ?? undefined,
-    });
-    props.onOpenTask(props.task.id);
-  }
   return (
     <If when={hasAny()}>
       <View
@@ -344,7 +309,10 @@ export function TaskL2Children(props: {
               );
             const selected = () =>
               props.selectedTask === props.task.id &&
-              tabs().activeId() === sessionTabId(chat().id);
+              props.taskLinks?.active(props.task.id, {
+                kind: "session",
+                chat: chat(),
+              }) === true;
             return (
               <View
                 testID={`project-task-chat-${chat().id}`}
@@ -352,7 +320,12 @@ export function TaskL2Children(props: {
                 accessibilityLabel={chat().name}
                 accessibilityState={{ selected: selected() }}
                 tooltip={props.phone ? undefined : hint(chat().name, c)}
-                onPress={() => openTaskChat(chat())}
+                onPress={() => {
+                  props.taskLinks?.open(props.task.id, {
+                    kind: "session",
+                    chat: chat(),
+                  });
+                }}
                 onContextMenu={(event: { position: Point }) =>
                   props.onChatMenu?.(chat().id, event.position)
                 }
@@ -418,9 +391,14 @@ export function TaskL2Children(props: {
             const selected = () => {
               const id = taskSessionId();
               return (
-                Boolean(id) &&
+                id !== undefined &&
+                id !== "" &&
                 props.selectedTask === props.task.id &&
-                tabs().activeId() === subagentTabId(id!, child().id)
+                props.taskLinks?.active(props.task.id, {
+                  kind: "subagent",
+                  sessionId: id,
+                  child: child(),
+                }) === true
               );
             };
             const status = () =>
@@ -442,7 +420,16 @@ export function TaskL2Children(props: {
                 accessibilityLabel={description()}
                 accessibilityState={{ selected: selected() }}
                 tooltip={props.phone ? undefined : hint(description(), c)}
-                onPress={() => openTaskSubagent(child())}
+                onPress={() => {
+                  const sessionId = taskSessionId();
+                  if (sessionId !== undefined && sessionId !== "") {
+                    props.taskLinks?.open(props.task.id, {
+                      kind: "subagent",
+                      sessionId,
+                      child: child(),
+                    });
+                  }
+                }}
                 focusVisibleStyle={focusRing(c(), "inset")}
                 hoverStyle={{
                   backgroundColor: selected() ? c().selected : c().selectedSoft,
@@ -512,15 +499,14 @@ function ProjectTask(props: {
   layout?: TaskLayout | undefined;
   task: BoardTaskView;
   selectedTask?: string;
-  onPress: () => void;
-  onOpenTask: (id: string) => void;
+  taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
 }) {
   const c = colors();
   const host = useHost();
-  const tabs = () => taskTabs(host, props.task.id);
   const selected = () =>
-    props.selectedTask === props.task.id && tabs().activeId() === MAIN_TAB_ID;
+    props.selectedTask === props.task.id &&
+    props.taskLinks?.active(props.task.id, "main") === true;
   const menu = signal<Point | undefined>(undefined);
   const canPin = () => isTaskPinnable(props.task) && host.can("tasks.update");
   const hovered = signal(false);
@@ -629,8 +615,7 @@ function ProjectTask(props: {
             accessibilityState={{ selected: selected() }}
             tooltip={hint(`${title()} · ${hintText()}`, c)}
             onPress={() => {
-              tabs().select(MAIN_TAB_ID);
-              props.onPress();
+              props.taskLinks?.open(props.task.id, "main");
             }}
             onContextMenu={(event: { position: Point }) => {
               if (canPin()) menu.set(event.position);
@@ -879,7 +864,7 @@ function ProjectTask(props: {
         hideChats={!!props.layout}
         task={props.task}
         selectedTask={props.selectedTask}
-        onOpenTask={props.onOpenTask}
+        taskLinks={props.taskLinks}
         onChatMenu={props.onChatMenu}
       />
     </>
@@ -890,7 +875,7 @@ export function ProjectWork(props: {
   layout?: TaskLayout | undefined;
   tasks: BoardTaskView[];
   selectedTask?: string;
-  onOpenTask: (id: string) => void;
+  taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
 }) {
   return (
@@ -900,8 +885,7 @@ export function ProjectWork(props: {
           layout={props.layout}
           task={task()}
           selectedTask={props.selectedTask}
-          onPress={() => props.onOpenTask(task().id)}
-          onOpenTask={props.onOpenTask}
+          taskLinks={props.taskLinks}
           onChatMenu={props.onChatMenu}
         />
       )}

@@ -26,16 +26,17 @@ export function publishRaw(
   target: string,
   sections:
     | Record<string, (() => unknown) | undefined>
-    | (() => Record<string, (() => unknown) | undefined>),
+    | ((compact: boolean) => Record<string, (() => unknown) | undefined>),
   options: { eager?: boolean } = {},
 ): () => void {
   return wire.stateOf(target, {
     ...(options.eager === true ? { eager: true } : {}),
-    project: () => {
+    project: (compact) => {
       const values: Record<string, unknown> = {};
       const revisions: Record<string, string> = {};
       // A factory can share a single database read across sections of this projection.
-      const reads = typeof sections === "function" ? sections() : sections;
+      const reads =
+        typeof sections === "function" ? sections(compact) : sections;
       for (const [name, read] of Object.entries(reads)) {
         if (read === undefined) continue;
         const value = read();
@@ -56,7 +57,9 @@ export function publishRaw(
 export function publish<T extends KnownStateTarget>(
   wire: Wire,
   target: T,
-  sections: StateSectionReaders<T> | (() => StateSectionReaders<T>),
+  sections:
+    | StateSectionReaders<T>
+    | ((compact: boolean) => StateSectionReaders<T>),
   options: { eager?: boolean } = {},
 ): () => void {
   return publishRaw(
@@ -64,7 +67,7 @@ export function publish<T extends KnownStateTarget>(
     target,
     sections as
       | Record<string, (() => unknown) | undefined>
-      | (() => Record<string, (() => unknown) | undefined>),
+      | ((compact: boolean) => Record<string, (() => unknown) | undefined>),
     options,
   );
 }

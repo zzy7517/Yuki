@@ -23,7 +23,7 @@ import {
   namedList,
   ResetProjectDialog,
   resetRefusalText,
-} from "../pages/chat/reset-project-dialog";
+} from "../components/reset-project-dialog";
 import { openReplies } from "./group-sections";
 
 const menuWidth = 188;

@@ -1,5 +1,4 @@
-import type { MachineView } from "@yuki/client-contracts";
-import { computed, signal, View } from "nsh";
+import { computed, signal, View, type JSX } from "nsh";
 import {
   ActionMenu,
   ActionItem,
@@ -15,7 +14,7 @@ import { RuntimePicker } from "../pages/settings/agents/runtime";
 import { preferredCheckoutMachine } from "../services/agent-machine";
 import { useHost } from "../services/host";
 import { hasProjectChats, singleLeader } from "../services/project-chats";
-import { ProjectSelect } from "./project-select";
+import { ProjectSelect } from "../navigation/project-select";
 
 /** Choosing a location is local. Selecting an agent or applying a runtime is
  * the only action that opens the draft, through the existing workspace paths. */
@@ -24,49 +23,60 @@ export function NewChatPicker(props: {
   initialProject: string;
   onSelect: (agentId: string, projectId: string) => void;
   onClose: (cancelled: boolean) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const adding = signal(false);
   const projectId = signal(props.initialProject);
-  const project = () =>
+  const project = computed(() =>
     host
       .projects()
-      .find((p) => p.id === projectId() && !p.archived && p.kind === "project");
+      .find((p) => p.id === projectId() && !p.archived && p.kind === "project"),
+  );
   const picked = signal("");
-  const isGit = () => project()?.mode === "git";
+  const isGit = (): boolean => project()?.mode === "git";
   const bound = computed(() => [
     ...new Set(project()?.checkouts?.map((one) => one.machineId)),
   ]);
   const online = computed(() =>
     host
-      .list<MachineView>("machines")
+      .list("machines")
       .filter((m) => m.kind === "primary" || m.status === "online")
       .map((m) => m.id),
   );
-  const machine = computed(() => {
+  const machine = computed((): string | undefined => {
     const current = project();
-    if (!current) return undefined;
-    if (!isGit()) return current.machineId ?? host.primaryId();
-    if (bound().includes(picked())) return picked();
+    if (!current) {
+      return undefined;
+    }
+    if (!isGit()) {
+      return current.machineId ?? host.primaryId();
+    }
+    if (bound().includes(picked())) {
+      return picked();
+    }
     return preferredCheckoutMachine(current, online());
   });
-  const name = (id: string) => host.names.machine?.(id) ?? id;
-  const unavailable = () =>
-    !!projectId() && (!project() || (isGit() && !machine()));
-  const chooseProject = (id: string) => {
+  const name = (id: string): string => host.names.machine?.(id) ?? id;
+  const unavailable = (): boolean =>
+    projectId() !== "" && (!project() || (isGit() && (machine() ?? "") === ""));
+  const chooseProject = (id: string): void => {
     picked.set("");
     projectId.set(id);
   };
-  const locationText = () => {
+  const locationText = (): string => {
     const id = machine();
-    if (unavailable()) return uiText("gitCheckoutMissing");
+    if (unavailable()) {
+      return uiText("gitCheckoutMissing");
+    }
     const current = project();
-    const path = isGit()
-      ? current?.checkouts?.find((c) => c.machineId === id)?.directory?.display
-      : current?.display;
-    return [id && name(id), path].filter(Boolean).join(" · ");
+    const directory = isGit()
+      ? current?.checkouts?.find((c) => c.machineId === id)?.directory
+      : current;
+    return [id === undefined || id === "" ? "" : name(id), directory?.display]
+      .filter(Boolean)
+      .join(" · ");
   };
-  const location = () => (
+  const location = (): JSX.Element => (
     <If
       when={
         singleLeader(host) &&
@@ -89,7 +99,9 @@ export function NewChatPicker(props: {
             size={props.layout === "phone" ? control.touch : control.md}
             label={uiText("addProject")}
             tooltip={uiText("addProject")}
-            onPress={() => adding.set(true)}
+            onPress={() => {
+              adding.set(true);
+            }}
           />
         </If>
       </View>
@@ -115,7 +127,9 @@ export function NewChatPicker(props: {
                   detail={
                     online().includes(id()) ? "" : uiText("gitMachineOffline")
                   }
-                  onSelect={() => picked.set(id())}
+                  onSelect={() => {
+                    picked.set(id());
+                  }}
                 />
               )}
             </Each>
@@ -139,13 +153,17 @@ export function NewChatPicker(props: {
             chosen = true;
             props.onSelect(id, projectId());
           }}
-          onClose={() => props.onClose(!chosen)}
+          onClose={() => {
+            props.onClose(!chosen);
+          }}
         />
       }
     >
       <AddProjectDialog
         layout={props.layout}
-        onClose={() => adding.set(false)}
+        onClose={() => {
+          adding.set(false);
+        }}
         onAdded={(id) => {
           chooseProject(id);
           adding.set(false);

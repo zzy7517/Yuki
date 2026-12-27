@@ -4,7 +4,7 @@ import {
   keyedNativeChildSteps,
   projectNativeChildMessages,
 } from "../src/pages/chat/center-subagent-tab";
-import { effectiveNativeChildStatus } from "../src/pages/chat/children";
+import { effectiveNativeChildStatus } from "../src/services/native-child-status";
 
 const fixture = "./fixtures/center-subagent-tabs.tsx";
 

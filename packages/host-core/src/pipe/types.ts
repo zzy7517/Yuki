@@ -46,7 +46,7 @@ export interface OpMeta {
 
 /** A target's state: what it shows, and when. */
 export interface StateProjector {
-  project: () => StateSnapshot;
+  project: (compact: boolean) => StateSnapshot;
   /** Include this target's state in `hello`, so a new client draws immediately. */
   eager?: boolean | undefined;
 }

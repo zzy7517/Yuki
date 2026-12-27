@@ -22,7 +22,7 @@ import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import { Disclosure, Tooltip } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
-import { taskExecutorRuntime } from "../tasks/facts";
+import { taskExecutorRuntime } from "../../services/task-facts";
 import { TaskPinMark } from "../tasks/priority-badge";
 import {
   type ClassifiedLeaderTask,

@@ -520,6 +520,10 @@ export class TaskBoard {
     return this.#deps.tasks.activity(id);
   }
 
+  runStarts(id: string): Record<string, number> {
+    return this.#deps.tasks.runStarts(id);
+  }
+
   inboxActivities(id: string): TaskInboxActivity[] {
     return this.#deps.tasks.inboxActivities(id);
   }

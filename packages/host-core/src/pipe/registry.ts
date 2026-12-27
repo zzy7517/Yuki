@@ -77,7 +77,7 @@ export interface TargetRegistry {
   targets: () => TargetSummary[];
   hasState: (target: string) => boolean;
   /** One target's current state, or undefined when the target shows nothing. */
-  snapshot: (target: string) => StateSnapshot | undefined;
+  snapshot: (target: string, compact?: boolean) => StateSnapshot | undefined;
   /** The targets a new client should be given up front. */
   eagerTargets: () => string[];
 }
@@ -195,11 +195,11 @@ export function createTargetRegistry(): TargetRegistry {
       return states.has(target);
     },
 
-    snapshot(target): StateSnapshot | undefined {
+    snapshot(target, compact = false): StateSnapshot | undefined {
       // A projector that throws does not take the pipe down: the client gets a state
       // whose section says what broke, and everything else keeps working.
       try {
-        return states.get(target)?.project();
+        return states.get(target)?.project(compact);
       } catch (error) {
         return {
           sections: {
