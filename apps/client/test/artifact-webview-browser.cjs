@@ -8,7 +8,9 @@ const { chromium } = require("playwright-core");
 
 test("renders TSX and resources offline in the opaque viewer and hands off state", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "yuki-viewer-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
   const { artifactHtmlDocument } = await import(
     "../src/pages/chat/widgets/artifact-webview.ts"
   );
@@ -72,13 +74,16 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     page.setDefaultTimeout(6500);
     page.on("pageerror", (e) => errors.push(e.message));
     page.on("console", (msg) => {
-      if (msg.type() === "error") errors.push(msg.text());
+      if (msg.type() === "error") {
+        errors.push(msg.text());
+      }
     });
     const token = "test-shell-nonce";
     const post = (message) =>
       page.evaluate(
-        ({ message, token }) =>
-          window.postMessage(JSON.stringify({ message, token }), "*"),
+        ({ message, token }) => {
+          window.postMessage(JSON.stringify({ message, token }), "*");
+        },
         { message, token },
       );
     const { text: html } = await artifacts.readText(artifactId, version);
@@ -96,7 +101,7 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
         await post({
           kind: "content",
           final: true,
-          html: html + "<script>window.rendered = true</script>",
+          html: `${html}<script>window.rendered = true</script>`,
         });
       } else if (msg.kind === "resource") {
         await post({
@@ -124,7 +129,9 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
       } else if (msg.kind === "handoff") {
         handoff = msg.value;
         await page.evaluate(() => (window.saved = true));
-      } else if (msg.kind === "draft") drafts.push(msg.text);
+      } else if (msg.kind === "draft") {
+        drafts.push(msg.text);
+      }
     });
     await page.evaluate(() => (window.nsh = { postMessage: window.bridge }));
     await page.setContent(artifactHtmlDocument(token));
@@ -134,7 +141,9 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
       await frame.waitForFunction(
         () => window.rendered && !document.body.inert,
       );
-      if (artifactId === id) await frame.waitForSelector("button");
+      if (artifactId === id) {
+        await frame.waitForSelector("button");
+      }
     } catch (error) {
       assert.deepEqual(errors, []);
       throw error;
@@ -216,8 +225,8 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     async (path) => (await fetch(path)).text(),
     asset[0],
   );
-  assert.match(svg, /<rect/);
-  assert.doesNotMatch(svg, /script|alert/);
+  assert.match(svg, /<rect/u);
+  assert.doesNotMatch(svg, /script|alert/u);
   await second.page.close();
 
   const { artifact: demo } = await artifacts.write({
@@ -225,12 +234,13 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     title: "Libraries",
     kind: "html",
     bytes: Buffer.from(
-      '<link rel="stylesheet" href="/artifacts/_libs/katex.css">' +
-        ["three.js", "katex.js", "d3.js"]
-          .map(
-            (name) => '<script src="/artifacts/_libs/' + name + '"></script>',
-          )
-          .join(""),
+      `<link rel="stylesheet" href="/artifacts/_libs/katex.css">${[
+        "three.js",
+        "katex.js",
+        "d3.js",
+      ]
+        .map((name) => '<script src="/artifacts/_libs/' + name + '"></script>')
+        .join("")}`,
     ),
   });
   const libs = await render(1, demo.id, []);
@@ -266,7 +276,7 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     await modules.frame.evaluate(async () =>
       (await fetch("src/main.js")).text(),
     ),
-    /^import /,
+    /^import /u,
   );
   await modules.page.close();
 
@@ -297,9 +307,13 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     );
     await frame.evaluate(
       () =>
-        new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
+        new Promise((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve();
+            });
+          });
+        }),
     );
     assert.deepEqual(errors, [], type);
     await page.close();

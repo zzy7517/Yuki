@@ -2,6 +2,7 @@
  * Scripted host fixture for `CenterBrowserTabView`, `CenterAddMenu` default entry,
  * `CenterTabBar`, and `CenterTabBody` stream attach/detach/ack/reconnect tests.
  */
+import { expectPresent } from "../../../../test/expect-present";
 import {
   browserEventTarget,
   resolveBrowserProfile,
@@ -15,7 +16,7 @@ import {
   type WorkspaceBrowserInfo,
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { initialWireState, WireError } from "@yuki/client-contracts/wire";
+import { initialWireState, WireError } from "@yuki/client-transport";
 import {
   colorScheme,
   mount,
@@ -25,15 +26,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import {
-  colors,
-  grow,
-  Palette,
-  palette,
-  row,
-  Screen,
-  type Layout,
-} from "../../src/components";
+import { palette } from "../../src/components";
 import { CenterAddMenu } from "../../src/pages/chat/center-add-menu";
 import {
   BrowserPlayerDriverContext,
@@ -47,7 +40,15 @@ import {
 } from "../../src/pages/chat/center-tabs-state";
 import { AttachmentFiles } from "../../src/services/attachment-files";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import {
+  Button,
+  colors,
+  grow,
+  Palette,
+  row,
+  Screen,
+  type Layout,
+} from "../../src/ui";
 
 /** Valid minimal 1x1 JPEG image (base64, >= 16 raw bytes, starts with `/9j/`). */
 export const SAMPLE_JPEG_BASE64 =
@@ -153,7 +154,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   const NODES = nodesFor(scenario);
   const host = createHost();
   const sent = signal<string[]>([]);
-  const record = (entry: string) => sent.update((list) => [...list, entry]);
+  const record = (entry: string) => {
+    sent.update((list) => [...list, entry]);
+  };
 
   const listeners = new Map<
     string,
@@ -176,7 +179,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
     event: WorkspaceBrowserEvent,
   ) => {
     const set = listeners.get(browserEventTarget(browserId));
-    if (!set) return;
+    if (!set) {
+      return;
+    }
     for (const fn of set) {
       fn({ name: event.kind, data: event });
     }
@@ -247,7 +252,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
     action: string,
     args: Record<string, unknown> = {},
   ) => {
-    if (callTarget !== "taskWorkspace") return { ok: true };
+    if (callTarget !== "taskWorkspace") {
+      return { ok: true };
+    }
 
     if (action === "browserNodes") {
       record("taskWorkspace.browserNodes");
@@ -263,7 +270,8 @@ function Fixture(props: { scenario: BrowserScenario }) {
       const requestedNode =
         typeof args.node === "string" ? args.node : "host:dev";
       const node =
-        NODES.find((one) => one.nodeId === requestedNode) ?? NODES[0]!;
+        NODES.find((one) => one.nodeId === requestedNode) ??
+        expectPresent(NODES[0]);
       const initialUrl =
         typeof args.url === "string" ? args.url : "about:blank";
       const profile = resolveBrowserProfile(
@@ -274,7 +282,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
         nodeId: node.nodeId,
         nodeKind: node.kind,
         nodeLabel: node.label,
-        ...(node.machineId ? { machineId: node.machineId } : {}),
+        ...(node.machineId !== undefined && node.machineId !== ""
+          ? { machineId: node.machineId }
+          : {}),
         mode:
           args.mode === "managed" || args.mode === "attach"
             ? args.mode
@@ -347,8 +357,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
           : `taskWorkspace.browserNavigate:${nav.kind}`,
       );
       if (nav.kind === "url") {
-        if (nav.url === "http://localhost:3000/fail")
+        if (nav.url === "http://localhost:3000/fail") {
           throw new WireError("server", "Navigation failed");
+        }
         const next = updateTab(browserId, {
           url: nav.url,
           title: "App Preview",
@@ -419,7 +430,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   const layout = (): Layout => (windowSize().width < 600 ? "phone" : "desktop");
 
   function pushFrame() {
-    if (!lastBrowserId || !activeViewerId) return;
+    if (!lastBrowserId || !activeViewerId) {
+      return;
+    }
     frameSeq += 1;
     emitBrowserEvent(lastBrowserId, {
       kind: "frame",
@@ -435,7 +448,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   }
 
   function pushAgentState() {
-    if (!lastBrowserId) return;
+    if (!lastBrowserId) {
+      return;
+    }
     const next = updateTab(lastBrowserId, {
       url: "https://github.com/zzy7517/Yuki",
       title: "Yuki Repo",
@@ -449,7 +464,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   }
 
   function pushDialog() {
-    if (!lastBrowserId) return;
+    if (!lastBrowserId) {
+      return;
+    }
     emitBrowserEvent(lastBrowserId, {
       kind: "dialog",
       browserId: lastBrowserId,
@@ -460,7 +477,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   }
 
   function pushSelectPopup() {
-    if (!lastBrowserId) return;
+    if (!lastBrowserId) {
+      return;
+    }
     emitBrowserEvent(lastBrowserId, {
       kind: "selectPopup",
       browserId: lastBrowserId,
@@ -476,7 +495,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   }
 
   function pushDownload() {
-    if (!lastBrowserId) return;
+    if (!lastBrowserId) {
+      return;
+    }
     emitBrowserEvent(lastBrowserId, {
       kind: "download",
       browserId: lastBrowserId,
@@ -495,7 +516,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
   }
 
   function pushClosed() {
-    if (!lastBrowserId) return;
+    if (!lastBrowserId) {
+      return;
+    }
     emitBrowserEvent(lastBrowserId, {
       kind: "closed",
       browserId: lastBrowserId,
@@ -518,7 +541,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
         scenario === "startupTimeout"
           ? undefined
           : setTimeout(() => {
-              if (!alive) return;
+              if (!alive) {
+                return;
+              }
               onMessage(
                 JSON.stringify({
                   token,
@@ -531,19 +556,25 @@ function Fixture(props: { scenario: BrowserScenario }) {
             }, 0);
       return {
         postMessage(raw) {
-          if (!alive) return;
+          if (!alive) {
+            return;
+          }
           try {
             const parsed = JSON.parse(raw) as {
               message?: { kind?: string; seq?: number };
             };
-            if (parsed.message?.kind === "focus") record("player:focus");
+            if (parsed.message?.kind === "focus") {
+              record("player:focus");
+            }
             if (
               parsed.message?.kind === "frame" &&
               typeof parsed.message.seq === "number"
             ) {
               const seq = parsed.message.seq;
               queueMicrotask(() => {
-                if (!alive) return;
+                if (!alive) {
+                  return;
+                }
                 onMessage(
                   JSON.stringify({
                     token,
@@ -557,7 +588,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
         },
         dispose() {
           alive = false;
-          if (readyTimer !== undefined) clearTimeout(readyTimer);
+          if (readyTimer !== undefined) {
+            clearTimeout(readyTimer);
+          }
         },
       };
     },
@@ -582,8 +615,12 @@ function Fixture(props: { scenario: BrowserScenario }) {
                 pushSelectPopup={pushSelectPopup}
                 pushDownload={pushDownload}
                 pushClosed={pushClosed}
-                disconnect={() => pushHostState("reconnecting")}
-                reconnect={() => pushHostState("open")}
+                disconnect={() => {
+                  pushHostState("reconnecting");
+                }}
+                reconnect={() => {
+                  pushHostState("open");
+                }}
               />
             </Screen.Provider>
           </Palette.Provider>

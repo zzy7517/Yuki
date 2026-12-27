@@ -10,8 +10,14 @@ import type {
   WorkspaceBrowserDownloadEvent,
   WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
-import { cleanup, signal, View } from "nsh";
+import { cleanup, signal, View, type JSX } from "nsh";
+
+import { canHover } from "../../ui/pointer";
+
+import { uiText } from "../../i18n";
 import {
+  Modal,
+  Selectable,
   Button,
   colors,
   Field,
@@ -21,9 +27,6 @@ import {
   row,
   Screen,
   SmoothScroll,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import {
   control,
   icon,
   opacity,
@@ -31,9 +34,7 @@ import {
   shadow,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { Modal, Selectable } from "../../ui";
+} from "../../ui";
 import {
   browserEndedText,
   browserProblem,
@@ -50,7 +51,7 @@ const endedCardMaxWidth = 360;
 export function BrowserConsoleDialog(props: {
   load: () => Promise<{ entries: readonly BrowserConsoleEntry[] }>;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const layout = Screen();
   const entries = signal<readonly BrowserConsoleEntry[]>([]);
   const status = signal(uiText("browserConsoleLoading"));
@@ -61,12 +62,16 @@ export function BrowserConsoleDialog(props: {
   void props
     .load()
     .then((result) => {
-      if (closed) return;
+      if (closed) {
+        return;
+      }
       entries.set([...result.entries].reverse());
       status.set(result.entries.length ? "" : uiText("browserConsoleEmpty"));
     })
     .catch((error: unknown) => {
-      if (!closed) status.set(browserProblem(error));
+      if (!closed) {
+        status.set(browserProblem(error));
+      }
     });
   return (
     <Modal
@@ -106,7 +111,7 @@ export function BrowserDialogBar(props: {
   promptValue: () => string;
   onPromptChange: (value: string) => void;
   onRespond: (accept: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -137,7 +142,9 @@ export function BrowserDialogBar(props: {
             placeholder={uiText("browserDialogPromptPlaceholder")}
             value={props.promptValue()}
             onChange={props.onPromptChange}
-            onSubmit={() => props.onRespond(true)}
+            onSubmit={() => {
+              props.onRespond(true);
+            }}
           />
         </View>
       </If>
@@ -148,14 +155,18 @@ export function BrowserDialogBar(props: {
             tone="ghost"
             exit
             size={control.sm}
-            onPress={() => props.onRespond(false)}
+            onPress={() => {
+              props.onRespond(false);
+            }}
           />
         </If>
         <Button
           label={uiText("browserDialogAccept")}
           tone="plain"
           size={control.sm}
-          onPress={() => props.onRespond(true)}
+          onPress={() => {
+            props.onRespond(true);
+          }}
         />
       </View>
     </View>
@@ -173,7 +184,7 @@ function downloadStatusLabel(item: WorkspaceBrowserDownloadEvent): string {
         ? uiText("browserDownloadCompleted", { name: item.filename })
         : item.state === "canceled"
           ? uiText("browserDownloadCanceled", { name: item.filename })
-          : item.message ||
+          : (item.message ?? "") ||
             uiText("browserDownloadFailed", { name: item.filename });
   return size ? `${base} (${size})` : base;
 }
@@ -184,7 +195,7 @@ export function BrowserDownloadBar(props: {
   savingId: () => string | undefined;
   onSave: (file: AttachmentView) => void;
   onDismiss: (downloadId: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -242,7 +253,9 @@ export function BrowserDownloadBar(props: {
                 busy={props.savingId() === item().attachment?.id}
                 onPress={() => {
                   const file = item().attachment;
-                  if (file) props.onSave(file);
+                  if (file) {
+                    props.onSave(file);
+                  }
                 }}
               />
             </If>
@@ -252,7 +265,9 @@ export function BrowserDownloadBar(props: {
               iconOnly
               tone="ghost"
               size={control.sm}
-              onPress={() => props.onDismiss(item().downloadId)}
+              onPress={() => {
+                props.onDismiss(item().downloadId);
+              }}
             />
           </View>
         )}
@@ -267,9 +282,9 @@ export function BrowserSelectPopup(props: {
   multiIndices: () => readonly number[];
   onToggleMulti: (index: number) => void;
   onRespond: (selectedIndices: readonly number[] | null) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const anchorLeft = () =>
+  const anchorLeft = (): number =>
     Math.max(
       space[8],
       Math.min(
@@ -280,7 +295,7 @@ export function BrowserSelectPopup(props: {
         ),
       ),
     );
-  const anchorTop = () =>
+  const anchorTop = (): number =>
     Math.max(
       space[8],
       Math.min(
@@ -293,7 +308,7 @@ export function BrowserSelectPopup(props: {
         ),
       ),
     );
-  const isSelected = (index: number) =>
+  const isSelected = (index: number): boolean =>
     props.popup().multiple
       ? props.multiIndices().includes(index)
       : Boolean(
@@ -308,7 +323,9 @@ export function BrowserSelectPopup(props: {
       <View
         role="button"
         accessibilityLabel={uiText("browserSelectDismiss")}
-        onPress={() => props.onRespond(null)}
+        onPress={() => {
+          props.onRespond(null);
+        }}
         style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
       />
       <View
@@ -342,16 +359,18 @@ export function BrowserSelectPopup(props: {
           <View style={{ paddingVertical: space[4] }}>
             <Each of={props.popup().options} key={(opt) => String(opt.index)}>
               {(opt) => {
-                const showGroup = () => {
+                const showGroup = (): boolean => {
                   const group = opt().groupLabel;
-                  if (!group) return false;
+                  if (group === undefined || group === "") {
+                    return false;
+                  }
                   const opts = props.popup().options;
                   const pos = opts.findIndex(
                     (item) => item.index === opt().index,
                   );
                   return pos === 0 || opts[pos - 1]?.groupLabel !== group;
                 };
-                const selected = () => isSelected(opt().index);
+                const selected = (): boolean => isSelected(opt().index);
                 return (
                   <>
                     <If when={showGroup()}>
@@ -382,12 +401,14 @@ export function BrowserSelectPopup(props: {
                       }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={
-                        canHover && !opt().disabled
+                        canHover && opt().disabled !== true
                           ? { backgroundColor: c().selectedSoft }
                           : undefined
                       }
                       onPress={() => {
-                        if (opt().disabled) return;
+                        if (opt().disabled === true) {
+                          return;
+                        }
                         if (props.popup().multiple) {
                           props.onToggleMulti(opt().index);
                         } else {
@@ -402,13 +423,13 @@ export function BrowserSelectPopup(props: {
                         paddingHorizontal: space[12],
                         paddingVertical: space[4],
                         backgroundColor: selected() ? c().selected : undefined,
-                        opacity: opt().disabled ? opacity.disabled : 1,
-                        cursor: opt().disabled ? "default" : "pointer",
+                        opacity: opt().disabled === true ? opacity.disabled : 1,
+                        cursor: opt().disabled === true ? "default" : "pointer",
                       }}
                     >
                       <Label
                         variant="small"
-                        tone={opt().disabled ? "muted" : "ink"}
+                        tone={opt().disabled === true ? "muted" : "ink"}
                         lines={1}
                         style={{ flex: 1 }}
                       >
@@ -442,13 +463,17 @@ export function BrowserSelectPopup(props: {
               tone="ghost"
               exit
               size={control.sm}
-              onPress={() => props.onRespond(null)}
+              onPress={() => {
+                props.onRespond(null);
+              }}
             />
             <Button
               label={uiText("browserSelectApply")}
               tone="plain"
               size={control.sm}
-              onPress={() => props.onRespond(props.multiIndices())}
+              onPress={() => {
+                props.onRespond(props.multiIndices());
+              }}
             />
           </View>
         </If>
@@ -462,7 +487,7 @@ export function BrowserEndedOverlay(props: {
   reopening: () => boolean;
   onReopen: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

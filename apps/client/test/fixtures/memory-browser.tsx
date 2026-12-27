@@ -206,7 +206,9 @@ function Fixture(props: { mode: string }) {
 
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    if (target !== "memory") return { ok: true, memory } as T;
+    if (target !== "memory") {
+      return { ok: true, memory } as T;
+    }
     const scope = String(a.scope ?? "personal");
     if (action === "overview") {
       const scopes: MemoryOverviewResult["scopes"] = [

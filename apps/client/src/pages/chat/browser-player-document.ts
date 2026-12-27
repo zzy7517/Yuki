@@ -28,7 +28,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:v
 `;
 
 export function browserPlayerDocument(token: string): string {
-  const safeToken = JSON.stringify(token).replaceAll("<", "\\u003c");
+  const safeToken = JSON.stringify(token).replaceAll("<", String.raw`\u003c`);
   const script = `(() => {
   const token = ${safeToken};
   const stage = document.getElementById("stage");

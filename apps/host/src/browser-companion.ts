@@ -6,6 +6,7 @@
  * the desktop client can tunnel it over `/ws` or E2EE `apps/relay` without exposing tokens or
  * opening local ports.
  */
+import { isRecord } from "@yuki/json";
 import {
   createBrowserNodeRunner,
   toBrowserProtocolError,
@@ -137,10 +138,6 @@ function firstNonEmpty(...values: readonly (string | undefined)[]): string {
 
 function shutdownProcessStdin(): void {
   process.stdin.destroy();
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function errorToProtocolError(error: unknown): BrowserProtocolError {

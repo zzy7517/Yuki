@@ -81,7 +81,7 @@ function createDownloadMockServer(): {
 function createMockManagedLauncher(dataDir: string) {
   return async () => ({
     wsUrl: "ws://127.0.0.1:9222/devtools/browser/mock",
-    pid: 12345,
+    pid: 12_345,
     executablePath: "/mock/chromium",
     userDataDir: join(dataDir, "profile"),
     onExit: () => () => {},
@@ -134,7 +134,9 @@ describe("R4 security, isolation, and protocol regressions", () => {
         receivedBytes: 16,
         totalBytes: 16,
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
 
       // Agent must NEVER invoke `control` or `input` directly.
       await expect(
@@ -280,7 +282,9 @@ describe("R4 security, isolation, and protocol regressions", () => {
         receivedBytes: 18,
         totalBytes: 18,
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
 
       // Tab B must NOT read or discard Tab A's download.
       await expect(
@@ -305,7 +309,9 @@ describe("R4 security, isolation, and protocol regressions", () => {
         suggestedFilename: "orphan.bin",
         url: "https://unknown.test/orphan.bin",
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
       expect(
         events.some(
           (e) => e.type === "download" && e.download.downloadId === "dl-orphan",
@@ -316,7 +322,9 @@ describe("R4 security, isolation, and protocol regressions", () => {
       // Closing Tab A cleans up Tab A's staged download file from disk.
       expect(existsSync(fileA)).toBe(true);
       await engine.closeTab(tabA.tabId);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
       expect(existsSync(fileA)).toBe(false);
     } finally {
       await engine.close();

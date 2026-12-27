@@ -14,7 +14,15 @@ import {
   type BrowserTabState,
 } from "@yuki/client-contracts";
 import { openUrl, View, type InputRef, type JSX } from "nsh";
+
+import { MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover } from "../../ui/pointer";
+
+import { uiText } from "../../i18n";
 import {
+  Badge,
+  hint,
+  ToggleSwitch,
   Button,
   colors,
   Field,
@@ -22,13 +30,13 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
-import { MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
-import { canHover } from "../../ui/pointer";
-import { StatusDot } from "../../components/status-dot";
-import { control, icon, opacity, radius, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { Badge, hint, ToggleSwitch } from "../../ui";
+  StatusDot,
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+} from "../../ui";
 import { browserProfileLabel, browserSavedProfiles } from "./browser-profiles";
 import { browserNodeBadgeText, isExternalOpenableUrl } from "./browser-session";
 
@@ -43,7 +51,7 @@ function BrowserPicker(props: {
   readOnly?: boolean;
   disabled: boolean;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const pillStyle = () => ({
     ...row,
@@ -57,7 +65,7 @@ function BrowserPicker(props: {
     backgroundColor: c().canvas,
   });
 
-  const content = () => (
+  const content = (): JSX.Element => (
     <>
       <Icon name={props.iconName} size={icon.sm} tone="muted" />
       <Label
@@ -72,7 +80,7 @@ function BrowserPicker(props: {
   );
   return (
     <If
-      when={!props.readOnly}
+      when={props.readOnly !== true}
       else={
         <View testID={props.testID} style={pillStyle()}>
           {content()}
@@ -113,7 +121,7 @@ function BrowserOptionRow(props: {
   checked: boolean;
   iconName?: "lock" | "plus";
   onSelect: () => void;
-}) {
+}): JSX.Element {
   return (
     <MenuRow
       label={props.label}
@@ -168,25 +176,25 @@ export function BrowserToolbar(props: {
   onSelectNode: (nodeId: string) => void;
   onSelectProfile: (profile: BrowserProfileSpec) => void;
   onNewProfile: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const errorLabel = () =>
+  const errorLabel = (): string =>
     props.tabState().consoleErrorCount === 1
       ? uiText("browserConsoleErrorSingle")
       : uiText("browserConsoleErrors", {
           count: props.tabState().consoleErrorCount,
         });
-  const isHumanControlled = () => {
+  const isHumanControlled = (): boolean => {
     const ctrl = props.tabState().control;
     return ctrl === "human" || ctrl === "secretTaint";
   };
-  const nodeIcon = () =>
+  const nodeIcon = (): "monitor" | "globe" | "hardDrives" =>
     props.nodeKind === "client"
       ? "monitor"
       : props.nodeKind === "ssh"
         ? "hardDrives"
         : "globe";
-  const nodeText = () => browserNodeBadgeText(props);
+  const nodeText = (): string => browserNodeBadgeText(props);
 
   return (
     <View
@@ -217,7 +225,9 @@ export function BrowserToolbar(props: {
           tone="ghost"
           size={control.md}
           disabled={!props.canNavigate() || !props.tabState().canGoBack}
-          onPress={() => props.onNavigate({ kind: "back" })}
+          onPress={() => {
+            props.onNavigate({ kind: "back" });
+          }}
         />
         <Button
           testID="browser-forward"
@@ -228,7 +238,9 @@ export function BrowserToolbar(props: {
           tone="ghost"
           size={control.md}
           disabled={!props.canNavigate() || !props.tabState().canGoForward}
-          onPress={() => props.onNavigate({ kind: "forward" })}
+          onPress={() => {
+            props.onNavigate({ kind: "forward" });
+          }}
         />
         <Button
           testID="browser-reload"
@@ -245,11 +257,11 @@ export function BrowserToolbar(props: {
           disabled={!props.canNavigate()}
           busy={props.navigating() && !props.tabState().loading}
           spinIcon={!props.tabState().loading}
-          onPress={() =>
+          onPress={() => {
             props.onNavigate(
               props.tabState().loading ? { kind: "stop" } : { kind: "reload" },
-            )
-          }
+            );
+          }}
         />
         <View
           testID="browser-address-wrap"
@@ -282,7 +294,9 @@ export function BrowserToolbar(props: {
           disabled={!isExternalOpenableUrl(props.tabState().url)}
           onPress={() => {
             const url = props.tabState().url;
-            if (isExternalOpenableUrl(url)) void openUrl(url);
+            if (isExternalOpenableUrl(url)) {
+              void openUrl(url);
+            }
           }}
         />
       </View>
@@ -322,7 +336,9 @@ export function BrowserToolbar(props: {
                 <BrowserOptionRow
                   label={node().label}
                   checked={node().nodeId === props.nodeId}
-                  onSelect={() => props.onSelectNode(node().nodeId)}
+                  onSelect={() => {
+                    props.onSelectNode(node().nodeId);
+                  }}
                 />
               )}
             </Each>
@@ -341,12 +357,12 @@ export function BrowserToolbar(props: {
                 props.profile.kind === "named" &&
                 props.profile.name === BROWSER_DEFAULT_PROFILE
               }
-              onSelect={() =>
+              onSelect={() => {
                 props.onSelectProfile({
                   kind: "named",
                   name: BROWSER_DEFAULT_PROFILE,
-                })
-              }
+                });
+              }}
             />
             <Each of={browserSavedProfiles()} key={(name) => name}>
               {(name) => (
@@ -356,9 +372,9 @@ export function BrowserToolbar(props: {
                     props.profile.kind === "named" &&
                     props.profile.name === name()
                   }
-                  onSelect={() =>
-                    props.onSelectProfile({ kind: "named", name: name() })
-                  }
+                  onSelect={() => {
+                    props.onSelectProfile({ kind: "named", name: name() });
+                  }}
                 />
               )}
             </Each>
@@ -366,7 +382,9 @@ export function BrowserToolbar(props: {
               label={uiText("browserProfileIncognito")}
               iconName="lock"
               checked={props.profile.kind === "incognito"}
-              onSelect={() => props.onSelectProfile({ kind: "incognito" })}
+              onSelect={() => {
+                props.onSelectProfile({ kind: "incognito" });
+              }}
             />
             <MenuRule
               style={{
@@ -390,7 +408,7 @@ export function BrowserToolbar(props: {
               size="caption"
               leading={<StatusDot running color={c().blue} />}
               label={
-                props.tabState().activeAgentLabel
+                (props.tabState().activeAgentLabel ?? "") !== ""
                   ? uiText("browserControlAgentNamed", {
                       name: props.tabState().activeAgentLabel ?? "",
                     })
@@ -457,13 +475,13 @@ export function BrowserToolbar(props: {
             size={control.sm}
             disabled={!props.canControl()}
             busy={props.controlling()}
-            onPress={() =>
+            onPress={() => {
               props.onControl(
                 isHumanControlled()
                   ? { kind: "release" }
                   : { kind: "takeover" },
-              )
-            }
+              );
+            }}
           />
           <View
             tooltip={hint(uiText("browserSecretTaintTooltip"), c)}
@@ -491,9 +509,9 @@ export function BrowserToolbar(props: {
               label={uiText("browserSecretTaint")}
               checked={props.tabState().secretTaint}
               disabled={!props.canControl()}
-              onChange={(enabled) =>
-                props.onControl({ kind: "secretTaint", enabled })
-              }
+              onChange={(enabled) => {
+                props.onControl({ kind: "secretTaint", enabled });
+              }}
             />
           </View>
         </View>

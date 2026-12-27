@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/center-browser.tsx";
@@ -171,7 +172,7 @@ test("player startup timeout shows error state and allows retry", async () => {
   await app.press("role:menuitem[浏览器]");
   await app.waitFor("id:center-browser-view-br-1");
 
-  await app.clock!.runFor(10_500);
+  await expectPresent(app.clock).runFor(10_500);
   await app.waitFor("text:浏览器画布加载失败。");
   expect(app.shows("role:button[切换浏览器节点]")).toBe(true);
   await app.press("label:重试");
