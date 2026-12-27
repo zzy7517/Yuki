@@ -1,8 +1,9 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
+
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CURSOR_HOOK_MARKER,
@@ -19,7 +20,9 @@ import {
 const sessions: CursorHookSession[] = [];
 
 afterEach(() => {
-  for (const session of sessions.splice(0)) session.close();
+  for (const session of sessions.splice(0)) {
+    session.close();
+  }
 });
 
 async function openHooks(): Promise<{
@@ -48,7 +51,7 @@ async function relay(
   const token = session.env.YUKI_CURSOR_HOOK_TOKEN;
   expect(url).toBeTruthy();
   expect(token).toBeTruthy();
-  const response = await fetch(url!, {
+  const response = await fetch(expectPresent(url), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -108,7 +111,11 @@ describe("cursor hooks", () => {
     await expect(
       Promise.race([
         done.then(() => "done"),
-        new Promise((r) => setTimeout(() => r("wait"), 50)),
+        new Promise((r) => {
+          setTimeout(() => {
+            r("wait");
+          }, 50);
+        }),
       ]),
     ).resolves.toBe("wait");
 
@@ -194,8 +201,11 @@ describe("cursor hooks", () => {
           [relayPath],
           { env },
           (err, stdout) => {
-            if (err) reject(err);
-            else resolve(stdout);
+            if (err) {
+              reject(err);
+            } else {
+              resolve(stdout);
+            }
           },
         );
         child.stdin?.end(stdin);
@@ -213,7 +223,7 @@ describe("cursor hooks", () => {
       ),
     ) as { additional_context?: string };
     expect(delivered.additional_context).toContain("follow up via script");
-    session.receipt("call-real", [delivered.additional_context!]);
+    session.receipt("call-real", [expectPresent(delivered.additional_context)]);
     await expect(steerDone).resolves.toBeUndefined();
 
     // Non-loopback URL must be rejected cleanly with {}.

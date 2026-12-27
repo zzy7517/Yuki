@@ -21,8 +21,12 @@ const endpoint = "https://api.mistral.ai/v1/billing/budget";
 
 async function apiKey(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   const home =
-    env.VIBE_HOME || join(env.HOME || env.USERPROFILE || homedir(), ".vibe");
-  if (env.VIBE_CUSTOM_CONSOLE_URL) {
+    (env.VIBE_HOME ?? "") ||
+    join((env.HOME ?? "") || (env.USERPROFILE ?? "") || homedir(), ".vibe");
+  if (
+    env.VIBE_CUSTOM_CONSOLE_URL !== undefined &&
+    env.VIBE_CUSTOM_CONSOLE_URL !== ""
+  ) {
     return;
   }
   // Never fall through to a leftover .env key when the CLI switched to OIDC.
@@ -43,7 +47,7 @@ async function apiKey(env: NodeJS.ProcessEnv): Promise<string | undefined> {
     }
   }
   const key = env.MISTRAL_API_KEY?.trim();
-  if (key) {
+  if (key !== undefined && key !== "") {
     return key;
   }
   try {
@@ -139,7 +143,9 @@ async function request(key: string, timeoutMs: number): Promise<Reply> {
             }
           });
           response.on("error", reject);
-          response.on("end", () => resolve({ status, body }));
+          response.on("end", () => {
+            resolve({ status, body });
+          });
         },
       );
       req.on("error", reject);
@@ -180,7 +186,7 @@ export function vibeUsageReader(ask = request): AccountUsageReader {
       kind: "reauth_required",
       reason: "credentials_missing",
     } as const;
-    if (!key) {
+    if (key === undefined || key === "") {
       return missing;
     }
     const fingerprint = createHash("sha256").update(key).digest("hex");

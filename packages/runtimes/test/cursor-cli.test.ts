@@ -262,6 +262,53 @@ describe("cursorRuntime", () => {
     });
   });
 
+  it.each(["out", "standard"])(
+    "a late %s listing cannot evict a newer set of effort variants",
+    async (older) => {
+      const { bin, log } = fake(agent);
+      await withPath(bin, async () => {
+        const found = await cursorRuntime.installation?.();
+        if (found?.kind !== "available") throw new Error("expected the CLI");
+        const release = join(root, "release");
+        vi.stubEnv("CURSOR_FAKE_MODELS", older);
+        vi.stubEnv("CURSOR_FAKE_MODELS_BLOCK", release);
+        const pending = cursorRuntime.listModels?.(found);
+        try {
+          await until(() => existsSync(release + ".started"));
+          vi.stubEnv("CURSOR_FAKE_MODELS_BLOCK", undefined);
+          vi.stubEnv("CURSOR_FAKE_MODELS", "family");
+          expect(await cursorRuntime.listModels?.(found)).toMatchObject({
+            kind: "ok",
+          });
+        } finally {
+          writeFileSync(release, "1");
+          await pending;
+        }
+        vi.stubEnv("CURSOR_FAKE_MODELS", "out");
+        const session = await cursorRuntime.session(found, {
+          cwd: root,
+          resume: "chat-123",
+          model: "grok-4.7",
+          effort: "high",
+        });
+        try {
+          await session.prompt("ping");
+          await until(() =>
+            rows(log).some((row) => row.args.includes("--model")),
+          );
+          expect(
+            rows(log).find((row) => row.args.includes("--model"))?.args,
+          ).toContain("grok-4.7-high");
+          expect(
+            rows(log).filter((row) => row.args[0] === "models"),
+          ).toHaveLength(2);
+        } finally {
+          await session.dispose();
+        }
+      });
+    },
+  );
+
   it("sweeps only abandoned Cursor homes with matching ownership evidence", async () => {
     const marker = ".yuki-cursor-owner";
     const names = [

@@ -1,6 +1,7 @@
 /** Runtime management stays on the machine that owns the installation.
  * No executable, environment, command, or installer flags come from the client.
  * Only the matching login ticket can read or answer a pending challenge. */
+import { isRecord, isOneOf } from "@yuki/json";
 import { randomUUID } from "node:crypto";
 import {
   createOpencodeProviderAuth,
@@ -22,19 +23,17 @@ import {
   type RuntimeProvider,
 } from "@yuki/client-contracts";
 
-type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
 type ProviderAuthKind = "qwen" | "opencode" | "pi" | "none";
-
-const KNOWN_RUNTIMES = new Set<string>(AGENT_RUNTIMES);
 
 /**
  * Compile-time exhaustive mapping from every built-in `AgentRuntime` to its native provider-auth
  * facade. Unknown custom runtimes (e.g. `acp.*`) return `"none"`.
  */
 function providerAuthKind(runtimeId: string): ProviderAuthKind {
-  if (!KNOWN_RUNTIMES.has(runtimeId)) return "none";
-  const id = runtimeId as BuiltinRuntime;
-  switch (id) {
+  if (!isOneOf(runtimeId, AGENT_RUNTIMES)) {
+    return "none";
+  }
+  switch (runtimeId) {
     case "qwen":
       return "qwen";
     case "opencode":
@@ -57,7 +56,7 @@ function providerAuthKind(runtimeId: string): ProviderAuthKind {
     case "qoder":
       return "none";
     default: {
-      const _exhaustive: never = id;
+      const _exhaustive: never = runtimeId;
       return _exhaustive;
     }
   }
@@ -70,30 +69,33 @@ const failure = (reason: string): RuntimeAdminResult => ({
   kind: "failed",
   reason,
 });
-const unsupported = () => failure("unsupported");
+const unsupported = (): RuntimeAdminResult => failure("unsupported");
 const done = (status: string): RuntimeAdminResult => ({ kind: "done", status });
 
 export function adminRequest(value: unknown): Request {
-  if (!value || typeof value !== "object" || Array.isArray(value))
+  if (!isRecord(value)) {
     throw new Error("Invalid runtime request");
-  const req = value as Record<string, unknown>;
-  const required = (field: string, limit = 256) => {
+  }
+  const req = value;
+  const required = (field: string, limit = 256): string => {
     const text = req[field];
     if (
       typeof text !== "string" ||
       !text.trim() ||
       text.length > limit ||
       text.includes("\0")
-    )
+    ) {
       throw new Error("Invalid " + field);
+    }
     return text;
   };
   const action = required("action");
   if (
     ["install", "upgrade", "logout", "login"].includes(action) &&
     req.confirmed !== true
-  )
+  ) {
     throw new Error("Confirmation required");
+  }
   switch (action) {
     case "account":
     case "check":
@@ -110,11 +112,16 @@ export function adminRequest(value: unknown): Request {
       };
     case "login":
     case "logout": {
-      if (req.provider === undefined) return { action, confirmed: true };
+      if (req.provider === undefined) {
+        return { action, confirmed: true };
+      }
       const provider = required("provider");
-      if (action === "logout") return { action, confirmed: true, provider };
-      if (req.method !== "api_key" && req.method !== "oauth")
+      if (action === "logout") {
+        return { action, confirmed: true, provider };
+      }
+      if (req.method !== "api_key" && req.method !== "oauth") {
         throw new Error("Select a sign-in method");
+      }
       return { action, confirmed: true, provider, method: req.method };
     }
     case "poll":
@@ -145,7 +152,9 @@ async function account(
   options?: RuntimeAdminRunOptions,
 ): Promise<AgentRuntimeAccount> {
   const result: AgentRuntimeAccount = {};
-  if (!found) return result;
+  if (!found) {
+    return result;
+  }
   const env = options?.env;
   const isolated = options?.profileId !== undefined;
   const usageReader =
@@ -176,7 +185,9 @@ async function account(
             ...(plan !== undefined ? { plan } : {}),
             ...(method !== undefined ? { method } : {}),
           };
-        } else result.auth = { kind: auth.kind };
+        } else {
+          result.auth = { kind: auth.kind };
+        }
       })
       .catch(() => {
         result.auth = { kind: "unknown" };
@@ -235,6 +246,53 @@ async function account(
   return result;
 }
 
+async function accountWithActions(
+  runtime: Runtime,
+  found: AvailableInstallation | undefined,
+  options: RuntimeAdminRunOptions | undefined,
+  installation: { missing: boolean; updatable: boolean },
+): Promise<RuntimeAdminResult> {
+  const isolated = options?.profileId !== undefined;
+  const view = await account(runtime, found, options);
+  const actions: NonNullable<AgentRuntimeAccount["actions"]> = [];
+  if (!isolated) {
+    if (installation.missing && runtime.installPlan && runtime.install) {
+      actions.push("plan");
+      const lines = runtime.installLines?.map(({ line, description }) => ({
+        line,
+        description,
+      }));
+      if (lines !== undefined) {
+        view.lines = lines;
+      }
+    }
+    if (installation.updatable && runtime.checkUpdate) {
+      actions.push("check");
+    }
+    if (installation.updatable && runtime.upgrade) {
+      actions.push("upgrade");
+    }
+  }
+  if (
+    found &&
+    runtime.login &&
+    !(process.platform === "win32" && runtime.id === "grok")
+  ) {
+    actions.push("login");
+  }
+  if (found && runtime.logout) {
+    actions.push("logout");
+  }
+  if (
+    !isolated &&
+    found &&
+    (runtime.providers || providerAuthKind(runtime.id) !== "none")
+  ) {
+    actions.push("providers");
+  }
+  return { kind: "account", account: { ...view, actions } };
+}
+
 class SignIn {
   readonly controller = new AbortController();
   readonly ticket = randomUUID();
@@ -244,34 +302,40 @@ class SignIn {
   get result(): RuntimeAdminResult {
     return this.#finish ?? this.#view;
   }
-  finish(value: RuntimeAdminResult) {
+  finish(value: RuntimeAdminResult): void {
     this.#finish ??= value;
     this.#view = { kind: "pending", ticket: this.ticket };
     this.controller.abort();
   }
-  answer(id: string, text: string) {
+  answer(id: string, text: string): RuntimeAdminResult {
     const ask = this.#view.prompt;
     if (
       !ask ||
       ask.id !== id ||
       !this.#answer ||
       (ask.options && !ask.options.some((o) => o.id === text))
-    )
+    ) {
       return failure("stale_prompt");
+    }
     this.#answer(text);
     return this.result;
   }
   readonly interaction: ProviderLoginInteraction = {
     signal: this.controller.signal,
     onEvent: (event) => {
-      if (this.#finish) return;
+      if (this.#finish) {
+        return;
+      }
       if (event.kind === "info") {
-        if (this.#view.code)
+        if (this.#view.code !== undefined && this.#view.code !== "") {
           this.#view = { ...this.#view, instructions: event.message };
+        }
         return;
       }
       const url = event.kind === "auth_url" ? event.url : event.verificationUri;
-      if (!/^https?:\/\//i.test(url)) return;
+      if (!/^https?:\/\//iu.test(url)) {
+        return;
+      }
       const code = event.kind === "device_code" ? event.userCode : undefined;
       const instructions =
         event.kind === "auth_url" ? event.instructions : undefined;
@@ -305,17 +369,17 @@ class SignIn {
               : {}),
           },
         };
-        const clear = () => {
+        const clear = (): void => {
           signal.removeEventListener("abort", abort);
           this.#answer = undefined;
           delete this.#view.prompt;
         };
-        const abort = () => {
+        const abort = (): void => {
           clear();
           reject(new Error("Login cancelled"));
         };
         signal.addEventListener("abort", abort, { once: true });
-        this.#answer = (text) => {
+        this.#answer = (text): void => {
           clear();
           resolve(text);
         };
@@ -336,7 +400,7 @@ async function providers(
   if (authKind === "qwen" && found.via === "executable") {
     const qwen = await createQwenProviderAuth(found);
     const entries = await qwen.listProviders();
-    if (action === "providers")
+    if (action === "providers") {
       return {
         kind: "providers",
         providers: entries.map(({ id, label, existingConfig }) => ({
@@ -347,13 +411,16 @@ async function providers(
           canLogout: false,
         })),
       };
+    }
     if (
       !login ||
       method !== "api_key" ||
-      !provider ||
+      provider === undefined ||
+      provider === "" ||
       !entries.some((entry) => entry.id === provider)
-    )
+    ) {
       return unsupported();
+    }
     const apiKey = await login.interaction.prompt({
       kind: "secret",
       message: "API key",
@@ -381,7 +448,7 @@ async function providers(
           ? await opencode.listProviders({ resolve: false })
           : [];
       const rows = new Map<string, RuntimeProvider>();
-      for (const entry of facade?.loginProviders() ?? [])
+      for (const entry of facade?.loginProviders() ?? []) {
         rows.set(entry.providerId, {
           id: entry.providerId,
           name: entry.name,
@@ -390,10 +457,12 @@ async function providers(
             .filter((m) => m.method !== "api_key" || !m.ambient)
             .map((m) => m.method),
         });
+      }
       for (const { providerId: id, configured, label } of statuses) {
         const row = rows.get(id);
-        if (row) row.configured = configured;
-        else
+        if (row) {
+          row.configured = configured;
+        } else {
           rows.set(id, {
             id,
             configured,
@@ -401,13 +470,17 @@ async function providers(
             methods: [],
             canLogout: !!facade,
           });
+        }
       }
       return { kind: "providers", providers: [...rows.values()] };
     }
-    if (!facade || !provider) return unsupported();
+    if (!facade || provider === undefined || provider === "") {
+      return unsupported();
+    }
     if (action === "logout") {
-      if (!(await facade.status(provider)).configured)
+      if (!(await facade.status(provider)).configured) {
         return failure("not_configured");
+      }
       await facade.logout(provider);
       return done("logged_out");
     }
@@ -424,8 +497,9 @@ async function providers(
                 m.method === method && (m.method !== "api_key" || !m.ambient),
             ),
         )
-    )
+    ) {
       return unsupported();
+    }
     login.controller.signal.throwIfAborted();
     const status = await facade.login(provider, method, login.interaction);
     return status.configured ? done("logged_in") : failure("not_configured");
@@ -442,15 +516,19 @@ export class RuntimeAdmin {
   readonly #activeLogins = new Map<string, Promise<unknown>>();
   readonly #revokedProfiles = new Set<string>();
   readonly #changing = new Set<string>();
-  #remove(ticket: string) {
+  #remove(ticket: string): void {
     const record = this.#logins.get(ticket);
-    if (!record) return;
+    if (!record) {
+      return;
+    }
     clearTimeout(record.timer);
     this.#logins.delete(ticket);
     record.flow.finish(done("cancelled"));
   }
-  dispose() {
-    for (const ticket of this.#logins.keys()) this.#remove(ticket);
+  dispose(): void {
+    for (const ticket of this.#logins.keys()) {
+      this.#remove(ticket);
+    }
   }
 
   /**
@@ -461,20 +539,45 @@ export class RuntimeAdmin {
   async cancelProfile(
     runtimeId: string,
     profileId: string,
-    graceMs = 5_000,
+    graceMs = 5000,
   ): Promise<void> {
     const target = `${runtimeId}\u0000${profileId}`;
     this.#revokedProfiles.add(target);
     for (const [ticket, record] of this.#logins.entries()) {
-      if (record.lockKey === target) this.#remove(ticket);
+      if (record.lockKey === target) {
+        this.#remove(ticket);
+      }
     }
     const inflight = this.#activeLogins.get(target);
     if (inflight) {
       await Promise.race([
         inflight.catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, graceMs).unref()),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, graceMs).unref();
+        }),
       ]);
     }
+  }
+
+  #handleTicket(lockKey: string, req: Request): RuntimeAdminResult {
+    if (req.ticket === undefined) return failure("expired");
+    const record = this.#logins.get(req.ticket);
+    if (!record || record.lockKey !== lockKey) {
+      return failure("expired");
+    }
+    const { flow } = record;
+    if (req.action === "cancel") {
+      this.#remove(flow.ticket);
+    }
+    if (req.action === "answer") {
+      if (req.promptId === undefined || req.answer === undefined)
+        return failure("stale_prompt");
+      return flow.answer(req.promptId, req.answer);
+    }
+    if (flow.result.kind !== "pending") {
+      this.#remove(flow.ticket);
+    }
+    return flow.result;
   }
 
   async run(
@@ -501,14 +604,7 @@ export class RuntimeAdmin {
       req.action === "answer" ||
       req.action === "cancel"
     ) {
-      const record = this.#logins.get(req.ticket!);
-      if (!record || record.lockKey !== lockKey) return failure("expired");
-      const { flow } = record;
-      if (req.action === "cancel") this.#remove(flow.ticket);
-      if (req.action === "answer")
-        return flow.answer(req.promptId!, req.answer!);
-      if (flow.result.kind !== "pending") this.#remove(flow.ticket);
-      return flow.result;
+      return this.#handleTicket(lockKey, req);
     }
     const changes = ["install", "upgrade", "login", "logout"].includes(
       req.action,
@@ -516,8 +612,12 @@ export class RuntimeAdmin {
     if (isolated && this.#revokedProfiles.has(lockKey)) {
       return req.action === "login" ? done("cancelled") : failure("expired");
     }
-    if (changes && this.#changing.has(lockKey)) return failure("busy");
-    if (changes) this.#changing.add(lockKey);
+    if (changes && this.#changing.has(lockKey)) {
+      return failure("busy");
+    }
+    if (changes) {
+      this.#changing.add(lockKey);
+    }
     let deferred = false;
     try {
       const snapshot = await runtime.installation?.({ timeoutMs: 20_000 });
@@ -532,40 +632,10 @@ export class RuntimeAdmin {
           ? snapshot
           : undefined);
       if (req.action === "account") {
-        const view = await account(runtime, found, options);
-        const actions: NonNullable<AgentRuntimeAccount["actions"]> = [];
-        if (!isolated) {
-          if (
-            snapshot?.kind === "not_found" &&
-            runtime.installPlan &&
-            runtime.install
-          ) {
-            actions.push("plan");
-            const lines = runtime.installLines?.map(
-              ({ line, description }) => ({
-                line,
-                description,
-              }),
-            );
-            if (lines !== undefined) view.lines = lines;
-          }
-          if (updatable && runtime.checkUpdate) actions.push("check");
-          if (updatable && runtime.upgrade) actions.push("upgrade");
-        }
-        if (
-          found &&
-          runtime.login &&
-          !(process.platform === "win32" && runtime.id === "grok")
-        )
-          actions.push("login");
-        if (found && runtime.logout) actions.push("logout");
-        if (
-          !isolated &&
-          found &&
-          (runtime.providers || providerAuthKind(runtime.id) !== "none")
-        )
-          actions.push("providers");
-        return { kind: "account", account: { ...view, actions } };
+        return await accountWithActions(runtime, found, options, {
+          missing: snapshot?.kind === "not_found",
+          updatable: updatable !== undefined,
+        });
       }
       if (
         isolated &&
@@ -583,23 +653,29 @@ export class RuntimeAdmin {
           snapshot?.kind !== "not_found" ||
           !runtime.installPlan ||
           !runtime.install
-        )
+        ) {
           return unsupported();
+        }
         if (
           req.line !== undefined &&
-          !runtime.installLines?.some((l) => l.line === req.line)
-        )
+          runtime.installLines?.some((l) => l.line === req.line) !== true
+        ) {
           return failure("unknown_line");
-        const opts = req.line ? { line: req.line } : {};
+        }
+        const opts =
+          req.line !== undefined && req.line !== "" ? { line: req.line } : {};
         const plan = await runtime.installPlan(opts);
-        if (plan.kind !== "plan") return failure(plan.reason);
-        if (req.action === "plan")
+        if (plan.kind !== "plan") {
+          return failure(plan.reason);
+        }
+        if (req.action === "plan") {
           return {
             kind: "plan",
             steps: plan.steps.map((s) => s.display),
             source: plan.source,
             ...opts,
           };
+        }
         const result = await runtime.install({ ...opts, timeoutMs: duration });
         return result.kind === "installed" ||
           result.kind === "already_installed"
@@ -625,31 +701,45 @@ export class RuntimeAdmin {
           ? failure(result.reason ?? "upgrade_failed")
           : done(result.kind);
       }
-      if (!found) return unsupported();
+      if (!found) {
+        return unsupported();
+      }
       if (req.action === "login") {
-        if (!req.provider && !runtime.login) return unsupported();
+        if (
+          (req.provider === undefined || req.provider === "") &&
+          !runtime.login
+        ) {
+          return unsupported();
+        }
         const flow = new SignIn();
-        const timer = setTimeout(
-          () => this.#remove(flow.ticket),
-          duration,
-        ).unref();
+        const timer = setTimeout(() => {
+          this.#remove(flow.ticket);
+        }, duration).unref();
         this.#logins.set(flow.ticket, { flow, lockKey, timer });
         deferred = true;
-        const task = async () => {
-          if (req.provider) return providers(runtime, found, req, flow);
-          const result = await runtime.login!(found, flow.interaction, {
+        const task = async (): Promise<RuntimeAdminResult> => {
+          if (req.provider !== undefined && req.provider !== "") {
+            return providers(runtime, found, req, flow);
+          }
+          if (runtime.login === undefined) return unsupported();
+          const result = await runtime.login(found, flow.interaction, {
             openBrowser: false,
             timeoutMs: duration,
             ...(env === undefined ? {} : { env }),
           });
-          if (result.kind === "logged_in" || result.kind === "cancelled")
+          if (result.kind === "logged_in" || result.kind === "cancelled") {
             return done(result.kind);
+          }
           return failure(result.reason);
         };
         const running = task()
           .then(
-            (value) => flow.finish(value),
-            () => flow.finish(failure("login_failed")),
+            (value) => {
+              flow.finish(value);
+            },
+            () => {
+              flow.finish(failure("login_failed"));
+            },
           )
           .finally(() => {
             if (this.#activeLogins.get(lockKey) === running) {
@@ -662,9 +752,12 @@ export class RuntimeAdmin {
       }
       if (
         req.action === "providers" ||
-        (req.action === "logout" && req.provider)
-      )
+        (req.action === "logout" &&
+          req.provider !== undefined &&
+          req.provider !== "")
+      ) {
         return await providers(runtime, found, req);
+      }
       if (req.action === "logout" && runtime.logout) {
         const result = await runtime.logout(found, {
           timeoutMs: 30_000,
@@ -679,7 +772,9 @@ export class RuntimeAdmin {
       // CLI errors and installer output can carry the user's credentials.
       return failure("runtime_error");
     } finally {
-      if (changes && !deferred) this.#changing.delete(lockKey);
+      if (changes && !deferred) {
+        this.#changing.delete(lockKey);
+      }
     }
   }
 }

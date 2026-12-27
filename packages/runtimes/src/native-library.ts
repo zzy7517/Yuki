@@ -14,8 +14,12 @@ export type RuntimeEnv = Record<string, string | undefined>;
 /** Read an environment variable using the case rules of the current OS. */
 export function envVar(env: RuntimeEnv, name: string): string | undefined {
   const direct = env[name];
-  if (direct !== undefined && direct !== "") return direct;
-  if (process.platform !== "win32") return undefined;
+  if (direct !== undefined && direct !== "") {
+    return direct;
+  }
+  if (process.platform !== "win32") {
+    return undefined;
+  }
   const lower = name.toLowerCase();
   for (const [key, value] of Object.entries(env)) {
     if (key.toLowerCase() === lower && value !== undefined && value !== "") {

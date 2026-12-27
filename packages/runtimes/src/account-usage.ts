@@ -63,7 +63,9 @@ export function supportsIsolatedAccountUsage(
   env: SessionOptions["env"] | undefined,
 ): boolean {
   const dirEnv = runtime.credentials?.usageDirectoryEnv;
-  if (!dirEnv || !env) return false;
+  if (dirEnv === undefined || dirEnv === "" || !env) {
+    return false;
+  }
   const value = env[dirEnv];
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -79,7 +81,9 @@ export async function accountUsageOf(
   },
 ): Promise<AccountRead> {
   const read = runtime.accountUsage;
-  if (!read) return { kind: "no_reader" };
+  if (!read) {
+    return { kind: "no_reader" };
+  }
   if (
     options.isolatedProfile === true &&
     !supportsIsolatedAccountUsage(runtime, options.env)
@@ -95,9 +99,15 @@ export async function accountUsageOf(
       timeoutMs: Math.min(options.timeoutMs, PROBE_MS),
     });
     const timeoutMs = deadline - Date.now();
-    if (timeoutMs <= 0) return { kind: "failed", reason: "timeout" };
-    if (found?.kind === "unsupported") return { kind: "no_reader" };
-    if (found?.kind !== "available") return { kind: "not_installed" };
+    if (timeoutMs <= 0) {
+      return { kind: "failed", reason: "timeout" };
+    }
+    if (found?.kind === "unsupported") {
+      return { kind: "no_reader" };
+    }
+    if (found?.kind !== "available") {
+      return { kind: "not_installed" };
+    }
     const snapshot = publicSnapshot(
       await read(found, {
         timeoutMs,
@@ -142,8 +152,9 @@ function publicSnapshot(snapshot: AccountUsageSnapshot): AccountUsageSnapshot {
         durationMs,
         resetsAt,
       } of snapshot.windows) {
-        if (scope && scope.kind !== "account" && !publicName(scope.name))
+        if (scope && scope.kind !== "account" && !publicName(scope.name)) {
           continue;
+        }
         windows.push({
           label: publicName(label) ? label : "Limit",
           usedRatio,
@@ -164,7 +175,7 @@ function publicSnapshot(snapshot: AccountUsageSnapshot): AccountUsageSnapshot {
         windows,
         rateLimited: snapshot.rateLimited,
         ...(snapshot.plan &&
-          /^(?:free|pro|plus|business|enterprise|team|max|ultra|go|edu)$/i.test(
+          /^(?:free|pro|plus|business|enterprise|team|max|ultra|go|edu)$/iu.test(
             snapshot.plan,
           ) && { plan: snapshot.plan }),
       };
@@ -175,6 +186,6 @@ function publicSnapshot(snapshot: AccountUsageSnapshot): AccountUsageSnapshot {
 function publicName(value: string): boolean {
   return (
     /^[\p{L}\p{N} .·()_:/&+-]{1,96}$/u.test(value) &&
-    !/(?:bearer|token|secret|sk-|[a-z0-9_-]{32})/i.test(value)
+    !/(?:bearer|token|secret|sk-|[a-z0-9_-]{32})/iu.test(value)
   );
 }

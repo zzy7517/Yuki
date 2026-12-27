@@ -7,7 +7,9 @@ export function stopProcessGroup(
   child: Pick<ChildProcess, "pid" | "kill">,
   system: Pick<NodeJS.Process, "platform" | "kill"> = process,
 ): void {
-  if (child.pid === undefined) return;
+  if (child.pid === undefined) {
+    return;
+  }
   if (system.platform !== "win32") {
     try {
       system.kill(-child.pid, "SIGKILL");
@@ -25,7 +27,9 @@ export function stopProcessGroup(
  * them in the detached session (`sid === child.pid`).
  */
 export function posixSessionMembers(sid: number, procRoot = "/proc"): number[] {
-  if (!existsSync(`${procRoot}/self/stat`)) return [];
+  if (!existsSync(`${procRoot}/self/stat`)) {
+    return [];
+  }
   const pids: number[] = [];
   let entries: string[];
   try {
@@ -35,10 +39,12 @@ export function posixSessionMembers(sid: number, procRoot = "/proc"): number[] {
   }
   for (const entry of entries) {
     const pid = Number(entry);
-    if (!Number.isInteger(pid)) continue;
+    if (!Number.isInteger(pid)) {
+      continue;
+    }
     try {
       // pid, comm, state, ppid, pgrp, session
-      const match = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/.exec(
+      const match = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/u.exec(
         readFileSync(`${procRoot}/${entry}/stat`, "utf8"),
       );
       if (match !== null && (Number(match[4]) === sid || pid === sid)) {
@@ -87,6 +93,8 @@ export interface SpawnBoundedOptions {
   readonly maxStdout?: number | undefined;
   /** Maximum trailing stderr bytes retained (default 64 KiB). */
   readonly maxStderr?: number | undefined;
+  /** Also fail the probe if its stderr is incomplete. Normal progress streams keep just the tail. */
+  readonly killOnMaxStderr?: boolean | undefined;
   /**
    * Stop the child immediately when stdout exceeds `maxStdout` (default `true`).
    * Long-lived bidirectional streams (`spawnSshStream`) pass `false` so transport traffic past
@@ -146,11 +154,30 @@ export function spawnBoundedProcess(
   args: readonly string[],
   options: SpawnBoundedOptions = {},
 ): BoundedProcessHandle {
+  return openBoundedProcess(program, args, options);
+}
+
+interface CapturedProcess extends BoundedProcessHandle {
+  snapshot(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): BoundedProcessOutcome;
+}
+
+function openBoundedProcess(
+  program: string,
+  args: readonly string[],
+  options: SpawnBoundedOptions,
+): CapturedProcess {
   const startedAt = Date.now();
   const maxStdout = options.maxStdout ?? DEFAULT_MAX_STDOUT;
   const maxStderr = options.maxStderr ?? DEFAULT_MAX_STDERR;
   const killOnMaxStdout = options.killOnMaxStdout !== false;
-  const stop = options.stop ?? ((proc: ChildProcess) => stopProcessGroup(proc));
+  const stop =
+    options.stop ??
+    ((proc: ChildProcess): void => {
+      stopProcessGroup(proc);
+    });
   const stdinMode =
     options.stdin ?? (options.input === undefined ? "ignore" : "pipe");
 
@@ -198,7 +225,9 @@ export function spawnBoundedProcess(
   };
 
   const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
-    if (settled) return;
+    if (settled) {
+      return;
+    }
     settled = true;
     resolveDone(snapshot(code, signal));
   };
@@ -217,20 +246,34 @@ export function spawnBoundedProcess(
       out.push(chunk);
     } else if (!overflowed) {
       overflowed = true;
-      if (killOnMaxStdout) stop(child);
+      if (killOnMaxStdout) {
+        stop(child);
+      }
     }
   });
 
   child.stderr?.on("data", (chunk: Buffer) => {
     // Retain trailing `maxStderr` bytes so verbose progress output never kills a healthy command
     // while preserving trailing fatal diagnostics and bounding memory.
-    if (maxStderr <= 0) return;
+    if (
+      options.killOnMaxStderr === true &&
+      !overflowed &&
+      errSize + chunk.length > maxStderr
+    ) {
+      overflowed = true;
+      stop(child);
+    }
+    if (maxStderr <= 0) {
+      return;
+    }
     err.push(chunk);
     errSize += chunk.length;
     while (errSize > maxStderr && err.length > 0) {
       const overflow = errSize - maxStderr;
       const first = err[0];
-      if (first === undefined) break;
+      if (first === undefined) {
+        break;
+      }
       if (first.length <= overflow) {
         err.shift();
         errSize -= first.length;
@@ -248,7 +291,9 @@ export function spawnBoundedProcess(
     finish(null, null);
   });
 
-  child.on("close", (code, signal) => finish(code, signal));
+  child.on("close", (code, signal) => {
+    finish(code, signal);
+  });
 
   return {
     child,
@@ -256,10 +301,13 @@ export function spawnBoundedProcess(
     stdout: child.stdout,
     stderr: child.stderr,
     done,
+    snapshot,
     ended: () => settled,
     missing: () => notThere,
     tooMuch: () => overflowed,
-    kill: () => stop(child),
+    kill: () => {
+      stop(child);
+    },
   };
 }
 
@@ -273,11 +321,16 @@ export function runBoundedProcess(
   options: RunBoundedOptions = {},
 ): Promise<BoundedProcessResult> {
   const startedAt = Date.now();
-  let handle: BoundedProcessHandle;
+  let handle: CapturedProcess;
   try {
-    handle = spawnBoundedProcess(program, args, options);
+    handle = openBoundedProcess(program, args, options);
   } catch (error) {
-    const err = error as NodeJS.ErrnoException;
+    const code =
+      error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "string"
+        ? error.code
+        : undefined;
     const empty = Buffer.alloc(0);
     return Promise.resolve({
       code: null,
@@ -289,8 +342,8 @@ export function runBoundedProcess(
       timedOut: false,
       tooMuch: false,
       missing: true,
-      ...(err?.code === undefined ? {} : { errorCode: err.code }),
-      errorMessage: err instanceof Error ? err.message : String(error),
+      ...(code === undefined ? {} : { errorCode: code }),
+      errorMessage: error instanceof Error ? error.message : String(error),
       ms: Date.now() - startedAt,
     });
   }
@@ -298,37 +351,6 @@ export function runBoundedProcess(
   return new Promise<BoundedProcessResult>((resolve) => {
     let timedOut = false;
     let settled = false;
-    // Partial buffers captured up to timeout in case `settleOnTimeout` resolves before `"close"`.
-    const partialOut: Buffer[] = [];
-    const partialErr: Buffer[] = [];
-    const maxStdout = options.maxStdout ?? DEFAULT_MAX_STDOUT;
-    const maxStderr = options.maxStderr ?? DEFAULT_MAX_STDERR;
-    let partialOutSize = 0;
-    let partialErrSize = 0;
-    if (options.settleOnTimeout === true && options.limitMs !== undefined) {
-      handle.stdout?.on("data", (chunk: Buffer) => {
-        partialOutSize += chunk.length;
-        if (partialOutSize <= maxStdout) partialOut.push(chunk);
-      });
-      handle.stderr?.on("data", (chunk: Buffer) => {
-        if (maxStderr <= 0) return;
-        partialErr.push(chunk);
-        partialErrSize += chunk.length;
-        while (partialErrSize > maxStderr && partialErr.length > 0) {
-          const overflow = partialErrSize - maxStderr;
-          const first = partialErr[0];
-          if (first === undefined) break;
-          if (first.length <= overflow) {
-            partialErr.shift();
-            partialErrSize -= first.length;
-          } else {
-            partialErr[0] = first.subarray(overflow);
-            partialErrSize -= overflow;
-          }
-        }
-      });
-    }
-
     const timer =
       options.limitMs === undefined
         ? undefined
@@ -337,25 +359,14 @@ export function runBoundedProcess(
             handle.kill();
             if (options.settleOnTimeout === true && !settled) {
               settled = true;
-              const stdoutBytes = Buffer.concat(partialOut);
-              const stderrBytes = Buffer.concat(partialErr);
-              resolve({
-                code: null,
-                signal: "SIGKILL",
-                stdout: stdoutBytes.toString("utf8"),
-                stderr: stderrBytes.toString("utf8"),
-                stdoutBytes,
-                stderrBytes,
-                timedOut: true,
-                tooMuch: handle.tooMuch(),
-                missing: handle.missing(),
-                ms: Date.now() - startedAt,
-              });
+              resolve({ ...handle.snapshot(null, "SIGKILL"), timedOut: true });
             }
           }, options.limitMs);
 
     void handle.done.then((outcome) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       resolve({
@@ -409,7 +420,7 @@ export function guardProcessGroup(
   if (process.platform === "win32" || child.pid === undefined) {
     return NOOP_GUARD;
   }
-  const graceMs = Math.max(0, Math.trunc(options.graceMs ?? 2_000));
+  const graceMs = Math.max(0, Math.trunc(options.graceMs ?? 2000));
   let guardian: ChildProcess;
   try {
     guardian = spawn(
@@ -434,7 +445,9 @@ export function guardProcessGroup(
   let released = false;
   return {
     release() {
-      if (released) return;
+      if (released) {
+        return;
+      }
       released = true;
       try {
         guardian.stdin?.end("release\n");

@@ -6,8 +6,9 @@ import { magpieCards, projectMagpie } from "../src/magpie-usage";
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const now = Date.parse("2026-12-18T06:00:00Z");
@@ -35,7 +36,7 @@ describe("saved Magpie allowances", () => {
         ]),
         d: {
           ...card("claude", [{ name: "Session", used: 12 }]),
-          spans: [{ span: 18000000000000 }],
+          spans: [{ span: 18_000_000_000_000 }],
         },
         e: card("grok", [{ name: "7 days", used: 8 }]),
       },
@@ -49,14 +50,14 @@ describe("saved Magpie allowances", () => {
     expect(cards.codex?.windows[0]?.resetsAt).toBe("2026-12-21T06:00:00.000Z");
     expect(cards.claude).toMatchObject({
       sampledAt: now,
-      windows: [{ durationMs: 18000000 }],
+      windows: [{ durationMs: 18_000_000 }],
     });
     expect(JSON.stringify(cards)).not.toContain("private");
   });
   it("falls back on expired, unread, ambiguous and missing cards", async () => {
     const q = card("claude", [{ name: "7 days", used: 11 }]);
     expect(projectMagpie({ a: q, b: q }, now)).toEqual({});
-    expect(projectMagpie({ a: q }, now + 300000)).toEqual({});
+    expect(projectMagpie({ a: q }, now + 300_000)).toEqual({});
     expect(
       projectMagpie(
         {
