@@ -19,7 +19,6 @@ import {
   type TaskWorkspacePullRequestResult,
   type WorkspacePullRequestView,
   type WorkspaceStatusView,
-  type WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
 import {
   charCount,
@@ -40,6 +39,7 @@ import { getLru, mapOf, setLru } from "../../services/bounded-lru";
 import { useHost } from "../../services/host";
 import { hasArtifactDrafts } from "../../services/artifacts";
 import { hostIdentity } from "../../services/host-storage-key";
+import { codeOf, commitFailure, notGit, opensOnDiff } from "./workspace-policy";
 import {
   annotationSendErrorText,
   compatibleSelectionSides,
@@ -52,13 +52,6 @@ import {
   type DiffSelection,
   type TaskAnnotationAccess,
 } from "./workspace-annotation";
-import {
-  codeOf,
-  commitFailure,
-  notGit,
-  opensOnDiff,
-  syncFailure,
-} from "./workspace-policy";
 import { workspaceRequests } from "./workspace-requests";
 import { allChanges, filterFiles, workspaceTargetKey } from "./workspace-tree";
 
@@ -629,37 +622,6 @@ export function createWorkspaceState(
     const active = fetchingTarget();
     return active !== undefined && sameTarget(active, target);
   };
-  const syncingState = signal<
-    { target: WorkspaceTarget; strategy: WorkspaceSyncStrategy } | undefined
-  >(undefined);
-  const syncing = (
-    target: WorkspaceTarget,
-    strategy?: WorkspaceSyncStrategy,
-  ) => {
-    const active = syncingState();
-    return (
-      active !== undefined &&
-      sameTarget(active.target, target) &&
-      (strategy === undefined || active.strategy === strategy)
-    );
-  };
-  const syncNotices = signal<
-    Map<string, { tone: "warning" | "red"; text: string }>
-  >(new Map());
-  const syncNotice = (target: WorkspaceTarget) =>
-    syncNotices().get(workspaceTargetKey(target));
-  function setSyncNotice(
-    target: WorkspaceTarget,
-    entry?: { tone: "warning" | "red"; text: string },
-  ) {
-    const key = workspaceTargetKey(target);
-    syncNotices.update((map) => {
-      const next = new Map(map);
-      if (entry) next.set(key, entry);
-      else next.delete(key);
-      return next;
-    });
-  }
   const instanceId = Symbol("workspace-state");
   const defaultSnapshotKey = workspaceSnapshotKey(address, defaultTarget);
   const expectedTreePath = seededDefault?.path ?? options.initialRootPath;
@@ -1138,7 +1100,6 @@ export function createWorkspaceState(
       );
       if ((pathChanged || staleCachedTreePath) && filesAsked) void readFiles();
       if (request && "branch" in request) {
-        setSyncNotice(request.target, undefined);
         notifyWorkspaceMutated(host, request.target, instanceId);
       }
       return requestId;
@@ -1151,7 +1112,6 @@ export function createWorkspaceState(
   }
 
   async function fetchRemote(target: WorkspaceTarget) {
-    setSyncNotice(target, undefined);
     const done = await read({ target, fetch: true });
     if (done === undefined) return;
     if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
@@ -1230,104 +1190,6 @@ export function createWorkspaceState(
       void readPullRequest(row.repo.target, row.answer.branch, {
         refresh: force,
       });
-    }
-  }
-
-  async function syncBranch(
-    target: WorkspaceTarget,
-    strategy: WorkspaceSyncStrategy,
-    comparisonTarget?: string,
-  ) {
-    if (!alive || syncingState() !== undefined) return;
-    syncingState.set({ target, strategy });
-    setSyncNotice(target, undefined);
-    try {
-      const result = await host.call(
-        "taskWorkspace",
-        "syncBranch",
-        {
-          ...target,
-          strategy,
-          ...(comparisonTarget ? { target: comparisonTarget } : {}),
-        },
-        { timeoutMs: FETCH_REMOTE_TIMEOUT_MS },
-      );
-      if (!alive) {
-        if (result.outcome === "synced") {
-          clearWorkspaceStatusSnapshot(host, address, target);
-          clearWorkspaceTreeSnapshot(host, address, target);
-        }
-        setWorkspaceStatusSnapshot(host, address, target, result.status);
-        return;
-      }
-      // Supersede any older in-flight `read()` so pre-sync responses cannot overwrite fresh status.
-      requests.status.invalidate();
-      const previousPath =
-        checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
-          ?.path ?? status()?.path;
-      if (result.outcome === "synced") {
-        clearWorkspaceStatusSnapshot(host, address, target);
-        clearWorkspaceTreeSnapshot(host, address, target);
-        forgetCheckout(checkoutOf(target, previousPath ?? ""));
-        forgetCheckout(checkoutOf(target, ""));
-      }
-      setWorkspaceStatusSnapshot(host, address, target, result.status);
-      checkouts.update((rows) =>
-        rows.map((row) =>
-          sameTarget(row.repo.target, target)
-            ? { ...row, answer: result.status, problem: undefined }
-            : row,
-        ),
-      );
-      if (sameTarget(target, defaultTarget)) {
-        status.set(result.status);
-        failure.set(undefined);
-        if (result.outcome === "synced") {
-          requests.tree.invalidate();
-          if (filesAsked) void readFiles();
-          else {
-            files.set(undefined);
-            partial.set(false);
-          }
-        }
-      }
-      if (result.outcome === "synced") {
-        notifyWorkspaceMutated(host, target, instanceId);
-        const title =
-          result.strategy === "fast_forward"
-            ? uiText("workspaceSyncedFastForward", { target: result.target })
-            : result.strategy === "rebase"
-              ? uiText("workspaceSyncedRebase", { target: result.target })
-              : uiText("workspaceSyncedMerge", { target: result.target });
-        showToast({ title, tone: "green" });
-      } else if (result.outcome === "up_to_date") {
-        showToast({
-          title: uiText("workspaceSyncUpToDate", { target: result.target }),
-        });
-      } else {
-        const action = uiText(
-          strategy === "rebase" ? "workspaceSyncRebase" : "workspaceSyncMerge",
-        );
-        const files = result.conflicts ?? [];
-        const fileSummary =
-          files.length > 4
-            ? `${files.slice(0, 4).join(", ")} +${files.length - 4}`
-            : files.join(", ");
-        const message =
-          files.length > 0
-            ? uiText("workspaceSyncConflictFiles", {
-                action,
-                files: fileSummary,
-              })
-            : uiText("workspaceSyncConflict", { action });
-        setSyncNotice(target, { tone: "warning", text: message });
-        showToast({ title: message, tone: "warning" });
-      }
-    } catch (problem) {
-      if (!alive) return;
-      setSyncNotice(target, { tone: "red", text: syncFailure(problem) });
-    } finally {
-      if (alive) syncingState.set(undefined);
     }
   }
 
@@ -2187,24 +2049,16 @@ export function createWorkspaceState(
 
   function scheduleAutoRefresh(autoOptions?: { immediate?: boolean }) {
     if (!alive || host.state().status !== "open") return;
-    if (
-      fetchingTarget() !== undefined ||
-      syncingState() !== undefined ||
-      committing() ||
-      saving()
-    )
+    if (fetchingTarget() !== undefined || committing() || saving()) {
       return;
+    }
     cancelAutoRefresh();
     const run = () => {
       autoTimer = undefined;
       if (!alive || host.state().status !== "open") return;
-      if (
-        fetchingTarget() !== undefined ||
-        syncingState() !== undefined ||
-        committing() ||
-        saving()
-      )
+      if (fetchingTarget() !== undefined || committing() || saving()) {
         return;
+      }
       void refresh();
     };
     if (autoOptions?.immediate) run();
@@ -2303,9 +2157,6 @@ export function createWorkspaceState(
     openedFailure,
     reading,
     fetching,
-    syncing,
-    syncNotice,
-    syncBranch,
     files,
     query,
     changesFilter,

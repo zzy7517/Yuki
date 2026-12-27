@@ -610,7 +610,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **2026-12-26 · 外观只保留一套内置浅色和深色。** 浅色沿用原 `sand` 配色，深色提高背景亮度并降低正文亮度。两侧列表用次级文字色，让对话正文更突出。界面自动字体优先请求 Apple 系统字体，正文增加段间距（§3–5）。旧主题偏好只在读取时解析，保留导入的本地主题。见[外观切换](../apps/client/test/appearance.test.tsx)、[对比度](../apps/client/test/palettes.test.tsx)和[阅读间距](../apps/client/test/text-view.test.tsx)测试。
 
-**2026-12-26 · 工作区右栏增加「检查」。** 参考 Orca 的 ChecksPanel，沿用本应用的紧凑图标页签、状态记号与折叠控件。先列 PR 标题、更新时间和合并状态，冲突与失败项紧接其下。检查按失败、进行中、通过、跳过排序。检查和评论可独立折叠。「解决」「修复」写入当前聊天草稿，合并留在托管平台确认。能力和刷新规则见[工作区](workspace/README.md#和远端分支比较与同步)。
+**2026-12-26 · 工作区右栏增加「检查」。** 参考 Orca 的 ChecksPanel，沿用本应用的紧凑图标页签、状态记号与折叠控件。先列 PR 标题、更新时间和合并状态，冲突与失败项紧接其下。检查按失败、进行中、通过、跳过排序。检查和评论可独立折叠。「解决」「修复」写入当前聊天草稿，合并留在托管平台确认。能力和刷新规则见[工作区](workspace/README.md#和远端分支比较)。
 
 **2026-12-26 · 调大桌面端默认窗口尺寸并适度放宽中间主内容区与开机默认页宽度（#437）。** `apps/client/nsh.json` 显式声明桌面主窗口默认尺寸 `1480 × 920`、最小尺寸 `640 × 480`、默认居中并开启 `restoreBounds: true` 持久化恢复；启动阶段经 `ui/desktop-frame.tsx` 的 `useStartupWindowBoundsGuard`（纯函数 `fitWindowBounds`）仅在普通窗口超出当前显示器 `visibleBounds` 时一次夹紧至可用工作区，避免小屏溢出同时完整保留用户已保存窗口尺寸与最大化/全屏态。三栏布局保留左栏默认 `288px`，右栏默认 `sizes.panel` 由 `400px` 收敛至 `360px`（拖拽区间仍为 `320–720px`，老用户已保存宽度不受影响；设置页 MCP/技能分栏上限独立保留为 `400px`），使默认桌面视口中间净宽达到 `832px`（1440 小屏夹紧后 `792px`）。对话默认阅读列上限（`pages/tasks/reading-column.ts`）由 `standard` `1040px` / 窄轨 `standardNarrow` `720px` 放宽至 `1120px` / `960px`（`extra-narrow` `600px` 与 `compact` `640px` 保持不变），任务总览列宽同步对齐至 `1120px`；开机默认 Leader 配置页（`pages/chat/global-leader-home.tsx`）由 `dialogWidth.sm`（`360px`）放宽至 `dialogWidth.lg`（`560px`），主对话整页空态描述统一采用 `width="wide"`（`448px`）。
 

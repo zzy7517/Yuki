@@ -387,17 +387,7 @@ function Fixture(props: {
   const activeTask = signal("t2");
   let releaseImage: (() => void) | undefined;
   let stepCounter = 0;
-  const syncMode =
-    scenario === "sync-ff"
-      ? "ff"
-      : scenario === "sync-conflict"
-        ? "conflict"
-        : scenario === "sync-dirty"
-          ? "dirty"
-          : scenario === "sync-rebase"
-            ? "rebase"
-            : "";
-  let syncedOnce = false;
+  let divergedRefreshed = false;
   const sent = signal<string[]>([]);
   const reviewMessage: MessageView = {
     id: "check",
@@ -460,12 +450,8 @@ function Fixture(props: {
                 : []),
             ]
           : modern && scenario !== "old"
-            ? [
-                "taskWorkspace.save",
-                ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
-              ]
+            ? ["taskWorkspace.save"]
             : []),
-      ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
       ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
       ...(checks ? ["taskWorkspace.pullRequestDetails"] : []),
       ...(scenario === "pr-checks" ? ["conversations.send"] : []),
@@ -851,80 +837,31 @@ function Fixture(props: {
         };
       }
     }
-    if (syncMode && (action === "status" || action === "syncBranch")) {
-      const makeStatus = (afterSync: boolean): WorkspaceStatusView => {
-        if (syncMode === "ff") {
-          return {
-            ...status,
-            changes: [],
-            plus: 0,
-            minus: 0,
-            comparison: {
-              target: "origin/main",
-              custom: false,
-              branches: ["origin/main"],
-              state: "merged",
-              ahead: 0,
-              behind: afterSync ? 0 : 2,
-              targetOid: afterSync ? "99887766" : "5b3f1d09",
-              freshness: "fetched",
-              committed: {
-                snapshot: "ff-" + String(afterSync),
-                changes: [],
-                truncated: false,
-              },
-            },
-          };
-        }
-        const dirtyChanges =
-          syncMode === "dirty" ? status.changes.slice(0, 1) : [];
-        return {
-          ...status,
-          changes: dirtyChanges,
-          plus: dirtyChanges.length ? dirtyChanges[0]!.plus : 0,
-          minus: dirtyChanges.length ? dirtyChanges[0]!.minus : 0,
-          comparison: {
-            target: "origin/main",
-            custom: false,
-            branches: ["origin/main"],
-            state: afterSync ? "merged" : "diverged",
-            ahead: afterSync ? 0 : 1,
-            behind: afterSync ? 0 : 3,
-            targetOid: afterSync ? "99887766" : "5b3f1d09",
-            freshness: "fetched",
-            committed: {
-              snapshot: "sync-" + String(afterSync),
-              changes: afterSync ? [] : [status.changes[0]!],
-              truncated: false,
-            },
-          },
-        };
-      };
-      if (action === "syncBranch") {
-        const strategy =
-          (args as { strategy?: "rebase" | "merge" }).strategy ?? "rebase";
-        if (syncMode === "conflict") {
-          return {
-            outcome: "conflict",
-            strategy,
-            target: "origin/main",
-            beforeHead: "11111111",
-            afterHead: "11111111",
-            conflicts: ["src/login.ts"],
-            status: makeStatus(false),
-          };
-        }
-        syncedOnce = true;
-        return {
-          outcome: "synced",
-          strategy: syncMode === "ff" ? "fast_forward" : strategy,
-          target: "origin/main",
-          beforeHead: "11111111",
-          afterHead: "99887766",
-          status: makeStatus(true),
-        };
+    if (scenario === "compare-diverged" && action === "status") {
+      if (scope.refreshRemote === true) {
+        divergedRefreshed = true;
       }
-      return makeStatus(syncedOnce);
+      return {
+        ...status,
+        changes: [],
+        plus: 0,
+        minus: 0,
+        comparison: {
+          target: "origin/main",
+          custom: false,
+          branches: ["origin/main"],
+          state: divergedRefreshed ? "merged" : "diverged",
+          ahead: divergedRefreshed ? 0 : 1,
+          behind: divergedRefreshed ? 0 : 3,
+          targetOid: divergedRefreshed ? "99887766" : "5b3f1d09",
+          freshness: "fetched",
+          committed: {
+            snapshot: `compare-diverged-${String(divergedRefreshed)}`,
+            changes: divergedRefreshed ? [] : status.changes.slice(0, 1),
+            truncated: false,
+          },
+        },
+      };
     }
     if (
       scenario === "compare-refresh" &&

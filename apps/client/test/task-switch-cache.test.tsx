@@ -265,20 +265,6 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.press("label:Resolve tree");
   await app.press("label:Toggle hold tree");
 
-  // Sync branch (outcome: synced) invalidates cache and refreshes Files tree.
-  await app.press("label:Make t1 clean for sync");
-  await app.press("label:Task t2");
-  await app.waitFor("label:src/beta.ts");
-  await app.press("label:Task t1");
-  await app.waitFor("label:src/after-commit.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Rebase");
-  await app.press("label:Rebase");
-  await app.waitFor("label:Files");
-  await app.press("label:Files");
-  await app.waitFor("label:src/after-sync.ts");
-  expect(app.shows("label:src/after-commit.ts")).toBe(false);
-
   // Switching comparison branch updates the displayed target.
   await app.press("label:Changes");
   await app.waitFor("label:Comparison branch");
@@ -289,21 +275,21 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
     logItems(app, "CALLS").includes("http://host-a.invalid:setComparison:t1"),
   );
   await app.press("label:Files");
-  await app.waitFor("label:src/after-sync.ts");
+  await app.waitFor("label:src/after-commit.ts");
 
   // Removing the workspace (no_workspace) evicts cached status and tree so restoring later never resurrects stale files.
   await app.press("label:Remove t1 workspace");
   await app.press("label:Task t2");
   await app.waitFor("label:src/beta.ts");
   await app.press("label:Task t1");
-  await app.waitUntil(() => !app.shows("label:src/after-sync.ts"));
+  await app.waitUntil(() => !app.shows("label:src/after-commit.ts"));
   await app.press("label:Restore t1 workspace");
   await app.press("label:Task t2");
   await app.waitFor("label:src/beta.ts");
   await app.press("label:Toggle hold tree");
   await app.press("label:Task t1");
   await app.waitFor("text:Reading the workspace…");
-  expect(app.shows("label:src/after-sync.ts")).toBe(false);
+  expect(app.shows("label:src/after-commit.ts")).toBe(false);
   await app.press("label:Resolve tree");
   await app.waitFor("label:src/restored.ts");
   await app.press("label:Toggle hold tree");

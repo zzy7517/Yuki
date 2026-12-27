@@ -263,29 +263,6 @@ export function registerWorkspaceOps(
     op(
       wire,
       "taskWorkspace",
-      "syncBranch",
-      (args): Promise<TaskWorkspaceResults["syncBranch"]> => {
-        const strategy = args.string("strategy");
-        if (strategy !== "rebase" && strategy !== "merge") {
-          throw new Refusal("bad_args", "strategy must be 'rebase' or 'merge'");
-        }
-        return services.workspacePanel.syncBranch(
-          workspaceOwner(args),
-          strategy,
-          {
-            directoryId: panelDirectory(args),
-            target: args.optionalString("target"),
-            fetchRemote: args.optionalBoolean("fetchRemote"),
-          },
-        );
-      },
-    ),
-  );
-
-  offs.push(
-    op(
-      wire,
-      "taskWorkspace",
       "diff",
       (args): Promise<TaskWorkspaceResults["diff"]> =>
         services.workspacePanel.diff(
