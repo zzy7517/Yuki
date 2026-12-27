@@ -48,66 +48,9 @@ import {
 } from "../../services/upload-queue";
 import { readStored, storedKeys } from "../../services/stored";
 
-/** What a chat keeps between visits: the editor's document, its finished uploads, the outbox. */
-interface Draft {
-  /** Local choice for a main chat that does not yet exist. */
-  pendingAgentId?: string;
-  pendingModel?: { agentId: string; model: string };
-  doc: DocNode | null;
-  /** Uploaded attachments by block id (the document's attachment blocks name them). */
-  uploads: Record<string, AttachmentView>;
-  sticky?: StickyTarget;
-  outgoing: Outgoing[];
-}
+import { parseDraft, type Draft } from "./composer-storage";
+
 const empty = (): Draft => ({ doc: null, uploads: {}, outgoing: [] });
-
-type SavedDraft = Partial<Draft> & Parameters<typeof legacyDraftToDoc>[0];
-
-function validNode(node: DocNode): boolean {
-  return (
-    typeof node?.type === "string" &&
-    (node.text === undefined || typeof node.text === "string") &&
-    (node.content === undefined ||
-      (Array.isArray(node.content) && node.content.every(validNode)))
-  );
-}
-
-function validAttachment(file: AttachmentView): boolean {
-  return typeof file?.id === "string";
-}
-
-/** Missing optional fields are compatible with older versions. Invalid storage is not an empty draft. */
-function parseDraft(raw: string): SavedDraft {
-  const saved = JSON.parse(raw) as SavedDraft;
-  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
-    throw new Error("Unreadable composer draft");
-  }
-  const { doc, uploads, outgoing, text, prefix, attachments } = saved;
-  if (
-    (doc != null && (doc.type !== "doc" || !validNode(doc))) ||
-    (uploads !== undefined &&
-      (!uploads ||
-        typeof uploads !== "object" ||
-        Array.isArray(uploads) ||
-        !Object.values(uploads).every(validAttachment))) ||
-    (outgoing !== undefined &&
-      (!Array.isArray(outgoing) ||
-        outgoing.some(
-          (item) =>
-            typeof item?.id !== "string" ||
-            typeof item.text !== "string" ||
-            !Array.isArray(item.attachments) ||
-            !item.attachments.every(validAttachment),
-        ))) ||
-    (text !== undefined && typeof text !== "string") ||
-    (prefix !== undefined && !Array.isArray(prefix)) ||
-    (attachments !== undefined &&
-      (!Array.isArray(attachments) || !attachments.every(validAttachment)))
-  ) {
-    throw new Error("Unreadable composer draft");
-  }
-  return saved;
-}
 
 type Host = ReturnType<typeof useHost>;
 
@@ -324,16 +267,14 @@ function createDraft(
     await flush();
   }
 
-  function load(): Promise<void> {
+  async function load(): Promise<void> {
     readFailed.set(false);
-    return hydrate().then(
-      () => {
-        hydrated = true;
-      },
-      () => {
-        readFailed.set(true);
-      },
-    );
+    try {
+      await hydrate();
+      hydrated = true;
+    } catch {
+      readFailed.set(true);
+    }
   }
   let reading = load();
   async function finishLoading(): Promise<void> {
@@ -362,49 +303,56 @@ function createDraft(
     const next = snapshotDraft();
     const version = writeVersion;
     // Coalesce queued keystrokes while preserving the order of writes on native storage.
-    writes = writes
-      .then(async () => {
-        if (writeVersion !== version) {
-          return;
-        }
-        const blank = !next.doc || isBlankDoc(next.doc);
-        if (
-          migrating ||
-          !blank ||
-          Object.keys(next.uploads).length ||
-          next.sticky ||
-          (next.pendingAgentId !== undefined && next.pendingAgentId !== "") ||
-          next.pendingModel ||
-          next.outgoing.length
-        ) {
-          await Storage.setItem(key, JSON.stringify(next));
-          // Only this completed write can retire the old key. Retry both operations on failure.
-          if (migrating) {
-            await Storage.removeItem(legacyKey);
-            migrating = false;
-          }
-          if (index && key.startsWith(index.prefix)) {
-            index.entries.set(key, next);
-          }
-        } else {
-          await Storage.removeItem(key);
-          if (index && key.startsWith(index.prefix)) {
-            index.entries.delete(key);
-          }
-        }
-        failedWrite.set(false);
-      })
-      .catch(() => {
-        failedWrite.set(true);
-      })
-      .finally(() => {
-        release();
-      });
+    writes = persist(writes, next, version);
     return writes;
   }
-  function edit(patch: Partial<Draft>): Promise<void> {
+  async function persist(
+    previous: Promise<void>,
+    next: Draft,
+    version: number,
+  ): Promise<void> {
+    try {
+      await previous;
+      if (writeVersion !== version) {
+        return;
+      }
+      const blank = !next.doc || isBlankDoc(next.doc);
+      if (
+        migrating ||
+        !blank ||
+        Object.keys(next.uploads).length > 0 ||
+        next.sticky !== undefined ||
+        (next.pendingAgentId !== undefined && next.pendingAgentId !== "") ||
+        next.pendingModel ||
+        next.outgoing.length > 0
+      ) {
+        await Storage.setItem(key, JSON.stringify(next));
+        // Only this completed write can retire the old key. Retry both operations on failure.
+        if (migrating) {
+          await Storage.removeItem(legacyKey);
+          migrating = false;
+        }
+        if (index && key.startsWith(index.prefix)) {
+          index.entries.set(key, next);
+        }
+      } else {
+        await Storage.removeItem(key);
+        if (index && key.startsWith(index.prefix)) {
+          index.entries.delete(key);
+        }
+      }
+      failedWrite.set(false);
+    } catch {
+      failedWrite.set(true);
+    } finally {
+      release();
+    }
+  }
+
+  async function edit(patch: Partial<Draft>): Promise<void> {
     if (!hydrated) {
-      return writes;
+      await writes;
+      return;
     }
     batch(() => {
       if ("pendingAgentId" in patch) {
@@ -428,7 +376,8 @@ function createDraft(
     });
     // Unsent workspace drafts, including failed attempts, live only in this tab.
     if (workspace && !workspace.accepted) {
-      return writes;
+      await writes;
+      return;
     }
     writeVersion++;
     dirty = true;
@@ -447,9 +396,10 @@ function createDraft(
         debounceTimer = undefined;
         void flush();
       }, DRAFT_DEBOUNCE_MS);
-      return writes;
+      await writes;
+      return;
     }
-    return flush();
+    await flush();
   }
   /** The attachment plugin's view of this draft's uploads, for one host and chat. */
   function uploads(host: Host, conversationId: string): Uploads {
@@ -476,18 +426,18 @@ function createDraft(
     ready,
     readFailed,
     failedWrite,
-    retrySave(): Promise<void> {
+    async retrySave(): Promise<void> {
       if (failedWrite()) {
         dirty = true;
       }
-      return flush();
+      await flush();
     },
-    retryLoad(): Promise<void> {
+    async retryLoad(): Promise<void> {
       if (readFailed()) {
         reading = load();
         loaded = finishLoading();
       }
-      return loaded;
+      await loaded;
     },
     canRewind,
     guardRewind(ownsEditor: () => boolean): void {
@@ -572,53 +522,52 @@ function createDraft(
      * `other` goes on from there. Asked for before this draft is ready, so the composer opens on
      * what was handed in.
      */
-    takeFrom(other: DraftSource): Promise<void> {
-      const move = (): Promise<void> =>
-        Promise.all([reading, other.loaded]).then(async () => {
-          if (readFailed() || !other.ready()) {
-            return;
-          }
-          const mine = snapshotDraft();
-          const theirs = untracked(other.value);
-          const failed = theirs.outgoing.filter((item) => item.failure);
-          const words =
-            theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
-          // Nothing was kept there: no write is made for either.
-          if (
-            !words &&
-            !failed.length &&
-            theirs.sticky === undefined &&
-            (theirs.pendingAgentId === undefined ||
-              theirs.pendingAgentId === "") &&
-            !theirs.pendingModel
-          ) {
-            return;
-          }
-          await edit({
-            doc:
-              !mine.doc || isBlankDoc(mine.doc)
-                ? (words ?? mine.doc)
-                : mine.doc,
-            outgoing: [...mine.outgoing, ...failed],
-            sticky: mine.sticky ?? theirs.sticky,
-          });
-          if (failedWrite()) {
-            return;
-          }
-          // While the target was saving, another send could have failed on the source.
-          const current = untracked(other.value);
-          other.edit({
-            pendingAgentId: undefined,
-            pendingModel: undefined,
-            doc: current.doc === theirs.doc ? null : current.doc,
-            outgoing: current.outgoing.filter((item) => !failed.includes(item)),
-            sticky:
-              current.sticky === theirs.sticky ? undefined : current.sticky,
-          });
-          other.release();
+    async takeFrom(other: DraftSource): Promise<void> {
+      const move = async (prior: Promise<void> | undefined): Promise<void> => {
+        await prior;
+        await Promise.all([reading, other.loaded]);
+        if (readFailed() || !other.ready()) {
+          return;
+        }
+        const mine = snapshotDraft();
+        const theirs = untracked(other.value);
+        const failed = theirs.outgoing.filter(
+          (item) => item.failure !== undefined && item.failure !== "",
+        );
+        const words = theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
+        // Nothing was kept there: no write is made for either.
+        if (
+          !words &&
+          failed.length === 0 &&
+          theirs.sticky === undefined &&
+          (theirs.pendingAgentId === undefined ||
+            theirs.pendingAgentId === "") &&
+          !theirs.pendingModel
+        ) {
+          return;
+        }
+        await edit({
+          doc:
+            !mine.doc || isBlankDoc(mine.doc) ? (words ?? mine.doc) : mine.doc,
+          outgoing: [...mine.outgoing, ...failed],
+          sticky: mine.sticky ?? theirs.sticky,
         });
-      handed = (handed ?? Promise.resolve()).then(move);
-      return handed;
+        if (failedWrite()) {
+          return;
+        }
+        // While the target was saving, another send could have failed on the source.
+        const current = untracked(other.value);
+        void other.edit({
+          pendingAgentId: undefined,
+          pendingModel: undefined,
+          doc: current.doc === theirs.doc ? null : current.doc,
+          outgoing: current.outgoing.filter((item) => !failed.includes(item)),
+          sticky: current.sticky === theirs.sticky ? undefined : current.sticky,
+        });
+        other.release();
+      };
+      handed = move(handed);
+      await handed;
     },
   };
   return entry;
@@ -672,7 +621,7 @@ export function openComposerDraft(
  * the page shown before its first message): what was kept under that name is the chat's own
  * composer's from now on, and nothing is left where no page reads it again.
  */
-export function handDraft(
+export async function handDraft(
   origin: string,
   from: string,
   to: string,
@@ -687,7 +636,7 @@ export function handDraft(
     await target.takeFrom(source);
     target.release();
   };
-  return getDraft(destination).takeFrom(source);
+  await getDraft(destination).takeFrom(source);
 }
 
 export async function drainOutbox(
@@ -727,8 +676,7 @@ export async function drainOutbox(
           mentions: message.mentions,
           blocks: message.blocks,
           attachments: message.attachments.map((file) => file.id),
-          ...(message.artifactRefs?.length !== undefined &&
-          Boolean(message.artifactRefs?.length)
+          ...((message.artifactRefs?.length ?? 0) > 0
             ? { artifactRefs: message.artifactRefs }
             : {}),
         };
@@ -818,16 +766,17 @@ function sayBusyElsewhere(cause: unknown, host: Host): void {
   if (refused?.code !== "agent_busy") {
     return;
   }
+  const { conversationId } = refused;
   showToast({
     title: busyTitle(cause, host.names),
     body: uiText("agentBusyBody"),
     tone: "warning",
     action:
-      refused.conversationId !== undefined && refused.conversationId !== ""
+      conversationId !== undefined && conversationId !== ""
         ? {
             label: uiText("openTopic"),
-            onPress: () => {
-              openChat(refused.conversationId!);
+            onPress: (): void => {
+              openChat(conversationId);
             },
           }
         : undefined,
@@ -845,7 +794,7 @@ export function discardOutgoing(
   const currentOutgoing = untracked(store.outgoing);
   const currentUploads = untracked(store.uploaded);
   const message = currentOutgoing.find((item) => item.id === id);
-  if (message?.failure === undefined || message?.failure === "") {
+  if (message?.failure === undefined || message.failure === "") {
     return;
   }
   const remaining = removeOutgoing(currentOutgoing, id);

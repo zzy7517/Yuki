@@ -408,7 +408,7 @@ function createProposal(
       .filter(([, value]) => value)
       .map(([label, value]) => ({ label: uiText(label), value }));
   async function decide(decision: Decision): Promise<void> {
-    if (!pending() || working()) {
+    if (!pending() || working() !== false) {
       return;
     }
     const operationId = op().id;
@@ -667,7 +667,7 @@ function QuestionCard(props: {
     unavailable,
     answer,
   } = createInboxAnswer(() => props.item);
-  const freeform = (): boolean => !props.item.options.length;
+  const freeform = (): boolean => props.item.options.length === 0;
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
   const keyed = (): boolean =>
     props.keys ?? CardKeys()({ kind: "question", id: props.item.id });
@@ -680,7 +680,7 @@ function QuestionCard(props: {
       if (reply().trim()) {
         void answer({ kind: "freeform", text: reply().trim() }, "send");
       }
-    } else if (selected().length) {
+    } else if (selected().length > 0) {
       void answer({ kind: "selection", selections: selected() }, "send");
     }
   }

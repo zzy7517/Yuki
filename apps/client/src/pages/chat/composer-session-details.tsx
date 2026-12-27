@@ -157,18 +157,22 @@ export function ComposerSessionTray(props: {
   const c = colors();
   const details = props.details;
   const goalBusy = signal(false);
-  function updateGoal(action: "pause" | "resume" | "clear"): void {
+  async function updateGoal(
+    action: "pause" | "resume" | "clear",
+  ): Promise<void> {
     const current = details.goal();
     const session = details.session();
     if (session === undefined || session === "" || !current || goalBusy()) {
       return;
     }
     goalBusy.set(true);
-    void host
-      .action(() => changeGoal(host, session, current, action))
-      .finally(() => {
-        goalBusy.set(false);
+    try {
+      await host.action(async () => {
+        await changeGoal(host, session, current, action);
       });
+    } finally {
+      goalBusy.set(false);
+    }
   }
 
   return (
@@ -283,7 +287,7 @@ export function ComposerSessionTray(props: {
                             tone="ghost"
                             disabled={goalBusy()}
                             onPress={() => {
-                              updateGoal(
+                              void updateGoal(
                                 current().status === "paused"
                                   ? "resume"
                                   : "pause",
@@ -298,7 +302,7 @@ export function ComposerSessionTray(props: {
                             tone="ghost"
                             disabled={goalBusy()}
                             onPress={() => {
-                              updateGoal("clear");
+                              void updateGoal("clear");
                             }}
                           />
                         </If>

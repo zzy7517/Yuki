@@ -11,7 +11,7 @@ import {
 } from "@yuki/client-contracts/composer-doc";
 
 import type { PasteRange } from "@yuki/client-contracts/composer-draft";
-import { computed, effect, lifecycle, signal, untracked } from "nsh";
+import { computed, effect, lifecycle, signal, untracked, cleanup } from "nsh";
 
 import { chatText, type serialize } from "../../components/editor";
 import { showToast } from "../../components/toast";
@@ -90,9 +90,9 @@ export function createHeldQueueController(options: {
     const timer = setTimeout(() => {
       notice.set("");
     }, 6000);
-    return (): void => {
+    cleanup((): void => {
       clearTimeout(timer);
-    };
+    });
   });
 
   const supportsInPlaceEdit = (): boolean =>
@@ -471,9 +471,9 @@ export function createComposerOutboxController(options: {
         .catch(() => {});
     };
     const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
-    return (): void => {
+    cleanup((): void => {
       clearInterval(timer);
-    };
+    });
   });
 
   const flush = (): void =>
@@ -513,7 +513,7 @@ export function createComposerOutboxController(options: {
         mentions: options.mentionRefs(),
       }),
     );
-    if (message.attachments.length) {
+    if (message.attachments.length > 0) {
       nodes.push({
         type: DOC_NODES.paragraph,
         content: message.attachments.map((file) => ({
@@ -708,7 +708,7 @@ export function createComposerOutboxController(options: {
             messageId: message.id,
           },
         );
-        if (answer && answer.retracted === false) {
+        if (!answer.retracted) {
           return;
         }
       } catch {
@@ -749,10 +749,10 @@ export function createComposerOutboxController(options: {
     restore,
     send,
     handleRetracted,
-    retry: (id: string) => {
+    retry: (id: string): void => {
       retryOutgoing(store, host, origin, conversationId, id);
     },
-    discard: (id: string) => {
+    discard: (id: string): void => {
       discardOutgoing(store, host, conversationId, id);
     },
   };

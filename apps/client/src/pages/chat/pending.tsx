@@ -139,6 +139,20 @@ export function QuestionDialog(props: {
   );
 }
 
+const now = (): number => Date.now();
+
+function undo(title: string, run: () => void): void {
+  showToast({
+    title,
+    duration: undoMs,
+    action: { label: uiText("undo"), onPress: run },
+  });
+}
+
+function titleOf(item: InboxItemView): string {
+  return item.number === null ? item.title : `#${item.number} ${item.title}`;
+}
+
 /** The inbox: folded task rows and individual reports, newest first, plus Captain's proposals and routine reports. */
 export function Pending(props: {
   layout: Layout;
@@ -169,7 +183,6 @@ export function Pending(props: {
   const load = useLoadState({ targets: () => ["inbox", "tasks"] });
   const stored = (): InboxItemView[] =>
     host.list<InboxItemView>("inbox", "items");
-  const now = (): number => Date.now();
   /** The rows of the inbox's one list: what is neither archived nor still snoozed, newest first. */
   const rows = (): InboxItemView[] => selectOpenRows(stored(), now());
   const operations = (): CaptainOperationView[] =>
@@ -185,14 +198,6 @@ export function Pending(props: {
   const chosen = (): InteractionView | undefined =>
     host.pending().find((entry) => entry.id === chosenId());
   const waiting = (): number => inboxOpenUnread(stored());
-
-  function undo(title: string, run: () => void): void {
-    showToast({
-      title,
-      duration: undoMs,
-      action: { label: uiText("undo"), onPress: run },
-    });
-  }
   async function call(
     action: string,
     args: Record<string, unknown>,
@@ -254,9 +259,6 @@ export function Pending(props: {
     ) {
       chosenId.set(item.messageId);
     }
-  }
-  function titleOf(item: InboxItemView): string {
-    return item.number == null ? item.title : `#${item.number} ${item.title}`;
   }
   function detailOf(item: InboxItemView): string {
     return inboxSecondLine(
@@ -412,6 +414,18 @@ export function Pending(props: {
               const current = (): boolean =>
                 (props.taskId ?? "") !== "" &&
                 inboxTaskId(item()) === props.taskId;
+              const background = (): string | undefined => {
+                if (current()) {
+                  return c().selected;
+                }
+                if (
+                  (inboxTaskId(item()) ?? "") !== "" &&
+                  justCompleted(item().taskId ?? "")
+                ) {
+                  return c().greenFill; // design-value: momentary completion flash before inbox row leaves
+                }
+                return undefined;
+              };
               return (
                 <View
                   role="button"
@@ -442,12 +456,7 @@ export function Pending(props: {
                     borderTopWidth: index() === 0 ? 1 : 0,
                     borderBottomWidth: 1,
                     borderColor: c().border,
-                    backgroundColor: current()
-                      ? c().selected
-                      : (inboxTaskId(item()) ?? "") !== "" &&
-                          justCompleted(item().taskId ?? "")
-                        ? c().greenFill // design-value: momentary completion flash before inbox row leaves
-                        : undefined,
+                    backgroundColor: background(),
                     cursor: "pointer",
                     ...hoverFade(),
                   }}
@@ -661,7 +670,13 @@ export function Pending(props: {
                 onConversation={
                   (entry().conversationId ?? "") !== "" && props.onConversation
                     ? (): void => {
-                        props.onConversation!(entry().conversationId!);
+                        const { conversationId } = entry();
+                        if (
+                          typeof conversationId === "string" &&
+                          conversationId !== ""
+                        ) {
+                          props.onConversation?.(conversationId);
+                        }
                       }
                     : undefined
                 }

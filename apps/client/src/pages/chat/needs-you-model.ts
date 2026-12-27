@@ -64,7 +64,7 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
         (t) =>
           (t.archivedAt === undefined ||
             t.archivedAt === null ||
-            !Boolean(t.archivedAt)) &&
+            (t.archivedAt ?? 0) === 0) &&
           t.status !== "cancelled" &&
           (t.projectId === undefined ||
             t.projectId === null ||
@@ -239,7 +239,7 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
         !channel.enabled ||
         channel.status !== "connected" ||
         pair?.senderId === undefined ||
-        pair?.senderId === "" ||
+        pair.senderId === "" ||
         pair.expiresAt <= now ||
         channel.allowedSenders.includes(pair.senderId)
       ) {

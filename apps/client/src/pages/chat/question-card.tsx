@@ -70,12 +70,18 @@ export function Choice(props: {
   const interactive = (): boolean =>
     props.disabled !== true && props.busy !== true;
   const waiting = shownWhile(() => props.busy === true);
-  const tone = (): "ink" | "buttonInk" | "muted" =>
-    props.selected === true
-      ? "buttonInk"
-      : props.quiet === true
-        ? "muted"
-        : "ink";
+  const tone = (): "ink" | "buttonInk" | "muted" => {
+    if (props.selected === true) {
+      return "buttonInk";
+    }
+    return props.quiet === true ? "muted" : "ink";
+  };
+  const resolveBorderColor = (): string => {
+    if (props.selected === true) {
+      return c().ink;
+    }
+    return props.quiet === true ? c().border : c().strong;
+  };
   return (
     <View
       role="button"
@@ -109,12 +115,7 @@ export function Choice(props: {
         paddingVertical: space[4],
         paddingHorizontal: space[12],
         borderWidth: 1,
-        borderColor:
-          props.selected === true
-            ? c().ink
-            : props.quiet === true
-              ? c().border
-              : c().strong,
+        borderColor: resolveBorderColor(),
         // A control's box, as a button's (DESIGN §7).
         borderRadius: radius.md,
         backgroundColor: props.selected === true ? c().ink : "transparent",

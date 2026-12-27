@@ -93,9 +93,9 @@ export function useNeedsYou(enabled: () => boolean): () => Needs {
       },
       Math.max(1, expiresAt - Date.now()),
     );
-    return (): void => {
+    cleanup((): void => {
       clearTimeout(timer);
-    };
+    });
   });
   return entries;
 }
@@ -174,7 +174,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
   );
   const drawerItem = computed<Need | undefined>(() => {
     if (!drawerScope()) {
-      return undefined;
+      return;
     }
     const idx = drawerSelection().index;
     return idx >= 0 ? drawerList()[idx] : undefined;
@@ -318,7 +318,10 @@ export function NeedsYou(props: Navigation): JSX.Element {
   function stepAction(delta: -1 | 1): void {
     const list = props.items.actions;
     const nextIdx = activeAction().index + delta;
-    const next = list[nextIdx];
+    if (nextIdx < 0) {
+      return;
+    }
+    const next = list.at(nextIdx);
     if (!next) {
       return;
     }
@@ -330,7 +333,10 @@ export function NeedsYou(props: Navigation): JSX.Element {
   function stepDrawer(delta: -1 | 1): void {
     const list = drawerList();
     const nextIdx = drawerSelection().index + delta;
-    const next = list[nextIdx];
+    if (nextIdx < 0) {
+      return;
+    }
+    const next = list.at(nextIdx);
     if (!next) {
       return;
     }

@@ -237,7 +237,7 @@ export function ComposerRecipients(props: {
               {(agent) => {
                 const id = (): string => agent().id;
                 const selected = (): boolean => props.recipients.includes(id());
-                const running = (): boolean => !!runningIn(id());
+                const running = (): boolean => Boolean(runningIn(id()));
                 const name = (): string => agent().name || uiText("agent");
                 // Keep the name visible. The tooltip and the picker give the full location.
                 const busyIn = (): string | undefined => agent().busyIn;
@@ -245,6 +245,12 @@ export function ComposerRecipients(props: {
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
                 // stop button sits beside the button, past its right padding (the old gap),
                 // with its own hover.
+                const resolveTone = (): "ink" | "mutedInk" | "muted" => {
+                  if (selected()) {
+                    return "ink";
+                  }
+                  return (busyIn() ?? "") !== "" ? "muted" : "mutedInk";
+                };
                 return (
                   <View
                     style={{
@@ -295,13 +301,7 @@ export function ComposerRecipients(props: {
                       <Label
                         variant="small"
                         lines={1}
-                        tone={
-                          selected()
-                            ? "ink"
-                            : (busyIn() ?? "") !== ""
-                              ? "muted"
-                              : "mutedInk"
-                        }
+                        tone={resolveTone()}
                         weight={selected() ? weight.strong : weight.regular}
                       >
                         {running()

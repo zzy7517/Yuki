@@ -139,8 +139,8 @@ function taskSteerHistory(messages: MessageView[]) {
     }
     if (
       reply?.agentId === undefined ||
-      reply?.agentId === null ||
-      reply?.agentId === "" ||
+      reply.agentId === null ||
+      reply.agentId === "" ||
       message.seq <= reply.seq ||
       !canSteer(message)
     ) {
@@ -201,14 +201,14 @@ function orderLegacyPreStartRows(
   taskRunStarts?: ReadonlyMap<string, number>,
 ): MessageView[] {
   if (
-    (taskRunStarts?.size === undefined || !Boolean(taskRunStarts?.size)) &&
-    !rows.some(isLegacyQueuedTaskReply)
+    (taskRunStarts?.size ?? 0) === 0 &&
+    !rows.some((message) => isLegacyQueuedTaskReply(message))
   ) {
     return rows;
   }
   const ordered: MessageView[] = [];
   for (let i = 0; i < rows.length; i++) {
-    const current = rows[i];
+    const current = rows.at(i);
     if (current === undefined) {
       continue;
     }
@@ -220,7 +220,7 @@ function orderLegacyPreStartRows(
     }
     let end = i + 1;
     while (end < rows.length) {
-      const next = rows[end];
+      const next = rows.at(end);
       if (next === undefined || isTaskRunReply(next)) {
         break;
       }
@@ -230,7 +230,7 @@ function orderLegacyPreStartRows(
       end++;
     }
     for (let j = i + 1; j < end; j++) {
-      const preStart = rows[j];
+      const preStart = rows.at(j);
       if (preStart !== undefined) {
         ordered.push(preStart);
       }
@@ -240,6 +240,16 @@ function orderLegacyPreStartRows(
   }
   return ordered;
 }
+
+const bySeq = (a: MessageView, b: MessageView): number => {
+  if (a.seq !== b.seq) {
+    return a.seq - b.seq;
+  }
+  if (a.id === b.id) {
+    return 0;
+  }
+  return a.id < b.id ? -1 : 1;
+};
 
 export function indexInserts(
   messages: MessageView[],
@@ -643,11 +653,31 @@ export function indexInserts(
       }
     }
   }
+  function chooseAnchoredReplies(
+    anchorId: string,
+    insert: MessageView,
+    chosen: Map<string, MessageView>,
+  ): void {
+    const agents = steerAgents(insert);
+    for (const reply of repliesByAnchor.get(anchorId) ?? []) {
+      if (reply.id === insert.id) {
+        continue;
+      }
+      if (agents !== undefined && !agents.includes(reply.agentId ?? "")) {
+        continue;
+      }
+      const key = reply.agentId ?? reply.id;
+      const current = chosen.get(key);
+      chosen.set(
+        key,
+        current === undefined ? reply : preferReply(current, reply, insert.seq),
+      );
+    }
+  }
   for (const [anchorId, list] of additions) {
     const kept: MessageView[] = [];
     for (const insert of list) {
       const joinedReplies = joinedRepliesOf(insert);
-      const agents = steerAgents(insert);
       const chosen = new Map<string, MessageView>();
       for (const [agentId, replyId] of Object.entries(joinedReplies)) {
         const reply = byId.get(replyId);
@@ -662,22 +692,7 @@ export function indexInserts(
         }
       }
       if (chosen.size === 0) {
-        for (const reply of repliesByAnchor.get(anchorId) ?? []) {
-          if (reply.id === insert.id) {
-            continue;
-          }
-          if (agents !== undefined && !agents.includes(reply.agentId ?? "")) {
-            continue;
-          }
-          const key = reply.agentId ?? reply.id;
-          const current = chosen.get(key);
-          chosen.set(
-            key,
-            current === undefined
-              ? reply
-              : preferReply(current, reply, insert.seq),
-          );
-        }
+        chooseAnchoredReplies(anchorId, insert, chosen);
       }
       if (chosen.size === 0) {
         kept.push(insert);
@@ -698,8 +713,6 @@ export function indexInserts(
       bubble.set(anchorId, kept);
     }
   }
-  const bySeq = (a: MessageView, b: MessageView): number =>
-    a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   for (const list of processInserts.values()) {
     list.sort(bySeq);
   }
@@ -799,7 +812,7 @@ function InsertBody(props: {
   const targets = signal(props.initialRecipients);
   effect(() => {
     const live = props.recipients();
-    if (live.length) {
+    if (live.length > 0) {
       targets.set(live);
     }
   });

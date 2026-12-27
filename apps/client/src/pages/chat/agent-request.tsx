@@ -124,27 +124,26 @@ export function AgentRequestCard(props: {
         : status() === "cancelled"
           ? "muted"
           : "blue";
-  function cancel(): void {
+  async function cancel(): Promise<void> {
     const one = request();
     if (!one || busy()) {
       return;
     }
     busy.set(true);
-    void host
-      .action(() => host.call("collaboration", "cancel", { requestId: one.id }))
-      .then(() => {
-        open.set(false);
-      })
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("saveFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      })
-      .finally(() => {
-        busy.set(false);
+    try {
+      await host.action(async () => {
+        await host.call("collaboration", "cancel", { requestId: one.id });
       });
+      open.set(false);
+    } catch (error) {
+      showToast({
+        title: uiText("saveFailed"),
+        body: problemText(error, host.names),
+        tone: "red",
+      });
+    } finally {
+      busy.set(false);
+    }
   }
   const one = (): AgentRequestView | undefined => request();
   return (
@@ -265,7 +264,7 @@ export function AgentRequestCard(props: {
                         labelTone="muted"
                         size={phone() ? control.touch : control.sm}
                         busy={busy()}
-                        onPress={cancel}
+                        onPress={() => void cancel()}
                       />
                     </View>
                   </If>

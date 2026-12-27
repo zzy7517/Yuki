@@ -17,6 +17,7 @@ import {
   untracked,
   View,
   windowSize,
+  cleanup,
 } from "nsh";
 import { defineExtension, focus, RichEditorPlugin } from "nsh/base";
 import { useFocusArea } from "../../app/focus-areas";
@@ -245,7 +246,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   );
   const draftPlugin = draft({
     save: (doc) => {
-      store.edit({ doc });
+      void store.edit({ doc });
     },
     flush: () => void store.flush(),
   });
@@ -438,9 +439,10 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     };
     if (platform.os === "web") {
       const timer = setTimeout(restore, 0);
-      return (): void => {
+      cleanup((): void => {
         clearTimeout(timer);
-      };
+      });
+      return;
     }
     queueMicrotask(restore);
   });

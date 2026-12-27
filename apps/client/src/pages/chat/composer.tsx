@@ -308,7 +308,7 @@ function ComposerBody(
     phone() ||
     (composerWidth() !== undefined && composerWidth()! < narrowStatusAt);
   const offline = (): boolean => phone() && host.disconnected();
-  const blocked = (): boolean => !!props.blocked || offline();
+  const blocked = (): boolean => Boolean(props.blocked) || offline();
 
   const members = computed(() =>
     props.members.map((member) => ({
@@ -343,24 +343,26 @@ function ComposerBody(
     limit: 40,
   });
   let filesAsked = false;
-  function askFiles(): void {
+  async function askFiles(): Promise<void> {
     if (filesAsked || props.projectId === undefined || props.projectId === "") {
       return;
     }
     filesAsked = true;
-    void host
-      .call<ProjectResults["files"]>("projects", "files", {
-        projectId: props.projectId,
-        ...(props.directoryId !== undefined && props.directoryId !== ""
-          ? { directoryId: props.directoryId }
-          : {}),
-      })
-      .then((result) => {
-        files.set(result.files);
-      })
-      .catch(() => {
-        filesAsked = false;
-      });
+    try {
+      const result = await host.call<ProjectResults["files"]>(
+        "projects",
+        "files",
+        {
+          projectId: props.projectId,
+          ...(props.directoryId !== undefined && props.directoryId !== ""
+            ? { directoryId: props.directoryId }
+            : {}),
+        },
+      );
+      files.set(result.files);
+    } catch {
+      filesAsked = false;
+    }
   }
   const menuArtifacts = computed((): MenuArtifact[] => {
     if (!host.can("artifacts.list")) {
@@ -474,14 +476,14 @@ function ComposerBody(
       })),
     files,
     artifacts: menuArtifacts,
-    onFiles: askFiles,
+    onFiles: () => void askFiles(),
     onArtifacts: () => {
       artifactsList.request();
     },
     tasks: () => host.tasks(),
     describe,
     onSubmit: () => outboxSignal()?.send(),
-    escape: ({ isBlank }) => {
+    escape: ({ isBlank }): (() => void) | undefined => {
       // Overlays and open trays take Escape before a queued edit, recall or stop.
       if (overlayShowing()) {
         return undefined;
@@ -601,7 +603,7 @@ function ComposerBody(
   );
   const occupied = computed(() => {
     if (!namedOnly()) {
-      return undefined;
+      return;
     }
     for (const agent of addressable()) {
       if (!target().ids.includes(agent.id)) {
@@ -1071,7 +1073,7 @@ function ComposerBody(
           waitsFor={waitsFor()}
           sendMode={sendMode()}
           onChangeMentions={(mentions) => {
-            store.edit({ sticky: mentions ? "everyone" : undefined });
+            void store.edit({ sticky: mentions ? "everyone" : undefined });
           }}
           onToggleRecipient={toggleRecipient}
         />

@@ -110,7 +110,7 @@ export function splitNeedOrigin(origin: string): {
   subject: string;
 } {
   const sep = origin.indexOf(" · ");
-  if (sep < 0) {
+  if (sep === -1) {
     return { source: origin, subject: "" };
   }
   return {
@@ -134,7 +134,7 @@ export function resolveNeedSelection(
   }
   if (selectedId !== undefined) {
     const found = ids.indexOf(selectedId);
-    if (found >= 0) {
+    if (found !== -1) {
       return { id: selectedId, index: found };
     }
   }

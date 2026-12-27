@@ -8,7 +8,7 @@ import {
   weight,
 } from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
-import { computed, effect, keymap, signal, View, type JSX } from "nsh";
+import { computed, effect, keymap, signal, View, type JSX, cleanup } from "nsh";
 import { defineExtension, RichEditorPlugin, setMeta } from "nsh/base";
 
 import type { TextPlugin, EditorHandle } from "../../components/editor/plugin";
@@ -22,8 +22,7 @@ function empty(editor: EditorHandle): boolean {
   return (
     blocks?.length === 1 &&
     blocks[0]?.type === "paragraph" &&
-    (blocks[0].content?.length === undefined ||
-      !Boolean(blocks[0].content?.length))
+    (blocks[0].content?.length ?? 0) === 0
   );
 }
 
@@ -131,10 +130,10 @@ export function replySuggestion(
               })
               .catch(() => {});
           }, 250);
-          return (): void => {
+          cleanup((): void => {
             clearTimeout(timer);
             active = false;
-          };
+          });
         });
         effect(() => {
           keys.capturing = (text() ?? "") !== "";

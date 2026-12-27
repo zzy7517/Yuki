@@ -39,6 +39,8 @@ function title(action: Action["kind"]): string {
   return uiText(action === "fork" ? "branchChat" : action);
 }
 
+const label = (): string => t("Chat actions", "对话操作");
+
 /** Commands that act on one member, even when opened from the whole chat. */
 export function SessionMenu(props: {
   kind: "exportVoyage";
@@ -48,9 +50,12 @@ export function SessionMenu(props: {
 }): JSX.Element {
   const host = useHost();
   const selected = signal<string>();
-  const label = (): string => t("Chat actions", "对话操作");
-  const targets = (): MemberView[] =>
-    props.members.filter((m) => m.sessionId !== null && m.sessionId !== "");
+  type SessionMember = MemberView & { sessionId: string };
+  const targets = (): SessionMember[] =>
+    props.members.filter(
+      (member): member is SessionMember =>
+        typeof member.sessionId === "string" && member.sessionId !== "",
+    );
   return (
     <>
       <ActionMenu
@@ -64,7 +69,7 @@ export function SessionMenu(props: {
           paddingHorizontal: 0,
         }}
       >
-        <Each of={targets()} key={(entry) => entry.sessionId!}>
+        <Each of={targets()} key={(entry) => entry.sessionId}>
           {(member) => (
             <ActionItem
               label={title(props.kind)}
@@ -74,7 +79,7 @@ export function SessionMenu(props: {
                   : undefined
               }
               onSelect={() => {
-                selected.set(member().sessionId!);
+                selected.set(member().sessionId);
               }}
             />
           )}
@@ -189,8 +194,8 @@ function SessionDialog(props: {
             : undefined;
           const project =
             task?.projectId !== undefined &&
-            task?.projectId !== null &&
-            task?.projectId !== ""
+            task.projectId !== null &&
+            task.projectId !== ""
               ? host.projects().find((one) => one.id === task.projectId)
               : undefined;
           registerConversationDraft(origin, {
@@ -209,8 +214,8 @@ function SessionDialog(props: {
           const task = host.tasks().find((one) => one.id === wt.taskId);
           const project =
             task?.projectId !== undefined &&
-            task?.projectId !== null &&
-            task?.projectId !== ""
+            task.projectId !== null &&
+            task.projectId !== ""
               ? host.projects().find((one) => one.id === task.projectId)
               : undefined;
           taskTabs(host, wt.taskId).openSession({

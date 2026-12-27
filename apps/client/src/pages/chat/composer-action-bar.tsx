@@ -193,12 +193,12 @@ export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
     props.editingQueued !== true &&
     props.writing &&
     props.blank &&
-    !!props.onStop;
+    Boolean(props.onStop);
   const inlineStop = (): boolean =>
     props.editingQueued !== true &&
     props.writing &&
     !props.blank &&
-    !!props.onStop;
+    Boolean(props.onStop);
   const layout = computed(() =>
     resolveComposerBarLayout({
       width: props.width,

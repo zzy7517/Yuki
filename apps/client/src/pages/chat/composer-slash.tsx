@@ -203,6 +203,29 @@ export function useComposerSlash(options: {
     (goalSession() ?? "") === "";
 
   const changingGoal = signal(false);
+  async function applyGoal(
+    session: string,
+    goal: Goal,
+    action: "pause" | "resume" | "clear",
+    command: string,
+  ): Promise<void> {
+    changingGoal.set(true);
+    try {
+      const title = await host.action(async () => {
+        const result = await changeGoal(host, session, goal, action);
+        return result;
+      });
+      if (title === undefined || title === "") {
+        return;
+      }
+      showToast({ title });
+      if (options.text().trim().toLowerCase() === command) {
+        options.onClear();
+      }
+    } finally {
+      changingGoal.set(false);
+    }
+  }
   // A live pause/clear must not queue behind the work it is meant to control.
   function controlGoal(command: string): boolean {
     const session = goalSession();
@@ -225,21 +248,7 @@ export function useComposerSlash(options: {
       showToast({ title: goal.objective, body: goalDetail(goal) });
       options.onClear();
     } else if (!changingGoal()) {
-      changingGoal.set(true);
-      void host
-        .action(() => changeGoal(host, session, goal, action))
-        .then((title) => {
-          if (title === undefined || title === "") {
-            return;
-          }
-          showToast({ title });
-          if (options.text().trim().toLowerCase() === command) {
-            options.onClear();
-          }
-        })
-        .finally(() => {
-          changingGoal.set(false);
-        });
+      void applyGoal(session, goal, action, command);
     }
     return true;
   }
@@ -272,8 +281,8 @@ export function useComposerSlash(options: {
     }
     const facts =
       member?.sessionId !== undefined &&
-      member?.sessionId !== null &&
-      member?.sessionId !== ""
+      member.sessionId !== null &&
+      member.sessionId !== ""
         ? host.section<{ goals?: boolean }>(
             `sessions.${member.sessionId}`,
             "liveFacts",

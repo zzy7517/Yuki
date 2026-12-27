@@ -88,8 +88,7 @@ export function TaskDraftDetail(props: {
   const host = useHost();
   const color = colors();
   const type = textFaces();
-  const data = (): Partial<TaskDraftData> =>
-    props.message.data as unknown as Partial<TaskDraftData>;
+  const data = (): Partial<TaskDraftData> => props.message.data;
   const initialTitle =
     typeof props.message.data.title === "string"
       ? props.message.data.title
@@ -131,8 +130,8 @@ export function TaskDraftDetail(props: {
     if (
       (data().projectId ?? "") === "" &&
       parent?.machineId !== undefined &&
-      parent?.machineId !== null &&
-      parent?.machineId !== ""
+      parent.machineId !== null &&
+      parent.machineId !== ""
     ) {
       return [parent.machineId];
     }
@@ -142,8 +141,8 @@ export function TaskDraftDetail(props: {
         (entry) => entry.id === explicit && entry.kind !== "agent_home",
       );
       return target?.machineId !== undefined &&
-        target?.machineId !== null &&
-        target?.machineId !== ""
+        target.machineId !== null &&
+        target.machineId !== ""
         ? [target.machineId]
         : [];
     }
@@ -159,8 +158,8 @@ export function TaskDraftDetail(props: {
       );
       if (
         project?.machineId !== undefined &&
-        project?.machineId !== null &&
-        project?.machineId !== ""
+        project.machineId !== null &&
+        project.machineId !== ""
       ) {
         machines.add(project.machineId);
       }
@@ -330,7 +329,7 @@ export function TaskDraftDetail(props: {
     return items;
   };
   const taskName = (id: string): string => {
-    if (host.state().missing.tasks) {
+    if (host.missing("tasks")) {
       return id;
     }
     const task =
@@ -361,7 +360,9 @@ export function TaskDraftDetail(props: {
       </If>
       <SmoothScroll
         ref={(node) => {
-          queueMicrotask(() => node.focus());
+          queueMicrotask(() => {
+            node.focus();
+          });
         }}
         role="region"
         focusable

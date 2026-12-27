@@ -9,6 +9,16 @@ import { localizedText as t } from "../../i18n";
 import { useHost } from "../../services/host";
 
 type Catalog = Extract<DictationReply, { sources: unknown }>;
+/** A mono PCM16 stream at 16 kHz uses 32,000 bytes per second after the WAV header. */
+function recordingLimit(options: Catalog): number {
+  const payloadBytes =
+    Math.min(MAX_DICTATION_BYTES, options.maxAudioBytes) - 44;
+  return Math.min(
+    options.maxDurationSeconds,
+    Math.floor(payloadBytes / 32_000),
+  );
+}
+
 export function Dictation(props: {
   agentId: string;
   conversationId: string;
@@ -86,7 +96,7 @@ export function Dictation(props: {
         catalog.set(undefined);
       } else {
         catalog.set(result);
-        if (!result.sources.length) {
+        if (result.sources.length === 0) {
           note.set(t("No recognizer available", "没有可用识别器"));
         }
       }
@@ -136,14 +146,7 @@ export function Dictation(props: {
               {`${t(
                 "Choose a recognizer, then a mono 16 kHz PCM16 WAV. Audio goes to the agent’s machine. Cloud or unknown sources may upload it and incur charges.",
                 "选择识别器和 16 kHz 单声道 PCM16 WAV。音频会发往智能体所在机器，云端或未知来源可能上传音频并产生费用。",
-              )} ≤ ${Math.min(
-                options().maxDurationSeconds,
-                Math.floor(
-                  (Math.min(MAX_DICTATION_BYTES, options().maxAudioBytes) -
-                    44) /
-                    32000,
-                ),
-              )} s`}
+              )} ≤ ${recordingLimit(options())} s`}
             </Label>
             <Each of={options().sources}>
               {(source) => (
