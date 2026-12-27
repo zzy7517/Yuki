@@ -421,7 +421,7 @@ export const taskWorkspaceMessages = {
   ],
   workspaceAnnotateClosed: [
     "This task is closed. Reopen it before sending feedback",
-    "任务已结束，改为进行中或待验收后才能发送批注",
+    "任务已结束，改为「进行中」或「审核中」后才能发送批注",
   ],
   workspaceAnnotateParent: [
     "This parent task tracks subtasks. Send feedback in a subtask",
@@ -668,7 +668,6 @@ export const taskWorkspaceMessages = {
     "Text truncated at retention limit",
     "文本已按保留上限截断",
   ],
-  reviewBannerLabel: ["Ready for review", "待验收"],
   reviewBannerFindings: ["{{count}} review findings", "{{count}} 条审查建议"],
   reviewBannerClean: ["No review issues", "审查未发现问题"],
   reviewFindingHigh: ["High", "高"],

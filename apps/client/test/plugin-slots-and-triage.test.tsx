@@ -52,7 +52,7 @@ test("degrades silently to zero plugin UI on legacy hosts without plugins.invoke
   expect(legacy.shows("id:plugin-slot-inbox.toolbar")).toBe(false);
   expect(legacy.texts()).toContain("已置顶");
   expect(legacy.texts()).toContain("阻塞 2 项下游");
-  expect(legacy.texts()).toContain("待验收");
+  expect(legacy.texts()).toContain("审核中");
   legacy.dispose();
 
   const disabled = await open(fixture, {

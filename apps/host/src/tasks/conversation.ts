@@ -25,6 +25,8 @@ export const THE_RUN_FAILED =
   "The run could not be carried out. Its own words are in the host's log.";
 export interface Ended {
   status: "completed" | "failed" | "interrupted";
+  /** Settled executor answer, only for a turn without a report or pending question. */
+  reviewReplyId?: string | undefined;
   error?: string | undefined;
   failure?: RunFailure | undefined;
 }
@@ -553,14 +555,17 @@ export class TaskConversation {
         );
       return { ended: { status: "completed" } };
     }
-    // A reply ends the run. Only an explicit report changes the task to
-    // review or sends a summary. Check the settled text, not tool output.
-    if (
-      this.reported ||
-      this.asked ||
-      (replyId && engine.timeline.get(replyId)?.text.trim())
-    )
+    if (this.reported || this.asked) {
       return { ended: { status: "completed" } };
+    }
+    // The runner may still fail while saving the workspace. Pass on only
+    // the settled answer so it can enter review after a successful save.
+    if (
+      replyId !== undefined &&
+      (engine.timeline.get(replyId)?.text.trim() ?? "") !== ""
+    ) {
+      return { ended: { status: "completed", reviewReplyId: replyId } };
+    }
     if (nudged && agent.runtime === "pi")
       return {
         ended: {

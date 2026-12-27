@@ -84,7 +84,6 @@ export const inboxMessages = {
   inboxOpen: ["Open", "打开"],
   inboxKindQuestion: ["Question", "提问"],
   inboxKindDraft: ["Draft", "草稿"],
-  inboxKindReview: ["To review", "待验收"],
   inboxKindBlocked: ["Needs a decision", "要你决定"],
   inboxKindFailed: ["Run failed", "运行失败"],
   inboxKindComment: ["Comment", "评论"],

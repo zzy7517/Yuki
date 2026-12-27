@@ -115,7 +115,7 @@ RunStarts ==
   /\ runs' = 1
   /\ UNCHANGED <<archived, parent, reason, gate, rows, quiet, question>>
 
-\* runner.ts:1109-1110 `finish_task` — the host's own move into review, and the only one.
+\* TaskBoard.runEvent moves a settled answer into review. TaskRunner.submit can also report a block.
 Finishes(s) ==
   /\ s \in {"in_review", "blocked"}
   /\ status = "in_progress"

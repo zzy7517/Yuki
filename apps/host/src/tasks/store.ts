@@ -137,6 +137,8 @@ interface TaskChanges {
    * change has to recognize (`dependency_cancelled`).
    */
   statusReason?: string | undefined;
+  /** Link an automatic review to the answer without copying it into a report. */
+  reviewReplyId?: string | undefined;
   /** Manually pin or unpin this task for priority triage. */
   pinned?: boolean | undefined;
 }
@@ -204,6 +206,14 @@ interface TaskRow extends Row {
   last_activity_at: number | null;
 }
 
+interface ActivityDetail {
+  keepArchived?: boolean;
+  body?: string | undefined;
+  data?: Record<string, unknown> | undefined;
+  messageId?: string | undefined;
+  runId?: string | undefined;
+}
+
 interface ActivityRow extends Row {
   id: string;
   task_id: string;
@@ -219,6 +229,7 @@ interface ActivityRow extends Row {
 interface JoinedActivityRow extends Row {
   id: string;
   task_id: string;
+  message_id: string | null;
   run_id: string | null;
   kind: string;
   actor: string;
@@ -854,7 +865,12 @@ export class TaskStore {
         next.status !== before.status &&
         QUIET_TRANSITION_STATUSES.some((status) => status === next.status));
     this.#store.transaction(() => {
-      for (const [kind, data] of entries) this.#log(id, kind, actor, { data });
+      for (const [kind, data] of entries) {
+        this.#log(id, kind, actor, {
+          data,
+          messageId: kind === "status" ? changes.reviewReplyId : undefined,
+        });
+      }
       this.#store.run(
         `UPDATE task
             SET title = ?, description = ?, description_attachments = ?, status = ?, conversation_id = ?, pinned = ?, updated_at = ?
@@ -877,13 +893,7 @@ export class TaskStore {
     taskId: string,
     kind: TaskActivityKind,
     actor: TaskActor,
-    detail: {
-      keepArchived?: boolean;
-      body?: string;
-      data?: Record<string, unknown>;
-      messageId?: string;
-      runId?: string;
-    } = {},
+    detail: ActivityDetail = {},
   ): TaskActivityView | undefined {
     if (this.get(taskId) === undefined) return undefined;
     return this.#store.transaction(() => {
@@ -1178,22 +1188,18 @@ export class TaskStore {
     return this.#store.run("DELETE FROM task WHERE id = ?", id).changes > 0;
   }
 
-  /**
-   * Read every timeline row joined with its linked chat message once. Public wire views
-   * (`activity`) and host-internal inbox classification (`inboxActivities`) both project from
-   * these parsed rows via `@yuki/client-contracts` helpers rather than raw SQLite JSON surgery.
-   */
+  /** Only comments carry message content on the public task timeline. */
   #joinedActivities(taskId: string): {
     view: TaskActivityView;
     messageData: Record<string, unknown> | null;
+    messageId: string | null;
   }[] {
     return this.#store
       .all<JoinedActivityRow>(
         `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
-          COALESCE(m.text, a.body) AS body,
-          a.data AS activity_data,
-          m.data AS message_data
-         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
+          a.message_id, COALESCE(m.text, a.body) AS body,
+          a.data AS activity_data, m.data AS message_data
+         FROM task_activity a LEFT JOIN message m ON a.kind = 'comment' AND m.id = a.message_id
          WHERE a.task_id = ? ORDER BY a.rowid`,
         taskId,
       )
@@ -1231,6 +1237,7 @@ export class TaskStore {
             createdAt: row.created_at,
           },
           messageData,
+          messageId: row.message_id,
         };
       });
   }
@@ -1257,29 +1264,33 @@ export class TaskStore {
    * linked chat message metadata, keeping the public `activity()` wire shape untouched.
    */
   inboxActivities(taskId: string): TaskInboxActivity[] {
-    return this.#joinedActivities(taskId).map(({ view, messageData }) => ({
-      ...view,
-      commentKind:
+    const rows = this.#joinedActivities(taskId);
+    // Load just the current review's answer, never earlier replies or tool traces.
+    const move = rows.findLast(({ view }) => view.kind === "status");
+    if (move !== undefined && move.messageId !== null) {
+      move.view.body =
+        this.#store.value<string>(
+          "SELECT text FROM message WHERE id = ?",
+          move.messageId,
+        ) ?? null;
+    }
+    return rows.map(({ view, messageData }) => {
+      const commentKind: TaskCommentKind =
         view.kind === "comment"
           ? taskCommentKind(
               taskMessageMeta(messageData ?? view.data),
               commentEntry(messageData ?? view.data),
             )
-          : "general",
-    }));
+          : "general";
+      return Object.assign(view, { commentKind });
+    });
   }
 
   #log(
     taskId: string,
     kind: TaskActivityKind,
     actor: TaskActor,
-    detail: {
-      keepArchived?: boolean;
-      body?: string | undefined;
-      data?: Record<string, unknown>;
-      messageId?: string;
-      runId?: string | undefined;
-    },
+    detail: ActivityDetail,
   ): TaskActivityView {
     const id = newId();
     if (!detail.keepArchived) this.#revive(taskId, kind, detail.runId);

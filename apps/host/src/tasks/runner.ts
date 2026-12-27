@@ -241,8 +241,9 @@ interface TaskRunnerDeps extends ReportDelivery {
  * - **A run that starts the work waits for the task's dependencies** (its first run, a rerun:
  *   `waitsForDeps`). Only a real continuation or a reviewer's answer can skip that wait.
  * - **A task report uses `finish_task`.** The executor calls it to say what it did: the task moves to
- *   review (or `blocked`) and its summary is kept on the task timeline. An ordinary reply ends
- *   just the run. Failure and interruption also leave the task status unchanged.
+ *   review (or `blocked`) and its summary is kept on the task timeline. A successful ordinary
+ *   reply also moves the task to review, without publishing a report. Failure and interruption
+ *   leave the task status unchanged.
  * - **A run can ask the user** (`tasks/questions.ts`). `ask_user` puts the task in `blocked` and
  *   ends the run as a completed one. Native questions wait in the running turn.
  *   The answer to a durable question is delivered in the same session. The run's
@@ -1569,6 +1570,10 @@ export class TaskRunner implements TaskRuns {
       };
       this.#deps.board.runEvent(run.taskId, {
         ...(Object.keys(eventData).length === 0 ? {} : { data: eventData }),
+        reviewReplyId:
+          live.stopped === undefined && !done.reported && !done.asked
+            ? ended.reviewReplyId
+            : undefined,
         kind: `run_${ended.status}` as
           | "run_completed"
           | "run_failed"

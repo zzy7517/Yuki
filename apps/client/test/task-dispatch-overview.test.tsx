@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
+import { test as asyncTest } from "./async-test";
 
 const workspaceFixture = "./fixtures/task-dispatch-overview.tsx";
 const pageFixture = "./fixtures/task-dispatch-page.tsx";
@@ -170,6 +171,31 @@ test("keeps only Overview, List and Archived available without Board or Plan", a
   expect(app.accessibility("id:overview-running")?.selected).toBe(true);
   expect(app.shows("id:overview-row-t-191")).toBe(true);
 });
+
+for (const width of [390, 600, 1220]) {
+  asyncTest(
+    `task rows show the review status in Chinese at ${width}px`,
+    async () => {
+      const app = await open(pageFixture, {
+        width,
+        height: 820,
+        locale: "zh-CN",
+        reducedMotion: true,
+      });
+      const row = "id:overview-row-t-182";
+      await app.waitFor(row);
+      expect(app.accessibility(row)?.label).toContain("审核中");
+      // Phones show the overview rows directly, with no separate list tab.
+      if (width >= 600) {
+        await app.press("label:列表");
+        const title = "Render honeycomb agent workstations & status conduits";
+        await app.waitFor(`text:${title}`);
+        expect(app.shows(`label:${title} >> text:审核中`)).toBe(true);
+      }
+      app.dispose();
+    },
+  );
+}
 
 test("keeps a way to start on an empty board", async () => {
   // Empty board: shows standard EmptyState with New task CTA.
@@ -413,6 +439,7 @@ for (const width of [320, 600]) {
     await app.waitFor("id:overview-statistics");
     await app.press("id:overview-statistics");
     await app.waitFor("id:timing-wait-t-182");
+    expect(app.shows("id:timing-pending >> text:审核中")).toBe(true);
     const track = app.layout("id:timing-wait-t-182")!;
     expect(track.width).toBeGreaterThan(0);
     expect(track.x + track.width).toBeLessThanOrEqual(width);

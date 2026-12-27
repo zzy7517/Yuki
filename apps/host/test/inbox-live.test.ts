@@ -1286,9 +1286,16 @@ describe("inbox rows follow the task they open", () => {
         () => (detail(world, targetTask.id)?.comments ?? 0) >= 3,
         "peer message delivered to running target",
       );
+      // Only the sender's settled reply is ready for review. Its message
+      // to the running target doesn't create a second notification.
+      await until(
+        () => openRowOf(world, senderTask.id)?.kind === "review",
+        "review for the sender's reply",
+      );
       expect(openRowOf(world, targetTask.id)).toBeUndefined();
-      expect(openRowOf(world, senderTask.id)).toBeUndefined();
-      expect(openUnread(world)).toBe(0);
+      expect(openUnread(world)).toBe(1);
+      const senderReview = world.host.product.tasks.inbox.review(senderTask.id);
+      expect(senderReview?.summary).toBe("Notified peer worker.");
 
       // 2. Worker-to-worker message to a task waiting on `ask_user` does NOT shadow the question.
       askMode = true;
@@ -1403,6 +1410,9 @@ describe("inbox rows follow the task they open", () => {
         );
         expect(openRowOf(again, targetTask.id)).toBeUndefined();
         expect(rowOf(again, targetTask.id)?.archived).toBe(true);
+        expect(again.host.product.tasks.inbox.review(senderTask.id)).toEqual(
+          senderReview,
+        );
         expect(openRowOf(again, askTask.id)?.kind).toBe("question");
         expect(openRowOf(again, blockedTask.id)?.kind).toBe("comment");
       } finally {

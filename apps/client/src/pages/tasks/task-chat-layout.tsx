@@ -543,7 +543,7 @@ export function TaskChatLayout(props: {
             >
               <StatusDot color={c().warning} />
               <Label variant="caption" weight={weight.medium} tone="warningInk">
-                {uiText("reviewBannerLabel")}
+                {uiText("taskInReview")}
               </Label>
               <If when={report() !== undefined}>
                 <Label variant="caption" tone="muted">
