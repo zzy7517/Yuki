@@ -289,7 +289,11 @@ const readings = new WeakMap<object, Map<string, Reading>>();
 /** Where the reader's eyes were in each view: the row at the top of its list. */
 const places = new WeakMap<object, Map<string, PlaceEntry>>();
 /** Last status, tree and folder-expansion snapshots per (host, origin, target) so switching tasks paints immediately. */
-const statusCache = new WeakMap<object, Map<string, WorkspaceStatusView>>();
+const statusCache = snapshots<WorkspaceStatusView>();
+const initialStatusReads = new WeakMap<
+  object,
+  Map<string, Promise<WorkspaceStatusView>>
+>();
 const treeCache = new WeakMap<object, Map<string, WorkspaceTreeSnapshot>>();
 const treeViewCache = new WeakMap<
   object,
@@ -297,19 +301,11 @@ const treeViewCache = new WeakMap<
 >();
 const SNAPSHOT_CACHE_MAX = 32;
 /** Last non-blocking PR lookup per (host, origin, target, branch). */
-const prSignals = new WeakMap<
-  object,
-  Signal<Map<string, TaskWorkspacePullRequestResult>>
->();
+const prCache = snapshots<TaskWorkspacePullRequestResult>();
 const prAskedByHost = new WeakMap<
   object,
   Map<string, { branch: string; at: number }>
 >();
-const observedBranchesByHost = new WeakMap<
-  object,
-  Signal<Map<string, string | null>>
->();
-const PR_CACHE_MAX = 32;
 const PR_CLIENT_COOLDOWN_MS = 30_000;
 const PR_OPEN_DEBOUNCE_MS = 150;
 const PREFETCH_CONCURRENCY = 2;
@@ -323,251 +319,137 @@ function prCacheKey(
   return JSON.stringify([address ?? "", workspaceTargetKey(target), branch]);
 }
 
-function prTargetScopeKey(
-  address: string | undefined,
-  target: WorkspaceTarget,
-): string {
-  return JSON.stringify([address ?? "", workspaceTargetKey(target)]);
-}
-
-function prSignalOf(
-  host: object,
-): Signal<Map<string, TaskWorkspacePullRequestResult>> {
-  let sig = prSignals.get(host);
-  if (!sig) {
-    sig = signal<Map<string, TaskWorkspacePullRequestResult>>(new Map());
-    prSignals.set(host, sig);
-  }
-  return sig;
-}
-
-function prAskedOf(host: object): Map<string, { branch: string; at: number }> {
-  let map = prAskedByHost.get(host);
-  if (!map) {
-    map = new Map();
-    prAskedByHost.set(host, map);
-  }
-  return map;
-}
-
-function observedBranchSignalOf(
-  host: object,
-): Signal<Map<string, string | null>> {
-  let sig = observedBranchesByHost.get(host);
-  if (!sig) {
-    sig = signal<Map<string, string | null>>(new Map());
-    observedBranchesByHost.set(host, sig);
-  }
-  return sig;
-}
-
-function recordObservedBranch(
-  host: object,
-  address: string | undefined,
-  target: WorkspaceTarget,
-  branch: string | null | undefined,
-): void {
-  const key = prTargetScopeKey(address, target);
-  const trimmed = branch?.trim() ?? "";
-  const clean = trimmed.length > 0 ? trimmed : null;
-  observedBranchSignalOf(host).update((map) => {
-    if (map.has(key) && map.get(key) === clean) {
-      return map;
+/** Status and PR badges share the same per-host, bounded snapshot behavior. */
+function snapshots<T>(): (host: object) => Signal<Map<string, T>> {
+  const owners = new WeakMap<object, Signal<Map<string, T>>>();
+  return (host) => {
+    let entries = owners.get(host);
+    if (!entries) {
+      entries = signal(new Map<string, T>());
+      owners.set(host, entries);
     }
-    const next = new Map(map);
-    setLru(next, key, clean, SNAPSHOT_CACHE_MAX);
-    return next;
-  });
+    return entries;
+  };
 }
 
-function clearObservedBranch(
-  host: object,
-  address: string | undefined,
-  target: WorkspaceTarget,
-): void {
-  const key = prTargetScopeKey(address, target);
-  observedBranchSignalOf(host).update((map) => {
-    if (!map.has(key)) {
-      return map;
-    }
-    const next = new Map(map);
-    next.delete(key);
-    return next;
-  });
-}
-
-function setSharedPullRequestEntry(
-  host: object,
+function putSnapshot<T>(
+  entries: Signal<Map<string, T>>,
   key: string,
-  value: TaskWorkspacePullRequestResult,
+  value?: T,
 ): void {
-  prSignalOf(host).update((map) => {
-    if (map.get(key) === value) {
-      return map;
+  entries.update((current) => {
+    const next = new Map(current);
+    if (value === undefined) {
+      next.delete(key);
+    } else {
+      setLru(next, key, value, SNAPSHOT_CACHE_MAX);
     }
-    const next = new Map(map);
-    setLru(next, key, value, PR_CACHE_MAX);
     return next;
   });
 }
 
-/** Shared non-blocking PR lookup reused by both WorkspacePanel and the composer status strip. */
+/** One in-flight check per branch. A delivery inspection can supersede this lookup. */
 async function readSharedPullRequest(
   host: ReturnType<typeof useHost>,
   address: string | undefined,
-  checkout: { target: WorkspaceTarget; branch: string | null | undefined },
-  currentBranch: () => string | undefined,
-  isAlive: () => boolean,
-  prOptions?: { refresh?: boolean },
+  target: WorkspaceTarget,
+  branch: string,
+  isCurrent: () => boolean,
+  refresh = false,
 ): Promise<void> {
-  const { target, branch } = checkout;
-  const scopeKey = prTargetScopeKey(address, target);
-  const cleanBranch = branch?.trim() ?? "";
+  const scope = workspaceSnapshotKey(address, target);
+  const asked = mapOf(prAskedByHost, host);
+  const last = asked.get(scope);
+  if (!host.can("taskWorkspace.pullRequest") || !isCurrent()) {
+    return;
+  }
   if (
-    !isAlive() ||
-    cleanBranch.length === 0 ||
-    !host.can("taskWorkspace.pullRequest")
+    !refresh &&
+    last?.branch === branch &&
+    Date.now() - last.at < PR_CLIENT_COOLDOWN_MS
   ) {
     return;
   }
-  const prAsked = prAskedOf(host);
-  const key = prCacheKey(address, target, cleanBranch);
-  if (prOptions?.refresh !== true) {
-    const last = prAsked.get(scopeKey);
-    if (
-      last !== undefined &&
-      last.branch === cleanBranch &&
-      Date.now() - last.at < PR_CLIENT_COOLDOWN_MS
-    ) {
-      return;
-    }
-  }
-  const request = { branch: cleanBranch, at: Date.now() };
-  prAsked.set(scopeKey, request);
-  try {
-    const answer = await host.call("taskWorkspace", "pullRequest", {
+  const request = { branch, at: Date.now() };
+  asked.set(scope, request);
+  const result = await host
+    .call("taskWorkspace", "pullRequest", {
       ...target,
-      branch: cleanBranch,
-      ...(prOptions?.refresh === true ? { refresh: true } : {}),
-    });
-    if (
-      !isAlive() ||
-      prAsked.get(scopeKey) !== request ||
-      currentBranch() !== cleanBranch
-    ) {
-      return;
-    }
-    setSharedPullRequestEntry(host, key, answer);
-  } catch {
-    if (!isAlive() || prAsked.get(scopeKey) !== request) {
-      return;
-    }
-    setSharedPullRequestEntry(host, key, { pullRequest: null });
+      branch,
+      ...(refresh ? { refresh: true } : {}),
+    })
+    .catch((): TaskWorkspacePullRequestResult => ({ pullRequest: null }));
+  if (asked.get(scope) === request && isCurrent()) {
+    putSnapshot(prCache(host), prCacheKey(address, target, branch), result);
   }
 }
 
-/**
- * Subscribe to the shared read-only PR state for a task workspace without duplicating `gh` RPCs.
- * Shares cache, cooldown, and observed branch switches with `WorkspacePanel`, and refreshes once
- * when `refreshKey` changes after mount (e.g. when a run finishes while the right panel is closed).
- */
+/** An observed checkout, including a detached HEAD, overrides the task's original branch. */
 export function useWorkspacePullRequest(
   host: ReturnType<typeof useHost>,
   target: () => WorkspaceTarget | undefined,
   fallbackBranch: () => string | null | undefined,
   refreshKey?: () => string | number | undefined,
 ): () => WorkspacePullRequestView | null {
-  let alive = true;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const cancelTimer = (): void => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  };
-  cleanup(() => {
-    alive = false;
-    cancelTimer();
-  });
-  const pullRequests = prSignalOf(host);
-  const observedBranches = observedBranchSignalOf(host);
-  const effectiveBranch = (): string | undefined => {
-    const current = target();
-    if (current === undefined) {
-      return undefined;
-    }
-    const address = hostIdentity(host.address());
-    const scopeKey = prTargetScopeKey(address, current);
-    const map = observedBranches();
-    if (map.has(scopeKey)) {
-      return map.get(scopeKey) ?? undefined;
-    }
-    const fallback = fallbackBranch()?.trim() ?? "";
-    return fallback.length > 0 ? fallback : undefined;
-  };
-  let lastRefreshKey: string | number | null = null;
-  let seenRefreshKey = false;
+  const status = statusCache(host);
+  const reviews = prCache(host);
+  const scope = computed(
+    () => {
+      const current = target();
+      if (!current || !host.can("taskWorkspace.pullRequest")) {
+        return null;
+      }
+      const address = hostIdentity(host.address());
+      const snapshot = status().get(workspaceSnapshotKey(address, current));
+      const branch = (snapshot ? snapshot.branch : fallbackBranch())?.trim();
+      if (snapshot?.isGit === false || branch === undefined || branch === "") {
+        return null;
+      }
+      return {
+        current,
+        address,
+        branch,
+        key: prCacheKey(address, current, branch),
+      };
+    },
+    { equals: (a, b) => a?.key === b?.key },
+  );
+  let previous: string | number | undefined = undefined;
   effect(() => {
-    cancelTimer();
-    const current = target();
-    const branch = effectiveBranch();
-    const nextRefreshKey = refreshKey?.() ?? null;
-    const shouldRefresh =
-      seenRefreshKey &&
-      nextRefreshKey !== null &&
-      nextRefreshKey !== lastRefreshKey;
-    if (nextRefreshKey !== null) {
-      lastRefreshKey = nextRefreshKey;
-      seenRefreshKey = true;
-    }
-    if (
-      current === undefined ||
-      branch === undefined ||
-      !host.can("taskWorkspace.pullRequest")
-    ) {
+    const active = scope();
+    const marker = refreshKey?.();
+    const force =
+      marker !== undefined && previous !== undefined && marker !== previous;
+    previous = marker ?? previous;
+    if (!active) {
       return;
     }
-    const address = hostIdentity(host.address());
-    const run = (): void => {
-      timer = null;
-      untracked(() => {
-        void readSharedPullRequest(
-          host,
-          address,
-          { target: current, branch },
-          (): string | undefined => {
-            const latestTarget = target();
-            return latestTarget !== undefined &&
-              workspaceTargetKey(latestTarget) === workspaceTargetKey(current)
-              ? effectiveBranch()
-              : undefined;
-          },
-          () => alive,
-          shouldRefresh ? { refresh: true } : undefined,
-        );
-      });
+    let live = true;
+    const read = (): void => {
+      void readSharedPullRequest(
+        host,
+        active.address,
+        active.current,
+        active.branch,
+        () => live && scope()?.key === active.key,
+        force,
+      );
     };
-    if (shouldRefresh) {
-      run();
+    if (force) {
+      untracked(read);
     } else {
-      timer = setTimeout(run, PR_OPEN_DEBOUNCE_MS);
+      const timer = setTimeout(read, PR_OPEN_DEBOUNCE_MS);
+      cleanup(() => {
+        clearTimeout(timer);
+      });
     }
+    cleanup(() => {
+      live = false;
+    });
   });
   return (): WorkspacePullRequestView | null => {
-    const current = target();
-    const branch = effectiveBranch();
-    if (
-      current === undefined ||
-      branch === undefined ||
-      !host.can("taskWorkspace.pullRequest")
-    ) {
-      return null;
-    }
-    const address = hostIdentity(host.address());
-    return (
-      pullRequests().get(prCacheKey(address, current, branch))?.pullRequest ??
-      null
-    );
+    const active = scope();
+    return active ? (reviews().get(active.key)?.pullRequest ?? null) : null;
   };
 }
 
@@ -712,6 +594,13 @@ export function workspaceActivitySignature(
   return "";
 }
 
+export function workspaceIdentity(
+  host: ReturnType<typeof useHost>,
+  target: WorkspaceTarget,
+): string {
+  return workspaceSnapshotKey(hostIdentity(host.address()), target);
+}
+
 function workspaceSnapshotKey(
   address: string | undefined,
   target: WorkspaceTarget,
@@ -724,8 +613,10 @@ export function getWorkspaceStatusSnapshot(
   address: string | undefined,
   target: WorkspaceTarget,
 ): WorkspaceStatusView | undefined {
-  const map = statusCache.get(host);
-  return map ? getLru(map, workspaceSnapshotKey(address, target)) : undefined;
+  return getLru(
+    untracked(statusCache(host)),
+    workspaceSnapshotKey(address, target),
+  );
 }
 
 export function setWorkspaceStatusSnapshot(
@@ -734,18 +625,7 @@ export function setWorkspaceStatusSnapshot(
   target: WorkspaceTarget,
   view: WorkspaceStatusView,
 ): void {
-  setLru(
-    mapOf(statusCache, host),
-    workspaceSnapshotKey(address, target),
-    view,
-    SNAPSHOT_CACHE_MAX,
-  );
-  recordObservedBranch(
-    host,
-    address,
-    target,
-    view.isGit === false ? null : view.branch,
-  );
+  putSnapshot(statusCache(host), workspaceSnapshotKey(address, target), view);
 }
 
 export function clearWorkspaceStatusSnapshot(
@@ -753,8 +633,7 @@ export function clearWorkspaceStatusSnapshot(
   address: string | undefined,
   target: WorkspaceTarget,
 ): void {
-  statusCache.get(host)?.delete(workspaceSnapshotKey(address, target));
-  clearObservedBranch(host, address, target);
+  putSnapshot(statusCache(host), workspaceSnapshotKey(address, target));
 }
 
 export function getWorkspaceTreeSnapshot(
@@ -860,6 +739,8 @@ export function createWorkspaceState(
   repos: readonly WorkspaceRepo[] = [],
   options: {
     stayInEditorOnSave?: boolean;
+    /** An undocked composer needs live status but must never walk the file tree. */
+    summaryOnly?: boolean;
     skipInitialRead?: boolean;
     initialRootPath?: string | undefined;
     history?: Signal<CodeVisit[]>;
@@ -878,9 +759,10 @@ export function createWorkspaceState(
     problem: undefined as unknown,
   }));
   const hasSeededStatus = seededAnswers.some((one) => one.answer !== undefined);
-  const seededDefault =
-    seededAnswers.find((one) => sameTarget(one.repo.target, defaultTarget))
-      ?.answer ?? seededAnswers[0]?.answer;
+  // A cached sibling checkout says nothing about the selected branch or its delivery target.
+  const seededDefault = seededAnswers.find((one) =>
+    sameTarget(one.repo.target, defaultTarget),
+  )?.answer;
   const checkouts = signal<
     {
       repo: WorkspaceRepo;
@@ -1011,7 +893,7 @@ export function createWorkspaceState(
   }
   let seenQuery = "";
   const changesFilter = signal(allChanges);
-  const pullRequests = prSignalOf(host);
+  const pullRequests = prCache(host);
   const branchOf = (target: WorkspaceTarget): string | undefined =>
     checkouts()
       .find((one) => sameTarget(one.repo.target, target))
@@ -1032,7 +914,23 @@ export function createWorkspaceState(
       null
     );
   };
-  const prAsked = prAskedOf(host);
+  const prAsked = mapOf(prAskedByHost, host);
+  /** A delivery inspection already looked up this branch. Let Changes reuse its answer. */
+  function rememberPullRequest(
+    branch: string,
+    observedPr: WorkspacePullRequestView | null,
+  ): void {
+    if (!alive || branchOf(defaultTarget) !== branch) {
+      return;
+    }
+    prAsked.set(workspaceSnapshotKey(address, defaultTarget), {
+      branch,
+      at: Date.now(),
+    });
+    putSnapshot(pullRequests, prCacheKey(address, defaultTarget, branch), {
+      pullRequest: observedPr,
+    });
+  }
   effect(() => {
     const nextQuery = query();
     if (nextQuery === seenQuery) {
@@ -1301,8 +1199,42 @@ export function createWorkspaceState(
       | { target: WorkspaceTarget; fetch?: true }
       | { target: WorkspaceTarget; branch: string },
   ): Promise<number | undefined> {
+    const initial = request === undefined && requests.status.current() === 0;
     const requestId = requests.status.begin();
     const isFetch = Boolean(request && "fetch" in request && request.fetch);
+    async function readStatus(
+      target: WorkspaceTarget,
+      cold: boolean,
+    ): Promise<WorkspaceStatusView> {
+      if (isFetch) {
+        return host.call(
+          "taskWorkspace",
+          "status",
+          { ...target, refreshRemote: true },
+          { timeoutMs: FETCH_REMOTE_TIMEOUT_MS },
+        );
+      }
+      if (!initial || !cold) {
+        return host.call("taskWorkspace", "status", target);
+      }
+      // The composer and a freshly opened file need the same first checkout root.
+      const pending = mapOf(
+        initialStatusReads,
+        untracked(host.subscriptionWire) ?? host,
+      );
+      const key = workspaceSnapshotKey(address, target);
+      const existing = pending.get(key);
+      if (existing) {
+        return existing;
+      }
+      const statusRead = host.call("taskWorkspace", "status", target);
+      pending.set(key, statusRead);
+      try {
+        return await statusRead;
+      } finally {
+        pending.delete(key);
+      }
+    }
     reading.set(true);
     if (isFetch && request) {
       fetchingTarget.set(request.target);
@@ -1331,17 +1263,7 @@ export function createWorkspaceState(
                     ...repo.target,
                     ...(request.branch ? { branch: request.branch } : {}),
                   })
-                : await host.call(
-                    "taskWorkspace",
-                    "status",
-                    {
-                      ...repo.target,
-                      ...(isFetch ? { refreshRemote: true } : {}),
-                    },
-                    isFetch
-                      ? { timeoutMs: FETCH_REMOTE_TIMEOUT_MS }
-                      : undefined,
-                  );
+                : await readStatus(repo.target, previous?.answer === undefined);
             if (!Array.isArray(answer.changes)) {
               throw new Error(uiText("workspaceFailed"));
             }
@@ -1499,24 +1421,23 @@ export function createWorkspaceState(
       typeof branch === "string" &&
       branch !== ""
     ) {
-      void readPullRequest(target, branch, { refresh: true });
+      readPullRequest(target, branch, true);
     }
     notifyWorkspaceMutated(host, target, instanceId);
   }
 
-  /** Non-blocking, cached PR/MR lookup for one checkout; degrades silently on any failure. */
-  async function readPullRequest(
+  function readPullRequest(
     target: WorkspaceTarget,
-    branch: string | null | undefined,
-    prOptions?: { refresh?: boolean },
-  ): Promise<void> {
-    await readSharedPullRequest(
+    branch: string,
+    force: boolean,
+  ): void {
+    void readSharedPullRequest(
       host,
       address,
-      { target, branch },
-      (): string | undefined => branchOf(target),
-      isAlive,
-      prOptions,
+      target,
+      branch,
+      () => alive && branchOf(target) === branch,
+      force,
     );
   }
 
@@ -1531,12 +1452,10 @@ export function createWorkspaceState(
         row.answer.branch === null ||
         row.answer.branch === ""
       ) {
-        prAsked.delete(prTargetScopeKey(address, row.repo.target));
+        prAsked.delete(workspaceSnapshotKey(address, row.repo.target));
         continue;
       }
-      void readPullRequest(row.repo.target, row.answer.branch, {
-        refresh: force,
-      });
+      readPullRequest(row.repo.target, row.answer.branch, force);
     }
   }
 
@@ -1905,13 +1824,14 @@ export function createWorkspaceState(
     const requestId = requests.opened.current();
     if (refreshOptions?.refreshPr === true) {
       for (const row of checkouts()) {
-        prAsked.delete(prTargetScopeKey(address, row.repo.target));
+        prAsked.delete(workspaceSnapshotKey(address, row.repo.target));
       }
     }
     const readingStatus = read();
     const shouldRefreshFiles =
       refreshOptions?.includeFiles === true ||
       (options.skipInitialRead !== true &&
+        options.summaryOnly !== true &&
         refreshOptions?.includeFiles !== false);
     if (shouldRefreshFiles) {
       if (filesAsked) {
@@ -2593,9 +2513,26 @@ export function createWorkspaceState(
   }
 
   if (options.skipInitialRead !== true) {
-    effect(() => void untracked(read));
+    if (options.summaryOnly === true) {
+      // A sibling panel mounted in this render owns the initial read.
+      const initial = setTimeout(() => {
+        if (alive) {
+          void read();
+        }
+      }, 0);
+      cleanup(() => {
+        clearTimeout(initial);
+      });
+    } else {
+      effect(() => void untracked(read));
+    }
     effect(() => {
-      if (tab() === "files" && status() !== undefined && !filesAsked) {
+      if (
+        options.summaryOnly !== true &&
+        tab() === "files" &&
+        status() !== undefined &&
+        !filesAsked
+      ) {
         void untracked(readFiles);
       }
     });
@@ -2674,6 +2611,7 @@ export function createWorkspaceState(
     });
   }
   return {
+    key: defaultSnapshotKey,
     instanceId,
     discardDraft,
     prefetchDiff,
@@ -2711,6 +2649,7 @@ export function createWorkspaceState(
     query,
     changesFilter,
     pullRequest,
+    rememberPullRequest,
     words,
     committing,
     notice,

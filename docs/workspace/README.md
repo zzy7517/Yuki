@@ -57,6 +57,18 @@
 
 用 `pnpm exec vitest run apps/remote/test/workspace-image.test.ts apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts packages/client-contracts/test/task-workspace.test.ts` 检查格式、权限和传输。上面的点击测试覆盖预览、放大和切换任务。
 
+## 从输入框查看改动和创建 PR
+
+[输入框上方](../../apps/client/src/pages/chat/composer-git-bar.tsx)跟随选中的目录。点击分支复制完整名称，点击增删数打开「更改」并清除旧筛选，点击 PR 编号打开「检查」。不支持检查页的旧主机仍可打开外部链接。普通聊天只提供查看入口。
+
+[改动统计](../../packages/reposcan/src/workspace-status.ts)从比较基线与当前分支的共同祖先算到磁盘，包括未忽略的新文件。同一处改动先提交再撤销会相互抵消。没有可靠比较时标明只统计工作区。纯二进制改动、空文件或计数截断时显示文件数。新字段 `summary` 可缺省，旧主机继续使用工作区行数。见[临时仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
+
+在有执行者的任务工作树里，主机通过 `taskWorkspace.delivery` 返回当前可用动作。客户端还要看到 `taskWorkspace.requestDelivery` 才会显示操作按钮。没有 PR 时可创建普通或草稿 PR，也可以只推送。工作树有改动时，先在确认框核对范围或打开改动列表。已有 PR 时先处理未发布的改动。草稿不会自动转为可评审，已关闭或合入的 PR 不再接受交付。
+
+「自动交付」可创建 PR 并跟进，或跟进已有 PR。CI 通过后，主机会通知当前任务的智能体在对话里汇报。修复 CI、解决冲突或合并需分别勾选。合并方式可选 Squash、Merge 或 Rebase。关闭客户端后由[任务主机继续跟进](../subsystems/tasks.md#任务-pr-交付)。只想执行一次时直接用对应的按钮。执行者用自己已有的工具和权限操作，结果回到任务对话。
+
+本机和 SSH 执行机通过 [GitHub 查询](../../packages/reposcan/src/hosted-review-delivery.ts)核对唯一同仓 PR、推送目标、权限和远端引用。[工作树摘要](../../packages/reposcan/src/hosted-review-worktree.ts)覆盖暂存区、磁盘内容与未跟踪文件，仅将摘要送回主机。当前支持 github.com。执行机需要有可用的 `gh` 登录和写权限。旧守护进程、认证失败、多个同名候选、推送地址不一致或无法完整读取工作树时保留只读入口。验证见[客户端交互](../../apps/client/test/composer-git.test.tsx)和[交付前检查](../../packages/reposcan/test/hosted-review-delivery.test.ts)。
+
 ## 从改动跳到编辑
 
 「更改」展示整个工作区的变化，包含其他人或智能体写入的内容。Git 差异比较 HEAD 和当前磁盘。即使在 Git 中设置了 `status.showUntrackedFiles=no`，列表、单文件差异和批量差异仍会显示未跟踪的新文件。部分暂存的文件可能在磁盘上已经恢复到 HEAD，列表仍会显示暂存状态。主机支持提交时，任务面板可以提交当前目录的全部改动。多仓库任务会在提交框上方标明目标仓库，仓库同名时显示实际目录。筛选不会改变提交范围。

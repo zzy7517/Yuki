@@ -35,9 +35,29 @@ function lastSaid(rows: readonly AgentMessage[]): string {
   return "";
 }
 
+interface TurnInput {
+  prompt: string;
+  images: readonly InputImage[];
+  inputIds: string[];
+  through: number | undefined;
+}
+
+/** A fixed prompt has no claim on the queue, even if a user writes during startup. */
+interface FixedTurn {
+  prompt: string;
+  inputIds?: string[];
+  origin?: "pr-delivery" | "interrupted-turn-continuation";
+  current?(): boolean;
+}
+
 type Start =
   | { where: Where[]; started: () => void }
-  | { reviewPrompt: string; cwd: string; started: () => void }
+  | {
+      /** Defer revocable work until the actual session is open. */
+      fixed: FixedTurn | (() => Promise<FixedTurn | { ended: Ended }>);
+      cwd: string;
+      started: () => void;
+    }
   | { resume: true };
 
 /** Pi can end normally after a reasoning block without writing an answer. */
@@ -182,57 +202,40 @@ export class TaskConversation {
           runs.setSession(run.id, session.id, session.cwd);
         }
       };
+      const turn = this.#turn.bind(
+        this,
+        execution,
+        conversationId,
+        "started" in source ? source.started : undefined,
+      );
       if ("resume" in source) {
-        return await this.#turn(execution, conversationId, async () => ({
-          prompt: "",
-          images: [],
-          inputIds: [],
-          through: undefined,
-        }));
+        return await turn({ prompt: "" });
       }
       if (this.stopped) {
         return { ended: { status: "interrupted" } };
       }
-      const isContinuation = isInterruptedTurnContinuationId(run.id);
-      const prepare = async (): Promise<{
-        prompt: string;
-        images: readonly InputImage[];
-        inputIds: string[];
-        through: number | undefined;
-      }> => {
-        if ("reviewPrompt" in source) {
-          return {
-            prompt: source.reviewPrompt,
-            images: [],
-            inputIds: [],
-            through: undefined,
-          };
-        }
-        if (isContinuation) {
-          // Do not consume unrelated queued user inputs when sending a synthetic `"continue"`,
-          // and never leave a synthetic continuation row in `conversation_input`.
-          if (execution.session.id === previous) {
-            return {
-              prompt: INTERRUPTED_TURN_CONTINUATION_TEXT,
-              images: [],
-              inputIds: [run.id],
-              through: undefined,
-            };
-          }
-          const before = engine.timeline.get(run.id)?.seq;
-          const history = engine.handoffBefore(
-            conversationId,
-            before ?? Number.MAX_SAFE_INTEGER,
-          );
-          return {
-            prompt: history
-              ? `${history}${INTERRUPTED_TURN_CONTINUATION_TEXT}`
-              : INTERRUPTED_TURN_CONTINUATION_TEXT,
-            images: [],
-            inputIds: [run.id],
-            through: undefined,
-          };
-        }
+      if ("fixed" in source) {
+        const fixed =
+          typeof source.fixed === "function"
+            ? await source.fixed()
+            : source.fixed;
+        return "ended" in fixed ? fixed : await turn(fixed);
+      }
+      if (isInterruptedTurnContinuationId(run.id)) {
+        const history =
+          execution.session.id === previous
+            ? ""
+            : engine.handoffBefore(
+                conversationId,
+                engine.timeline.get(run.id)?.seq ?? Number.MAX_SAFE_INTEGER,
+              );
+        return await turn({
+          prompt: history + INTERRUPTED_TURN_CONTINUATION_TEXT,
+          inputIds: [run.id],
+          origin: "interrupted-turn-continuation",
+        });
+      }
+      const prepare = async (): Promise<TurnInput> => {
         const inputs = engine.queue.inputs(conversationId, run.agentId);
         const inputIds = inputs.flatMap((input) =>
           input.message_id !== null && input.message_id !== ""
@@ -301,12 +304,7 @@ export class TaskConversation {
         );
         return { prompt, images, inputIds, through: nextThrough };
       };
-      return await this.#turn(
-        execution,
-        conversationId,
-        prepare,
-        source.started,
-      );
+      return await turn(prepare);
     } finally {
       this.deps.sessions.runOver(execution.session.id);
     }
@@ -360,13 +358,8 @@ export class TaskConversation {
   async #turn(
     execution: Execution & { live: Live },
     conversationId: string,
-    prepare: () => Promise<{
-      prompt: string;
-      images: readonly InputImage[];
-      inputIds: string[];
-      through: number | undefined;
-    }>,
-    onRunStarted?: () => void,
+    onRunStarted: (() => void) | undefined,
+    source: FixedTurn | (() => Promise<TurnInput>),
   ): Promise<{ ended: Ended }> {
     const { board, engine } = this.deps;
     const { agent } = execution;
@@ -379,18 +372,22 @@ export class TaskConversation {
       return { ended: { status: "interrupted" } };
     }
     let outcome;
-    const isContinuation = isInterruptedTurnContinuationId(run.id);
+    const readsQueue = typeof source === "function";
     try {
-      const remembered =
-        execution.resumed === undefined &&
-        run.role !== "bug_review" &&
-        !isContinuation
-          ? await engine.memoryNote(conversationId, agent.id)
-          : "";
+      const remembered = readsQueue
+        ? await engine.memoryNote(conversationId, agent.id)
+        : "";
       if (this.stopped !== undefined && !execution.resumed) {
         return { ended: { status: "interrupted" } };
       }
-      let prepared = await prepare();
+      let prepared: TurnInput = readsQueue
+        ? await source()
+        : {
+            prompt: source.prompt,
+            images: [],
+            inputIds: source.inputIds ?? [],
+            through: undefined,
+          };
       outcome = await engine.inSequence(
         conversationId,
         agent.id,
@@ -403,13 +400,13 @@ export class TaskConversation {
           }
           // Any pre-start message that arrived while awaiting memory/attachments
           // or the lane queue is folded into this turn before the reply row opens.
-          if (execution.resumed === undefined) {
+          if (readsQueue) {
             for (let attempt = 0; attempt < 3; attempt++) {
               const latest = engine.queue.inputs(conversationId, run.agentId);
               if (latest.at(-1)?.seq === prepared.through) {
                 break;
               }
-              prepared = await prepare();
+              prepared = await source();
               if (this.stopped !== undefined) {
                 return {
                   end: { status: "aborted" as const },
@@ -452,18 +449,19 @@ export class TaskConversation {
               taskRunId: run.id,
               hostQuestions: run.agentId === null && run.role !== "bug_review",
               contextSources,
-              ...(isContinuation
+              ...(!readsQueue && source.origin !== undefined
                 ? {
                     verbatim: true,
                     origin: {
                       kind: "automation" as const,
-                      source: "interrupted-turn-continuation",
+                      source: source.origin,
                     },
                   }
                 : {}),
             },
             go: (): boolean =>
               this.stopped === undefined &&
+              (readsQueue || source.current?.() !== false) &&
               (!this.closing() || execution.resumed !== undefined),
           };
           if (run.role === "reviewer") {

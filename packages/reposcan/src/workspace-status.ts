@@ -7,15 +7,22 @@ import type {
   WorkspaceStatusRequest,
   WorkspaceStatusReply,
   WorkspaceOpsDeps,
+  StatusEntry,
 } from "./workspace-types";
 import {
+  type Summary,
+  type LineCount,
+  type LineCounts,
+  summarize,
   workspaceStatusArgs,
   readStatusOutput,
   statusChanges,
   parseNumstat,
 } from "./workspace-output";
 import {
+  type ComparedWorkspace,
   comparisonInputs,
+  comparisonDiff,
   compareWorkspace,
   refreshRemoteLocal,
 } from "./workspace-comparison";
@@ -28,7 +35,7 @@ const COUNT_CONCURRENCY = 16;
 export async function countFileLinesLocal(
   root: string,
   relPath: string,
-): Promise<{ plus: number; minus: number } | undefined> {
+): Promise<LineCount | undefined> {
   if (!validWorkspacePath(relPath)) {
     return undefined;
   }
@@ -67,8 +74,12 @@ export async function countFileLinesLocal(
         }
       }
       for (let i = 0; i < bytesRead && lines < COUNT_LINES_MAX; i++) {
-        if (slice[i] === 10) {
-          lines += 1;
+        if (slice[i] !== 10) {
+          continue;
+        }
+        lines += 1;
+        if (lines >= COUNT_LINES_MAX && totalRead + i + 1 < info.size) {
+          return { plus: lines, minus: 0, truncated: true };
         }
       }
       lastByte = slice[bytesRead - 1] ?? 0;
@@ -77,7 +88,11 @@ export async function countFileLinesLocal(
     if (totalRead > 0 && lastByte !== 10 && lines < COUNT_LINES_MAX) {
       lines += 1;
     }
-    return { plus: lines, minus: 0 };
+    return {
+      plus: lines,
+      minus: 0,
+      ...(totalRead < info.size ? { truncated: true } : {}),
+    };
   } catch {
     return undefined;
   } finally {
@@ -88,8 +103,8 @@ export async function countFileLinesLocal(
 async function countNewFilesLocal(
   root: string,
   paths: readonly string[],
-): Promise<Map<string, { plus: number; minus: number }>> {
-  const counts = new Map<string, { plus: number; minus: number }>();
+): Promise<LineCounts> {
+  const counts: LineCounts = new Map();
   for (let at = 0; at < paths.length; at += COUNT_CONCURRENCY) {
     const slice = paths.slice(at, at + COUNT_CONCURRENCY);
     const measured = await Promise.all(
@@ -102,6 +117,46 @@ async function countNewFilesLocal(
     }
   }
   return counts;
+}
+
+/** Reuse a single range when possible. Otherwise diff directly to disk: two edits can cancel. */
+async function netSummary(
+  deps: WorkspaceOpsDeps,
+  root: string,
+  working: Awaited<ReturnType<typeof statusChanges>>,
+  committed: ComparedWorkspace["committed"],
+  entries: readonly StatusEntry[],
+): Promise<Summary> {
+  const scope = committed ? "branch" : "working";
+  let tracked = committed?.changes ?? [];
+  const renamed = entries.some((file) => file.change === "renamed");
+  if (tracked.length === 0 && !renamed) {
+    return { ...working.summary, scope };
+  }
+
+  const fresh = entries.filter((file) => file.change === "untracked");
+  if (fresh.length !== entries.length) {
+    try {
+      tracked = await comparisonDiff(deps, root, committed?.base ?? "HEAD");
+    } catch (error) {
+      deps.warn?.(`[taskWorkspace] branch summary: ${String(error)}`);
+      return renamed
+        ? { ...working.summary, complete: false }
+        : working.summary;
+    }
+  }
+  if (fresh.length === 0) {
+    return summarize(scope, tracked, tracked, working.summary.complete);
+  }
+  const measured = working.changes.filter(
+    (file) => file.change === "untracked",
+  );
+  return summarize(
+    scope,
+    [...tracked, ...measured],
+    [...tracked, ...fresh],
+    working.summary.complete,
+  );
 }
 
 /**
@@ -149,6 +204,7 @@ export async function workspaceStatus(
           "core.quotePath=false",
           "diff",
           "--numstat",
+          "-z",
           "--no-ext-diff",
           "--no-textconv",
           "--no-renames",
@@ -184,7 +240,7 @@ export async function workspaceStatus(
     return { error: "git_failed", detail: statusReply.said.slice(0, 300) };
   }
 
-  let counted = new Map<string, { plus: number; minus: number }>();
+  let counted: LineCounts = new Map();
   if (numstatReply.ok) {
     counted = parseNumstat(numstatReply.stdout);
   } else if (headReply.ok || headReply.said !== "reading HEAD (exit 1)") {
@@ -197,7 +253,7 @@ export async function workspaceStatus(
 
   const { branch, entries } = readStatusOutput(statusReply.stdout);
   // Wave 2: count untracked files locally via fs IN PARALLEL with branch comparison resolution.
-  const [changes, comparison] = await Promise.all([
+  const [changes, { comparison, committed }] = await Promise.all([
     statusChanges(entries, counted, async (paths) => {
       const resolved = await countNewFilesLocal(req.root, paths);
       return resolved;
@@ -209,12 +265,16 @@ export async function workspaceStatus(
     ),
   ]);
 
+  const summary = await netSummary(deps, req.root, changes, committed, entries);
+
   return {
     status: {
       isGit: true,
       branch,
       path: req.root,
+      ...(headReply.ok ? { headSha: headReply.stdout.trim() } : {}),
       ...changes,
+      summary,
       comparison,
     },
   };

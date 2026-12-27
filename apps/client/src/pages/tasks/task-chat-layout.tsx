@@ -90,7 +90,7 @@ export interface TaskCenterSlot {
 }
 
 export interface TaskComposerSlots {
-  composerStatusStrip: () => JSX.Element;
+  composerStatusStrip: (narrow?: () => boolean) => JSX.Element;
   readOnlyFooter: () => JSX.Element;
 }
 
@@ -146,7 +146,12 @@ export function TaskChatLayout(props: {
           (one.mode === "local"
             ? (directory?.path ?? project?.path)
             : undefined);
-        return { id, target, path };
+        return {
+          id,
+          target,
+          path,
+          branch: one.branch ?? item.workspace.branch,
+        };
       });
   });
   const canBrowse = (): boolean =>
@@ -210,48 +215,40 @@ export function TaskChatLayout(props: {
   const chosen = signal("");
   const selected = (): ReturnType<typeof bindings>[number] | undefined =>
     bindings().find((one) => one.id === chosen()) ?? bindings().at(0);
-  const selectedBranch = (): string | null => {
-    const item = state.task();
-    const entry = selected();
-    if (item === undefined || entry === undefined) {
-      return null;
-    }
-    const matched = item.workspaces?.find(
-      (ws) => (ws.directoryId ?? ws.projectId) === entry.id,
-    );
-    return matched?.branch ?? item.workspace.branch;
-  };
   const isBugReviewSubtask = (): boolean =>
     state.task()?.bugReviewTarget !== undefined;
-  const sharedPullRequest = useWorkspacePullRequest(
-    host,
-    (): WorkspaceTarget | undefined =>
-      !isBugReviewSubtask() && workspaceToRead() !== undefined
-        ? selected()?.target
-        : undefined,
-    selectedBranch,
-    (): string | number | undefined => {
-      const item = state.task();
-      if (item === undefined) {
-        return undefined;
-      }
-      return item.runFinishedAt ?? item.status;
-    },
-  );
-  const openTask = (taskId: string): void => {
-    props.onTask?.(taskId);
-  };
+  const composerWorkspace = links.composer(() => selected()?.target);
   const isReadOnlyAccess = (): boolean => {
     const access = state.access();
     return access.kind !== "task" || !access.writable;
   };
+  const sharedPullRequest = useWorkspacePullRequest(
+    host,
+    (): WorkspaceTarget | undefined =>
+      !isBugReviewSubtask() &&
+      workspaceToRead() !== undefined &&
+      (isReadOnlyAccess() || !composerWorkspace.target())
+        ? selected()?.target
+        : undefined,
+    () => selected()?.branch,
+    () => state.task()?.runFinishedAt ?? state.task()?.status,
+  );
+  const openTask = (taskId: string): void => {
+    props.onTask?.(taskId);
+  };
   const composerSlots: TaskComposerSlots = {
-    composerStatusStrip: (): JSX.Element => (
+    composerStatusStrip: (narrow): JSX.Element => (
       <If when={!isBugReviewSubtask()}>
         <TaskComposerStatusStrip
           taskId={props.id}
           review={state.task()?.bugReview}
           pr={sharedPullRequest()}
+          workspace={
+            narrow === undefined || isReadOnlyAccess()
+              ? undefined
+              : composerWorkspace
+          }
+          narrow={narrow?.() ?? true}
           phone={state.phone()}
           standalone={isReadOnlyAccess()}
           onOpenTask={openTask}
@@ -782,7 +779,7 @@ export function TaskChatLayout(props: {
       <If when={workspaceShown()}>
         <WorkspaceDock
           layout={props.layout}
-          pending={links.pending}
+          navigation={links.navigation}
           owner={{ taskId: props.id }}
           byDirectory={!!state.task()?.directoryIds}
           ids={bindings().map((entry) => entry.id)}

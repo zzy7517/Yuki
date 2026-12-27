@@ -30,6 +30,7 @@ export function registerTaskActions(
     board,
     cleanup: runtime.workspaces.cleanup,
     workspacePanel: runtime.workspaces.workspacePanel,
+    delivery: runtime.workspaces.delivery,
     browsers: runtime.workspaces.browsers,
     terminals: runtime.workspaces.terminals,
     workspaceFor: runtime.workspaceFor,

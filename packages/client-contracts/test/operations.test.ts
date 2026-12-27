@@ -78,6 +78,8 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("pullRequest");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("pullRequestDetails");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("setComparison");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("delivery");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("requestDelivery");
   for (const removed of [
     "syncBranch",
     "createPullRequest",

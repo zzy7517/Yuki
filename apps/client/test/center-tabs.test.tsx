@@ -914,7 +914,7 @@ test("View all silently revalidates cached status and renders newly changed file
 });
 
 test("cold-cache central file tab waits for status rootPath before loading and binding draft scope", async () => {
-  // Phone width keeps the right workspace panel unmounted so statusCache and rootPath are both cold.
+  // The phone composer starts a cold read with the right workspace panel unmounted.
   const app = await open(fixture, {
     width: 390,
     height: 844,
@@ -928,6 +928,7 @@ test("cold-cache central file tab waits for status rootPath before loading and b
   await app.waitUntil(() => sent(app).includes("ws.status"));
 
   // File read must wait until status resolves the checkout rootPath so draft scope never drifts.
+  expect(sent(app).split("ws.status").length - 1).toBe(1);
   expect(sent(app)).not.toContain("taskWorkspace.file apps/host/package.json");
 
   await app.press("label:Finish status");

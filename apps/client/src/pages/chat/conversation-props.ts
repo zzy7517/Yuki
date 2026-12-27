@@ -30,7 +30,7 @@ export interface ConversationProps {
     pendingRun: () => PendingTaskRun | undefined;
     questionRuns: () => readonly { sessionId: string | null }[];
     modelOverride: () => string | undefined;
-    composerStatusStrip?: (() => JSX.Element) | undefined;
+    composerStatusStrip?: ((narrow?: () => boolean) => JSX.Element) | undefined;
     readOnlyFooter?: (() => JSX.Element) | undefined;
   };
   contextHeader?: () => JSX.Element;

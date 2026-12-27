@@ -27,7 +27,12 @@ export class TaskSchedule {
     private readonly runs: Pick<TaskRunStore, "openOf" | "isOpen" | "ofTask">,
     private readonly runner: Pick<
       TaskRunner,
-      "preemptReview" | "pump" | "interrupt" | "settled" | "rerun"
+      | "preemptReview"
+      | "pump"
+      | "interrupt"
+      | "settled"
+      | "rerun"
+      | "acceptsInput"
     >,
   ) {}
 
@@ -133,6 +138,10 @@ export class TaskSchedule {
         }
       },
       reported: (reply) => taskMessageMeta(reply.data).taskReport,
+      acceptsInput: (reply) => {
+        const { taskRunId, taskReport } = taskMessageMeta(reply.data);
+        return !taskReport && this.runner.acceptsInput(taskRunId);
+      },
       recovers: (reply) => {
         const runId = taskMessageMeta(reply.data).taskRunId;
         return runId !== null && this.runs.isOpen(taskId, runId);

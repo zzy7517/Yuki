@@ -119,6 +119,7 @@ export class Tasks {
    * Resolves when nothing of the runner is going, or when its grace is over (`TaskRunner.detach`).
    */
   detach(): Promise<void> {
+    this.#runtime.workspaces.delivery.close();
     this.#runtime.execution.leaderReports.close();
     return (this.#detaching ??= this.#runtime.execution.runner.detach());
   }
@@ -192,6 +193,9 @@ export class Tasks {
       }
     };
     const close = [
+      (): void => {
+        this.#runtime.workspaces.delivery.close();
+      },
       (): void => {
         this.#runtime.execution.leaderReports.close();
       },

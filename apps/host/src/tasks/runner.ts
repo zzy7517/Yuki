@@ -76,6 +76,8 @@ import { Refusal } from "@yuki/host-core/wire";
 import { onThisHost } from "../agent-files";
 import type { MachineOf } from "../machine-work";
 import { workable } from "./status";
+import { isDeliveryRun } from "./delivery-policy";
+import type { TaskDelivery } from "./delivery";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
 import type { TaskGraph } from "./graph";
@@ -163,6 +165,7 @@ function worktreeFailure(
 }
 
 interface TaskRunnerDeps extends ReportDelivery {
+  delivery?: Pick<TaskDelivery, "prepare">;
   store: Pick<Store, "transaction">;
   dataDir: string;
   chats: Pick<TaskChats, "reserveReply" | "reviewChat">;
@@ -494,7 +497,7 @@ export class TaskRunner implements TaskRuns {
   }
 
   #maybeContinueInterruptedTask(runId: string): void {
-    if (this.#closing || !this.#attached) {
+    if (this.#closing || !this.#attached || isDeliveryRun(runId)) {
       return;
     }
     const interrupted = this.#deps.runs.get(runId);
@@ -613,13 +616,7 @@ export class TaskRunner implements TaskRuns {
       task.machineId ??
       project?.machineId ??
       this.#deps.machine().id;
-    const created = this.#deps.store.transaction(() => {
-      if (
-        this.#deps.runs.get(plan.continuationId) !== undefined ||
-        this.#deps.engine.timeline.get(plan.continuationId) !== undefined
-      ) {
-        return undefined;
-      }
+    this.#queueContinuation(interrupted, machineId, plan.continuationId, () => {
       this.#deps.engine.timeline.append({
         id: plan.continuationId,
         conversationId,
@@ -633,24 +630,39 @@ export class TaskRunner implements TaskRuns {
           taskId: task.id,
         },
       });
-      return this.#deps.runs.create(
-        task.id,
+    });
+  }
+
+  /** A system turn and the record authorizing it must survive a restart together. */
+  #queueContinuation(
+    previous: RunRecord,
+    machineId: string,
+    runId: string,
+    save: () => void,
+  ): boolean {
+    const { store, runs, engine, board } = this.#deps;
+    const { taskId } = previous;
+    const created = store.transaction(() => {
+      if (runs.get(runId) || engine.timeline.get(runId)) {
+        return false;
+      }
+      save();
+      runs.create(
+        taskId,
         machineId,
-        plan.interruptedRunId,
+        previous.id,
         null,
         false,
         "executor",
-        plan.continuationId,
+        runId,
       );
+      return true;
     });
-    if (created === undefined) {
-      return;
+    if (created) {
+      board.runEvent(taskId, { kind: "run_queued", runId });
+      this.pump();
     }
-    this.#deps.board.runEvent(task.id, {
-      kind: "run_queued",
-      runId: created.id,
-    });
-    this.pump();
+    return created;
   }
 
   /* ---------------------------------------------------------------- asking for runs */
@@ -841,6 +853,39 @@ export class TaskRunner implements TaskRuns {
     return false;
   }
 
+  /** Delivery never joins a user turn, answers a question or wakes a parked task. */
+  deliverySession(taskId: string): RunRecord | undefined {
+    const lane = { taskId, agentId: null, fresh: 0 };
+    if (
+      !this.#attached ||
+      this.#closing ||
+      this.active(taskId) ||
+      this.#deps.cleanup.taking(taskId) ||
+      this.#deps.reviews.parentOf(taskId) !== undefined ||
+      this.#inputs.maxSeq(lane) !== 0 ||
+      this.#deps.engine.conversations.taskChatId(taskId) === undefined
+    ) {
+      return undefined;
+    }
+    const start = this.#pendingStart(lane, this.#deps.board.graph());
+    return typeof start === "object" ? start.continuation : undefined;
+  }
+
+  queueDelivery(
+    taskId: string,
+    machineId: string,
+    runId: string,
+    save: () => void,
+  ): void {
+    const previous = this.deliverySession(taskId);
+    if (previous?.machineId !== machineId) {
+      throw new Refusal("task_busy", "Task is not ready for delivery");
+    }
+    if (!this.#queueContinuation(previous, machineId, runId, save)) {
+      throw new Refusal("stale_delivery", "This delivery has already started.");
+    }
+  }
+
   /** Board-originated notes and answers have the same message format as chat input. */
   async receive(
     taskId: string,
@@ -878,6 +923,11 @@ export class TaskRunner implements TaskRuns {
     );
   }
 
+  /** Delivery turns own no user input to steer or retry, including after restart. */
+  acceptsInput(runId: string | null): boolean {
+    return runId === null || !isDeliveryRun(runId);
+  }
+
   /** Internal answers and reviews follow the same steering and queue
    * boundaries as a send. Only private notes have no message row. */
   async #hand(
@@ -893,7 +943,10 @@ export class TaskRunner implements TaskRuns {
       }
     } else if (delivery === "steer") {
       const going = open.find((run) => isExecutingRunStatus(run.status));
-      const live = going && this.#live.get(going.id);
+      const live =
+        going && this.acceptsInput(going.id)
+          ? this.#live.get(going.id)
+          : undefined;
       if (live && !live.stopped) {
         if (await live.trySteer(input)) {
           return;
@@ -1651,7 +1704,8 @@ export class TaskRunner implements TaskRuns {
   /** A dependency pause ends a run without cancelling the messages waiting for it. */
   #endWaiting(run: RunRecord, inputs: "keep" | "discard", why?: string): void {
     const lane = laneOf(run);
-    const throughSeq = this.#inputs.maxSeq(lane);
+    // Zero is the empty input range. An omitted bound would attribute every pending message.
+    const throughSeq = isDeliveryRun(run.id) ? 0 : this.#inputs.maxSeq(lane);
     const ended = this.#deps.runs.finish(run.id, "interrupted", why ?? null);
     // Record before clearing so TaskChats can still read the stopped input ids.
     if (ended) {
@@ -1797,11 +1851,12 @@ export class TaskRunner implements TaskRuns {
     }
     this.#live.delete(run.id);
     const lane = laneOf(run);
-    const clearThroughSeq =
-      live.clearThroughSeq ??
-      (!live.inputStarted && live.stopped !== "closing"
-        ? this.#inputs.maxSeq(lane)
-        : undefined);
+    const clearThroughSeq = isDeliveryRun(run.id)
+      ? 0
+      : (live.clearThroughSeq ??
+        (!live.inputStarted && live.stopped !== "closing"
+          ? this.#inputs.maxSeq(lane)
+          : undefined));
     const done = this.#deps.runs.finish(
       run.id,
       ended.status,
@@ -1930,6 +1985,32 @@ export class TaskRunner implements TaskRuns {
         },
       };
     }
+    const delivering = isDeliveryRun(run.id);
+    const baseSyncs: (TaskBaseSyncView & {
+      directoryId: string;
+      name: string;
+    })[] = [];
+    // Only regular executor turns move the task back to in_progress.
+    const started =
+      (workspace: string, parentId = task.id) =>
+      (): void => {
+        runs.running(run.id);
+        if (!reviewing && !delivering) {
+          board.executorStarted(task.id);
+        }
+        board.runEvent(task.id, {
+          kind: "run_started",
+          runId: run.id,
+          actor: actorOf(run),
+          data: {
+            workspace,
+            ...(baseSyncs.length === 0 ? {} : { baseSync: baseSyncs }),
+          },
+        });
+        if (parentId !== task.id) {
+          board.runEvent(parentId);
+        }
+      };
     if (run.role === "bug_review") {
       const { reviews, chats, engine } = this.#deps;
       const parentTaskId = reviews.parentOf(task.id) ?? task.id;
@@ -1996,40 +2077,27 @@ export class TaskRunner implements TaskRuns {
       }
       return live.start(task, agent, {
         cwd,
-        reviewPrompt,
-        started: () => {
-          runs.running(run.id);
-          board.runEvent(task.id, {
-            kind: "run_started",
-            runId: run.id,
-            actor: actorOf(run),
-            data: { workspace: cwd },
-          });
-          if (task.id !== parentTaskId) {
-            board.runEvent(parentTaskId);
-          }
-        },
+        fixed: { prompt: reviewPrompt },
+        started: started(cwd, parentTaskId),
       });
     }
+    const existingPaths =
+      (resume || delivering) && task.workspaceMode === "worktree"
+        ? task.workspaces.flatMap(({ path }) =>
+            path === null || path === "" ? [] : [path],
+          )
+        : [];
     if (resume) {
       if (run.status === "starting") {
         runs.running(run.id);
       }
-      const paths =
-        task.workspaceMode === "worktree"
-          ? task.workspaces.flatMap((one) =>
-              one.path !== null && one.path !== "" ? [one.path] : [],
-            )
-          : [];
-      return this.#withCheckpoints(expectedMachineId, paths, () =>
-        live.start(task, agent, { resume: true }),
+      return this.#withCheckpoints(
+        expectedMachineId,
+        existingPaths,
+        live.start.bind(live, task, agent, { resume: true }),
       );
     }
     const layers: string[] = [];
-    const baseSyncs: (TaskBaseSyncView & {
-      directoryId: string;
-      name: string;
-    })[] = [];
 
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
@@ -2080,7 +2148,8 @@ export class TaskRunner implements TaskRuns {
       });
     }
     const where = targets.map((target) => target.workspace);
-    if (where.length === 0) {
+    const first = where[0];
+    if (first === undefined) {
       return {
         ended: {
           status: "failed",
@@ -2140,6 +2209,46 @@ export class TaskRunner implements TaskRuns {
       };
     }
 
+    // Publication is only allowed in the executor's existing checkout. In
+    // particular, never recreate a removed worktree or install dependencies here.
+    if (delivering) {
+      const stale = {
+        ended: {
+          status: "interrupted",
+          error: "PR delivery is no longer current.",
+        },
+      } as const;
+      const previous =
+        run.continuesRunId === null ? undefined : runs.get(run.continuesRunId);
+      const cwd = previous?.workspace;
+      const delivery = this.#deps.delivery;
+      if (
+        delivery === undefined ||
+        cwd === null ||
+        cwd === undefined ||
+        previous?.machineId !== machineId ||
+        run.machineId !== machineId ||
+        project.archived ||
+        this.#deps.reviews.parentOf(task.id) !== undefined ||
+        task.workspaceMode !== "worktree" ||
+        board.blockedByDependency(task) ||
+        this.#deps.waitingForQuestion?.(task.id) === true
+      ) {
+        return stale;
+      }
+      return this.#withCheckpoints(
+        machineId,
+        existingPaths,
+        live.start.bind(live, task, agent, {
+          cwd,
+          fixed: async () => {
+            const turn = await delivery.prepare(run, agent.id);
+            return turn ? { ...turn, origin: "pr-delivery" as const } : stale;
+          },
+          started: started(cwd),
+        }),
+      );
+    }
     // A repository owns the task, but neither its checkout nor a LayerFS mount is the installer's cwd.
     if (task.layerMachineId !== undefined && task.layerMachineId !== "") {
       const cwd = layerTaskDirectory(this.#deps.dataDir, task.id);
@@ -2275,25 +2384,12 @@ export class TaskRunner implements TaskRuns {
         });
       }
     }
-    return this.#withCheckpoints(machineId, layers, () =>
-      live.start(task, agent, {
+    return this.#withCheckpoints(
+      machineId,
+      layers,
+      live.start.bind(live, task, agent, {
         where,
-        started: () => {
-          const cwd = where[0]!.cwd;
-          runs.running(run.id);
-          if (!reviewing) {
-            board.executorStarted(task.id);
-          }
-          board.runEvent(task.id, {
-            kind: "run_started",
-            runId: run.id,
-            data: {
-              workspace: cwd,
-              ...(baseSyncs.length === 0 ? {} : { baseSync: baseSyncs }),
-            },
-            ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
-          });
-        },
+        started: started(first.cwd),
       }),
     );
   }

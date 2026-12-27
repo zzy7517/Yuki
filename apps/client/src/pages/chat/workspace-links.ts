@@ -1,10 +1,12 @@
+import type { WorkspaceTarget } from "@yuki/client-contracts";
 import type { TextViewInline } from "nsh/base";
-import { computed, openUrl, signal } from "nsh";
+import { computed, openUrl, signal, type Signal } from "nsh";
 import type { TextPlugin } from "../../components/editor";
 import { swapInline } from "../../components/editor/view-source";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import type { WorkspaceState } from "./workspace-state";
 
 export interface FileReference {
   path: string;
@@ -12,6 +14,31 @@ export interface FileReference {
 }
 
 export type OpenReference = (file: FileReference) => void;
+export type WorkspaceDestination =
+  | FileReference
+  | {
+      tab: "changes" | "checks";
+      key: string;
+    };
+
+export interface ComposerWorkspace {
+  target: () => WorkspaceTarget | undefined;
+  panel: () => WorkspaceState | undefined;
+  show: (key: string, tab: "changes" | "checks") => void;
+}
+
+/** A dock belongs to a single task or conversation, even in a second window. */
+export interface WorkspaceNavigation {
+  pending: Signal<WorkspaceDestination | undefined>;
+  panel: Signal<WorkspaceState | undefined>;
+}
+
+export function workspaceNavigation(): WorkspaceNavigation {
+  return {
+    pending: signal<WorkspaceDestination>(),
+    panel: signal<WorkspaceState>(),
+  };
+}
 
 export function showBadWorkspacePath(): void {
   showToast({ title: uiText("workspaceBadPath"), tone: "red" });
@@ -23,7 +50,8 @@ export function createWorkspaceLinks(
   reveal: () => void,
 ) {
   const host = useHost();
-  const pending = signal<FileReference>();
+  const navigation = workspaceNavigation();
+  const { pending, panel } = navigation;
   const enabled = computed(
     () =>
       available() &&
@@ -37,7 +65,24 @@ export function createWorkspaceLinks(
     pending.set(file);
     reveal();
   };
-  return { pending, open: () => (enabled() ? open : undefined) };
+  function composer(selected: ComposerWorkspace["target"]): ComposerWorkspace {
+    return {
+      target: () =>
+        available() && host.can("taskWorkspace.status")
+          ? selected()
+          : undefined,
+      panel,
+      show(key, tab) {
+        pending.set({ key, tab });
+        reveal();
+      },
+    };
+  }
+  return {
+    navigation,
+    open: (): OpenReference | undefined => (enabled() ? open : undefined),
+    composer,
+  };
 }
 
 const drive = /^[a-z]:\//iu;
