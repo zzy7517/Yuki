@@ -1,3 +1,5 @@
+import { isRecord } from "@yuki/json";
+
 export interface AttachmentReadChunkArgs {
   attachmentId: string;
   offset?: number;
@@ -22,6 +24,17 @@ export interface AttachmentView {
   size: number;
 }
 
+/** Each file is decoded independently so a damaged entry cannot hide its siblings. */
+export function isAttachmentView(value: unknown): value is AttachmentView {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.contentType === "string" &&
+    typeof value.size === "number"
+  );
+}
+
 /**
  * The attachments the host gives back as pictures, at `attachmentPicturePath`: the image formats
  * a browser draws as pictures and nothing that could run as a page (an SVG is a file like any other).
@@ -43,7 +56,9 @@ const PICTURE_EXTENSIONS: ReadonlySet<string> = new Set([
 
 /** Whether the host shows an attachment of this type back as a picture. */
 export const isPictureType = (contentType: string | undefined): boolean =>
-  PICTURE_TYPES.has((contentType ?? "").split(";")[0]!.trim().toLowerCase());
+  PICTURE_TYPES.has(
+    (contentType?.split(";", 1).at(0) ?? "").trim().toLowerCase(),
+  );
 
 /** Whether a file extension (with or without leading dot) is one of the supported picture formats. */
 export const isPictureExtension = (ext: string | undefined): boolean =>
@@ -52,7 +67,7 @@ export const isPictureExtension = (ext: string | undefined): boolean =>
 /** Whether a file name ends with a supported picture extension. */
 export const isPictureFileName = (name: string): boolean => {
   const dot = name.lastIndexOf(".");
-  return dot >= 0 && isPictureExtension(name.slice(dot + 1));
+  return dot !== -1 && isPictureExtension(name.slice(dot + 1));
 };
 
 /** Where the host serves an attached file's bytes (`GET`, behind the normal access): a picture

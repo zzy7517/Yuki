@@ -1,3 +1,4 @@
+import { isRecord, isOneOf } from "@yuki/json";
 /**
  * Persistent Artifact system contract: views, wire args/results, lightweight message refs,
  * and shared pure text-diff builder (`WorkspaceDiffView`) reused by both host and client.
@@ -108,25 +109,22 @@ export type ArtifactAnchor = {
 };
 /** Coordinates are fractions of the element box. Only retain fields safe to quote in a review. */
 export function parseArtifactAnchor(raw: unknown): ArtifactAnchor | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     return undefined;
   }
-  const { selector, tag, excerpt, x, y, width, height } = raw as Record<
-    string,
-    unknown
-  >;
+  const { selector, tag, excerpt, x, y, width, height } = raw;
   const unit = (v: unknown): v is number =>
     typeof v === "number" && v >= 0 && v <= 1;
   if (
     typeof selector !== "string" ||
     !selector.trim() ||
     selector.length > 1024 ||
-    /[<\x60]/u.test(selector) ||
+    /[<\u0060]/u.test(selector) ||
     typeof tag !== "string" ||
     !/^[a-z][a-z0-9-]{0,63}$/u.test(tag) ||
     typeof excerpt !== "string" ||
     excerpt.length > 512 ||
-    /[\u0000-\u001f\u007f-\u009f\u200b\u2028-\u202e\u2066-\u2069\ufeff]/u.test(
+    /[\p{Cc}\u200B\u2028-\u202E\u2066-\u2069\uFEFF]/u.test(
       selector + excerpt,
     ) ||
     !unit(x) ||
@@ -478,10 +476,7 @@ export interface ArtifactResults {
 }
 
 export function isArtifactKind(value: unknown): value is ArtifactKind {
-  return (
-    typeof value === "string" &&
-    (ARTIFACT_KINDS as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && isOneOf(value, ARTIFACT_KINDS);
 }
 
 export function defaultArtifactExtension(kind: ArtifactKind): string {

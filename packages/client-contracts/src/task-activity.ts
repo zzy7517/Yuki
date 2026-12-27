@@ -1,29 +1,32 @@
+import { isRecord, isOneOf, isList } from "@yuki/json";
+import { type ArtifactKind, isArtifactKind } from "./artifacts";
 import {
   type TaskDependencyEntry,
   type TaskActivityKind,
   type BoardTaskStatus,
   TASK_STATUSES,
+  TASK_ACTIVITY_KINDS,
   type CommentDelivery,
   COMMENT_DELIVERIES,
   type TaskActor,
 } from "./tasks";
-import type { AttachmentView } from "./attachments";
+import { type AttachmentView, isAttachmentView } from "./attachments";
 
-const DEPENDENCY_ACTIONS: readonly string[] = [
+const DEPENDENCY_ACTIONS = [
   "added",
   "removed",
   "required",
   "deleted",
   "blocked",
   "unblocked",
-];
+] as const satisfies readonly TaskDependencyEntry["action"][];
 
 /** A `dependency` entry's `data` read, or undefined when it is not one this reader knows. */
 export function dependencyEntry(
   data: Record<string, unknown>,
 ): TaskDependencyEntry | undefined {
   const action = data.action;
-  if (typeof action !== "string" || !DEPENDENCY_ACTIONS.includes(action)) {
+  if (!isOneOf(action, DEPENDENCY_ACTIONS)) {
     return undefined;
   }
   const number = typeof data.number === "number" ? data.number : null;
@@ -31,7 +34,7 @@ export function dependencyEntry(
     return undefined;
   }
   return {
-    action: action as TaskDependencyEntry["action"],
+    action,
     number,
     taskId: typeof data.taskId === "string" ? data.taskId : null,
     title: typeof data.title === "string" ? data.title : "",
@@ -48,10 +51,10 @@ interface TaskEntryRef {
 }
 
 const entryRef = (value: unknown): TaskEntryRef | null => {
-  if (typeof value !== "object" || value === null) {
+  if (!isRecord(value)) {
     return null;
   }
-  const { number, taskId, title } = value as Record<string, unknown>;
+  const { number, taskId, title } = value;
   return typeof number === "number"
     ? {
         number,
@@ -127,7 +130,7 @@ export function archivedEntry(
     by: typeof data.by === "string" ? data.by : "user",
     reason: data.reason === "stale" ? "stale" : "manual",
     days: typeof data.days === "number" ? data.days : null,
-    stoppedRuns: Array.isArray(data.stoppedRuns)
+    stoppedRuns: isList(data.stoppedRuns)
       ? data.stoppedRuns.filter((id): id is string => typeof id === "string")
       : [],
     with: entryRef(data.with),
@@ -148,19 +151,13 @@ export function unarchivedEntry(
   data: Record<string, unknown>,
 ): TaskUnarchivedEntry {
   return {
-    cause:
-      typeof data.cause === "string"
-        ? (data.cause as TaskActivityKind | "manual")
-        : "manual",
+    cause: isOneOf(data.cause, TASK_ACTIVITY_KINDS) ? data.cause : "manual",
     with: entryRef(data.with),
   };
 }
 
 const entryStatus = (value: unknown): BoardTaskStatus | null =>
-  typeof value === "string" &&
-  (TASK_STATUSES as readonly string[]).includes(value)
-    ? (value as BoardTaskStatus)
-    : null;
+  isOneOf(value, TASK_STATUSES) ? value : null;
 
 /**
  * What a `status` entry's `data` says: the status the task left and the one it moved to, and, for a
@@ -262,7 +259,7 @@ export interface TaskArtifactEntry {
   artifactId: string;
   title: string;
   version: number;
-  kind?: import("./artifacts").ArtifactKind | undefined;
+  kind?: ArtifactKind | undefined;
   summary?: string | undefined;
 }
 
@@ -277,10 +274,7 @@ export function artifactEntry(
   ) {
     return undefined;
   }
-  const kind =
-    typeof data.kind === "string"
-      ? (data.kind as import("./artifacts").ArtifactKind)
-      : undefined;
+  const kind = isArtifactKind(data.kind) ? data.kind : undefined;
   return {
     artifactId: data.artifactId,
     title: data.title,
@@ -322,13 +316,11 @@ export function commentEntry(data: Record<string, unknown>): TaskCommentEntry {
   const delivery = data.delivery;
   const files = data.attachments;
   return {
-    delivery: (COMMENT_DELIVERIES as readonly unknown[]).includes(delivery)
-      ? (delivery as CommentDelivery)
-      : "steer",
-    mentions: Array.isArray(data.mentions)
+    delivery: isOneOf(delivery, COMMENT_DELIVERIES) ? delivery : "steer",
+    mentions: isList(data.mentions)
       ? data.mentions.filter((id): id is string => typeof id === "string")
       : [],
-    files: Array.isArray(files) ? (files as AttachmentView[]) : [],
+    files: isList(files) ? files.filter((file) => isAttachmentView(file)) : [],
     clientId: typeof data.clientId === "string" ? data.clientId : null,
   };
 }
@@ -354,12 +346,12 @@ export function askedDelivery(value: unknown): CommentDelivery {
   if (value === undefined) {
     return "steer";
   }
-  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value)) {
+  if (!isOneOf(value, COMMENT_DELIVERIES)) {
     throw new TypeError(
-      `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${String(value)}`,
+      `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${typeof value === "string" ? value : typeof value}`,
     );
   }
-  return value as CommentDelivery;
+  return value;
 }
 
 /* ------------------------------------------------------------------ task message metadata */
@@ -404,7 +396,7 @@ export interface TaskMessageMeta {
 export type WorkerMessageKind = "message" | "report" | "question";
 
 /** Serializable task-owned fields written into `MessageView.data`. */
-export type TaskMessageData = {
+export interface TaskMessageData extends Record<string, unknown> {
   taskRole?: TaskRole;
   taskRunId?: string;
   taskReport?: true;
@@ -419,7 +411,7 @@ export type TaskMessageData = {
   sourceMachineId?: string;
   workerMessageKind?: WorkerMessageKind;
   chainDepth?: number;
-};
+}
 
 const nonEmptyString = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 ? value : null;
@@ -430,15 +422,13 @@ export function taskMessageMeta(
 ): TaskMessageMeta {
   const role = data.taskRole;
   return {
-    taskRole: (TASK_ROLES as readonly unknown[]).includes(role)
-      ? (role as TaskRole)
-      : null,
+    taskRole: isOneOf(role, TASK_ROLES) ? role : null,
     taskRunId: nonEmptyString(data.taskRunId),
     taskReport: data.taskReport === true || data.taskReport === 1,
     taskQuestion: data.taskQuestion === true || data.taskQuestion === 1,
     progressForRunId: nonEmptyString(data.progressForRunId),
     progressForReplyId: nonEmptyString(data.progressForReplyId),
-    inputIds: Array.isArray(data.inputIds)
+    inputIds: isList(data.inputIds)
       ? data.inputIds.filter(
           (id): id is string => typeof id === "string" && id.length > 0,
         )

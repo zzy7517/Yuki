@@ -688,25 +688,27 @@ export interface BoardTaskDetail extends BoardTaskView {
  * `archived` and `unarchived` are the task put away and brought back (`archivedEntry`,
  * `unarchivedEntry`); like the graph's kinds they have no `body`.
  */
-export type TaskActivityKind =
-  | "created"
-  | "comment"
-  | "status"
-  | "title"
-  | "description"
-  | "conversation"
-  | "artifact"
-  | "run_queued"
-  | "run_started"
-  | "run_completed"
-  | "run_failed"
-  | "run_interrupted"
-  | "run_nudged"
-  | "dependency"
-  | "parent"
-  | "subtask"
-  | "archived"
-  | "unarchived";
+export const TASK_ACTIVITY_KINDS = [
+  "created",
+  "comment",
+  "status",
+  "title",
+  "description",
+  "conversation",
+  "artifact",
+  "run_queued",
+  "run_started",
+  "run_completed",
+  "run_failed",
+  "run_interrupted",
+  "run_nudged",
+  "dependency",
+  "parent",
+  "subtask",
+  "archived",
+  "unarchived",
+] as const;
+export type TaskActivityKind = (typeof TASK_ACTIVITY_KINDS)[number];
 
 /** What a `dependency` entry's `data` says, when it says it (see `TaskActivityKind`). */
 export interface TaskDependencyEntry {

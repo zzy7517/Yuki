@@ -6,6 +6,8 @@ import {
   type AttachmentView,
   type CommentDelivery,
   askedDelivery,
+  artifactEntry,
+  unarchivedEntry,
   commentEntry,
   commentForExecutor,
   conversationData,
@@ -106,6 +108,20 @@ describe("a comment entry", () => {
       files: [file],
       clientId: "retry-1",
     });
+  });
+
+  it("keeps valid historical files beside malformed entries", () => {
+    const row = commentEntry({
+      attachments: [null, file, { ...file, size: "1" }],
+    });
+    expect(row.files).toEqual([file]);
+  });
+
+  it("shows unknown historical kinds with the existing fallback", () => {
+    expect(unarchivedEntry({ cause: "future" }).cause).toBe("manual");
+    const data = { artifactId: "a", title: "doc", version: 2 };
+    expect(artifactEntry({ ...data, kind: "future" })).toEqual(data);
+    expect(artifactEntry({ ...data, kind: "markdown" })?.kind).toBe("markdown");
   });
 
   it("takes an entry it does not know as a plain steer", () => {
