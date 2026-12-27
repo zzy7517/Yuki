@@ -4,7 +4,6 @@ import { Markdown } from "../../components";
 import { canHover } from "../../ui/pointer";
 
 import { uiText } from "../../i18n";
-import { computerUseDecisions } from "../../services/computer-use";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import {
@@ -33,7 +32,7 @@ import {
   dismissStackSize,
   shortcuts,
 } from "../../ui/behaviors";
-import { Question, QuestionForm } from "./approvals";
+import { isComputerUseQuestion, Question, QuestionForm } from "./approvals";
 import { AskCard } from "./ask";
 import {
   useNeedRunner,
@@ -506,8 +505,7 @@ function DrawerContent(props: {
       case "decision": {
         const q = item.question;
         // A request to operate an app is the question card's own, with its code to allow.
-        const request =
-          q.computerUse !== undefined && computerUseDecisions(q) !== undefined;
+        const request = isComputerUseQuestion(q);
         const answered = (): void => {
           props.onResolved(item, "needsToastAnswered");
         };

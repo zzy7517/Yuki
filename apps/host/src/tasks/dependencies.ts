@@ -8,7 +8,6 @@ import type { Settings } from "../settings";
 import type { PriceCatalog } from "../usage/pricing";
 import type { LeaderReportBatchConfig } from "./leader-report-batcher";
 import type { LeaderFactsDelta } from "./leader-facts-delta";
-import type { ComputerUse } from "../computer";
 
 export interface TaskServices {
   schedules: HostSchedules;
@@ -33,6 +32,4 @@ export interface TasksDeps extends TaskMachineHost, TaskConversationHost {
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
   /** Optional Leader facts delta store so `get_task` advances read cursors on full reads. */
   factsDelta?: Pick<LeaderFactsDelta, "markTaskRead"> | undefined;
-  /** Computer use on this Mac (`computer/index.ts`); absent where the host is not on one. */
-  computerUse?: ComputerUse | undefined;
 }

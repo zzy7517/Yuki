@@ -21,7 +21,7 @@ helper 做成独立的 app 包，是因为 macOS 的辅助功能和屏幕录制�
 - [computerMcpTools](../../apps/host/src/mcp/computer.ts) 是八个工具的脸：名字、给模型的话、参数校验、回给模型的形状。`serveComputerMcpTools` 给一个会话起服务器。
 - [Approvals](../../apps/host/src/computer/approvals.ts) 管问人的那张卡片、三种回答和「允许这一轮」的授权；[Intents](../../apps/host/src/computer/intents.ts) 记发出去的动作。
 - [HelperLink](../../apps/host/src/computer/helper-link.ts) 找、拉起、通话和按 pid 停 helper，`HelperStanding` 是主机对 helper 的五种了解（`idle`、`ok`、`missing`、`mismatch`、`error`）；[protocol.ts](../../apps/host/src/computer/protocol.ts) 是协议在 TypeScript 这一头的读和写。
-- [Tasks.serveComputerTools](../../apps/host/src/tasks/index.ts) 决定一个会话拿不拿得到，拿得到时先等一次 helper 的握手（`ComputerUse.connect()`）。
+- [serveComputerTools](../../apps/host/src/tasks/computer-tools.ts) 决定一个会话拿不拿得到，拿得到时先等一次 helper 的握手（`ComputerUse.connect()`）。
 - [registerComputerUseOps](../../apps/host/src/computer-ops.ts) 登记 `computerUse.*` 和状态目标；[registerInboxOps](../../apps/host/src/tasks/inbox-wire.ts) 让审批的回答从 `inbox.answer` 进来。
 - 契约：[computer-use.ts](../../packages/client-contracts/src/computer-use.ts) 是状态、操作和卡片上问题的形状；[`InteractionView.computerUse` 和 `InboxResponse.proof`](../../packages/client-contracts/src/inbox.ts) 把它挂进收件箱已有的提问上。
 - [`filterLeaderMcpServers` 和 `leaderOptions`](../../packages/runtimes/src/leader.ts)：Leader 只许 `yuki`，Claude 当 Leader 时的拒绝名单里有 `mcp__yuki-computer`。
@@ -34,7 +34,7 @@ helper 做成独立的 app 包，是因为 macOS 的辅助功能和屏幕录制�
 
 `yuki-computer` 只给 Worker 会话和普通聊天，也就是这台 Mac 上不在当 Leader 的会话。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 只为不是 Leader、不是 Bug Review 的会话去要它（和 `yuki-browser` 一样），随会话关闭。下面这些拿不到：
 
-- Leader。[filterLeaderMcpServers](../../packages/runtimes/src/leader.ts) 只放 `yuki`；[Tasks.serveComputerTools](../../apps/host/src/tasks/index.ts) 不为 Leader 起这个服务器，包括全局 Leader 所在的那条聊天；Claude 当 Leader 时的拒绝名单里有 `mcp__yuki-computer`。
+- Leader。[filterLeaderMcpServers](../../packages/runtimes/src/leader.ts) 只放 `yuki`；[serveComputerTools](../../apps/host/src/tasks/computer-tools.ts) 不为 Leader 起这个服务器，包括全局 Leader 所在的那条聊天；Claude 当 Leader 时的拒绝名单里有 `mcp__yuki-computer`。
 - 附属 Bug Review。
 - 会话策略 `mcpTools: "none"` 的聊天。
 - 会话的智能体在另一台机器上的。helper 在主机这台 Mac 上，别处没有。
@@ -107,7 +107,7 @@ helper 没答复时（`helper_gone`、`helper_timeout`、`helper_stopped`）意�
 ### helper 的启动和停止
 
 - **在哪**：发布版在 `Yuki.app/Contents/Resources/computer-use/Yuki Computer Use.app`，从这个文件自己的目录数上去四层（[postmortem/003](../../postmortem/003-packaged-mac-host-missing-remote-dist.md)）。开发时用 `YUKI_COMPUTER_USE_HELPER` 指一个 app 包或可执行文件，见[开发](../development.md#电脑操作的-helper)。都没有是 `missing`。
-- **什么时候起**：主机启动时不拉，只找它在不在（同步，不起进程）：在、还没拉过是 `idle`，不在是 `missing`。第一次用到才拉：总开关开着时，会给会话起 `yuki-computer` 的路径（[Tasks.serveComputerTools](../../apps/host/src/tasks/index.ts)，开会话和重新接管都经 `SessionToolServers.acquire`）先等一次握手（`ComputerUse.connect()`，上限 `connectMs`），会话才拿得到工具；总开关关着时不为会话拉。`computerUse.requestPermission` 会拉。`computerUse.status` 在 helper 是 `idle` 或 `error` 时在后台拉或重试（人打开设置页就是用到它了：拉起来才知道两项权限的状态，「去允许」的按钮才出得来）；`ok`、`missing`、`mismatch` 时不拉。`pause` 和 `resume` 在 helper 没连着时不为了说一句话去拉它（`HelperLink.tell`，不拉）：主机自己的暂停照旧落盘，下一次握手后 `onHandshake` 把暂停再发一遍。之后空闲十分钟 helper 自己退出，状态还是 `ok`，下一次请求再拉；再拉失败变 `error`。
+- **什么时候起**：主机启动时不拉，只找它在不在（同步，不起进程）：在、还没拉过是 `idle`，不在是 `missing`。第一次用到才拉：总开关开着时，会给会话起 `yuki-computer` 的路径（[serveComputerTools](../../apps/host/src/tasks/computer-tools.ts)，开会话和重新接管都经 `SessionToolServers.acquire`）先等一次握手（`ComputerUse.connect()`，上限 `connectMs`），会话才拿得到工具；总开关关着时不为会话拉。`computerUse.requestPermission` 会拉。`computerUse.status` 在 helper 是 `idle` 或 `error` 时在后台拉或重试（人打开设置页就是用到它了：拉起来才知道两项权限的状态，「去允许」的按钮才出得来）；`ok`、`missing`、`mismatch` 时不拉。`pause` 和 `resume` 在 helper 没连着时不为了说一句话去拉它（`HelperLink.tell`，不拉）：主机自己的暂停照旧落盘，下一次握手后 `onHandshake` 把暂停再发一遍。之后空闲十分钟 helper 自己退出，状态还是 `ok`，下一次请求再拉；再拉失败变 `error`。
 - **怎么起**：app 包用 `/usr/bin/open -g -n -a <包> --args …`，这是让权限记在它名下的那一步；可执行文件直接拉起（开发构建、测试的替身）。令牌不经命令行：主机先写进 `--token-file`（0600），helper 读令牌、监听 socket（0600）。
 - **通话**：一行一个 JSON，主机一条连接上同一时刻只发一个请求，每个请求 30 秒，`state` 45 秒。helper 的连接断了，出去的请求算失败，不在这一层重发；只有「读」会在新 helper 上再问一次，动作永远不在这里发两次。
 - **怎么停**：主机停它先 `shutdown`，3 秒没退就按 pid `SIGTERM`，再 3 秒没退 `SIGKILL`。pid 取自己拉起的那个，或者按 socket 路径从进程表里找。helper 只在干净退出时恢复它改过的别的 App 的无障碍开关，所以先礼后兵。停的时候还有一次拉起在半路上（设置页刚拉起它），先等它起来（上限是它自己的 `connectMs`），再按这个顺序停，不让它活到空闲自己退出。

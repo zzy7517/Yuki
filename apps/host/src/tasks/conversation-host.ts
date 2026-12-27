@@ -7,6 +7,7 @@ import type { HostTool } from "@botiverse/oar/mcp";
 import type { RunSessions } from "./task-turn";
 import type { Sessions } from "../sessions";
 import type { ConversationDrafts } from "../conversations/drafts";
+import type { ComputerUse } from "../computer";
 
 export interface TaskConversationHost {
   engine: Engine;
@@ -61,6 +62,8 @@ export interface TaskConversationHost {
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
   chatQuestions: Pick<Engine["questions"], "pending" | "answerListed">;
+  /** Computer use on this Mac (`computer/index.ts`); absent where the host is not on one. */
+  computerUse?: ComputerUse | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: RunSessions &
     Pick<

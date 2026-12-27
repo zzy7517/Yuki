@@ -560,6 +560,11 @@ export function Question(props: QuestionProps): JSX.Element {
   );
 }
 
+/** Whether a question is the host asking a person to let the agent operate an app. */
+export function isComputerUseQuestion(item: InteractionView): boolean {
+  return computerUseRequest(item) !== undefined;
+}
+
 function PlainQuestion(props: QuestionProps): JSX.Element {
   const host = useHost();
   const native = ():

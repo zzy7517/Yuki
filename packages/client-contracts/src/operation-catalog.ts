@@ -3,6 +3,7 @@
  * this is what this host has.
  */
 import { COMPUTER_USE_ACTIONS } from "./computer-use";
+
 export const BROWSER_WORKSPACE_ACTIONS = [
   "browserNodes",
   "browserList",

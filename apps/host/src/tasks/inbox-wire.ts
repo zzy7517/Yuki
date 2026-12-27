@@ -184,7 +184,7 @@ export function registerInboxOps(
         if (approval !== undefined) {
           return approval;
         }
-        return await questions.answer(id, response);
+        return questions.answer(id, response);
       },
     ),
   );
