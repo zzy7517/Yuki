@@ -3,8 +3,14 @@
  * a project is given. Where a skill is placed is not here (see `place.ts`).
  */
 import type { SkillUpdate } from "@yuki/client-contracts";
-import type { Row, Store } from "@yuki/host-core/store";
-import { newId } from "@yuki/host-core/store";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
+
 import { jsonStrings } from "@yuki/host-core/json-columns";
 import { Refusal } from "@yuki/host-core/wire";
 import type { Address } from "./git-source";
@@ -116,23 +122,21 @@ export class Catalog {
   /** Every skill, by name. */
   list(): SkillRow[] {
     return this.store
-      .all<Row>(`SELECT ${COLUMNS} FROM skill ORDER BY name`)
+      .all(`SELECT ${COLUMNS} FROM skill ORDER BY name`)
       .map(read);
   }
 
   get(id: string): SkillRow | undefined {
-    const row = this.store.get<Row>(
-      `SELECT ${COLUMNS} FROM skill WHERE id = ?`,
-      id,
-    );
+    const row = this.store.get(`SELECT ${COLUMNS} FROM skill WHERE id = ?`, id);
     return row === undefined ? undefined : read(row);
   }
 
   /** A skill: a refusal names what was asked for. */
   require(id: string): SkillRow {
     const row = this.get(id);
-    if (row === undefined)
+    if (row === undefined) {
       throw new Refusal("notFound", `no skill of the library is ${id}`, { id });
+    }
     return row;
   }
 
@@ -142,11 +146,13 @@ export class Catalog {
    * are taken too (`Docx` and `docx`).
    */
   refuseTaken(name: string, exceptId?: string): void {
-    const taken = this.store.get<Row>(
+    const taken = this.store.get(
       "SELECT id FROM skill WHERE name = ? COLLATE NOCASE",
       name,
     );
-    if (taken === undefined || taken.id === exceptId) return;
+    if (taken === undefined || taken.id === exceptId) {
+      return;
+    }
     throw new Refusal(
       "nameTaken",
       `a skill named ${name} is already in the library`,
@@ -254,7 +260,7 @@ export class Catalog {
   /** Every `where` the user chose to leave what stands there, by skill. */
   kept(): Map<string, Set<string>> {
     const out = new Map<string, Set<string>>();
-    for (const row of this.store.all<Row>(
+    for (const row of this.store.all(
       "SELECT skill_id, place FROM skill_kept",
     )) {
       const places = out.get(row.skill_id as string) ?? new Set<string>();
@@ -274,26 +280,29 @@ export class Catalog {
 
   /** Forget the choices made for placements that are no longer wanted. */
   unkeepExcept(id: string, wanted: readonly string[]): void {
-    const rows = this.store.all<{ place: string }>(
+    const rows = this.store.readAll(
+      rowOf({ place: sqlText }),
       "SELECT place FROM skill_kept WHERE skill_id = ?",
       id,
     );
-    for (const { place } of rows)
+    for (const { place } of rows) {
       if (!wanted.includes(place))
         this.store.run(
           "DELETE FROM skill_kept WHERE skill_id = ? AND place = ?",
           id,
           place,
         );
+    }
   }
 
   unkeep(id: string, wheres: readonly string[]): void {
-    for (const where of wheres)
+    for (const where of wheres) {
       this.store.run(
         "DELETE FROM skill_kept WHERE skill_id = ? AND place = ?",
         id,
         where,
       );
+    }
   }
 
   /** Forget every choice made for a skill: its name changed, and the choices were about folders of the old name. */
@@ -305,7 +314,8 @@ export class Catalog {
   keptOf(id: string): Set<string> {
     return new Set(
       this.store
-        .all<{ place: string }>(
+        .readAll(
+          rowOf({ place: sqlText }),
           "SELECT place FROM skill_kept WHERE skill_id = ?",
           id,
         )
@@ -318,7 +328,7 @@ export class Catalog {
   /** Every (project, skill) the library knows. */
   given(): Given[] {
     return this.store
-      .all<Row>(
+      .all(
         "SELECT project_id, skill_id, created_at FROM project_skill ORDER BY created_at, project_id, skill_id",
       )
       .map((row) => ({
@@ -331,7 +341,8 @@ export class Catalog {
   /** The projects a skill is given to, oldest first. */
   givenTo(id: string): string[] {
     return this.store
-      .all<{ project_id: string }>(
+      .readAll(
+        rowOf({ project_id: sqlText }),
         "SELECT project_id FROM project_skill WHERE skill_id = ? ORDER BY created_at, project_id",
         id,
       )
@@ -341,7 +352,8 @@ export class Catalog {
   /** The skills a project is given, oldest first. */
   givenIn(projectId: string): string[] {
     return this.store
-      .all<{ skill_id: string }>(
+      .readAll(
+        rowOf({ skill_id: sqlText }),
         "SELECT skill_id FROM project_skill WHERE project_id = ? ORDER BY created_at, skill_id",
         projectId,
       )
@@ -351,7 +363,8 @@ export class Catalog {
   /** Every project a skill is given to, once each. */
   projects(): string[] {
     return this.store
-      .all<{ project_id: string }>(
+      .readAll(
+        rowOf({ project_id: sqlText }),
         "SELECT DISTINCT project_id FROM project_skill ORDER BY project_id",
       )
       .map((row) => row.project_id);

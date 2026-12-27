@@ -55,10 +55,13 @@ export async function excludeFileOf(
     return undefined;
   }
   // Three lines, one each. Anything else is not an answer to stand on.
-  const [common, top, prefix] = said.replace(/\n$/, "").split("\n");
-  if (common === undefined || top === undefined || prefix === undefined)
+  const [common, top, prefix] = said.replace(/\n$/u, "").split("\n");
+  if (common === undefined || top === undefined || prefix === undefined) {
     return undefined;
-  if (common === "" || top === "") return undefined;
+  }
+  if (common === "" || top === "") {
+    return undefined;
+  }
   return {
     // The common directory is written as git found it, which may be relative to where it was asked.
     path: join(resolve(project, common), "info", "exclude"),
@@ -69,9 +72,11 @@ export async function excludeFileOf(
 /** A path as an exclude pattern names that path and no other: what git would read as a wildcard or a mark is escaped. */
 export function patternOf(path: string): string {
   return path
-    .replace(/[\\*?[\]]/g, "\\$&")
-    .replace(/^[#!]/, "\\$&")
-    .replace(/\s+$/, (tail) => [...tail].map((space) => `\\${space}`).join(""));
+    .replaceAll(/[\\*?[\]]/gu, String.raw`\$&`)
+    .replace(/^[#!]/u, String.raw`\$&`)
+    .replace(/\s+$/u, (tail) =>
+      [...tail].map((space) => `\\${space}`).join(""),
+    );
 }
 
 /** The text of an exclude file with the block as `entries` want it. */
@@ -82,7 +87,7 @@ function withBlock(
 ): string {
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   // An empty file has no lines to keep (a new line before the block would be its first).
-  const lines = text === "" ? [] : text.split(/\r?\n/);
+  const lines = text === "" ? [] : text.split(/\r?\n/u);
   const block =
     entries.length === 0
       ? []
@@ -98,13 +103,17 @@ function withBlock(
         : begin;
     lines.splice(from, end - from + 1, ...block);
   } else if (block.length > 0) {
-    if (lines.length > 0 && lines.at(-1) !== "") lines.push("");
+    if (lines.length > 0 && lines.at(-1) !== "") {
+      lines.push("");
+    }
     lines.push(...block);
   }
   // A file that ended with a line break still does.
   const ended = text === "" || text.endsWith("\n");
   let next = lines.join(eol);
-  if (block.length > 0 && ended && !next.endsWith(eol)) next += eol;
+  if (block.length > 0 && ended && !next.endsWith(eol)) {
+    next += eol;
+  }
   return next;
 }
 
@@ -123,7 +132,9 @@ export async function writeBlock(
     // There is no exclude file yet.
   }
   const next = withBlock(text ?? "", file.prefix, entries);
-  if (next === text || (text === undefined && next === "")) return;
+  if (next === text || (text === undefined && next === "")) {
+    return;
+  }
   await mkdir(dirname(file.path), { recursive: true });
   await writeFile(file.path, next);
 }

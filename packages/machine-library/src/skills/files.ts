@@ -81,7 +81,9 @@ function filesOf(
   }
   const out: Kept[] = [];
   for (const entry of entries) {
-    if (!hashed(entry.name)) continue;
+    if (!hashed(entry.name)) {
+      continue;
+    }
     const path = join(folder, entry.name);
     const relative = under === "" ? entry.name : `${under}/${entry.name}`;
     try {
@@ -89,15 +91,20 @@ function filesOf(
       const directory = followed?.isDirectory() ?? entry.isDirectory();
       if (directory) {
         const realPath = real(path);
-        if (seen.has(realPath)) continue;
+        if (seen.has(realPath)) {
+          continue;
+        }
         seen.add(realPath);
         const inside = filesOf(path, relative, seen);
-        if (inside !== undefined) out.push(...inside);
+        if (inside !== undefined) {
+          out.push(...inside);
+        }
         continue;
       }
       const info = followed ?? statSync(path);
-      if (info.isFile())
+      if (info.isFile()) {
         out.push({ path, relative, size: info.size, mtimeMs: info.mtimeMs });
+      }
     } catch {
       // A broken link points at nothing.
     }
@@ -145,10 +152,14 @@ export class FolderHashes {
   /** The hash of `folder`'s files; undefined when the folder cannot be read. */
   of(folder: string): string | undefined {
     const files = filesOf(folder, "", new Set([real(folder)]));
-    if (files === undefined) return undefined;
+    if (files === undefined) {
+      return undefined;
+    }
     const signature = signatureOf(files);
     const known = this.#known.get(folder);
-    if (known !== undefined && known.signature === signature) return known.hash;
+    if (known !== undefined && known.signature === signature) {
+      return known.hash;
+    }
     const hash = hashedNow(files);
     this.#known.set(folder, { signature, hash });
     return hash;
@@ -156,7 +167,9 @@ export class FolderHashes {
 
   /** Forget what was read of a folder: it is about to be written, moved or gone. */
   forget(...folders: string[]): void {
-    for (const folder of folders) this.#known.delete(folder);
+    for (const folder of folders) {
+      this.#known.delete(folder);
+    }
   }
 }
 
@@ -181,18 +194,25 @@ export async function copyFolder(
 ): Promise<void> {
   await mkdir(to, { recursive: true });
   for (const entry of await readdir(from, { withFileTypes: true })) {
-    if (entry.name === GIT_METADATA) continue;
+    if (entry.name === GIT_METADATA) {
+      continue;
+    }
     const source = join(from, entry.name);
     const target = join(to, entry.name);
     const followed = await stat(source).catch(() => undefined);
-    if (followed === undefined) continue;
+    if (followed === undefined) {
+      continue;
+    }
     if (followed.isDirectory()) {
       const realPath = await realpath(source);
-      if (seen.has(realPath)) continue;
+      if (seen.has(realPath)) {
+        continue;
+      }
       seen.add(realPath);
       await copyFolder(source, target, seen);
-    } else if (followed.isFile())
+    } else if (followed.isFile()) {
       await keepingMode(source, target, followed.mode);
+    }
   }
 }
 
@@ -206,7 +226,9 @@ export async function move(from: string, to: string): Promise<void> {
     await rename(from, to);
     return;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") {
+      throw error;
+    }
   }
   const info = await lstat(from);
   if (info.isDirectory()) {
@@ -227,10 +249,13 @@ async function copyTree(from: string, to: string): Promise<void> {
   for (const entry of await readdir(from, { withFileTypes: true })) {
     const source = join(from, entry.name);
     const target = join(to, entry.name);
-    if (entry.isSymbolicLink()) await symlink(await readlink(source), target);
-    else if (entry.isDirectory()) await copyTree(source, target);
-    else if (entry.isFile())
+    if (entry.isSymbolicLink()) {
+      await symlink(await readlink(source), target);
+    } else if (entry.isDirectory()) {
+      await copyTree(source, target);
+    } else if (entry.isFile()) {
       await keepingMode(source, target, (await stat(source)).mode);
+    }
   }
 }
 
@@ -243,10 +268,14 @@ export function skillFile(folder: string): string | undefined {
     return undefined;
   }
   for (const entry of entries) {
-    if (entry.name !== "SKILL.md") continue;
+    if (entry.name !== "SKILL.md") {
+      continue;
+    }
     const path = join(folder, entry.name);
     try {
-      if (statSync(path).isFile()) return path;
+      if (statSync(path).isFile()) {
+        return path;
+      }
     } catch {
       // A link to nothing.
     }
@@ -274,7 +303,9 @@ function nestedSkills(
 ): string[] {
   const found: string[] = [];
   const walk = (dir: string, under: string, depth: number): void => {
-    if (depth > SEARCH_DEPTH || found.length >= stopDescendingAt) return;
+    if (depth > SEARCH_DEPTH || found.length >= stopDescendingAt) {
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -282,11 +313,16 @@ function nestedSkills(
       return;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory() || !include(entry.name)) continue;
+      if (!entry.isDirectory() || !include(entry.name)) {
+        continue;
+      }
       const path = join(dir, entry.name);
       const relative = under === "" ? entry.name : `${under}/${entry.name}`;
-      if (skillFile(path) !== undefined) found.push(relative);
-      else walk(path, relative, depth + 1);
+      if (skillFile(path) !== undefined) {
+        found.push(relative);
+      } else {
+        walk(path, relative, depth + 1);
+      }
     }
   };
   walk(folder, "", 1);
@@ -311,8 +347,10 @@ export function skillsInside(folder: string): SkillsInside {
  * kind (the dialog takes a path typed on any machine).
  */
 export const withHome = (path: string, home: string): string => {
-  if (path === "~") return home;
-  return /^~[\\/]/.test(path) ? join(home, path.slice(2)) : path;
+  if (path === "~") {
+    return home;
+  }
+  return /^~[\\/]/u.test(path) ? join(home, path.slice(2)) : path;
 };
 
 /**
@@ -321,7 +359,9 @@ export const withHome = (path: string, home: string): string => {
  */
 export async function textAt(path: string): Promise<string | undefined> {
   try {
-    if (!(await stat(path)).isFile()) return undefined;
+    if (!(await stat(path)).isFile()) {
+      return undefined;
+    }
     return await readFile(path, "utf8");
   } catch {
     return undefined;
