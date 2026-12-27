@@ -676,14 +676,14 @@ describe("TLA-ts regressions (V-21, V-22, V-23)", () => {
 describe("protocol negotiation", () => {
   it("keeps calls, events and subscriptions behind hello", async () => {
     const { last, wire, state } = setup();
-    const event = vi.fn();
+    const event = vi.fn<() => void>();
     wire.subscribe("private");
     wire.onEvent("private", event);
     last().events.open();
     last().receive({ type: "event", name: "changed", target: "private" });
     expect(event).not.toHaveBeenCalled();
     expect(last().sent).toEqual([
-      { op: "hello", protocolVersion: expect.any(Number) },
+      { op: "hello", protocolVersion: PROTOCOL_VERSION },
     ]);
     await expect(wire.call("a", "go")).rejects.toMatchObject({
       code: "disconnected",

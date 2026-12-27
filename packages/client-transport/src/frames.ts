@@ -80,7 +80,7 @@ function validHello(frame: Record<string, unknown>): boolean {
     isList(frame.mounted) &&
     frame.mounted.every(validPlugin) &&
     isRecord(frame.state) &&
-    Object.values(frame.state).every(validState) &&
+    Object.values(frame.state).every((value) => validState(value)) &&
     validDiagnostics(frame.diagnostics) &&
     (frame.heartbeat === undefined || frame.heartbeat === true)
   );

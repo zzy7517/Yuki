@@ -1,4 +1,5 @@
 import type { ErrorProblem } from "@yuki/client-wire-proto";
+
 type WireErrorCode =
   /** The host answered with an error; the message is its own. */
   | "server"

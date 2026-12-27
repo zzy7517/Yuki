@@ -38,7 +38,7 @@ import type {
   MountedPlugin,
 } from "@yuki/client-contracts";
 
-export { WireError };
+export { WireError } from "./wire-error";
 
 /** What the client holds for one target. */
 interface TargetState {
@@ -330,40 +330,37 @@ export class Wire<Store extends WireStore = WireStore> {
     this.greeted = false;
     // Native transports can report open, messages and close inside the factory.
     // Preserve their exact order without referencing a socket that has not been returned.
-    const events: Array<(socket: WireSocket) => void> = [];
+    const events: (() => void)[] = [];
     const binding: { socket?: WireSocket } = {};
-    const dispatch = (event: (socket: WireSocket) => void): void => {
-      if (binding.socket) {
-        event(binding.socket);
-      } else {
+    const dispatch = (event: () => void): void => {
+      if (binding.socket === undefined) {
         events.push(event);
+      } else if (this.socket === binding.socket) {
+        event();
       }
     };
     const socket = this.openSocket({
-      open: () =>
-        dispatch((active) => {
-          if (this.socket === active) {
-            this.opened();
-          }
-        }),
-      message: (text) =>
-        dispatch((active) => {
-          if (this.socket === active) {
-            this.receive(text);
-          }
-        }),
-      close: () =>
-        dispatch((active) => {
-          if (this.socket === active) {
-            this.lost();
-          }
-        }),
+      open: () => {
+        dispatch(() => {
+          this.opened();
+        });
+      },
+      message: (text) => {
+        dispatch(() => {
+          this.receive(text);
+        });
+      },
+      close: () => {
+        dispatch(() => {
+          this.lost();
+        });
+      },
     });
     binding.socket = socket;
     this.socket = socket;
     this.expect(socket);
     for (const event of events) {
-      event(socket);
+      dispatch(event);
     }
     events.length = 0;
   }
@@ -589,7 +586,7 @@ export class Wire<Store extends WireStore = WireStore> {
       this.deadline = undefined;
     }
     const frame = incoming(text);
-    if (!frame) {
+    if (frame === null) {
       return;
     }
     if (
@@ -623,7 +620,7 @@ export class Wire<Store extends WireStore = WireStore> {
       case "state":
         this.state(frame);
         return;
-      case "event":
+      case "event": {
         if (frame.name === TARGET_MISSING) {
           this.store.setState((state) => ({
             missing: { ...state.missing, [frame.target]: true },
@@ -640,14 +637,15 @@ export class Wire<Store extends WireStore = WireStore> {
           listener({ name: frame.name, data: frame.data });
         }
         return;
+      }
       case "reply":
         this.reply(frame);
         return;
       case "error":
         this.store.setState({ error: frame.message });
-        return;
+        break;
       case "pong":
-        return;
+        break;
     }
   }
 
