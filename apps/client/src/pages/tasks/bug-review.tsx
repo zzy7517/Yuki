@@ -103,6 +103,8 @@ export function BugReviewBadge(props: {
           : uiText("bugReviewEscalated", {
               count: review.findings.filter((f) => f.severity !== "nit").length,
             });
+      default:
+        return "";
     }
   };
   async function skip(): Promise<void> {
@@ -188,7 +190,8 @@ export function BugReviewBadge(props: {
                       >
                         {[
                           f().severity,
-                          f().file + (Boolean(f().line) ? ":" + f().line : ""),
+                          f().file +
+                            ((f().line ?? 0) !== 0 ? ":" + f().line : ""),
                           f().title,
                         ].join(" · ")}
                       </Label>

@@ -155,8 +155,9 @@ export function NewTask(props: {
       return undefined;
     }
     if (proj.mode === "git") {
-      if ((selectedParent()?.machineId ?? "") !== "") {
-        return selectedParent()!.machineId!;
+      const parentMachine = selectedParent()?.machineId ?? "";
+      if (parentMachine !== "") {
+        return parentMachine;
       }
       const online = hostChoices().flatMap((choice) =>
         choice.up && choice.machineId !== undefined && choice.machineId !== ""

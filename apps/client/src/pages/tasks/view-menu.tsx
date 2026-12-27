@@ -28,13 +28,14 @@ import { setUsageShown, usageShown } from "./usage";
 /** The View menu off phones. */
 const menuWidth = 260;
 
+const on = (): boolean => usageShown();
+
 export function ViewMenu(props: {
   phone?: boolean;
   tablet?: boolean;
 }): JSX.Element {
   const c = colors();
   const open = signal(false);
-  const on = (): boolean => usageShown();
   return (
     <MenuFrame
       label={props.phone === true ? uiText("usageView") : undefined}

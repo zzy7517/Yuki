@@ -58,7 +58,7 @@ export function TaskWorkspace(props: {
   const close = moving(() => {
     props.onClose();
   });
-  const listHidden = (): boolean => !!props.taskId && !push.under();
+  const listHidden = (): boolean => props.taskId !== "" && !push.under();
   const detail = (id: string): JSX.Element => (
     <TaskDetail
       id={id}

@@ -146,7 +146,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     const item = task();
     if (
       item?.executionConversationId === undefined ||
-      item?.executionConversationId === ""
+      item.executionConversationId === ""
     ) {
       return { kind: "snapshot", target: target() };
     }
@@ -156,9 +156,8 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         !!executor() &&
         (item.archivedAt === undefined ||
           item.archivedAt === null ||
-          !Boolean(item.archivedAt)) &&
-        (item.children?.length === undefined ||
-          !Boolean(item.children?.length) ||
+          (item.archivedAt ?? 0) === 0) &&
+        ((item.children?.length ?? 0) === 0 ||
           item.runsWithChildren === true) &&
         item.status !== "done" &&
         item.status !== "cancelled" &&

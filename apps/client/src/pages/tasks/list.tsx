@@ -95,15 +95,11 @@ function phoneTaskGroup(task: BoardTaskView) {
       return "Cancelled";
     case "in_progress":
       return task.runStatus === "queued" &&
-        (task.subtasks?.total === undefined ||
-          !Boolean(task.subtasks?.total) ||
-          task.runsWithChildren === true)
+        ((task.subtasks?.total ?? 0) === 0 || task.runsWithChildren === true)
         ? "Waiting for others"
         : "Running";
     case "todo":
-      return task.subtasks?.total !== undefined &&
-        Boolean(task.subtasks?.total) &&
-        task.runsWithChildren !== true
+      return (task.subtasks?.total ?? 0) !== 0 && task.runsWithChildren !== true
         ? "Running"
         : "Waiting for others";
   }
@@ -169,10 +165,7 @@ export function PhoneTaskList(props: {
                     | "muted"
                     | undefined => {
                     const task = entry();
-                    if (
-                      task.subtasks?.total !== undefined &&
-                      Boolean(task.subtasks?.total)
-                    ) {
+                    if ((task.subtasks?.total ?? 0) !== 0) {
                       return undefined;
                     }
                     if (task.status === "in_review") {
@@ -180,8 +173,7 @@ export function PhoneTaskList(props: {
                     }
                     if (
                       (task.status === "in_progress" &&
-                        (task.waitingOn?.length === undefined ||
-                          !Boolean(task.waitingOn?.length))) ||
+                        (task.waitingOn?.length ?? 0) === 0) ||
                       (task.status === "later" &&
                         isExecutingRunStatus(task.runStatus))
                     ) {
@@ -421,7 +413,7 @@ function taskRowStateText(
   if (
     options.includeParentProgress === true &&
     task.subtasks?.total !== undefined &&
-    Boolean(task.subtasks?.total)
+    Boolean(task.subtasks.total)
   ) {
     return uiText("parentTaskProgress", task.subtasks);
   }
@@ -446,6 +438,31 @@ function taskRowStateText(
   return statusName(task.status);
 }
 
+const tone = (
+  task: BoardTaskView,
+): "red" | "blue" | "mutedInk" | "warning" | "muted" => {
+  if ((task.subtasks?.total ?? 0) !== 0) {
+    return "muted";
+  }
+  if (task.status === "in_review") {
+    return "warning";
+  }
+  if (
+    task.status === "in_progress" ||
+    (task.status === "later" && isExecutingRunStatus(task.runStatus))
+  ) {
+    return runTone(task);
+  }
+  return task.status === "blocked" ? "mutedInk" : "muted";
+};
+
+const time = (task: BoardTaskView): string =>
+  task.status === "done" ||
+  task.status === "cancelled" ||
+  Date.now() - task.updatedAt >= 86_400_000
+    ? taskDay(task.updatedAt)
+    : relativeTime(task.updatedAt);
+
 /** The narrow list beside an open task on tablet: one flat row per task. */
 export function TabletTaskList(props: {
   tasks: BoardTaskView[];
@@ -456,7 +473,7 @@ export function TabletTaskList(props: {
   const c = colors();
   const meta = (task: BoardTaskView): string => {
     const owner = ownerLine(task, host.agentDisplay);
-    if (task.subtasks?.total !== undefined && Boolean(task.subtasks?.total)) {
+    if (task.subtasks && task.subtasks.total > 0) {
       return [
         `#${task.number}`,
         uiText("parentTaskProgress", task.subtasks),
@@ -466,25 +483,6 @@ export function TabletTaskList(props: {
       taskRowStateText(task, host, { doneStep: true });
     return [`#${task.number}`, owner, state()].filter(Boolean).join(" · ");
   };
-  const tone = (
-    task: BoardTaskView,
-  ): "red" | "blue" | "mutedInk" | "warning" | "muted" =>
-    task.subtasks?.total !== undefined && Boolean(task.subtasks?.total)
-      ? "muted"
-      : task.status === "in_review"
-        ? "warning"
-        : task.status === "in_progress" ||
-            (task.status === "later" && isExecutingRunStatus(task.runStatus))
-          ? runTone(task)
-          : task.status === "blocked"
-            ? "mutedInk"
-            : "muted";
-  const time = (task: BoardTaskView): string =>
-    task.status === "done" ||
-    task.status === "cancelled" ||
-    Date.now() - task.updatedAt >= 86_400_000
-      ? taskDay(task.updatedAt)
-      : relativeTime(task.updatedAt);
   const ordered = computed(() => [...props.tasks].sort(compareTaskPinned));
   return (
     <SmoothScroll style={grow} scrollbar={false}>
@@ -578,16 +576,10 @@ export function TaskTableRow(props: {
     if (status === "in_review") {
       return "warning";
     }
-    if (
-      status === "todo" &&
-      (props.item.waitingOn?.length === undefined ||
-        !Boolean(props.item.waitingOn?.length))
-    ) {
+    if (status === "todo" && (props.item.waitingOn?.length ?? 0) === 0) {
       return "ink";
     }
-    return status === "blocked" &&
-      (props.item.waitingOn?.length === undefined ||
-        !Boolean(props.item.waitingOn?.length))
+    return status === "blocked" && (props.item.waitingOn?.length ?? 0) === 0
       ? "red"
       : "mutedInk";
   };
@@ -681,8 +673,7 @@ export function TaskTableRow(props: {
             (props.item.status === "in_progress" ||
               (props.item.status === "later" &&
                 isExecutingRunStatus(props.item.runStatus))) &&
-            (props.item.subtasks?.total === undefined ||
-              !Boolean(props.item.subtasks?.total) ||
+            ((props.item.subtasks?.total ?? 0) === 0 ||
               props.item.runsWithChildren)
           }
           else={

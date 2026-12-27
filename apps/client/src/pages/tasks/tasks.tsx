@@ -132,7 +132,7 @@ export function Tasks(props: {
     (archive() ? (archived() ?? []) : host.tasks()).filter(inProject),
   );
   const parents = (): BoardTaskView[] =>
-    shown().filter((entry) => entry.subtasks?.total);
+    shown().filter((entry) => (entry.subtasks?.total ?? 0) > 0);
   const archivedCount = computed(
     () => (archived() ?? []).filter(inProject).length,
   );
@@ -372,6 +372,17 @@ export function Tasks(props: {
       </TaskMenu>
     </>
   );
+  const resolveDescription = ():
+    | "projectRemoteNoTasks"
+    | "noTasksYetDescription"
+    | "noTasksYetInProjectDescription" => {
+    if (!canCreate()) {
+      return "projectRemoteNoTasks";
+    }
+    return (own() ?? "") !== ""
+      ? "noTasksYetInProjectDescription"
+      : "noTasksYetDescription";
+  };
   return (
     <View testID="task-page" style={{ ...grow, backgroundColor: c().canvas }}>
       <If
@@ -570,11 +581,11 @@ export function Tasks(props: {
                 slot="tasks.toolbar"
                 compact={phone()}
                 tone="plain"
-                context={() => ({
-                  ...(props.projectId !== undefined && props.projectId !== ""
+                context={() =>
+                  props.projectId !== undefined && props.projectId !== ""
                     ? { projectId: props.projectId }
-                    : {}),
-                })}
+                    : {}
+                }
               />
               <Button
                 label={uiText("new")}
@@ -639,13 +650,7 @@ export function Tasks(props: {
                               title: uiText("noTasksYet"),
                               // On a project's page the task needs no conversation: the project
                               // is where it works. Where none can be started, that is said.
-                              description: uiText(
-                                !canCreate()
-                                  ? "projectRemoteNoTasks"
-                                  : (own() ?? "") !== ""
-                                    ? "noTasksYetInProjectDescription"
-                                    : "noTasksYetDescription",
-                              ),
+                              description: uiText(resolveDescription()),
                               actions: canCreate()
                                 ? [
                                     {

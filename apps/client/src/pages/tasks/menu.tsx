@@ -40,6 +40,12 @@ export function TaskMenu(props: {
   children?: JSX.Element;
 }): JSX.Element {
   const c = colors();
+  const captionPadding = (): number => {
+    if (inSheet()) {
+      return space[16];
+    }
+    return props.dense === true ? space[8] : space[12];
+  };
   return (
     <MenuFrame
       align={props.align ?? "start"}
@@ -59,11 +65,7 @@ export function TaskMenu(props: {
             style={{
               paddingTop: props.dense === true ? space[4] : space[8],
               paddingBottom: space[4],
-              paddingHorizontal: inSheet()
-                ? space[16]
-                : props.dense === true
-                  ? space[8]
-                  : space[12],
+              paddingHorizontal: captionPadding(),
             }}
           >
             <Caption text={caption()} />
@@ -111,6 +113,29 @@ export function TaskMenuItem(props: {
   onSelect: () => void;
 }): JSX.Element {
   const radio = (): boolean => props.checked !== undefined;
+  const resolveMinHeight = (): number | undefined => {
+    if (inSheet()) {
+      return sheetRowHeight;
+    }
+    if (touchScreen) {
+      return touchRow;
+    }
+    return props.hint !== undefined && props.hint !== ""
+      ? undefined
+      : (props.height ?? control.md);
+  };
+  const resolvePaddingVertical = (): number => {
+    if (props.hint !== undefined && props.hint !== "") {
+      return props.dense === true ? space[4] : space[8];
+    }
+    return 0;
+  };
+  const resolvePaddingHorizontal = (): number => {
+    if (inSheet()) {
+      return space[16];
+    }
+    return props.dense === true ? space[8] : space[12];
+  };
   return (
     <MenuRow
       role={radio() ? "menuitemradio" : "menuitem"}
@@ -123,24 +148,9 @@ export function TaskMenuItem(props: {
           props.hint !== undefined && props.hint !== ""
             ? "flex-start"
             : "center",
-        minHeight: inSheet()
-          ? sheetRowHeight
-          : touchScreen
-            ? touchRow
-            : props.hint !== undefined && props.hint !== ""
-              ? undefined
-              : (props.height ?? control.md),
-        paddingVertical:
-          props.hint !== undefined && props.hint !== ""
-            ? props.dense === true
-              ? space[4]
-              : space[8]
-            : 0,
-        paddingHorizontal: inSheet()
-          ? space[16]
-          : props.dense === true
-            ? space[8]
-            : space[12],
+        minHeight: resolveMinHeight(),
+        paddingVertical: resolvePaddingVertical(),
+        paddingHorizontal: resolvePaddingHorizontal(),
         gap: props.dense === true ? space[4] : space[8],
         ...props.style,
       }}

@@ -52,7 +52,7 @@ export function taskMatcher(query: string, names: ReadonlyMap<string, string>) {
     if (exact.some((number) => number !== task.number)) {
       return false;
     }
-    if (!terms.length) {
+    if (terms.length === 0) {
       return true;
     }
     const text =

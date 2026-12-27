@@ -177,14 +177,10 @@ export function createDescription(options: {
     },
   });
   queue.remember(options.attachments ?? []);
-  const local =
-    options.taskId !== undefined && options.taskId !== ""
-      ? undefined
-      : localUploads();
+  const taskId = options.taskId ?? "";
+  const local = taskId === "" ? localUploads() : undefined;
   const uploads: Uploads =
-    options.taskId !== undefined && options.taskId !== ""
-      ? queue.uploads(host, taskUploads(host, options.taskId))
-      : local!;
+    local ?? queue.uploads(host, taskUploads(host, taskId));
   const uploading = signal(0);
   let editor!: EditorHandle;
   function readLive(): string {
@@ -227,10 +223,10 @@ export function createDescription(options: {
   });
   effect(() => {
     editor.revision();
-    if (options.taskId !== undefined && options.taskId !== "") {
+    if (local === undefined) {
       queue.states();
     } else {
-      local!.revision();
+      local.revision();
     }
     let n = 0;
     for (const id of attachmentIdsInMarkdown(readLive())) {

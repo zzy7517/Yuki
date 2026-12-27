@@ -229,6 +229,8 @@ export function planNowThen(
 const openMinWidth = 48;
 const segmentWidth = 44;
 
+const kind = (): string => uiText("taskKind");
+
 export function TaskSummary(props: {
   task: BoardTaskView;
   subtasks?: BoardTaskView[];
@@ -243,7 +245,6 @@ export function TaskSummary(props: {
   const c = colors();
   const subtasks = (): BoardTaskView[] => props.subtasks ?? [];
   const plan = (): string => planNowThen(subtasks());
-  const kind = (): string => uiText("taskKind");
   const openTask = (): string =>
     uiText("taskCardOpenTask", { number: props.task.number });
   return (

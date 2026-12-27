@@ -84,7 +84,7 @@ export function BugReviewPicker(props: {
                   ? { enabled: true, tier: choice.tier }
                   : { enabled: true }),
               ...(props.value?.maxRounds !== undefined &&
-              Boolean(props.value?.maxRounds)
+              Boolean(props.value.maxRounds)
                 ? { maxRounds: props.value.maxRounds }
                 : {}),
             });

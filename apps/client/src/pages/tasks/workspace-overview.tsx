@@ -510,9 +510,9 @@ export function TaskWorkspaceOverview(props: {
   const rows = computed(() =>
     summary().results(filter(), props.query, props.names),
   );
-  const searching = (): boolean => !!props.query.trim();
+  const searching = (): boolean => props.query.trim() !== "";
   const narrowed = (): boolean =>
-    filter() !== "all" || !!props.activeFilters.length;
+    filter() !== "all" || props.activeFilters.length > 0;
   const seeToday = (): boolean =>
     !searching() && filter() === "attention" && summary().counts.today > 0;
   const emptyTitle = (): string => {
@@ -586,7 +586,7 @@ export function TaskWorkspaceOverview(props: {
           value={props.query}
           onChange={props.onQuery}
           onSubmit={() => {
-            const first = rows()[0];
+            const first = rows().at(0);
             if (searching() && first) {
               props.onOpen(first.task.id);
             }

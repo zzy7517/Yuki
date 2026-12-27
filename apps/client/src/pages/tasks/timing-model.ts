@@ -25,7 +25,7 @@ function taskTiming(entry: ClassifiedLeaderTask, now: number) {
     }
     return { start, end, duration: end - start };
   }
-  const live = archived !== true && task.archivedAt == null;
+  const live = archived !== true && typeof task.archivedAt !== "number";
   const running =
     live &&
     isExecutingRunStatus(task.runStatus) &&
@@ -94,9 +94,7 @@ export function timingStats(
     if (
       entry.archived === true ||
       task.archivedAt != null ||
-      (task.subtasks?.total !== undefined &&
-        Boolean(task.subtasks?.total) &&
-        task.runsWithChildren !== true)
+      ((task.subtasks?.total ?? 0) !== 0 && task.runsWithChildren !== true)
     ) {
       continue;
     }
@@ -181,7 +179,7 @@ export function timingRows(
       byExecutor.set(id, group);
     }
     const group =
-      entry.archived === true || entry.task.archivedAt != null
+      entry.archived === true || typeof entry.task.archivedAt === "number"
         ? "history"
         : entry.task.status === "later"
           ? "later"

@@ -76,6 +76,12 @@ export function StatusSelect(props: {
   /** The status itself; on a phone it opens the page's "Change status" sheet (`TaskDetailDialogs`). */
   const Trigger = (trigger: { pressable?: boolean }): JSX.Element => {
     const pressable = trigger.pressable;
+    const resolveHeight = (): number => {
+      if (pressable === true) {
+        return control.touch;
+      }
+      return plain() || dense() ? control.sm : control.md;
+    };
     return (
       <View
         role={pressable === true ? "button" : undefined}
@@ -96,12 +102,7 @@ export function StatusSelect(props: {
         }
         style={{
           ...row,
-          height:
-            pressable === true
-              ? control.touch
-              : plain() || dense()
-                ? control.sm
-                : control.md,
+          height: resolveHeight(),
           minWidth:
             pressable === true || plain() || props.quiet === true
               ? undefined
@@ -161,7 +162,11 @@ export function StatusSelect(props: {
           dense
           open={status()}
           onOpenChange={(next) => {
-            next ? open() : status.set(false);
+            if (next) {
+              open();
+            } else {
+              status.set(false);
+            }
           }}
           trigger={<Trigger />}
         >

@@ -201,14 +201,14 @@ export function TaskChatLayout(props: {
   });
   const chosen = signal("");
   const selected = () =>
-    bindings().find((one) => one.id === chosen()) ?? bindings()[0];
+    bindings().find((one) => one.id === chosen()) ?? bindings().at(0);
   const rootPath = (entry: {
     target: WorkspaceTarget;
     path: string | undefined;
   }): string | undefined =>
     centerController.knownRootPath(entry.target) ?? entry.path;
   const openFileInCenter = (): OpenReference | undefined => {
-    if (!links.open() || !bindings().length) {
+    if (!links.open() || bindings().length === 0) {
       return undefined;
     }
     return (file) => {
@@ -234,7 +234,7 @@ export function TaskChatLayout(props: {
     if (!item?.workspace) {
       return "";
     }
-    if (item.workspace.branch != null) {
+    if (typeof item.workspace.branch === "string") {
       return item.workspace.branch;
     }
     if (item.workspace.mode === "worktree") {
@@ -259,9 +259,7 @@ export function TaskChatLayout(props: {
       task.executionConversationId === undefined ||
       task.executionConversationId === "" ||
       !state.executor() ||
-      (task.children?.length !== undefined &&
-        Boolean(task.children?.length) &&
-        task.runsWithChildren !== true) ||
+      ((task.children?.length ?? 0) > 0 && task.runsWithChildren !== true) ||
       !host.can("conversations.switchTaskAgent")
     ) {
       return;
@@ -287,22 +285,22 @@ export function TaskChatLayout(props: {
     uiText(
       state.task()?.pinned === true ? "taskPriorityUnpin" : "taskPriorityPin",
     );
-  const togglePin = (): void => {
+  const togglePin = async (): Promise<void> => {
     const item = state.task();
     if (!item || !isTaskPinnable(item) || pinning()) {
       return;
     }
     pinning.set(true);
-    void host
-      .action(() =>
-        host.call("tasks", "update", {
+    try {
+      await host.action(async () => {
+        await host.call("tasks", "update", {
           taskId: props.id,
-          pinned: !(item.pinned === true),
-        }),
-      )
-      .finally(() => {
-        pinning.set(false);
+          pinned: item.pinned !== true,
+        });
       });
+    } finally {
+      pinning.set(false);
+    }
   };
   const title = (): string => `#${state.task()?.number} ${state.task()?.title}`;
   const context = (): string => {
@@ -317,7 +315,7 @@ export function TaskChatLayout(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const compact = (): boolean | undefined => state.phone() || props.docked;
+  const compact = (): boolean => state.phone() || props.docked === true;
   const header = (): JSX.Element => (
     <View testID="task-chat-context" style={{ flexShrink: 0 }}>
       <Header
@@ -327,7 +325,7 @@ export function TaskChatLayout(props: {
         compact={state.phone()}
         inset={state.phone() ? undefined : space[12]}
         end={space[8]}
-        gap={compact() === true ? 0 : space[8]}
+        gap={compact() ? 0 : space[8]}
         titleSlot={
           <Popover
             open={details()}
@@ -395,11 +393,11 @@ export function TaskChatLayout(props: {
                   disabled={pinning()}
                   onPress={() => {
                     details.set(false);
-                    togglePin();
+                    void togglePin();
                   }}
                 />
               </If>
-              <If when={compact() && !Boolean(state.task()?.archivedAt)}>
+              <If when={compact() && (state.task()?.archivedAt ?? 0) === 0}>
                 <Button
                   label={uiText("archive")}
                   icon="archive"
@@ -422,7 +420,7 @@ export function TaskChatLayout(props: {
           desktop={{ windowDrag: false }}
           style={{
             ...row,
-            gap: compact() === true ? 0 : space[4],
+            gap: compact() ? 0 : space[4],
             flexShrink: 0,
           }}
         >
@@ -431,7 +429,7 @@ export function TaskChatLayout(props: {
             {(item) => (
               <>
                 <If
-                  when={!Boolean(item().archivedAt)}
+                  when={(item().archivedAt ?? 0) === 0}
                   else={
                     <Button
                       label={uiText("unarchive")}
@@ -450,7 +448,7 @@ export function TaskChatLayout(props: {
                     compact
                     align="end"
                   />
-                  <If when={compact() !== true && canPinTask()}>
+                  <If when={!compact() && canPinTask()}>
                     <Button
                       testID="task-pin-button"
                       label={pinLabel()}
@@ -463,16 +461,18 @@ export function TaskChatLayout(props: {
                       hoverTone="ink"
                       size={actionSize()}
                       disabled={pinning()}
-                      onPress={togglePin}
+                      onPress={() => {
+                        void togglePin();
+                      }}
                     />
                   </If>
                   <If
                     when={
-                      compact() !== true &&
+                      !compact() &&
                       item().status !== "later" &&
                       item().status !== "done" &&
                       item().status !== "cancelled" &&
-                      (!Boolean(item().children?.length) ||
+                      ((item().children?.length ?? 0) === 0 ||
                         item().runsWithChildren === true) &&
                       host.can("tasks.update")
                     }
@@ -533,7 +533,7 @@ export function TaskChatLayout(props: {
                     }}
                   />
                 </If>
-                <If when={compact() !== true && !Boolean(item().archivedAt)}>
+                <If when={!compact() && (item().archivedAt ?? 0) === 0}>
                   <Button
                     label={uiText("archive")}
                     tooltip={uiText("archive")}
@@ -563,7 +563,7 @@ export function TaskChatLayout(props: {
       <If
         when={
           state.task()?.status === "in_review" &&
-          !Boolean(state.task()?.archivedAt) &&
+          (state.task()?.archivedAt ?? 0) === 0 &&
           pluginActionsOf(host).some((a) =>
             a.slots.includes("task.review_banner"),
           )

@@ -101,7 +101,7 @@ export function TaskDetailDialogs(props: {
       });
       return;
     }
-    archiveAhead(host, props.id);
+    void archiveAhead(host, props.id);
     archive.set(false);
     props.onClose();
   }
@@ -339,33 +339,45 @@ export function TaskDetailDialogs(props: {
  * take it back. A refused archive brings it back and says why in a toast, the dialog that asked
  * being gone by then.
  */
-function archiveAhead(host: ReturnType<typeof useHost>, taskId: string): void {
+async function archiveAhead(
+  host: ReturnType<typeof useHost>,
+  taskId: string,
+): Promise<void> {
   const archived = host.optimistic(taskId, { archivedAt: Date.now() }, () =>
     host.call("tasks", "archive", { taskId, stopRuns: false }),
   );
-  archived.catch((problem: unknown) => {
-    showToast({
-      title: uiText("taskArchiveFailed"),
-      body: problem instanceof Error ? problem.message : String(problem),
-      tone: "red",
-      action: {
-        label: uiText("retry"),
-        onPress: () => archiveAhead(host, taskId),
-      },
-    });
-  });
+  async function undo(): Promise<void> {
+    try {
+      await archived;
+      await host.optimistic(taskId, { archivedAt: null }, async () => {
+        await host.call("tasks", "unarchive", { taskId });
+      });
+    } catch {
+      // On refusal the optimistic change is rolled back by the host service.
+    }
+  }
   showToast({
     title: uiText("taskArchivedToast"),
     action: {
       label: uiText("undo"),
-      onPress: () =>
-        void archived
-          .then(() =>
-            host.optimistic(taskId, { archivedAt: null }, () =>
-              host.call("tasks", "unarchive", { taskId }),
-            ),
-          )
-          .catch(() => {}),
+      onPress: () => {
+        void undo();
+      },
     },
   });
+  try {
+    await archived;
+  } catch (error) {
+    showToast({
+      title: uiText("taskArchiveFailed"),
+      body: error instanceof Error ? error.message : String(error),
+      tone: "red",
+      action: {
+        label: uiText("retry"),
+        onPress: () => {
+          void archiveAhead(host, taskId);
+        },
+      },
+    });
+  }
 }

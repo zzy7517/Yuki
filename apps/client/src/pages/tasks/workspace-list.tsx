@@ -107,9 +107,7 @@ export function TaskWorkspaceList(props: {
     };
     const roots = props.items.filter(
       (task) =>
-        ((task.subtasks?.total !== undefined &&
-          Boolean(task.subtasks?.total)) ||
-          children.has(task.id)) &&
+        ((task.subtasks?.total ?? 0) !== 0 || children.has(task.id)) &&
         atTop(task),
     );
     const groups = roots

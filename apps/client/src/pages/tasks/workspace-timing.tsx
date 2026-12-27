@@ -557,7 +557,8 @@ function TimingRow(props: {
       .join(" · ");
   };
   const later = (): boolean => props.item.group === "later";
-  const collapsible = (): boolean => later() && !!props.onToggleLater;
+  const collapsible = (): boolean =>
+    later() && props.onToggleLater !== undefined;
   const showWait = (): boolean =>
     timing().pending || timing().reviewMs !== undefined;
   const values = (): JSX.Element => (
@@ -723,7 +724,7 @@ export function TimingBoard(props: {
         .rows.filter((row) => row.timing.pending)
         .map((row) => [row.entry.task.id, row.timing.reviewMs] as const),
     );
-    if (!pending.size) {
+    if (pending.size === 0) {
       return [];
     }
     return needsYou(host, props.now)

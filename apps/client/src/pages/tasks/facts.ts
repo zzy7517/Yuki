@@ -160,11 +160,7 @@ export function dependentsOf(
 }
 
 export function isWaiting(task: BoardTaskView): boolean {
-  return (
-    task.status === "todo" &&
-    task.waitingOn?.length !== undefined &&
-    Boolean(task.waitingOn?.length)
-  );
+  return task.status === "todo" && (task.waitingOn?.length ?? 0) > 0;
 }
 
 /**

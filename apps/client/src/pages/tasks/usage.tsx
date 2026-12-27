@@ -1,4 +1,4 @@
-import { type TextVariant, colors, Label, row, space, weight } from "../../ui";
+import { type TextVariant, Label, row, space } from "../../ui";
 import type {
   BoardTaskView,
   TaskTokenTotals,
@@ -75,11 +75,7 @@ export function breakdown(totals: TaskTokenTotals, exact = false): string {
 export function cardUsage(
   task: BoardTaskView,
 ): { brief: TaskUsageBrief; withSubtasks: boolean } | undefined {
-  if (
-    task.subtasks?.total !== undefined &&
-    Boolean(task.subtasks?.total) &&
-    task.usageWithSubtasks
-  ) {
+  if ((task.subtasks?.total ?? 0) !== 0 && task.usageWithSubtasks) {
     return { brief: task.usageWithSubtasks, withSubtasks: true };
   }
   return task.usage ? { brief: task.usage, withSubtasks: false } : undefined;
@@ -102,7 +98,7 @@ export function useLiveRate(session: () => string | null | undefined) {
       `sessions.${id}`,
       "metrics",
     )?.tokensPerSec;
-    if (rate === undefined || !Boolean(rate) || !Number.isFinite(rate)) {
+    if (rate === undefined || rate === 0 || !Number.isFinite(rate)) {
       return undefined;
     }
     return Math.round(rate * 10) / 10;
@@ -203,11 +199,12 @@ export function UsageLine(props: {
   const usage = ():
     | { brief: TaskUsageBrief; withSubtasks: boolean }
     | undefined => (usageShown() ? cardUsage(props.task) : undefined);
-  const rate = useLiveRate(() =>
-    props.rate === true && usage() && !usage()!.withSubtasks
-      ? usage()!.brief.liveSessionId
-      : undefined,
-  );
+  const rate = useLiveRate(() => {
+    const current = props.rate === true ? usage() : undefined;
+    return current?.withSubtasks === false
+      ? current.brief.liveSessionId
+      : undefined;
+  });
   return (
     <If when={usage()}>
       {(current) => (
