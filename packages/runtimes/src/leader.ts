@@ -43,12 +43,15 @@ export const YUKI_MCP_BRIDGE_NAME = "yuki";
 /** Built-in embedded browser MCP server name (allowed for Workers and ordinary chats, forbidden for Leaders). */
 export const YUKI_BROWSER_MCP_NAME = "yuki-browser";
 
+/** Built-in computer use MCP server name (Workers and ordinary chats on the Mac the host runs on; forbidden for Leaders). */
+export const YUKI_COMPUTER_MCP_NAME = "yuki-computer";
+
 /** Whether an MCP server name is permitted on a Leader session (strictly `yuki` alone). */
 export function isLeaderAllowedMcpServer(name: string): boolean {
   return name === YUKI_MCP_BRIDGE_NAME;
 }
 
-/** Strip every MCP server forbidden on Leader sessions (including `yuki-browser` and catalog servers). */
+/** Strip every MCP server forbidden on Leader sessions (including `yuki-browser`, `yuki-computer` and catalog servers). */
 export function filterLeaderMcpServers<T extends { readonly name: string }>(
   servers: readonly T[],
 ): T[] {
@@ -164,6 +167,7 @@ export function leaderOptions(
           "Task",
           "Skill",
           `mcp__${YUKI_BROWSER_MCP_NAME}`,
+          `mcp__${YUKI_COMPUTER_MCP_NAME}`,
           ...(asks ? [] : ["AskUserQuestion"]),
         ],
       };

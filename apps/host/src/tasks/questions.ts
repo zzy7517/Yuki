@@ -383,10 +383,15 @@ export class TaskQuestions {
    * which is what carries the executor on: it is steered into the run that asked if that run is
    * still going, and wakes a run of the same session if it has ended. Answering one that is not
    * waiting any more changes nothing, and says so.
+   *
+   * `words` is for a question whose answers are the host's own (a computer use approval): the
+   * sentence that then goes on the timeline in the user's name says what they decided, where
+   * otherwise it would be the option's label alone.
    */
   async answer(
     id: string,
     response: InboxResponse,
+    options: { words?: ((response: InboxResponse) => string) | undefined } = {},
   ): Promise<{ interaction: InteractionView; answered: boolean }> {
     const { board, runner } = this.#deps;
     const row = this.#row(id);
@@ -432,7 +437,10 @@ export class TaskQuestions {
           "one option may be picked for this question: pick one, or answer in your own words",
         );
     }
-    const text = answerText(response);
+    const text =
+      options.words === undefined
+        ? answerText(response)
+        : options.words(response);
     if (text === "")
       throw new Error(
         "an answer is one of the options, or some words: neither was given",

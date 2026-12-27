@@ -204,6 +204,7 @@ export class Sessions {
       onUsage?: SessionServices["onUsage"];
       conversationTools?: SessionServices["conversationTools"];
       browserTools?: SessionServices["browserTools"];
+      computerTools?: SessionServices["computerTools"];
       /** Resolve project settings once for both local and SSH sessions. */
       projectSettings?:
         | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
@@ -1299,7 +1300,7 @@ export class Sessions {
         signal.throwIfAborted();
         const taken = await this.#rejoin(record, agent, signal, {
           tools: acquired.tools,
-          browserServer: acquired.browserServer,
+          builtinServers: acquired.builtinServers,
           taskRunId: options?.taskRunId,
           observing: options?.observe === true,
         });

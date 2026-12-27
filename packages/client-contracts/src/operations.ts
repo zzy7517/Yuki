@@ -22,6 +22,11 @@ import type { ArtifactArgs, ArtifactResults } from "./artifacts";
 import type { BrowserHostArgs, BrowserHostResults } from "./browser";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
+import {
+  COMPUTER_USE_ACTIONS,
+  type ComputerUseArgs,
+  type ComputerUseResults,
+} from "./computer-use";
 import type { SessionBreakdownResult } from "./context-usage";
 import type {
   HostPluginsArgs,
@@ -291,6 +296,7 @@ export const OPERATION_ACTIONS = {
     "createPairingCode",
     "revokeDevice",
   ],
+  computerUse: COMPUTER_USE_ACTIONS,
   runtimeProfiles: ["create", "update", "delete"],
   rustAcceleration: [
     "status",
@@ -478,6 +484,7 @@ export interface OperationResults extends UnknownResults {
   browserHost: BrowserHostResults;
   collaboration: CollaborationResults;
   channels: ChannelResults;
+  computerUse: ComputerUseResults;
   conversations: ConversationResults;
   inbox: InboxResults;
   machines: MachinesResults;
@@ -581,6 +588,7 @@ export interface OperationArgs extends UnknownArgs {
   browserHost: BrowserHostArgs;
   collaboration: CollaborationArgs;
   channels: ChannelArgs;
+  computerUse: ComputerUseArgs;
   conversations: ConversationArgs;
   inbox: InboxArgs;
   machines: MachinesArgs;

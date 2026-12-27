@@ -57,6 +57,7 @@ export {
   leaderOptions,
   leaderRefusal,
   YUKI_BROWSER_MCP_NAME,
+  YUKI_COMPUTER_MCP_NAME,
   YUKI_MCP_BRIDGE_NAME,
 } from "./leader";
 export {

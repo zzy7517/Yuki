@@ -87,6 +87,10 @@ export class HostResources {
     await finish(() => this.mcp?.stop(), "mcp");
     release(() => this.skills?.stop());
     await finish(() => product?.tasks.browsers.dispose(), "browser");
+    // The helper is asked to shut down and waited for before the host is gone for good.
+    await finish(async () => {
+      await product?.computerUse?.dispose();
+    }, "computer-use");
     await finish(() => this.pipe?.stop());
     release(() => product?.dispose());
     if (!this.productOwnsSsh) release(() => this.ssh?.dispose());

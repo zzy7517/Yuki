@@ -122,6 +122,8 @@ import {
 } from "./task-workspace";
 import { TaskTerminals } from "./terminal";
 import { serveBrowserMcpTools } from "../mcp/browser";
+import { serveComputerMcpTools } from "../mcp/computer";
+import type { ComputerUse } from "../computer";
 import { attachSshBrowserNodes } from "../ssh/browsers";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
@@ -345,6 +347,8 @@ export interface TasksDeps {
         "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
       >
     | undefined;
+  /** Computer use on this Mac (`computer/index.ts`); absent where the host is not on one. */
+  computerUse?: ComputerUse | undefined;
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
   /** Optional Leader facts delta store so `get_task` advances read cursors on full reads. */
@@ -706,6 +710,13 @@ export class Tasks {
           this.#inbox.syncTask(taskId, this.board, this.#questions);
         deps.wire.pushNow("inbox");
       },
+    });
+    // A computer use approval in a task's session is one of these questions: the board is what
+    // carries its answer, and what says when the run that asked was stopped.
+    deps.computerUse?.approvals.attachTasks({
+      questions: this.#questions,
+      workingRun: (taskId) => this.#runner.workingRunOf(taskId)?.id,
+      runStatus: (runId) => this.#runs.get(runId)?.status,
     });
     this.#offs.push(deps.drafts.listen((event) => this.#inbox.draft(event)));
     this.#archiver = new TaskArchiver({
@@ -1309,6 +1320,159 @@ export class Tasks {
       agentLabel: () => this.#deps.agents.get(agentId)?.name,
       isLeader,
     });
+  }
+
+  /**
+   * Built-in `yuki-computer` MCP server for a non-Leader Worker or ordinary conversation session
+   * on this machine. Refuses what `serveBrowserTools` refuses (Leader, the global Leader's door,
+   * an isolated conversation) and, beyond it, a session whose agent is on another machine: the
+   * helper is on this one and nowhere else. Served only while the switch is on: the helper is
+   * started for a session that may use it (the session waits for its handshake, bounded by the
+   * connect time), and the tools are what the handshake says; each tool handler asks again at
+   * call time.
+   */
+  async serveComputerTools(
+    agentId: string,
+    _conversationId: string | null,
+    scope?: {
+      projectId?: string;
+      chat: () => string | null;
+      isLeader: () => boolean;
+      sessionId: string;
+      taskId: string | null;
+    },
+  ): Promise<TaskToolServer | undefined> {
+    const computer = this.#deps.computerUse;
+    if (computer === undefined || scope === undefined) {
+      return undefined;
+    }
+    const conversationIdOf = (): string | null => scope.chat();
+    const isLeader = (): boolean => {
+      if (scope.isLeader()) {
+        return true;
+      }
+      const door = this.#deps.globalLeader?.();
+      const cid = conversationIdOf();
+      return (
+        door !== null &&
+        door !== undefined &&
+        cid !== null &&
+        door.conversationId === cid
+      );
+    };
+    if (isLeader()) {
+      return undefined;
+    }
+    const currentId = conversationIdOf();
+    const conversation =
+      currentId === null ? undefined : this.#deps.conversations.get(currentId);
+    const policy =
+      conversation === undefined
+        ? undefined
+        : describeConversation(
+            conversation,
+            this.#deps.projects.get(conversation.projectId),
+          );
+    if (policy?.mcpTools === "none") {
+      return undefined;
+    }
+    if (
+      conversation === undefined &&
+      (scope.projectId === undefined || currentId !== null)
+    ) {
+      return undefined;
+    }
+    // The session's machine is the agent's: an agent pinned to any other has its sessions there.
+    const local = (): boolean =>
+      onThisHost(
+        this.#deps.primary.id,
+        this.#deps.agents.get(agentId)?.machineId,
+      );
+    if (!local()) {
+      return undefined;
+    }
+    // Only now is the helper started: a session that came this far is one that would be served,
+    // so none is started for a Leader's, an isolated conversation's, or another machine's.
+    if (!(await computer.connect()) || !computer.offered()) {
+      return undefined;
+    }
+
+    const resolveOwner = (): Owner => {
+      const cid = conversationIdOf();
+      if (cid === null) {
+        throw new Refusal(
+          "no_workspace",
+          "No active conversation for computer use",
+        );
+      }
+      const chat = this.#deps.conversations.get(cid);
+      if (chat === undefined) {
+        throw new Refusal("no_workspace", "The conversation is gone");
+      }
+      if (
+        describeConversation(chat, this.#deps.projects.get(chat.projectId))
+          .mcpTools === "none"
+      ) {
+        throw new Refusal(
+          "computer_policy_denied",
+          "Computer use is disabled for this isolated conversation",
+        );
+      }
+      if (chat.taskId !== undefined) {
+        return chat.taskId;
+      }
+      return { conversationId: cid };
+    };
+    const chatOf = (): string | null => {
+      try {
+        const owner = resolveOwner();
+        return typeof owner === "string"
+          ? (this.#deps.conversations.taskChatId(owner) ?? null)
+          : owner.conversationId;
+      } catch {
+        return null;
+      }
+    };
+    // The model's turn under way: a task's run, or the reply a chat is writing.
+    /** The owner, or nothing when there is none to operate in now. */
+    const ownerOrNull = (): Owner | undefined => {
+      try {
+        return resolveOwner();
+      } catch {
+        return undefined;
+      }
+    };
+    const turnId = (): string | undefined => {
+      const owner = ownerOrNull();
+      if (owner === undefined) {
+        return undefined;
+      }
+      return typeof owner === "string"
+        ? this.#runner.workingRunOf(owner)?.id
+        : this.#deps.engine.writingIn(owner.conversationId, agentId);
+    };
+    const session = computer.session(
+      {
+        sessionId: scope.sessionId,
+        agentId,
+        conversationId: chatOf() ?? "",
+        taskId: scope.taskId,
+        clientId:
+          scope.taskId === null
+            ? `session:${scope.sessionId}`
+            : `task:${scope.taskId}:${scope.sessionId}`,
+      },
+      turnId,
+      chatOf,
+    );
+    const served = await serveComputerMcpTools({
+      computer,
+      session,
+      owner: resolveOwner,
+      isLeader,
+      local,
+    });
+    return served;
   }
 
   /** One OAR server per session. The conversation determines tool scope
@@ -2172,7 +2336,14 @@ export class Tasks {
       createWorkspaceSession: this.#createWorkspaceSession.bind(this),
       listWorkspaceSessions: this.#listWorkspaceSessions.bind(this),
     });
-    registerInboxOps(offs, this.#deps, board, this.#inbox, this.#questions);
+    registerInboxOps(
+      offs,
+      this.#deps,
+      board,
+      this.#inbox,
+      this.#questions,
+      this.#deps.computerUse?.approvals,
+    );
 
     // Runs are taken once everything a run tells is there to be told.
     if (this.#deps.runs !== false) this.#runner.attach();
