@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { testThemes, themeStorage } from "./theme-storage";
 
@@ -41,14 +42,18 @@ for (const [layout, width, height] of [
         app.shows("text:/The host goes on serving until the restart/"),
       ).toBe(true);
       expect(app.shows("text:/pnpm install --frozen-lockfile/")).toBe(true);
-      for (const step of steps) expect(app.count(`text:${step}`)).toBe(1);
+      for (const step of steps) {
+        expect(app.count(`text:${step}`)).toBe(1);
+      }
       orders[skin] = app.texts().filter((line) => steps.includes(line));
       // The host still serves: the update can be ended from here.
       expect(app.shows("label:Cancel update")).toBe(true);
       app.dispose();
     }
-    const baseline = orders[testThemes[0]!]!;
-    for (const skin of testThemes) expect(orders[skin]).toEqual(baseline);
+    const baseline = expectPresent(orders[expectPresent(testThemes[0])]);
+    for (const skin of testThemes) {
+      expect(orders[skin]).toEqual(baseline);
+    }
     expect(baseline).toEqual(steps);
   });
 }
@@ -70,8 +75,9 @@ test("under way, installing: the steps before are done, the one at hand is marke
     "building",
     "restarting",
     "verifying",
-  ])
+  ]) {
     expect(app.shows(`id:upgrade-step-${id}`)).toBe(true);
+  }
   // How long it has been, and that the window comes back by itself.
   expect(app.shows("text:/reconnects by itself when the host is back/")).toBe(
     true,
@@ -115,7 +121,7 @@ test("the host away: said so, still trying, and nothing to cancel", async () => 
   });
   await app.waitFor("text:/Still trying to reconnect/");
   expect(app.shows("label:Cancel update")).toBe(false);
-  await app.clock!.runFor(301000);
+  await expectPresent(app.clock).runFor(301_000);
   expect(app.shows("text:/Check the host terminal/")).toBe(true);
   expect(app.shows("text:Updating the host")).toBe(true);
   expect(app.shows("id:upgrade-failed-restarting")).toBe(false);
@@ -184,18 +190,21 @@ for (const [state, words] of Object.entries(endings)) {
       },
     });
     await app.waitFor(`text:${words.title}`);
-    if (words.body !== undefined)
+    if (words.body !== undefined) {
       expect(app.shows(`text:/${words.body}/`)).toBe(true);
-    if (state === "cancelled" || state === "failed")
+    }
+    if (state === "cancelled" || state === "failed") {
       expect(app.shows("id:upgrade-failed-installing")).toBe(
         state === "failed",
       );
-    if (state === "done")
+    }
+    if (state === "done") {
       expect(app.shows("text:/Reloading this page/")).toBe(false);
+    }
     expect(app.shows("label:Cancel update")).toBe(false);
     await app.press(`label:${words.button}`);
     // The way on puts the screen away: the steps are gone with it.
-    await app.waitUntil(() => !app.shows(`text:${steps[0]!}`));
+    await app.waitUntil(() => !app.shows(`text:${expectPresent(steps[0])}`));
   });
 }
 
@@ -215,8 +224,9 @@ test("verified update: the success title and all six marks agree", async () => {
     "building",
     "restarting",
     "verifying",
-  ])
+  ]) {
     expect(app.shows(`id:upgrade-done-${phase}`)).toBe(true);
+  }
 });
 
 const attempt = {
@@ -251,22 +261,22 @@ test("restart, disconnect, check, done: ask the page once, allow a manual retry"
     network: { "*/upgrade/status": () => replies.shift() ?? { body: done } },
   });
   await app.waitFor("text:Updating the host");
-  await app.clock!.runFor(650);
+  await expectPresent(app.clock).runFor(650);
   expect(app.shows("text:/Still trying to reconnect/")).toBe(true);
-  await app.clock!.runFor(600);
+  await expectPresent(app.clock).runFor(600);
   expect(app.shows("text:Updating the host")).toBe(true);
   expect(app.shows("text:/Still trying to reconnect/")).toBe(false);
   expect(app.host.calls().length).toBe(0);
-  await app.clock!.runFor(600);
+  await expectPresent(app.clock).runFor(600);
   await app.waitFor("text:Host updated to 5e6f53f");
   expect(app.shows("id:upgrade-done-verifying")).toBe(true);
   expect(app.shows("label:Reload")).toBe(false);
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.host.calls()).toEqual([
     { name: "reloadAfterUpgrade", data: "u1" },
   ]);
   // Navigation didn't happen. Another poll must neither retry nor hide the instructions.
-  await app.clock!.runFor(22000);
+  await expectPresent(app.clock).runFor(22_000);
   expect(app.host.calls().length).toBe(1);
   expect(app.shows("text:/refresh this tab/")).toBe(true);
   await app.press("label:Reload");
@@ -279,7 +289,7 @@ test("a fresh page reading an old success does not reload", async () => {
     network: { "*/upgrade/status": { body: done } },
   });
   await app.waitFor("id:sent");
-  await app.clock!.runFor(23000);
+  await expectPresent(app.clock).runFor(23_000);
   expect(app.shows("id:upgrade-overlay")).toBe(false);
   expect(app.host.calls().length).toBe(0);
 });
@@ -304,14 +314,14 @@ test("a failed check rolls back, shows why and stays dismissed on the next poll"
     },
   });
   await app.waitFor("text:Updating the host");
-  await app.clock!.runFor(650);
+  await expectPresent(app.clock).runFor(650);
   expect(app.shows("text:/Putting 159c2bc back/")).toBe(true);
-  await app.clock!.runFor(600);
+  await expectPresent(app.clock).runFor(600);
   await app.waitFor("text:/went back to 159c2bc/");
   expect(app.shows("id:upgrade-failed-verifying")).toBe(true);
   expect(app.shows("text:it stopped answering /up")).toBe(true);
   await app.press("label:Back to Yuki");
-  await app.clock!.runFor(22000);
+  await expectPresent(app.clock).runFor(22_000);
   expect(app.shows("id:upgrade-overlay")).toBe(false);
   expect(app.host.calls().length).toBe(0);
 });
@@ -329,7 +339,7 @@ test("a rejected page reload offers browser instructions without changing the ho
     },
   });
   await app.waitFor("text:Host updated to b2c3d4e");
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   expect(app.shows("text:/refresh this tab/")).toBe(true);
   expect(app.shows("id:upgrade-done-verifying")).toBe(true);
   expect(app.shows("label:Reload")).toBe(true);
@@ -400,12 +410,14 @@ for (const [name, result, title, failed] of [
       },
     });
     await app.waitFor("text:Updating the host");
-    await app.clock!.runFor(2300);
+    await expectPresent(app.clock).runFor(2300);
     expect(app.shows(`text:${title}`)).toBe(true);
-    if (title === "Host update unconfirmed")
+    if (title === "Host update unconfirmed") {
       expect(app.shows("text:/Check the running host commit/")).toBe(true);
-    for (const phase of ["restarting", "verifying"])
+    }
+    for (const phase of ["restarting", "verifying"]) {
       expect(app.shows(`id:upgrade-failed-${phase}`)).toBe(phase === failed);
+    }
     expect(app.shows("id:upgrade-done-verifying")).toBe(false);
     expect(app.host.calls().length).toBe(0);
     await app.press("label:Back to Yuki");
@@ -421,9 +433,9 @@ test("an empty status keeps watching for the next update", async () => {
   });
   await app.waitFor("id:sent");
   expect(app.shows("id:upgrade-overlay")).toBe(false);
-  await app.clock!.runFor(20500);
+  await expectPresent(app.clock).runFor(20_500);
   expect(app.shows("text:Updating the host")).toBe(true);
-  await app.clock!.runFor(1200);
+  await expectPresent(app.clock).runFor(1200);
   expect(app.host.calls().length).toBe(1);
 });
 
@@ -435,9 +447,9 @@ test("macOS: a verified host update leaves the app open and explains how to upda
     network: { "*/upgrade/status": () => replies.shift() ?? { body: done } },
   });
   await app.waitFor("id:upgrade-overlay");
-  await app.clock!.runFor(650);
+  await expectPresent(app.clock).runFor(650);
   expect(app.shows("text:/Still trying to reconnect/")).toBe(true);
-  await app.clock!.runFor(23000);
+  await expectPresent(app.clock).runFor(23_000);
   expect(app.host.calls()).toEqual([]);
   expect(app.texts()).toContain("Host updated to 5e6f53f");
   expect(
@@ -448,7 +460,7 @@ test("macOS: a verified host update leaves the app open and explains how to upda
     ),
   ).toBe(true);
   await app.press("label:Back to Yuki");
-  await app.clock!.runFor(22000);
+  await expectPresent(app.clock).runFor(22_000);
   expect(app.shows("id:upgrade-overlay")).toBe(false);
 });
 
@@ -471,15 +483,21 @@ for (const first of ["result", "hello", "resume"]) {
     });
     await app.waitFor("id:upgrade-overlay");
     await app.press("label:Drop");
-    await app.clock!.runFor(1000);
-    if (first === "hello") await app.press("label:Greet");
+    await expectPresent(app.clock).runFor(1000);
+    if (first === "hello") {
+      await app.press("label:Greet");
+    }
     finished = true;
-    await app.clock!.runFor(1500);
+    await expectPresent(app.clock).runFor(1500);
     await app.press("label:Back to Yuki");
     // The first five sockets time out. The background retry opens a fresh wire.
-    if (first === "resume") await app.clock!.runFor(127000);
-    if (first !== "hello") await app.press("label:Greet");
-    await app.clock!.runFor(22000);
+    if (first === "resume") {
+      await expectPresent(app.clock).runFor(127000);
+    }
+    if (first !== "hello") {
+      await app.press("label:Greet");
+    }
+    await expectPresent(app.clock).runFor(22_000);
     expect(app.texts()).toContain("check");
     expect(app.texts()).toContain("Host running b2c3d4e");
     expect(app.shows("text:/main · b2c3d4e/")).toBe(true);
@@ -521,7 +539,7 @@ for (const [state, title] of [
     await app.waitFor(`text:${title}`);
     expect(app.shows("id:upgrade-done-verifying")).toBe(false);
     await app.press("label:Back to Yuki");
-    await app.clock!.runFor(22000);
+    await expectPresent(app.clock).runFor(22_000);
     expect(app.texts()).toContain(`Last update · ${title}`);
     expect(app.texts()).toContain("start | check");
     expect(app.shows("id:upgrade-overlay")).toBe(false);
@@ -539,7 +557,7 @@ test("macOS: an ordinary reconnect does not fetch the upstream again", async () 
   await app.waitFor("id:update-checkout");
   for (let i = 0; i < 2; i++) {
     await app.press("label:Drop");
-    await app.clock!.runFor(1000);
+    await expectPresent(app.clock).runFor(1000);
     await app.press("label:Greet");
   }
   expect(app.texts().some((line) => line.split(" | ").includes("check"))).toBe(

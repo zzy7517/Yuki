@@ -32,8 +32,12 @@ export interface CommandOptions {
  * spaces; refused otherwise, since what it would run is not what was meant.
  */
 export function shellWord(word: string): string {
-  if (!/[\s"&|<>^%`()!$;?*\[\]{}]/.test(word)) return word;
-  if (!/["&|<>^%`()!$;?*\[\]{}\r\n]/.test(word)) return `"${word}"`;
+  if (!/[\s"&|<>^%`()!$;?*\[\]{}]/u.test(word)) {
+    return word;
+  }
+  if (!/["&|<>^%`()!$;?*\[\]{}\r\n]/u.test(word)) {
+    return `"${word}"`;
+  }
   throw new Error(
     `cannot be given to the shell as meant: ${JSON.stringify(word)}; run pnpm by its full path`,
   );
@@ -49,13 +53,16 @@ function lines(
   stream.setEncoding("utf8");
   stream.on("data", (chunk: string) => {
     held += chunk;
-    const parts = held.split(/\r?\n/);
+    const parts = held.split(/\r?\n/u);
     held = parts.pop() ?? "";
-    for (const part of parts)
+    for (const part of parts) {
       if (part.trim() !== "") give(part.slice(0, 400), which);
+    }
   });
   stream.on("end", () => {
-    if (held.trim() !== "") give(held.slice(0, 400), which);
+    if (held.trim() !== "") {
+      give(held.slice(0, 400), which);
+    }
   });
 }
 
@@ -70,7 +77,7 @@ export function command(
   options: CommandOptions,
 ): Promise<CommandEnd> {
   return new Promise((resolve, reject) => {
-    if (options.signal?.aborted) {
+    if (options.signal?.aborted === true) {
       resolve({ code: 1, ended: "stopped" });
       return;
     }
@@ -95,19 +102,26 @@ export function command(
       ended = why;
       if (process.platform === "win32") {
         // There a signal ends the program alone, not what it started: the whole tree goes.
-        if (child.pid !== undefined)
+        if (child.pid !== undefined) {
           spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
           });
+        }
         return;
       }
       child.kill("SIGTERM");
       // One that does not hear a term is ended all the same, a little later.
-      setTimeout(() => child.kill("SIGKILL"), 5_000).unref();
+      setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 5000).unref();
     };
-    const timer = setTimeout(() => stop("timeout"), options.ms);
-    const aborted = (): void => stop("stopped");
+    const timer = setTimeout(() => {
+      stop("timeout");
+    }, options.ms);
+    const aborted = (): void => {
+      stop("stopped");
+    };
     options.signal?.addEventListener("abort", aborted, { once: true });
     if (options.line !== undefined) {
       lines(child.stdout!, "out", options.line);

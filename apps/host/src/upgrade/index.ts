@@ -35,14 +35,15 @@ import type {
   UpgradeCheckView,
   UpgradeRemoteView,
   UpgradeStatusView,
+  SshProgram,
 } from "@yuki/client-contracts";
-import type { SshProgram } from "@yuki/client-contracts";
+
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import process from "node:process";
-import type { Wire } from "../pipe/wire-service";
-import { op, Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { op, Refusal } from "@yuki/host-core/wire";
 import {
   type Branch,
   branchOf,
@@ -97,11 +98,11 @@ export interface UpgradeTimings {
 const TIMINGS: UpgradeTimings = {
   fetchMs: 60_000,
   waitMs: 600_000,
-  pollMs: 2_000,
+  pollMs: 2000,
   installMs: 900_000,
   buildMs: 600_000,
   dryRunMs: 30_000,
-  pingMs: 3_000,
+  pingMs: 3000,
   handMs: 10_000,
 };
 
@@ -134,8 +135,12 @@ export function remoteStanding(
   version: string | null | undefined,
   build: string | null,
 ): UpgradeRemoteView["state"] {
-  if (program == null || program.status === "failed") return "offline";
-  if (program.status === "update-pending") return "pending";
+  if (program == null || program.status === "failed") {
+    return "offline";
+  }
+  if (program.status === "update-pending") {
+    return "pending";
+  }
   return build !== null && version === build ? "current" : "older";
 }
 
@@ -149,12 +154,13 @@ export function pnpmCommand(
   pnpm: string,
   platform: NodeJS.Platform = process.platform,
 ): { program: string; before: string[]; shell: boolean } {
-  if (/\.[cm]?js$/i.test(pnpm))
+  if (/\.[cm]?js$/iu.test(pnpm)) {
     return { program: process.execPath, before: [pnpm], shell: false };
+  }
   return {
     program: pnpm,
     before: [],
-    shell: platform === "win32" && !/[\\/]/.test(pnpm),
+    shell: platform === "win32" && !/[\\/]/u.test(pnpm),
   };
 }
 
@@ -172,8 +178,9 @@ export function supervisorFromEnv(
   const token = env[SUPERVISOR_TOKEN];
   delete env[SUPERVISOR_URL];
   delete env[SUPERVISOR_TOKEN];
-  if (url === undefined || token === undefined || url === "" || token === "")
+  if (url === undefined || token === undefined || url === "" || token === "") {
     return undefined;
+  }
   return { url, token };
 }
 
@@ -238,8 +245,11 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
       signal.removeEventListener("abort", stop);
       resolve();
     }, ms);
-    if (signal.aborted) stop();
-    else signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) {
+      stop();
+    } else {
+      signal.addEventListener("abort", stop, { once: true });
+    }
   });
 
 const short = (commit: string): string => commit.slice(0, 7);
@@ -321,7 +331,9 @@ export class Upgrader {
   /** The supervisor's answer to one request: whether it was taken. */
   #ask(path: string, body: unknown, ms: number): Promise<boolean> {
     const supervisor = this.#options.supervisor;
-    if (supervisor === undefined) return Promise.resolve(false);
+    if (supervisor === undefined) {
+      return Promise.resolve(false);
+    }
     return fetch(new URL(path, supervisor.url), {
       method: body === undefined ? "GET" : "POST",
       headers: {
@@ -368,7 +380,7 @@ export class Upgrader {
       error: null,
     };
     const branch = await branchOf(git);
-    if (branch === null)
+    if (branch === null) {
       return {
         ...view,
         busy: this.#options.busy(),
@@ -378,6 +390,7 @@ export class Upgrader {
         reason:
           'this host does not run from a git working tree, so it cannot update itself: update it by hand and start it again with "pnpm start"',
       };
+    }
     view.commit = branch.commit;
     view.branch = branch.branch;
     view.commitAt = branch.commitAt;
@@ -447,6 +460,48 @@ export class Upgrader {
     return (await this.#options.remotes?.()) ?? [];
   }
 
+  /** Read-only proof for a desktop installer while the app and host speak different protocols.
+   * Never fetch, reveal the working tree contents, or treat a failed status lookup as clean. */
+  async verifyInstallation(
+    running: string | null,
+  ): Promise<{ id: string; commit: string } | undefined> {
+    const result = this.status();
+    if (
+      running === null ||
+      running === "" ||
+      result?.state !== "done" ||
+      result.phase !== "verifying" ||
+      result.failedPhase ||
+      (result.error !== undefined && result.error !== "") ||
+      result.to !== running ||
+      result.from === running
+    ) {
+      return undefined;
+    }
+    const git = this.#git();
+    const status = await git([
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=normal",
+    ]);
+    if (
+      status.code !== 0 ||
+      status.out !== "" ||
+      (await head(git)) !== running
+    ) {
+      return undefined;
+    }
+    const current = this.status();
+    if (
+      current?.id !== result.id ||
+      current.state !== "done" ||
+      current.to !== running
+    ) {
+      return undefined;
+    }
+    return { id: result.id, commit: running };
+  }
+
   /** The last upgrade and how it stands, from the status file. */
   status(): UpgradeStatusView | undefined {
     return readUpgradeStatus(this.#options.dataDir, this.#now());
@@ -461,9 +516,10 @@ export class Upgrader {
   async start(force: boolean, release?: string): Promise<{ id: string }> {
     this.#refuseUnderWay();
     const view = await this.check();
-    if (view.error !== null)
+    if (view.error !== null) {
       throw new Refusal("upgrade_check_failed", view.error);
-    if (view.blocked !== null)
+    }
+    if (view.blocked !== null) {
       throw new Refusal(
         "upgrade_blocked",
         view.reason ?? "this checkout cannot be updated from here",
@@ -471,18 +527,21 @@ export class Upgrader {
           ...(view.dirty.length > 0 ? { detail: view.dirty.join("\n") } : {}),
         },
       );
-    if (!view.available || view.target === null || view.commit === null)
+    }
+    if (!view.available || view.target === null || view.commit === null) {
       throw new Refusal(
         "upgrade_up_to_date",
         `${view.branch ?? "the checkout"} is already at its upstream (${short(view.commit ?? "")})`,
       );
+    }
     // The client can constrain the host's choice, never select a different
     // revision for the host to build, including an intermediate commit.
-    if (release !== undefined && release !== view.target)
+    if (release !== undefined && release !== view.target) {
       throw new Refusal(
         "upgrade_blocked",
         "The release does not match the upstream tip.",
       );
+    }
     this.#refuseUnderWay();
     const run: Run = {
       id: randomUUID(),
@@ -515,7 +574,9 @@ export class Upgrader {
   #refuseUnderWay(): void {
     const way =
       this.#run === undefined ? upgradeUnderWay(this.#options.dataDir) : "yes";
-    if (way === "no") return;
+    if (way === "no") {
+      return;
+    }
     throw new Refusal(
       "upgrade_running",
       way === "unknown" ? STATUS_UNREADABLE : "an update is already under way",
@@ -528,8 +589,9 @@ export class Upgrader {
    */
   async cancel(): Promise<{ cancelled: boolean }> {
     const run = this.#run;
-    if (run === undefined || run.handoff !== "none")
+    if (run === undefined || run.handoff !== "none") {
       return { cancelled: false };
+    }
     run.controller.abort();
     await run.done;
     return { cancelled: true };
@@ -541,10 +603,14 @@ export class Upgrader {
    */
   async halt(): Promise<void> {
     const run = this.#run;
-    if (run === undefined || run.handoff === "confirmed") return;
+    if (run === undefined || run.handoff === "confirmed") {
+      return;
+    }
     if (run.handoff === "asking") {
       const outcome = await run.handoffSettled;
-      if (outcome === "confirmed") return;
+      if (outcome === "confirmed") {
+        return;
+      }
     }
     run.controller.abort();
     await run.done;
@@ -586,60 +652,77 @@ export class Upgrader {
         for (;;) {
           const busy = options.busy();
           writer.phase("waiting", busy);
-          if (busy.length === 0) break;
-          if (this.#now() >= deadline)
+          if (busy.length === 0) {
+            break;
+          }
+          if (this.#now() >= deadline) {
             throw new UpgradeFailure(
               `work is still going on after ${minutes(timings.waitMs)} minutes (${busy.map(busyText).join("; ")}): nothing changed`,
             );
+          }
           await sleep(timings.pollMs, signal);
         }
       }
 
-      if (signal.aborted) throw new UpgradeFailure("stopped");
+      if (signal.aborted) {
+        throw new UpgradeFailure("stopped");
+      }
       writer.phase("fetching");
       const branch = await branchOf(this.#git());
       if (
         branch === null ||
         branch.upstream === null ||
         branch.commit !== run.from
-      )
+      ) {
         throw new UpgradeFailure(
           "the checkout is not where it was when the update began: nothing was changed, check again",
         );
+      }
       const fetched = await fetchUpstream(
         this.#git(),
         branch,
         timings.fetchMs,
         signal,
       );
-      if (!fetched.ok) throw new UpgradeFailure(fetched.error);
+      if (!fetched.ok) {
+        throw new UpgradeFailure(fetched.error);
+      }
       const target = await commitAt(this.#git(), branch.upstream);
-      if (target === null)
+      if (target === null) {
         throw new UpgradeFailure(
           `nothing named ${branch.upstream} was found after the fetch`,
         );
-      if (release !== undefined && release !== target)
+      }
+      if (release !== undefined && release !== target) {
         throw new UpgradeFailure(
           "The upstream changed after the release check. Check again.",
         );
+      }
       const both = await counts(this.#git(), branch.commit, target);
-      if (both.ahead > 0)
+      if (both.ahead > 0) {
         throw new UpgradeFailure(
           `${branch.branch} is ${both.ahead} commit${plural(both.ahead)} ahead of ${branch.upstream}: push them first`,
         );
+      }
       writer.target(target);
       if (target === branch.commit) {
         writer.log("the checkout is already at its upstream");
         writer.finish("done");
         return;
       }
-      if (signal.aborted) throw new UpgradeFailure("stopped");
+      if (signal.aborted) {
+        throw new UpgradeFailure("stopped");
+      }
       moved = true;
       const forward = await fastForward(this.#git(), target, signal);
-      if (!forward.ok) throw new UpgradeFailure(forward.error);
+      if (!forward.ok) {
+        throw new UpgradeFailure(forward.error);
+      }
       writer.log(`the checkout is on ${short(target)}`);
 
-      if (signal.aborted) throw new UpgradeFailure("stopped");
+      if (signal.aborted) {
+        throw new UpgradeFailure("stopped");
+      }
       writer.phase("installing");
       await this.#program(run, writer, ["install", "--frozen-lockfile"], {
         cwd: options.root,
@@ -647,9 +730,11 @@ export class Upgrader {
         env: { CI: "true" },
       });
 
-      if (signal.aborted) throw new UpgradeFailure("stopped");
+      if (signal.aborted) {
+        throw new UpgradeFailure("stopped");
+      }
       writer.phase("building");
-      if (options.webDir === undefined)
+      if (options.webDir === undefined) {
         // The client's own `package:web`, written beside the build that is being served.
         await this.#program(
           run,
@@ -667,6 +752,7 @@ export class Upgrader {
           ],
           { cwd: join(options.root, "apps", "client"), ms: timings.buildMs },
         );
+      }
       await this.#program(
         run,
         writer,
@@ -682,11 +768,12 @@ export class Upgrader {
         ],
         { cwd: options.root, ms: timings.buildMs },
       );
-      for (const dir of swaps)
+      for (const dir of swaps) {
         if (!staged(dir))
           throw new UpgradeFailure(
             `nothing was built into ${join(dir, NEXT)}: the build wrote nowhere`,
           );
+      }
       // The new host, by the new code with the new dependencies: `--version` loads its whole
       // module graph and ends, and this host goes on serving.
       await this.#program(run, writer, ["run", "serve", "--version"], {
@@ -696,11 +783,14 @@ export class Upgrader {
       writer.log("the new host loads");
 
       // A turn or native child may have started during the build.
-      if (!force && options.busy().length)
+      if (!force && options.busy().length) {
         throw new UpgradeFailure(
           "work started while building: retry the update when it finishes",
         );
-      if (signal.aborted) throw new UpgradeFailure("stopped");
+      }
+      if (signal.aborted) {
+        throw new UpgradeFailure("stopped");
+      }
       const handoffDeferred = Promise.withResolvers<"confirmed" | "none">();
       run.handoffSettled = handoffDeferred.promise;
       run.handoff = "asking";
@@ -771,7 +861,9 @@ export class Upgrader {
           : said,
       );
     } finally {
-      if (this.#run === run) this.#run = undefined;
+      if (this.#run === run) {
+        this.#run = undefined;
+      }
     }
   }
 
@@ -789,11 +881,15 @@ export class Upgrader {
   ): Promise<string | undefined> {
     const options = this.#options;
     const git = this.#git();
-    if (aborted) await clearIndexLock(git);
+    if (aborted) {
+      await clearIndexLock(git);
+    }
     const now = await head(git);
     if (now !== run.from) {
       const back = await goBack(git, run.from);
-      if (!back.ok) return back.error;
+      if (!back.ok) {
+        return back.error;
+      }
       writer.log(`the checkout is back on ${short(run.from)}`);
     }
     try {
@@ -811,8 +907,9 @@ export class Upgrader {
       return `its dependencies were not installed again (${saidOf(error)})`;
     }
     const dirs = options.dirs ?? upgradeDirsOf(options.root);
-    for (const dir of [dirs.web, dirs.remote])
+    for (const dir of [dirs.web, dirs.remote]) {
       rmSync(join(dir, NEXT), { recursive: true, force: true });
+    }
     return undefined;
   }
 
@@ -844,7 +941,9 @@ export class Upgrader {
       signal: run.controller.signal,
       line: (line) => {
         said.push(line.trim());
-        if (said.length > 4) said.shift();
+        if (said.length > 4) {
+          said.shift();
+        }
         writer.log(`  ${line}`);
       },
     });
@@ -854,15 +953,19 @@ export class Upgrader {
       undefined,
     );
     const tail = last === undefined ? "" : `; its last words: ${last}`;
-    if (end.ended === "stopped") throw new UpgradeFailure("stopped");
-    if (end.ended === "timeout")
+    if (end.ended === "stopped") {
+      throw new UpgradeFailure("stopped");
+    }
+    if (end.ended === "timeout") {
       throw new UpgradeFailure(
         `${args.slice(0, 2).join(" ")} did not end within ${minutes(options.ms)} minute${plural(minutes(options.ms))}${tail}`,
       );
-    if (end.code !== 0)
+    }
+    if (end.code !== 0) {
       throw new UpgradeFailure(
         `${args.slice(0, 2).join(" ")} ended with ${end.code}${tail}`,
       );
+    }
   }
 }
 
@@ -873,33 +976,38 @@ function blockOf(
   ahead: number,
   dev: boolean,
 ): { blocked: UpgradeBlock | null; reason: string | null } {
-  if (branch.branch === null)
+  if (branch.branch === null) {
     return {
       blocked: "detached",
       reason:
         'the checkout is not on a branch (its HEAD is detached): run "git switch <branch>" in it, then start the host again',
     };
-  if (branch.upstream === null)
+  }
+  if (branch.upstream === null) {
     return {
       blocked: "no-upstream",
       reason: `the branch ${branch.branch} has no upstream: set one with "git branch --set-upstream-to=<remote>/<branch> ${branch.branch}"`,
     };
-  if (dirty.length > 0)
+  }
+  if (dirty.length > 0) {
     return {
       blocked: "dirty",
       reason: `the checkout has changes not committed (${dirty.join(", ")}${dirty.length >= DIRTY_SHOWN ? ", ..." : ""}): commit or stash them first`,
     };
-  if (ahead > 0)
+  }
+  if (ahead > 0) {
     return {
       blocked: "ahead",
       reason: `${branch.branch} is ${ahead} commit${plural(ahead)} ahead of ${branch.upstream}: push them first, an update only moves a branch forward`,
     };
-  if (dev)
+  }
+  if (dev) {
     return {
       blocked: "dev",
       reason:
         'the host runs under "pnpm dev", which starts it again on every change: an update can be checked here, not started',
     };
+  }
   return { blocked: null, reason: null };
 }
 
@@ -919,7 +1027,9 @@ function staged(dir: string): boolean {
 async function clearIndexLock(git: GitRun): Promise<void> {
   const at = await git(["rev-parse", "--git-path", "index.lock"]);
   const path = at.out.trim();
-  if (at.code !== 0 || path === "") return;
+  if (at.code !== 0 || path === "") {
+    return;
+  }
   const absolute = path.startsWith("/") ? path : resolve(git.cwd, path);
   try {
     unlinkSync(absolute);
@@ -956,6 +1066,8 @@ export function registerUpgrade(
     op(wire, "upgrade", "cancel", async () => upgrader.cancel()),
   ];
   return () => {
-    for (const one of off) one();
+    for (const one of off) {
+      one();
+    }
   };
 }

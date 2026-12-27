@@ -126,3 +126,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 071  | 2026-12-27 | [项目检出不可用时误判工作树已合入](071-worktree-compared-to-itself.md)                                                | 本地排查          |
 | 072  | 2026-12-27 | [同一会话在重连时重复同步](072-duplicate-session-resync.md)                                                           | 本地排查          |
 | 073  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](073-refresh-reset-code-position.md)                                        | 开发验证          |
+| 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |

@@ -43,7 +43,13 @@ async function standIn(): Promise<Supervisor> {
     token,
     asked: () => asked,
     refuse: false,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () => {
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
   };
   const server: Server = createServer((request, response) => {
     if (request.headers.authorization !== `Bearer ${token}`) {
@@ -56,7 +62,9 @@ async function standIn(): Promise<Supervisor> {
     }
     if (request.url === "/restart") {
       let body = "";
-      request.on("data", (part) => (body += part));
+      request.on("data", (part) => {
+        body += part;
+      });
       request.on("end", () => {
         asked = JSON.parse(body) as Record<string, unknown>;
         boss.onRestartAsked?.();
@@ -73,7 +81,9 @@ async function standIn(): Promise<Supervisor> {
     }
     response.writeHead(404).end();
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
   const { port } = server.address() as AddressInfo;
   boss.url = `http://127.0.0.1:${port}`;
   return boss;
@@ -90,9 +100,15 @@ const hosts: Started[] = [];
 const labs: Lab[] = [];
 const bosses: Supervisor[] = [];
 afterEach(async () => {
-  for (const one of hosts.splice(0)) await one.host.stop();
-  for (const one of bosses.splice(0)) one.close();
-  for (const one of labs.splice(0)) one.remove();
+  for (const one of hosts.splice(0)) {
+    await one.host.stop();
+  }
+  for (const one of bosses.splice(0)) {
+    one.close();
+  }
+  for (const one of labs.splice(0)) {
+    one.remove();
+  }
 });
 
 async function start(
@@ -145,8 +161,12 @@ async function phases(
       last = key;
       seen.push(status);
     }
-    if (over()) return seen;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (over()) {
+      return seen;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
   }
 }
 
@@ -196,7 +216,7 @@ async function serving(host: Host): Promise<void> {
   expect(await fetch(`${host.url}/up`).then((answer) => answer.status)).toBe(
     200,
   );
-  const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+  const client = connect(`${host.url.replace(/^http/u, "ws")}/ws`);
   try {
     await client.greeted;
   } finally {
@@ -212,7 +232,7 @@ describe("an update, as the host does it", () => {
     const started = await start(one, supervisor, {
       busy: () => (quiet ? [] : [{ kind: "task", number: 1, name: "Wait" }]),
     });
-    const client = connect(`${started.host.url.replace(/^http/, "ws")}/ws`);
+    const client = connect(`${started.host.url.replace(/^http/u, "ws")}/ws`);
     try {
       await client.greeted;
       await client.wire.call("upgrade", "start", { release: second });
@@ -238,7 +258,7 @@ describe("an update, as the host does it", () => {
     const started = await start(one, await boss());
     for (const release of ["HEAD", "a".repeat(40), first, second]) {
       await expect(started.host.upgrade.start(false, release)).rejects.toThrow(
-        /release/,
+        /release/u,
       );
     }
     expect(one.head()).toBe(first);
@@ -362,7 +382,7 @@ describe("an update, as the host does it", () => {
     expect(statusOf(started)?.error).toContain("work started while building");
     expect(one.head()).toBe(first);
     await serving(started.host);
-  }, 60000);
+  }, 60_000);
 
   it("waits no longer than its time, and then nothing changed", async () => {
     const { one, first } = behind();
@@ -413,7 +433,7 @@ describe("an update, as the host does it", () => {
       phase: "installing",
     });
     expect(statusOf(started)?.error).toMatch(
-      /^install --frozen-lockfile ended with 1/,
+      /^install --frozen-lockfile ended with 1/u,
     );
     expect(statusOf(started)?.error).toContain("ERR_PNPM_OUTDATED_LOCKFILE");
     expect(started.exited()).toBe(false);
@@ -467,7 +487,7 @@ describe("an update, as the host does it", () => {
     const { one, first } = behind();
     const supervisor = await boss();
     const started = await start(one, supervisor);
-    const client = connect(`${started.host.url.replace(/^http/, "ws")}/ws`);
+    const client = connect(`${started.host.url.replace(/^http/u, "ws")}/ws`);
     await client.greeted;
     one.mark("hold-install");
     await started.host.upgrade.start(false);
@@ -483,7 +503,7 @@ describe("an update, as the host does it", () => {
     await expect(started.host.upgrade.start(true)).rejects.toMatchObject({
       problem: { code: "upgrade_running" },
     });
-    const cancelling = client.wire.call<{ cancelled: boolean }>(
+    const cancelling = client.call<{ cancelled: boolean }>(
       "upgrade",
       "cancel",
       {},
@@ -554,7 +574,7 @@ describe("an update, as the host does it", () => {
           "-e",
           `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`,
         ],
-        { cwd: dir, ms: 5_000, signal: controller.signal },
+        { cwd: dir, ms: 5000, signal: controller.signal },
       );
       expect(end).toEqual({ code: 1, ended: "stopped" });
       expect(existsSync(marker)).toBe(false);
@@ -575,7 +595,9 @@ describe("an update, as the host does it", () => {
     const restartAsked = new Promise<void>((resolve) => {
       restartArrived = resolve;
     });
-    supervisor.onRestartAsked = () => restartArrived();
+    supervisor.onRestartAsked = () => {
+      restartArrived();
+    };
 
     const started = await start(one, supervisor);
     await started.host.upgrade.start(false);
@@ -586,7 +608,9 @@ describe("an update, as the host does it", () => {
       haltSettled = true;
     });
     // While /restart is still in flight, halt() must NOT return prematurely.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 60);
+    });
     expect(haltSettled).toBe(false);
 
     releaseRestart();

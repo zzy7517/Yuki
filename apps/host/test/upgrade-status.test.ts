@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +22,9 @@ function tempDir(): string {
 afterEach(() => {
   while (dirs.length > 0) {
     const dir = dirs.pop();
-    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -38,7 +41,7 @@ describe("UpgradeStatusWriter cross-process ownership hand-off", () => {
     expect(isUpgradeOwnedBy(dir, "upg-1", "supervisor")).toBe(false);
 
     // Supervisor takes over the same upgrade id on disk.
-    const onDisk = readStoredUpgradeStatus(dir)!;
+    const onDisk = expectPresent(readStoredUpgradeStatus(dir));
     writeUpgradeStatus(dir, {
       ...onDisk,
       owner: "supervisor",
