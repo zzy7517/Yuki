@@ -64,11 +64,12 @@ jobs:
 
       # The helper's core is tested anywhere; its app layer only compiles and starts on a Mac.
       # Fail here, in a couple of minutes, rather than inside the longer packaging run.
+      # The build says where it put the app bundle; the smoke test is given that and nothing guessed.
       - name: Test and start the Computer Use helper
         run: |
           swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
-          node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use"
-          node scripts/mac-computer-use.mjs smoke --app "$RUNNER_TEMP/yuki-computer-use/Yuki Computer Use.app"
+          app="$(node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use")"
+          node scripts/mac-computer-use.mjs smoke --app "$app"
 
       - name: Test universal packaging with a disposable key
         if: github.event_name == 'workflow_dispatch'
@@ -154,8 +155,8 @@ jobs:
       - name: Test and start the Computer Use helper
         run: |
           swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
-          node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use"
-          node scripts/mac-computer-use.mjs smoke --app "$RUNNER_TEMP/yuki-computer-use/Yuki Computer Use.app"
+          app="$(node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use")"
+          node scripts/mac-computer-use.mjs smoke --app "$app"
       - run: node scripts/mac-release.mjs --adhoc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

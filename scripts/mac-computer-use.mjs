@@ -13,8 +13,11 @@
  * on any platform with `swift test`; the app layer needs the macOS SDK, so it only compiles
  * on a Mac.
  *
- *   node scripts/mac-computer-use.mjs --out <dir>          build the app bundle into <dir>
+ *   node scripts/mac-computer-use.mjs --out <dir>          build the app bundle under <dir>, say where
  *   node scripts/mac-computer-use.mjs smoke --app <path>   start it, shake hands, stop it
+ *
+ * The first prints the path of the bundle it built: under a directory of its own making, so
+ * that two builds do not write over each other. Give what it printed to the second.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -274,19 +277,20 @@ async function within(promise, ms, message) {
 }
 
 /**
- * Wait for a helper that is still starting to put its socket where it was told to. One that
- * ended first is said at once, with what it wrote on its way out: there is nothing to wait for.
+ * Wait for a helper that is still starting to put its socket where it was told to. `ended` says
+ * how it ended, or nothing while it is still going: one that ended first is said at once, for
+ * there is nothing left to wait for.
  */
 export async function awaitHelperSocket(
   socketPath,
-  { timeoutMs, exitCode, exists = existsSync, now = Date.now, pause = sleep },
+  { timeoutMs, ended, exists = existsSync, now = Date.now, pause = sleep },
 ) {
   const deadline = now() + timeoutMs;
   while (!exists(socketPath)) {
-    const ended = exitCode();
-    if (ended !== null) {
+    const how = ended();
+    if (how !== null) {
       throw new Error(
-        `The Computer Use helper ended with code ${String(ended)} before it listened on its socket`,
+        `The Computer Use helper ${how} before it listened on its socket`,
       );
     }
     if (now() >= deadline) {
@@ -332,6 +336,11 @@ export async function smokeComputerUseHelper(
   helper.stderr.on("data", (chunk) => {
     stderr += chunk.toString("utf8");
   });
+  // A binary that is not there says so by an `error`, and never by an `exit`.
+  let notStarted = null;
+  helper.on("error", (error) => {
+    notStarted = `could not be started (${error.message})`;
+  });
   const exited = new Promise((_resolve) => {
     helper.once("exit", _resolve);
   });
@@ -346,7 +355,11 @@ export async function smokeComputerUseHelper(
       // The helper binds its socket a moment after it starts; connecting before that fails.
       await awaitHelperSocket(socketPath, {
         timeoutMs,
-        exitCode: () => helper.exitCode,
+        ended: () =>
+          notStarted ??
+          (helper.exitCode === null
+            ? null
+            : `ended with code ${String(helper.exitCode)}`),
       });
     } catch (error) {
       fail(error.message);

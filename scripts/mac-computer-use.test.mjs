@@ -298,7 +298,7 @@ test("the smoke test waits for the helper's socket, and stops at once when the h
   let looks = 0;
   await awaitHelperSocket(socket, {
     timeoutMs: 5000,
-    exitCode: () => null,
+    ended: () => null,
     exists: () => ++looks >= 3,
     now: () => clock.now,
     pause,
@@ -309,7 +309,7 @@ test("the smoke test waits for the helper's socket, and stops at once when the h
   await assert.rejects(
     awaitHelperSocket(socket, {
       timeoutMs: 120,
-      exitCode: () => null,
+      ended: () => null,
       exists: () => false,
       now: () => clock.now,
       pause,
@@ -321,7 +321,7 @@ test("the smoke test waits for the helper's socket, and stops at once when the h
   await assert.rejects(
     awaitHelperSocket(socket, {
       timeoutMs: 5000,
-      exitCode: () => 75,
+      ended: () => "ended with code 75",
       exists: () => false,
       now: () => clock.now,
       pause,
