@@ -46,8 +46,8 @@ const icons = new Map<number, Buffer>();
 
 export function appIcon(name: string): Buffer | undefined {
   const size = sizes.find((s) => name === `icon-${s}.png`);
-  if (size === undefined || !Boolean(size)) {
-    return;
+  if (size === undefined) {
+    return undefined;
   }
   const hit = icons.get(size);
   if (hit) {

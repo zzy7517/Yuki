@@ -172,14 +172,14 @@ export function verifyArtifactHtml(
         checkRef(value);
       }
     }
-    if (VOID.has(name) || /\/$/u.test(attrs)) {
+    if (VOID.has(name) || attrs.endsWith("/")) {
       continue;
     }
     if (!RAW.has(name)) {
       stack.push(name);
       continue;
     }
-    const close = new RegExp(`</${name}\\s*>`, "ig");
+    const close = new RegExp(`</${name}\\s*>`, "igu");
     close.lastIndex = tag.lastIndex;
     const closing = close.exec(html);
     if (!closing) {
@@ -310,6 +310,7 @@ async function previewViewport(
       text.replaceAll(url, "./").slice(0, MAX_DETAIL);
     const blocked: string[] = [];
     let initial = true;
+    const isInitial = (): boolean => initial;
     let navigationBlocked = false;
     // Fail closed before navigating. Only the first document and immutable, same-ticket resources may load.
     guard.onEvent(
@@ -349,7 +350,7 @@ async function previewViewport(
     if (
       (result.effects.loadError !== null && result.effects.loadError !== "") ||
       result.url !== url ||
-      initial
+      isInitial()
     ) {
       throw new Error("Failed to load the restricted preview");
     }

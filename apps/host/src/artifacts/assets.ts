@@ -178,17 +178,20 @@ export async function readAssetBytes(
     throw new Refusal("not_found", "no such asset");
   }
   const dir = join(root, "assets");
-  if (!(await lstat(root)).isDirectory()) {
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory()) {
     throw new Refusal("unreadable", "invalid artifact directory");
   }
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > asset.size) {
     throw new Refusal("bad_args", "invalid asset offset");
   }
-  if (!(await lstat(dir)).isDirectory()) {
+  const dirInfo = await lstat(dir);
+  if (!dirInfo.isDirectory()) {
     throw new Refusal("unreadable", "invalid asset directory");
   }
   const path = join(dir, asset.id);
-  if (!(await lstat(path)).isFile()) {
+  const pathInfo = await lstat(path);
+  if (!pathInfo.isFile()) {
     throw new Refusal("unreadable", "invalid asset file");
   }
   const file = await open(
@@ -270,7 +273,8 @@ export async function handleAsset(
       },
     };
   }
-  if (!(await lstat(root)).isDirectory()) {
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory()) {
     throw new Refusal("unreadable", "invalid artifact directory");
   }
   if (request.action === "put") {
@@ -290,7 +294,8 @@ export async function handleAsset(
       createdAt: now,
     };
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    if (!(await lstat(dir)).isDirectory()) {
+    const dirInfo = await lstat(dir);
+    if (!dirInfo.isDirectory()) {
       throw new Refusal("unreadable", "invalid asset directory");
     }
     const path = join(dir, id);
@@ -304,13 +309,11 @@ export async function handleAsset(
       }
       store.transaction(() => {
         if (
-          !Boolean(
-            store.readValue(
-              sqlNumber,
-              "SELECT 1 FROM artifact WHERE id = ? AND deleted_at IS NULL",
-              artifactId,
-            ),
-          )
+          store.readValue(
+            sqlNumber,
+            "SELECT 1 FROM artifact WHERE id = ? AND deleted_at IS NULL",
+            artifactId,
+          ) === undefined
         ) {
           throw new Refusal("not_found", "no such artifact");
         }
@@ -355,18 +358,17 @@ export async function handleAsset(
     throw new Refusal("bad_asset", "invalid asset id");
   }
   if (
-    !Boolean(
-      store.readValue(
-        sqlNumber,
-        "SELECT 1 FROM artifact_asset WHERE artifact_id=? AND id=?",
-        artifactId,
-        id,
-      ),
-    )
+    store.readValue(
+      sqlNumber,
+      "SELECT 1 FROM artifact_asset WHERE artifact_id=? AND id=?",
+      artifactId,
+      id,
+    ) === undefined
   ) {
     return { deleted: false };
   }
-  if (!(await lstat(dir)).isDirectory()) {
+  const deletionDirectory = await lstat(dir);
+  if (!deletionDirectory.isDirectory()) {
     throw new Refusal("unreadable", "invalid asset directory");
   }
   store.run(

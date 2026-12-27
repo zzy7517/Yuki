@@ -10,7 +10,6 @@ import {
   MAX_BINARY_ARTIFACT_BYTES,
   MAX_TEXT_ARTIFACT_BYTES,
   messageArtifactsOf,
-  type AgentMessage,
   type ArtifactActor,
   type ArtifactArgs,
   type ArtifactDbRequest,
@@ -22,6 +21,7 @@ import {
   type WorkspaceTarget,
   type MessageView,
 } from "@yuki/client-contracts";
+import { isList, isRecord, isOneOf, parseJson } from "@yuki/json";
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { fileSize } from "../attachments";
 import type {
@@ -100,10 +100,6 @@ export function attachMessageArtifactRef(
   return timeline.get(messageId);
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function looksTruncated(value: string): boolean {
   return /… \(\d+ characters\)$/u.test(value);
 }
@@ -117,14 +113,14 @@ function extractWidgetFromActivity(
     return {};
   }
   for (const item of activity) {
-    if (!isObject(item)) {
+    if (!isRecord(item)) {
       continue;
     }
     if (item.id !== blockId) {
       continue;
     }
-    const details = isObject(item.details) ? item.details : undefined;
-    const input = isObject(item.input) ? item.input : undefined;
+    const details = isRecord(item.details) ? item.details : undefined;
+    const input = isRecord(item.input) ? item.input : undefined;
     const detailCode =
       typeof details?.widget_code === "string"
         ? details.widget_code
@@ -147,6 +143,46 @@ function extractWidgetFromActivity(
     };
   }
   return {};
+}
+
+/** A transcript can store widget fields on the result or the originating tool call. */
+function widgetPayloads(
+  text: string,
+  blockId: string,
+): Record<string, unknown>[] {
+  let message: unknown = undefined;
+  try {
+    message = parseJson(text);
+  } catch {
+    return [];
+  }
+  if (!isRecord(message)) {
+    return [];
+  }
+  if (
+    message.role === "toolResult" &&
+    message.toolCallId === blockId &&
+    isRecord(message.details)
+  ) {
+    return [message.details];
+  }
+  if (message.role !== "assistant" || !isList(message.content)) {
+    return [];
+  }
+  const fields: Record<string, unknown>[] = [];
+  for (const part of message.content) {
+    if (
+      isRecord(part) &&
+      part.type === "toolCall" &&
+      part.id === blockId &&
+      typeof part.name === "string" &&
+      isShowWidgetTool(part.name) &&
+      isRecord(part.arguments)
+    ) {
+      fields.push(part.arguments);
+    }
+  }
+  return fields;
 }
 
 function extractWidgetFromSessionTranscript(
@@ -185,61 +221,24 @@ function extractWidgetFromSessionTranscript(
           pattern,
         );
 
-  let foundCode: string | undefined;
-  let foundTitle: string | undefined;
-
+  let title: string | undefined = undefined;
   for (const row of rows) {
-    let parsed: AgentMessage;
-    try {
-      parsed = JSON.parse(row.message) as AgentMessage;
-    } catch {
-      continue;
-    }
-    if (parsed.role === "toolResult" && parsed.toolCallId === blockId) {
-      const details = isObject(parsed.details) ? parsed.details : undefined;
+    for (const fields of widgetPayloads(row.message, blockId)) {
+      if (typeof fields.title === "string" && fields.title.trim() !== "") {
+        title = fields.title.trim();
+      }
       if (
-        typeof details?.widget_code === "string" &&
-        details.widget_code.trim() !== ""
+        typeof fields.widget_code === "string" &&
+        fields.widget_code.trim() !== ""
       ) {
-        foundCode = details.widget_code;
-      }
-      if (typeof details?.title === "string" && details.title.trim() !== "") {
-        foundTitle = details.title.trim();
-      }
-      if (foundCode !== undefined) {
-        break;
-      }
-    } else if (parsed.role === "assistant") {
-      for (const part of parsed.content) {
-        if (
-          part.type === "toolCall" &&
-          part.id === blockId &&
-          isShowWidgetTool(part.name)
-        ) {
-          const args = isObject(part.arguments) ? part.arguments : undefined;
-          if (
-            typeof args?.widget_code === "string" &&
-            args.widget_code.trim() !== ""
-          ) {
-            foundCode = args.widget_code;
-          }
-          if (typeof args?.title === "string" && args.title.trim() !== "") {
-            foundTitle = args.title.trim();
-          }
-          if (foundCode !== undefined) {
-            break;
-          }
-        }
-      }
-      if (foundCode !== undefined) {
-        break;
+        return {
+          code: fields.widget_code,
+          ...(title === undefined ? {} : { title }),
+        };
       }
     }
   }
-  return {
-    ...(foundCode !== undefined ? { code: foundCode } : {}),
-    ...(foundTitle !== undefined ? { title: foundTitle } : {}),
-  };
+  return title === undefined ? {} : { title };
 }
 
 function deriveMessageTitle(
@@ -268,7 +267,7 @@ function parseWorkspaceTarget(raw: unknown): {
   owner: Owner;
   directoryId?: string;
 } {
-  if (!isObject(raw)) {
+  if (!isRecord(raw)) {
     throw new Refusal("bad_args", "target must be an object");
   }
   const taskId = typeof raw.taskId === "string" ? raw.taskId.trim() : "";
@@ -425,7 +424,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     version: number,
     call: ArtifactPageRequest,
   ): Promise<ArtifactResults["page"]> {
-    if (!isObject(call)) {
+    if (!isRecord(call)) {
       throw new Refusal("bad_args", "Expected a page request");
     }
     const { capabilities: caps, currentVersion } = pageAccess(id, version);
@@ -451,14 +450,15 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       }
       return artifactData(artifacts, id, call.request);
     }
+    // A grant named "self" permits the artifact operation but is not itself a page method.
+    if (!isOneOf(cap, ["assets", "artifact"]) || !isRecord(call.request)) {
+      throw new Refusal("bad_args", "Invalid page request");
+    }
     if (cap === "assets") {
-      if (call.request?.action === "put" || call.request?.action === "delete") {
+      if (call.request.action === "put" || call.request.action === "delete") {
         checkKvRate(id);
       }
       return artifacts.asset(id, call.request, version);
-    }
-    if (cap !== "artifact" || !isObject(call.request)) {
-      throw new Refusal("bad_args", "Invalid page request");
     }
     checkKvRate(id);
     const { content, files, summary } = call.request;
@@ -1140,7 +1140,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
   ];
 
   return () => {
-    for (const off of offs.reverse()) {
+    for (const off of offs.toReversed()) {
       off();
     }
   };

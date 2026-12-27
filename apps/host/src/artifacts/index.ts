@@ -39,9 +39,11 @@ import {
   WorkspaceArtifactError,
   type WorkspaceArtifactFileStat,
 } from "@yuki/reposcan/workspace-artifact";
+import { isRecord } from "@yuki/json";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
+  type FileHandle,
   link,
   lstat,
   mkdir,
@@ -89,19 +91,23 @@ export function trimIncompleteUtf8(buf: Buffer): Buffer {
   }
   let i = buf.length - 1;
   let continuations = 0;
-  while (i > 0 && continuations < 3 && (buf[i]! & 0xc0) === 0x80) {
+  while (
+    i > 0 &&
+    continuations < 3 &&
+    (buf.readUInt8(i) & 0b1100_0000) === 0b1000_0000
+  ) {
     i -= 1;
     continuations += 1;
   }
-  const lead = buf[i]!;
+  const lead = buf.readUInt8(i);
   let expected = 1;
-  if ((lead & 0x80) === 0) {
+  if ((lead & 0b1000_0000) === 0) {
     expected = 1;
-  } else if ((lead & 0xe0) === 0xc0) {
+  } else if ((lead & 0b1110_0000) === 0b1100_0000) {
     expected = 2;
-  } else if ((lead & 0xf0) === 0xe0) {
+  } else if ((lead & 0b1111_0000) === 0b1110_0000) {
     expected = 3;
-  } else if ((lead & 0xf8) === 0xf0) {
+  } else if ((lead & 0b1111_1000) === 0b1111_0000) {
     expected = 4;
   }
   return buf.length - i < expected ? buf.subarray(0, i) : buf;
@@ -120,7 +126,7 @@ function isForeignKeyError(error: unknown): boolean {
 }
 
 const noneThere = (error: unknown): boolean => {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
+  const code = isRecord(error) ? error.code : undefined;
   return code === "ENOENT" || code === "ENOTDIR";
 };
 
@@ -128,6 +134,29 @@ const whyNotRead = (error: unknown): Refusal =>
   noneThere(error)
     ? new Refusal("not_found", "there is no such artifact file")
     : new Refusal("unreadable", "the artifact file could not be read");
+
+/** Continue a bounded positional read, retaining any prefix already copied into the buffer. */
+async function readUntilEnd(
+  handle: FileHandle,
+  buffer: Buffer,
+  position = 0,
+  filled = 0,
+): Promise<number> {
+  let offset = filled;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      offset,
+      buffer.length - offset,
+      position + offset,
+    );
+    if (bytesRead === 0) {
+      break;
+    }
+    offset += bytesRead;
+  }
+  return offset;
+}
 
 function deriveFilename(
   title: string,
@@ -435,7 +464,7 @@ async function packageOf(
     files.set(path, { path, contentType, size: data.length, sha256 });
   }
   for (const change of changes) {
-    if (!change || typeof change !== "object") {
+    if (!isRecord(change)) {
       throw new Refusal("bad_args", "invalid file change");
     }
     const path = change.path;
@@ -800,8 +829,9 @@ export class Artifacts {
   }> {
     const requestedId = input.artifactId?.trim();
     if (requestedId !== undefined && requestedId !== "") {
-      return this.#withLock(`write:${this.#validateId(requestedId)}`, () =>
-        this.#writeUnlocked(input),
+      return this.#withLock(
+        `write:${this.#validateId(requestedId)}`,
+        this.#writeUnlocked.bind(this, input),
       );
     }
     return this.#writeUnlocked(input);
@@ -932,7 +962,8 @@ export class Artifacts {
     try {
       const root = this.artifactDir(id);
       await mkdir(root, { recursive: true, mode: 0o700 });
-      if (!(await lstat(root)).isDirectory()) {
+      const rootInfo = await lstat(root);
+      if (!rootInfo.isDirectory()) {
         throw new Refusal("bad_path", "invalid artifact directory");
       }
       for (const file of [{ path: filename, size, sha256 }, ...manifest]) {
@@ -1075,7 +1106,8 @@ export class Artifacts {
     let parent = dir;
     for (const part of ["", ...file.path.split("/").slice(0, -1)]) {
       parent = join(parent, part);
-      if (!(await lstat(parent)).isDirectory()) {
+      const parentInfo = await lstat(parent);
+      if (!parentInfo.isDirectory()) {
         throw new Refusal("bad_path", "invalid package folder");
       }
     }
@@ -1088,7 +1120,7 @@ export class Artifacts {
       await link(source, target);
     } catch (error) {
       // Some filesystems disallow hard links, or limit how many may share one inode.
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      if (isRecord(error) && error.code === "EEXIST") {
         throw error;
       }
       const { bytes } = await this.#checkedPart(
@@ -1287,7 +1319,7 @@ export class Artifacts {
     contentType: string;
   }> {
     const id = this.#validateId(artifactId);
-    return this.#withLock(`write:${id}`, async () => {
+    const blob = await this.#withLock(`write:${id}`, async () => {
       if (this.assetOwner(assetId) !== id) {
         throw new Refusal("not_found", "no such asset");
       }
@@ -1306,6 +1338,7 @@ export class Artifacts {
         contentType: asset.contentType,
       };
     });
+    return blob;
   }
 
   #checkVersion(id: string, expectedVersion?: number): void {
@@ -1334,7 +1367,7 @@ export class Artifacts {
     const id = this.#validateId(artifactId);
     return this.#withLock(`write:${id}`, async () => {
       this.#checkVersion(id, expectedVersion);
-      if (!request || typeof request !== "object") {
+      if (!isRecord(request)) {
         throw new Refusal("bad_args", "invalid asset request");
       }
       try {
@@ -1423,19 +1456,7 @@ export class Artifacts {
       totalSize = info.size;
       const firstLen = Math.min(TEXT_NUL_PROBE_BYTES, totalSize);
       const firstBuf = Buffer.alloc(firstLen);
-      let firstRead = 0;
-      while (firstRead < firstLen) {
-        const { bytesRead } = await handle.read(
-          firstBuf,
-          firstRead,
-          firstLen - firstRead,
-          firstRead,
-        );
-        if (bytesRead <= 0) {
-          break;
-        }
-        firstRead += bytesRead;
-      }
+      const firstRead = await readUntilEnd(handle, firstBuf);
       const head = firstBuf.subarray(0, firstRead);
       if (head.includes(0)) {
         isBinary = true;
@@ -1447,19 +1468,7 @@ export class Artifacts {
         } else {
           const full = Buffer.alloc(targetLen);
           head.copy(full, 0);
-          let readTotal = firstRead;
-          while (readTotal < targetLen) {
-            const { bytesRead } = await handle.read(
-              full,
-              readTotal,
-              targetLen - readTotal,
-              readTotal,
-            );
-            if (bytesRead <= 0) {
-              break;
-            }
-            readTotal += bytesRead;
-          }
+          const readTotal = await readUntilEnd(handle, full, 0, firstRead);
           slice = full.subarray(0, readTotal);
           if (slice.subarray(firstRead).includes(0)) {
             isBinary = true;
@@ -1528,19 +1537,7 @@ export class Artifacts {
         Math.min(ARTIFACT_CHUNK_BYTES, total - safeOffset),
       );
       const buf = Buffer.alloc(toRead);
-      let readTotal = 0;
-      while (readTotal < toRead) {
-        const { bytesRead } = await handle.read(
-          buf,
-          readTotal,
-          toRead - readTotal,
-          safeOffset + readTotal,
-        );
-        if (bytesRead <= 0) {
-          break;
-        }
-        readTotal += bytesRead;
-      }
+      const readTotal = await readUntilEnd(handle, buf, safeOffset);
       const nextOffset = safeOffset + readTotal;
       return {
         data: buf.subarray(0, readTotal).toString("base64"),
@@ -1651,8 +1648,10 @@ export class Artifacts {
     if (!source) {
       throw new Refusal("not_found", "no such artifact version");
     }
-    return this.#withLock(`write:${existing.id}`, () =>
-      this.#writeUnlocked(
+    return this.#withLock(
+      `write:${existing.id}`,
+      this.#writeUnlocked.bind(
+        this,
         {
           artifactId: existing.id,
           expectedVersion: existing.currentVersion,

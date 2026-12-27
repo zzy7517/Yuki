@@ -38,7 +38,7 @@ export function artifactComments(
       artifactId,
       version,
     );
-    if (exists === undefined || !Boolean(exists)) {
+    if (exists === undefined || !exists) {
       throw new Refusal("not_found", "No such HTML artifact version");
     }
     if (add !== undefined) {

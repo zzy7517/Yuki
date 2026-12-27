@@ -55,9 +55,7 @@
         var attrs = { key: idx };
         for (var k in rawAttrs) {
           if (Object.prototype.hasOwnProperty.call(rawAttrs, k)) {
-            var rk = k.replaceAll(/-([a-z])/gu, function (_, c) {
-              return c.toUpperCase();
-            });
+            const rk = k.replaceAll(/-([a-z])/gu, (_, c) => c.toUpperCase());
             attrs[rk] = rawAttrs[k];
           }
         }
@@ -118,26 +116,26 @@
     return String(code || "").replaceAll(
       /^[ \t]*import\s+([\s\S]*?)\s+from\s+["']([^"']+)["']\s*;?[ \t]*$/gmu,
       function (full, clause, spec) {
-        var glob = OFFLINE_GLOBALS[spec];
+        const glob = OFFLINE_GLOBALS[spec];
         if (!glob) {
           return full;
         }
-        var c = clause.trim();
-        var expr = `(globalThis.${glob} || {})`;
-        var parts = [];
-        var mStar = c.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/u);
+        const c = clause.trim();
+        const expr = `(globalThis.${glob} || {})`;
+        const parts = [];
+        const mStar = c.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/u);
         if (mStar) {
           return importWord(mStar[1], glob) + mStar[1] + " = " + expr + ";";
         }
-        var braceIdx = c.indexOf("{");
+        const braceIdx = c.indexOf("{");
         if (braceIdx >= 0) {
-          var before = c.slice(0, braceIdx).replace(/,\s*$/u, "").trim();
-          var inside = c.slice(braceIdx + 1, c.lastIndexOf("}")).trim();
+          const before = c.slice(0, braceIdx).replace(/,\s*$/u, "").trim();
+          const inside = c.slice(braceIdx + 1, c.lastIndexOf("}")).trim();
           if (before) {
             parts.push(importWord(before, glob) + before + " = " + expr + ";");
           }
           if (inside) {
-            var mapped = inside.replaceAll(
+            const mapped = inside.replaceAll(
               /\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/gu,
               "$1: $2",
             );

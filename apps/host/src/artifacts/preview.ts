@@ -44,11 +44,11 @@ export async function artifactResource(
 ) {
   const view = artifacts.version(id, version, "html");
   const lib = libraryPath.exec(path);
-  if (lib?.[1] !== undefined && lib?.[1] !== "") {
+  if (lib?.[1] !== undefined && lib[1] !== "") {
     return (await artifactLibrary(lib[1])) ?? missing();
   }
   const blob = blobPath.exec(path);
-  if (blob?.[1] !== undefined && blob?.[1] !== "") {
+  if (blob?.[1] !== undefined && blob[1] !== "") {
     return artifacts.blob(id, blob[1]);
   }
   const resource = await artifacts.readPart(id, version, path);
@@ -91,7 +91,7 @@ export async function resourceChunk(
     throw new Refusal("bad_args", "Invalid resource offset");
   }
   const blob = blobPath.exec(path);
-  if (blob?.[1] !== undefined && blob?.[1] !== "") {
+  if (blob?.[1] !== undefined && blob[1] !== "") {
     artifacts.version(id, version, "html");
     const { chunk } = await artifacts.asset(id, {
       action: "read",
@@ -133,7 +133,7 @@ export function readOnlyPage(
 ): { policy: string; html: string } {
   // The caller creates the base, including a per-preview random path. No user-supplied URLs.
   const content = html.replaceAll(
-    /(^|[\s"'(=\x60])\/(?:(?:artifacts|a)\/)?(_libs|_blob)\//gu,
+    /(^|[\s"'(=\u0060])\/(?:(?:artifacts|a)\/)?(_libs|_blob)\//gu,
     `$1${base}$2/`,
   );
   const policy = [

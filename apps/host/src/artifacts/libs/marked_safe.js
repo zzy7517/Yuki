@@ -37,11 +37,11 @@
   // ("javascript&colon;", "java&#115;cript:"), so one there is refused.
   function safe(href, picture) {
     href = String(href == null ? "" : href);
-    var head = href.split(/[\/?#]/u)[0].replaceAll(/&amp;/giu, "");
+    const head = href.split(/[/?#]/u)[0].replaceAll(/&amp;/giu, "");
     if (/&(\w+;|$)/u.test(head)) {
       return false;
     }
-    if (head.indexOf(":") < 0) {
+    if (!head.includes(":")) {
       return true;
     }
     if (picture && /^(?:blob:|data:image\/)/iu.test(href)) {

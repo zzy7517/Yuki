@@ -85,7 +85,8 @@ function allowed(
 }
 
 function valid(condition: unknown): asserts condition {
-  if (!condition) {
+  const passed = Boolean(condition);
+  if (!passed) {
     throw new Refusal("not_found", "Preview unavailable");
   }
 }
@@ -254,14 +255,7 @@ class Viewer {
           reject(res);
           return;
         }
-        this.#busy++;
-        void this.#serve(req, res)
-          .catch(() => {
-            reject(res);
-          })
-          .finally(() => {
-            this.#busy--;
-          });
+        void this.#serveLimited(req, res);
       },
     );
     this.#server.maxConnections = 64;
@@ -286,6 +280,20 @@ class Viewer {
     this.#server.close();
     this.#server.closeAllConnections();
     await done;
+  }
+
+  async #serveLimited(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    this.#busy++;
+    try {
+      await this.#serve(req, res);
+    } catch {
+      reject(res);
+    } finally {
+      this.#busy--;
+    }
   }
 
   async #serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -478,7 +486,7 @@ export class ArtifactSharing {
         viewer.grants.set(link.id, grant(link.id, link.shell));
       }
     }
-    if (!viewer.grants.size || this.#closed) {
+    if (viewer.grants.size === 0 || this.#closed) {
       return;
     }
     this.#local = viewer;
@@ -547,7 +555,7 @@ export class ArtifactSharing {
         valid(server.grants.has(artifactId));
         return {
           url: `${server.origin}/s/${link.shell}/${
-            version === undefined ? "" : "?v=" + version
+            version === undefined ? "" : `?v=${version}`
           }`,
         };
       } finally {

@@ -2453,6 +2453,9 @@ describe("Version-bound artifact page RPC", () => {
           request: { action: "list" },
         }),
       ).toMatchObject({ documents: [] });
+      await expect(
+        h.call("page", { ...target, call: { capability: "assets" } }),
+      ).rejects.toMatchObject({ problem: { code: "bad_args" } });
       const uploaded = await page("assets", {
         action: "put",
         filename: "a.txt",

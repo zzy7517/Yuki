@@ -124,7 +124,7 @@ function allowed(name: string, value: string): boolean {
     return (
       /^url\(#[\w.-]+\)$/u.test(value) ||
       (paints.has(name) &&
-        /^(?:#[a-f\d]{3,8}|[a-z]+|(?:rgb|hsl)a?\([\d.,% +\/-]+\))$/iu.test(
+        /^(?:#[a-f\d]{3,8}|[a-z]+|(?:rgb|hsl)a?\([\d.,% +/-]+\))$/iu.test(
           value,
         ))
     );
@@ -148,12 +148,13 @@ function invalid(): never {
 export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
   const parser = sax.parser(true, { strictEntities: true });
   let seenRoot = false;
+  const hasSeenRoot = (): boolean => seenRoot;
   let depth = 0;
   let skip = 0;
   const output: string[] = [];
   parser.onerror = invalid;
   parser.ondoctype = invalid;
-  parser.onopentag = ({ name, attributes }): void => {
+  parser.onopentag = ({ name, attributes: nodeAttributes }): void => {
     if (depth++ === 0) {
       if (seenRoot || name !== "svg") {
         invalid();
@@ -171,8 +172,8 @@ export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
     if (depth === 1) {
       output.push(' xmlns="http://www.w3.org/2000/svg"');
     }
-    for (const [key, value] of Object.entries(attributes)) {
-      if (key === "xlink:href" && Object.hasOwn(attributes, "href")) {
+    for (const [key, value] of Object.entries(nodeAttributes)) {
+      if (key === "xlink:href" && Object.hasOwn(nodeAttributes, "href")) {
         continue;
       }
       const attr = key === "xlink:href" ? "href" : key;
@@ -190,11 +191,12 @@ export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
       output.push("</", name, ">");
     }
   };
-  parser.ontext = parser.oncdata = (value): void => {
+  const appendText = (value: string): void => {
     if (skip === 0 && depth > 0) {
       output.push(escapeXml(value));
     }
   };
+  Object.assign(parser, { ontext: appendText, oncdata: appendText });
   try {
     parser
       .write(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
@@ -202,7 +204,7 @@ export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
   } catch {
     invalid();
   }
-  if (!seenRoot || depth !== 0) {
+  if (!hasSeenRoot() || depth !== 0) {
     invalid();
   }
   return Buffer.from(output.join(""));

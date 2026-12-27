@@ -5,6 +5,7 @@ import type {
   ArtifactDbWrite,
   ArtifactDocument,
 } from "@yuki/client-contracts";
+import { isRecord, parseJson } from "@yuki/json";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,8 +31,12 @@ const schema = `
 function invalid(reason: string): never {
   throw new Refusal("bad_args", reason);
 }
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+function documentBody(text: string): Record<string, unknown> {
+  const value = parseJson(text);
+  if (!isRecord(value)) {
+    invalid("Invalid document body");
+  }
+  return value;
 }
 
 function checkPath(path: string, document: boolean): void {
@@ -81,7 +86,7 @@ function merge(
     const base = Object.hasOwn(previous, key) ? previous[key] : null;
     // Define, never assign through Object.prototype.__proto__.
     Object.defineProperty(result, key, {
-      value: isObject(value) && isObject(base) ? merge(base, value) : value,
+      value: isRecord(value) && isRecord(base) ? merge(base, value) : value,
       enumerable: true,
       writable: true,
       configurable: true,
@@ -91,7 +96,7 @@ function merge(
 }
 
 function write(db: Store, entry: ArtifactDbWrite, revision: number): void {
-  if (!entry || !["set", "delete", "update"].includes(entry.action)) {
+  if (!isRecord(entry) || !["set", "delete", "update"].includes(entry.action)) {
     invalid("Unknown document operation");
   }
   checkPath(entry.path, true);
@@ -101,7 +106,7 @@ function write(db: Store, entry: ArtifactDbWrite, revision: number): void {
     return;
   }
   if (
-    !isObject(entry.data) ||
+    !isRecord(entry.data) ||
     (entry.merge !== undefined && typeof entry.merge !== "boolean")
   ) {
     invalid("Expected a JSON object");
@@ -117,7 +122,7 @@ function write(db: Store, entry: ArtifactDbWrite, revision: number): void {
       throw new Refusal("not_found", "No such document");
     }
     if (prev !== undefined) {
-      data = merge(JSON.parse(prev), data);
+      data = merge(documentBody(prev), data);
     }
   }
   checkDepth(data);
@@ -175,7 +180,7 @@ function queryParts(query: ArtifactDbQuery): {
   const order: string[] = [];
   const params: string[] = [query.path];
   for (const filter of where) {
-    if (!filter || filter.value === undefined) {
+    if (!isRecord(filter) || filter.value === undefined) {
       invalid("Missing query value");
     }
     const { op, value } = filter;
@@ -192,7 +197,7 @@ function queryParts(query: ArtifactDbQuery): {
     filters.push(`${type} IS NOT NULL`);
     // The JSON -> operator distinguishes false, zero, null and strings.
     if (op === "in" || op === "not-in") {
-      if (!Array.isArray(value) || !value.length || value.length > 30) {
+      if (!Array.isArray(value) || value.length === 0 || value.length > 30) {
         invalid("Expected 1 to 30 query values");
       }
       filters.push(
@@ -217,8 +222,8 @@ function queryParts(query: ArtifactDbQuery): {
       filters.push(
         type +
           (typeof value === "string" ? "='text'" : " IN ('real','integer')"),
+        `${field} ${scalar} json_extract(?, '$')`,
       );
-      filters.push(`${field} ${scalar} json_extract(?, '$')`);
     } else {
       invalid("Unknown query operator");
     }
@@ -289,7 +294,7 @@ function select(
     }
     documents.push({
       path: String(row.path),
-      data: JSON.parse(String(row.body)),
+      data: documentBody(String(row.body)),
       revision: Number(row.revision),
     });
   }
@@ -358,7 +363,7 @@ function watch(path: string, revision: number): Promise<ArtifactDbResult> {
     function finish(current: number): void {
       clearTimeout(timer);
       entries.delete(finish);
-      if (!entries.size) {
+      if (entries.size === 0) {
         listeners.delete(path);
       }
       resolve({ revision: current });
@@ -377,7 +382,7 @@ export async function artifactData(
   if (artifacts.get(id)?.kind !== "html") {
     throw new Refusal("not_found", "Missing HTML artifact");
   }
-  if (!request || typeof request !== "object") {
+  if (!isRecord(request)) {
     invalid("Invalid database call");
   }
   const root = artifacts.artifactDir(id);
