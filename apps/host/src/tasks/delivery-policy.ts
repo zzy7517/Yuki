@@ -129,7 +129,7 @@ export function advance(job: Grant, obs: Observation): Decision {
   if (next === "resolve") {
     return paused("conflict");
   }
-  if (next === "fix" || pr.checks?.some((c) => c.state === "failed")) {
+  if (next === "fix" || pr.checks?.some((c) => c.state === "failed") === true) {
     return paused("ci");
   }
   if (obs.ciPassed !== true || pr.mergeState === "unknown") {
@@ -178,7 +178,7 @@ export function deliveryPrompt(
     draft:
       "Check again for an existing PR. Create one draft GitHub PR with an accurate title, description and tests, or report the existing one.",
     fix: "Inspect failed CI on this exact PR. Fix only confirmed failures, test and push the fix. Do not weaken checks.",
-    resolve: `${obs.ciPassed ? "CI passed for the current head. " : ""}Resolve merge conflicts with the stated base on this PR branch only. Test and push the resolution. If intent is ambiguous stop and ask.`,
+    resolve: `${obs.ciPassed === true ? "CI passed for the current head. " : ""}Resolve merge conflicts with the stated base on this PR branch only. Test and push the resolution. If intent is ambiguous stop and ask.`,
     merge: `CI passed. Recheck the exact PR URL, base and head commits, repository rules, explicit approval and all successful checks. Only if unchanged and clean, merge this PR by URL with gh pr merge --${grant.mergeMethod ?? ""} --match-head-commit ${obs.headSha}. No admin override, merge queue, deferred auto-merge or branch deletion.`,
   };
   return [
