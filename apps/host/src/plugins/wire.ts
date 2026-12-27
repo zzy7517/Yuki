@@ -3,10 +3,11 @@ import type {
   PluginActionContext,
   PluginActionView,
 } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Settings } from "../settings";
-import { op, publish, Refusal } from "../wire";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import type { HostPluginManager } from "./manager";
+import { isRecord } from "@yuki/json";
 
 const PLUGIN_ENABLED_PREFIX = "plugins.enabled.";
 
@@ -15,42 +16,65 @@ function settingKey(pluginId: string): string {
 }
 
 function parseActionContext(raw: unknown): PluginActionContext {
-  if (raw === undefined || raw === null) return {};
-  if (typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isRecord(raw)) {
     throw new TypeError("context must be an object");
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   const out: PluginActionContext = {};
-  if (typeof obj.taskId === "string" && obj.taskId.trim() !== "")
+  if (typeof obj.taskId === "string" && obj.taskId.trim() !== "") {
     out.taskId = obj.taskId.trim();
+  }
   if (
     typeof obj.conversationId === "string" &&
     obj.conversationId.trim() !== ""
-  )
+  ) {
     out.conversationId = obj.conversationId.trim();
-  if (typeof obj.directoryId === "string" && obj.directoryId.trim() !== "")
+  }
+  if (typeof obj.directoryId === "string" && obj.directoryId.trim() !== "") {
     out.directoryId = obj.directoryId.trim();
-  if (typeof obj.projectId === "string" && obj.projectId.trim() !== "")
+  }
+  if (typeof obj.projectId === "string" && obj.projectId.trim() !== "") {
     out.projectId = obj.projectId.trim();
-  if (typeof obj.path === "string" && obj.path.trim() !== "")
+  }
+  if (typeof obj.path === "string" && obj.path.trim() !== "") {
     out.path = obj.path;
-  if (typeof obj.committed === "string" && obj.committed.trim() !== "")
+  }
+  if (typeof obj.committed === "string" && obj.committed.trim() !== "") {
     out.committed = obj.committed;
-  if (obj.from === null || typeof obj.from === "string") out.from = obj.from;
-  if (typeof obj.hunk === "number" && Number.isInteger(obj.hunk))
+  }
+  if (obj.from === null || typeof obj.from === "string") {
+    out.from = obj.from;
+  }
+  if (typeof obj.hunk === "number" && Number.isInteger(obj.hunk)) {
     out.hunk = obj.hunk;
-  if (typeof obj.startRow === "number" && Number.isInteger(obj.startRow))
+  }
+  if (typeof obj.startRow === "number" && Number.isInteger(obj.startRow)) {
     out.startRow = obj.startRow;
-  if (typeof obj.endRow === "number" && Number.isInteger(obj.endRow))
+  }
+  if (typeof obj.endRow === "number" && Number.isInteger(obj.endRow)) {
     out.endRow = obj.endRow;
-  if (typeof obj.line === "number" && Number.isInteger(obj.line))
+  }
+  if (typeof obj.line === "number" && Number.isInteger(obj.line)) {
     out.line = obj.line;
-  if (typeof obj.snippet === "string") out.snippet = obj.snippet;
-  if (typeof obj.lineRange === "string") out.lineRange = obj.lineRange;
-  if (typeof obj.args === "string") out.args = obj.args;
-  if (typeof obj.agentId === "string" && obj.agentId.trim() !== "")
+  }
+  if (typeof obj.snippet === "string") {
+    out.snippet = obj.snippet;
+  }
+  if (typeof obj.lineRange === "string") {
+    out.lineRange = obj.lineRange;
+  }
+  if (typeof obj.args === "string") {
+    out.args = obj.args;
+  }
+  if (typeof obj.agentId === "string" && obj.agentId.trim() !== "") {
     out.agentId = obj.agentId.trim();
-  if (typeof obj.force === "boolean") out.force = obj.force;
+  }
+  if (typeof obj.force === "boolean") {
+    out.force = obj.force;
+  }
   return out;
 }
 
@@ -96,7 +120,9 @@ export function registerPluginsWire({
   };
 
   for (const status of plugins.list()) {
-    if (!status.toggleable) continue;
+    if (!status.toggleable) {
+      continue;
+    }
     const key = settingKey(status.id);
     const saved = settings.get(key);
     const shouldEnable =
@@ -116,7 +142,7 @@ export function registerPluginsWire({
 
   const push = (): void => {
     // Publish only after a toggle has settled, never midway through registration.
-    wire.broadcast({ type: "ops", ops: wire.descriptors() });
+    wire.publishOperations();
     wire.pushNow("plugins");
   };
 
@@ -149,12 +175,12 @@ export function registerPluginsWire({
       if (!current.toggleable) {
         throw new Refusal(
           "plugin_managed",
-          current.managedBy
+          current.managedBy !== undefined && current.managedBy !== ""
             ? `Plugin "${current.name}" is managed in ${current.managedBy} settings.`
             : `Plugin "${current.name}" cannot be toggled directly.`,
         );
       }
-      return await serializeToggle(pluginId, async () => {
+      return serializeToggle(pluginId, async () => {
         if (enabled) {
           await plugins.enable(pluginId);
         } else {
@@ -175,7 +201,7 @@ export function registerPluginsWire({
       async (args) => {
         const actionId = args.string("actionId").trim();
         const context = parseActionContext(args.raw("context"));
-        return await plugins.invokeAction(actionId, context);
+        return plugins.invokeAction(actionId, context);
       },
       { unordered: true },
     ),
@@ -186,13 +212,15 @@ export function registerPluginsWire({
       async (args) => {
         const command = args.string("command");
         const context = parseActionContext(args.raw("context"));
-        return await plugins.runSlash(command, context);
+        return plugins.runSlash(command, context);
       },
       { unordered: true },
     ),
   ];
 
   return () => {
-    for (const off of offs.reverse()) off();
+    for (const off of offs.reverse()) {
+      off();
+    }
   };
 }

@@ -4,17 +4,17 @@ import type { SkillsService } from "@yuki/machine-library/skills";
 import type { DB } from "./db";
 import type { LocalDaemon } from "./local-daemon";
 import type { PipeServer } from "./pipe/serve";
-import type { Wire } from "./pipe/wire-service";
+import type { WireTransport } from "@yuki/host-core/pipe/wire-service";
 import type { Product } from "./product";
 import type { RelayBridge } from "./relay/bridge";
 import type { Sessions } from "./sessions";
 import type { SshHosts } from "./ssh/hosts";
-import { messageOf } from "./store";
+import { messageOf } from "@yuki/host-core/store";
 import type { Upgrader } from "./upgrade";
 
 export class HostResources {
   db?: DB;
-  wire?: Wire;
+  wire?: WireTransport;
   ssh?: SshHosts;
   /** Once registration begins, the product owns SSH disposal, including failed registration. */
   productOwnsSsh = false;
@@ -55,9 +55,13 @@ export class HostResources {
         await action();
         return true;
       } catch (error) {
-        if (warnOnly)
-          release(() => this.warn(`[${warnOnly}] ${messageOf(error)}`));
-        else failures.push(error);
+        if (warnOnly !== undefined && warnOnly !== "") {
+          release(() => {
+            this.warn(`[${warnOnly}] ${messageOf(error)}`);
+          });
+        } else {
+          failures.push(error);
+        }
         return false;
       }
     };
@@ -66,8 +70,13 @@ export class HostResources {
     release(() => product?.memory.stop());
     release(() => product?.channels.stop());
     release(() => product?.schedules.stop());
-    for (const off of this.observers.reverse()) release(off);
+    for (const off of this.observers.reverse()) {
+      release(off);
+    }
     release(() => this.ssh?.halt());
+    // Cancel isolated reviews and let plugins release their resources while
+    // the underlying session service, wire and SQLite handle still exist.
+    await finish(() => product?.plugins.stop(), "plugins");
     await finish(() => this.relay?.stop(), "relay");
     await finish(() => this.upgrade?.halt());
 
@@ -81,18 +90,22 @@ export class HostResources {
     release(() => this.localDaemon?.detach());
     release(() => closeTools?.());
     await finish(() => product?.tasks.detach(), "host");
-    if (!product || !(await finish(() => product.engine.shutdown(), "host")))
+    if (!product || !(await finish(() => product.engine.shutdown(), "host"))) {
       await finish(() => sessions?.closeAll());
+    }
     release(() => product?.places.cancelAll());
     await finish(() => this.mcp?.stop(), "mcp");
     release(() => this.skills?.stop());
     await finish(() => product?.tasks.browsers.dispose(), "browser");
     await finish(() => this.pipe?.stop());
-    release(() => product?.dispose());
-    if (!this.productOwnsSsh) release(() => this.ssh?.dispose());
+    await finish(() => product?.dispose());
+    if (!this.productOwnsSsh) {
+      release(() => this.ssh?.dispose());
+    }
     release(() => this.wire?.dispose());
     release(() => this.db?.close());
-    if (failures.length > 0)
+    if (failures.length > 0) {
       throw new AggregateError(failures, "Host cleanup failed");
+    }
   }
 }

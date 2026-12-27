@@ -17,7 +17,7 @@ import type { Agents, AgentSnapshot } from "../agents";
 import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
 import type { Sessions } from "../sessions";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type {
   PluginProjectDoc,
   PluginReviewSessionResult,
@@ -69,7 +69,7 @@ function fingerprintWorkingChanges(
   const hash = createHash("sha256");
   for (const item of changes) {
     hash.update(
-      `${item.path}\0${item.from ?? ""}\0${item.change}\0${item.plus}\0${item.minus}\0${item.staged ? "1" : "0"}\0${item.unstaged ? "1" : "0"}\n`,
+      `${item.path}\0${item.from ?? ""}\0${item.change}\0${item.plus}\0${item.minus}\0${item.staged ? "1" : "0"}\0${item.unstaged === true ? "1" : "0"}\n`,
     );
   }
   return hash.digest("hex").slice(0, 10);
@@ -85,12 +85,24 @@ export function createPluginWorkspaceService(
 ): PluginWorkspaceService {
   return {
     resolveTaskId(input): string | undefined {
-      if (input.taskId && input.taskId.trim() !== "")
+      if (
+        input.taskId !== undefined &&
+        input.taskId !== "" &&
+        input.taskId.trim() !== ""
+      ) {
         return input.taskId.trim();
-      if (input.conversationId) {
+      }
+      if (input.conversationId !== undefined && input.conversationId !== "") {
         const chat = deps.conversations.get(input.conversationId);
-        if (chat?.taskId) return chat.taskId;
-        if (chat?.workspaceTaskId) return chat.workspaceTaskId;
+        if (chat?.taskId !== undefined && chat?.taskId !== "") {
+          return chat.taskId;
+        }
+        if (
+          chat?.workspaceTaskId !== undefined &&
+          chat?.workspaceTaskId !== ""
+        ) {
+          return chat.workspaceTaskId;
+        }
       }
       return undefined;
     },
@@ -243,25 +255,35 @@ function chooseIndependentReviewer(
   preferredAgentId: string | undefined,
   exclude: AgentSnapshot | undefined,
 ): AgentSnapshot | undefined {
-  if (candidates.length === 0) return undefined;
-  if (preferredAgentId) {
+  if (candidates.length === 0) {
+    return undefined;
+  }
+  if (preferredAgentId !== undefined && preferredAgentId !== "") {
     const preferred = candidates.find((a) => a.id === preferredAgentId);
-    if (preferred) return preferred;
+    if (preferred) {
+      return preferred;
+    }
   }
   if (exclude) {
     // Prefer heterogeneous runtime first, then heterogeneous model, then any different agent.
     const diffRuntime = candidates.find(
       (a) => a.id !== exclude.id && a.runtime !== exclude.runtime,
     );
-    if (diffRuntime) return diffRuntime;
+    if (diffRuntime) {
+      return diffRuntime;
+    }
     const diffModel = candidates.find(
       (a) =>
         a.id !== exclude.id &&
         (a.model ?? a.runtime) !== (exclude.model ?? exclude.runtime),
     );
-    if (diffModel) return diffModel;
+    if (diffModel) {
+      return diffModel;
+    }
     const diffAgent = candidates.find((a) => a.id !== exclude.id);
-    if (diffAgent) return diffAgent;
+    if (diffAgent) {
+      return diffAgent;
+    }
   }
   return candidates[0];
 }
@@ -275,19 +297,24 @@ export function createPluginReviewSessionService(
 ): PluginReviewSessionService {
   return {
     async runReadOnly(input): Promise<PluginReviewSessionResult> {
+      input.signal?.throwIfAborted();
       const onlineAgents = deps.agents.list().filter((agent) => {
-        if (agent.systemRole !== null) return false;
+        if (agent.systemRole !== null) {
+          return false;
+        }
         const machineId = agent.machineId ?? deps.primaryMachineId;
         if (
           machineId !== deps.primaryMachineId &&
           !deps.isMachineOnline(machineId)
-        )
+        ) {
           return false;
+        }
         return true;
       });
-      const excluded = input.excludeAgentId
-        ? deps.agents.get(input.excludeAgentId)
-        : undefined;
+      const excluded =
+        input.excludeAgentId !== undefined && input.excludeAgentId !== ""
+          ? deps.agents.get(input.excludeAgentId)
+          : undefined;
       const reviewer = chooseIndependentReviewer(
         onlineAgents,
         input.preferredAgentId,
@@ -311,6 +338,7 @@ export function createPluginReviewSessionService(
           prompt: input.prompt,
           name: input.name,
           timeoutMs: input.timeoutMs ?? 60_000,
+          ...(input.signal ? { signal: input.signal } : {}),
           restricted: true,
         });
         if (

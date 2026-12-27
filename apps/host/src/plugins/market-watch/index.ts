@@ -5,7 +5,7 @@ import {
   type MarketSnapshotQuote,
   type MarketWatchResults,
 } from "@yuki/client-contracts";
-import { type Args, Refusal } from "../../wire";
+import { type Args, Refusal } from "@yuki/host-core/wire";
 import type { HostPlugin } from "../types";
 import { fetchCandles, tickerReader } from "./bitget";
 import { MarketStream } from "./stream";
@@ -37,12 +37,7 @@ export const marketWatchPlugin: HostPlugin = {
     toggleable: true,
   },
   activate(ctx) {
-    const lifetime = new AbortController();
-    ctx.track(() => {
-      lifetime.abort();
-    });
-
-    const tickers = tickerReader(lifetime.signal);
+    const tickers = tickerReader(ctx.signal);
     const stream = new MarketStream();
     ctx.track(() => {
       stream.stop();
@@ -98,7 +93,7 @@ export const marketWatchPlugin: HostPlugin = {
           );
         }
         return {
-          candles: await fetchCandles(lifetime.signal, symbol, interval),
+          candles: await fetchCandles(ctx.signal, symbol, interval),
         };
       },
       { unordered: true },

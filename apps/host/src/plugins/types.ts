@@ -15,8 +15,8 @@ import type {
   WorkspaceStatusView,
   WorkspaceView,
 } from "@yuki/client-contracts";
-import type { OpMeta } from "../pipe/types";
-import type { Args } from "../wire";
+import type { OpMeta } from "@yuki/host-core/pipe/types";
+import type { Args } from "@yuki/host-core/wire";
 
 export type { HostPluginCapability };
 
@@ -186,6 +186,7 @@ export interface PluginReviewSessionService {
     prompt: string;
     name: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<PluginReviewSessionResult>;
 }
 
@@ -204,6 +205,8 @@ export type PluginWireOpHandler = (
 /** Scoped API surface handed to a plugin during `activate(ctx)`. */
 export interface HostPluginContext {
   readonly dataDir: string;
+  /** One signal per activation. Revoked before any registered resource is released. */
+  readonly signal: AbortSignal;
   hasCapability(capability: HostPluginCapability): boolean;
   /** Track any cleanup callback (such as a timer or db handle) for automatic teardown. */
   track(disposer: () => void): void;
