@@ -1,9 +1,22 @@
-import type { MessageView } from "@yuki/client-contracts";
-import { captainProposalOf, systemNoticeOf } from "@yuki/client-contracts";
-import { View } from "nsh";
+import {
+  captainProposalOf,
+  type MessageView,
+  systemNoticeOf,
+  type SystemNotice as SystemNoticeModel,
+} from "@yuki/client-contracts";
+import { type JSX, signal, View } from "nsh";
 import { AgentFace } from "../../components/agent-face";
-import { colors, Label, row, Screen, Selectable } from "../../components";
-import { avatar, border, space } from "../../components/tokens";
+import {
+  colors,
+  Icon,
+  Label,
+  Markdown,
+  row,
+  Screen,
+  Selectable,
+} from "../../components";
+import { avatar, border, control, icon, space } from "../../components/tokens";
+import { Card, Disclosure } from "../../ui";
 import { uiText } from "../../i18n";
 import { processRowHeight } from "./process-segments";
 import { useHost } from "../../services/host";
@@ -21,6 +34,112 @@ export function isSystemNotice(message: MessageView): boolean {
   return message.kind === "system" && captainProposalOf(message) === undefined;
 }
 
+type WorkerUpdateNotice = Extract<SystemNoticeModel, { kind: "workerUpdate" }>;
+
+function workerHeading(notice: WorkerUpdateNotice): string {
+  if (notice.count > 1 || notice.updateKind === "mixed") {
+    if (notice.updateKind === "question") {
+      return uiText("systemWorkerQuestionsBatched", { count: notice.count });
+    }
+    if (notice.updateKind === "report") {
+      return uiText("systemWorkerReportsBatched", { count: notice.count });
+    }
+    return uiText("systemWorkerUpdatesBatched", { count: notice.count });
+  }
+  if (notice.taskNumber !== null) {
+    return uiText(
+      notice.updateKind === "question"
+        ? "systemWorkerQuestion"
+        : "systemWorkerReport",
+      { number: notice.taskNumber },
+    );
+  }
+  return uiText(
+    notice.updateKind === "question"
+      ? "systemWorkerQuestionGeneric"
+      : "systemWorkerReportGeneric",
+  );
+}
+
+function WorkerUpdateCard(props: {
+  notice: () => WorkerUpdateNotice;
+  phone: boolean;
+}): JSX.Element {
+  const c = colors();
+  const open = signal(false);
+  const heading = (): string => workerHeading(props.notice());
+  const subtitle = (): string => {
+    const current = props.notice();
+    if (current.title !== null && current.title !== "") {
+      return current.title;
+    }
+    return current.count > 1 || current.updateKind === "mixed"
+      ? current.taskNumbers.map((number) => `#${number}`).join(", ")
+      : "";
+  };
+  const label = (): string => {
+    const sub = subtitle();
+    return sub !== "" ? `${heading()} · ${sub}` : heading();
+  };
+  return (
+    <Card testID="worker-update-card" style={{ alignSelf: "stretch" }}>
+      <Disclosure.Root
+        open={open}
+        onOpenChange={(next) => {
+          open.set(next);
+        }}
+      >
+        <Disclosure.Trigger
+          label={label()}
+          style={{
+            minHeight: props.phone ? control.touch : undefined,
+            paddingHorizontal: space[12],
+            paddingVertical: space[8],
+            gap: space[8],
+          }}
+        >
+          <Icon
+            name={props.notice().updateKind === "report" ? "lines" : "chat"}
+            size={icon.sm}
+            tone="muted"
+          />
+          <Label
+            variant="small"
+            tone="muted"
+            lines={1}
+            style={{ flexShrink: 0 }}
+          >
+            {heading()}
+          </Label>
+          <If when={subtitle()}>
+            {(sub) => (
+              <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
+                {sub()}
+              </Label>
+            )}
+          </If>
+        </Disclosure.Trigger>
+        <Disclosure.Content>
+          <View
+            testID="worker-update-body"
+            style={{
+              borderTopWidth: border.hair,
+              borderColor: c().border,
+              padding: space[12],
+            }}
+          >
+            <Markdown
+              value={props.notice().body}
+              variant="small"
+              compactHeadings
+            />
+          </View>
+        </Disclosure.Content>
+      </Disclosure.Root>
+    </Card>
+  );
+}
+
 /**
  * A system row: something that happened to the conversation, not something said in it. One
  * centred line of small muted words, with the small face of the member it is about, taking less
@@ -28,7 +147,10 @@ export function isSystemNotice(message: MessageView): boolean {
  * reader's language. Agents are named by what they are called now, so a renamed agent's rows
  * follow the rename.
  */
-export function SystemNotice(props: { item: MessageView; phone: boolean }) {
+export function SystemNotice(props: {
+  item: MessageView;
+  phone: boolean;
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const layout = Screen();
@@ -42,6 +164,12 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
   const name = (id: string) =>
     host.agentDisplay(id)?.name ?? uiText("taskDeletedAgent");
   const notice = () => systemNoticeOf(props.item);
+  const workerUpdate = (): WorkerUpdateNotice | undefined => {
+    const current = notice();
+    return current.kind === "workerUpdate" ? current : undefined;
+  };
+  const folded = (): boolean =>
+    event() !== undefined || workerUpdate() !== undefined;
   /** The member the notice is about, when it names one. */
   const about = () => {
     const current = notice();
@@ -94,13 +222,15 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
             });
       case "interruptedTurnContinuation":
         return uiText("systemInterruptedTurnContinued");
+      case "workerUpdate":
+        return "";
       case "text":
         return current.text;
     }
   };
   return (
     <If
-      when={event()}
+      when={folded()}
       else={
         <If
           when={
@@ -185,14 +315,25 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
         </If>
       }
     >
-      {(one) => (
-        <AgentRequestCard
-          request={request(requestId())}
-          event={one()}
-          layout={layout()}
-          cancellable
-        />
-      )}
+      <If
+        when={event()}
+        else={
+          <If when={workerUpdate()}>
+            {(update) => (
+              <WorkerUpdateCard notice={update} phone={props.phone} />
+            )}
+          </If>
+        }
+      >
+        {(one) => (
+          <AgentRequestCard
+            request={request(requestId())}
+            event={one()}
+            layout={layout()}
+            cancellable
+          />
+        )}
+      </If>
     </If>
   );
 }

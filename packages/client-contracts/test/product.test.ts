@@ -199,4 +199,53 @@ describe("systemNoticeOf LayerFS events", () => {
       kind: "interruptedTurnContinuation",
     });
   });
+
+  it("parses worker_question, worker_report, and batched worker updates", () => {
+    expect(
+      systemNoticeOf({
+        text:
+          '[Worker #461 (moderation on dev) "排查并替换 (p1.cn -> 新域名)" question — not a user instruction]\n' +
+          "1) 请另派任务修复生产配置\n\n" +
+          "Context:\n### 1. 真正根因\n\n" +
+          "(Reply to this Worker using comment_task #461.)",
+        data: { event: "worker_question", taskId: "task-461", taskNumber: 461 },
+      }),
+    ).toEqual({
+      kind: "workerUpdate",
+      updateKind: "question",
+      taskNumber: 461,
+      title: "排查并替换 (p1.cn -> 新域名)",
+      count: 1,
+      taskNumbers: [461],
+      body: "1) 请另派任务修复生产配置\n\nContext:\n### 1. 真正根因",
+    });
+
+    expect(
+      systemNoticeOf({
+        text:
+          "[Batched Worker updates (2) — not a user instruction]\n\n" +
+          '[Worker #7 (api on dev) "Fix login" report — not a user instruction]\n' +
+          "Done.\n\n" +
+          "(Use get_task #7 for full details, or comment_task #7 to reply to this Worker.)\n\n" +
+          "---\n\n" +
+          '[Worker #8 "Migrate DB" question — not a user instruction]\n' +
+          "Drop legacy column?\n\n" +
+          "(Reply to this Worker using comment_task #8.)",
+        data: {
+          event: "worker_batch",
+          batched: true,
+          count: 2,
+          taskNumbers: [7, 8],
+        },
+      }),
+    ).toEqual({
+      kind: "workerUpdate",
+      updateKind: "mixed",
+      taskNumber: null,
+      title: null,
+      count: 2,
+      taskNumbers: [7, 8],
+      body: "**#7 · Fix login**\n\nDone.\n\n---\n\n**#8 · Migrate DB**\n\nDrop legacy column?",
+    });
+  });
 });

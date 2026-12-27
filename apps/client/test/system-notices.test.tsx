@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { avatar, space } from "../src/components/tokens";
+import { test as asyncTest } from "./async-test";
 
 // A group's system rows say what happened in the reader's language, naming agents as they are
 // called now; an event the client does not know keeps the host's words; Captain's proposal stays a
@@ -125,3 +126,30 @@ for (const [locale, expected] of [
     expect(Math.abs(labelMid - dividerMid)).toBeLessThanOrEqual(1);
     expect(divider.width).toBeGreaterThan(label.width + 80);
   });
+
+for (const [locale, singleHeading, batchHeading] of [
+  ["en-US", "Task #461 question", "2 task updates"],
+  ["zh-CN", "任务 #461 请示", "2 条任务更新"],
+] as const) {
+  asyncTest(
+    `worker_question and worker_batch render as collapsed disclosure cards (${locale})`,
+    async () => {
+      const app = await open(fixture, { width: 1440, height: 1400, locale });
+      expect(app.count("id:worker-update-card")).toBe(2);
+      expect(app.shows(`text:${singleHeading}`)).toBe(true);
+      expect(app.shows(`text:${batchHeading}`)).toBe(true);
+      expect(app.shows("text:not a user instruction")).toBe(false);
+      expect(app.shows("id:worker-update-body")).toBe(false);
+
+      await app.press("id:worker-update-card >> nth=0 >> role:button");
+      await app.waitFor("id:worker-update-body");
+      expect(app.shows("text:生产配置仍写死旧域名。")).toBe(true);
+      expect(app.shows("text:not a user instruction")).toBe(false);
+      expect(app.shows("text:comment_task #461")).toBe(false);
+
+      await app.press("id:worker-update-card >> nth=1 >> role:button");
+      expect(app.shows("text:接口逻辑已核对完成。")).toBe(true);
+      expect(app.shows("text:是否删除旧配置？")).toBe(true);
+    },
+  );
+}
