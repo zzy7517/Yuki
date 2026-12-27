@@ -70,7 +70,10 @@ const save = ({ path, project, branch }) => {
 const commit = "a".repeat(64);
 switch (family + "." + op) {
   case "home.get":
-    answer({ state: "ready", version: "2.0.0" });
+    answer({
+      state: "ready",
+      version: fs.existsSync(at("old-version")) ? "2.0.0" : "2.0.1",
+    });
   case "home.init":
     fs.mkdirSync(at("home", "machine", hostMachine), { recursive: true });
     if (!fs.existsSync(machineRecordPath())) {
@@ -104,7 +107,7 @@ switch (family + "." + op) {
       platform: "host",
     };
     writeMachineRecord({ ...prev, workspaces: raw }, name);
-    // Real layerfs 2.0.0 prints workspaces: null in machine update --detail for host machines.
+    // LayerFS prints workspaces: null in machine update --detail for host machines.
     answer({
       ok: true,
       outcome: "updated",

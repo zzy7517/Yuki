@@ -114,9 +114,10 @@ test("opens the returned installation task without interrupting a chat", async (
   expect(texts).toContain("layerfs.installTask local");
   expect(texts).not.toContain("conversations.");
   expect(texts).toContain(
-    "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md",
+    "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/docs/install/README.md",
   );
   for (const term of [
+    "at tag v2.0.1",
     "Linux bundle",
     "sudo",
     "system package",
@@ -153,6 +154,7 @@ test("keeps the project on a phone and recovers after a failed request", async (
   const texts = app.texts().join(" ");
   expect(texts).toContain("layerfs.installTask local");
   expect(texts).toContain("site 安装 LayerFS");
+  expect(texts).toContain("使用 v2.0.1 标签");
   expect(texts).not.toContain("conversations.");
 });
 

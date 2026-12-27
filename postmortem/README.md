@@ -126,3 +126,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 071  | 2026-12-27 | [项目检出不可用时误判工作树已合入](071-worktree-compared-to-itself.md)                                                | 本地排查          |
 | 072  | 2026-12-27 | [同一会话在重连时重复同步](072-duplicate-session-resync.md)                                                           | 本地排查          |
 | 073  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](073-refresh-reset-code-position.md)                                        | 开发验证          |
+| 074  | 2026-12-27 | [点击结果遗漏了页面同步输出的控制台错误](074-click-missed-console-error.md)                                           | PR #425           |

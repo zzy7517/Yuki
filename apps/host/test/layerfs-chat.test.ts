@@ -121,6 +121,12 @@ it("builds platform-specific prompts with fixed managed directories and no direc
   expect(linuxEn).toContain("sudo apt install fuse3");
   expect(linuxEn).toContain("bundle/linux-x86_64/");
   expect(linuxEn).toContain("do NOT ask me where to build or install");
+  for (const prompt of [macZh, linuxEn]) {
+    expect(prompt).toContain("LayerFS v2.0.1");
+    expect(prompt).toContain(
+      "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/docs/install/README.md",
+    );
+  }
 
   const fuseOnly = buildLayerInstallPrompt({
     locale: "zh",
