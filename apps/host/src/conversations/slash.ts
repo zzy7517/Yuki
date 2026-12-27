@@ -6,8 +6,8 @@
  * nothing else. Wrapping it in a briefing would make the model read it as a
  * sentence. `/clear` and `/new` are this host's: the client starts a new
  * session with them (`conversations.resetContext`), and they are not handed to
- * the runtime. Active host plugin slash commands (such as `/review`, `/explain`,
- * `/triage`) are likewise host-intercepted and never forwarded to a Worker CLI.
+ * the runtime. Active host plugin slash commands (such as `/review`) are
+ * likewise host-intercepted and never forwarded to a Worker CLI.
  *
  * A bare `/compact` is the one command OAR also offers as `Session.compact`.
  * The engine calls that when the open session has it, and sends the text

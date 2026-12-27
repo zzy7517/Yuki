@@ -1,8 +1,9 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 
 const fixture = "./fixtures/plugin-slots-and-triage.tsx";
 
-test("renders PluginActionSlot when enabled, opens read-only Triage report modal, and supports ReviewFindingCard + decoupled TaskTriageBadges", async () => {
+test("renders active PluginActionSlot, hides retired diff-explain/triage actions from older hosts, opens read-only Code Review modal, and supports ReviewFindingCard + decoupled TaskTriageBadges", async () => {
   const app = await open(fixture, {
     platform: "linux",
     width: 1280,
@@ -13,7 +14,9 @@ test("renders PluginActionSlot when enabled, opens read-only Triage report modal
 
   await app.waitFor("id:plugin-slot-task.review_banner");
   expect(app.shows("id:plugin-action-yuki.code-review:run")).toBe(true);
-  expect(app.shows("id:plugin-action-yuki.triage:run")).toBe(true);
+  expect(app.shows("id:plugin-action-yuki.diff-explain:run")).toBe(false);
+  expect(app.shows("id:plugin-action-yuki.triage:run")).toBe(false);
+  expect(app.shows("id:plugin-slot-inbox.toolbar")).toBe(false);
 
   const texts = app.texts();
   expect(texts).toContain("Pinned");
@@ -21,14 +24,14 @@ test("renders PluginActionSlot when enabled, opens read-only Triage report modal
   expect(texts).toContain("Review");
   expect(texts).toContain("Avoid explicit any");
 
-  // Invoke triage action and verify read-only report modal renders candidates
-  await app.press("label:Triage scan");
+  // Invoke Code Review action and verify read-only report modal renders findings
+  await app.press("label:Code review");
   await app.waitFor("id:plugin-report-modal");
-  expect(app.shows("id:plugin-triage-report")).toBe(true);
+  expect(app.shows("id:plugin-review-report")).toBe(true);
   expect(app.texts()).toContain(
     "Read-only analysis. No files, tasks, or worktrees were modified.",
   );
-  expect(app.texts()).toContain("#12 Duplicate refactor");
+  expect(app.texts()).toContain("Found 1 standard violation in src/index.ts.");
 
   await app.press("id:plugin-report-modal >> label:Close");
   await app.waitUntil(() => !app.shows("id:plugin-report-modal"));

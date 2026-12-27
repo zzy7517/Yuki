@@ -912,8 +912,8 @@ export class Engine {
       !!draft,
       input,
     );
-    // In task execution conversations, host-intercepted plugin slash commands (e.g. `/review`,
-    // `/explain`, `/triage`) must never leak into a Worker CLI turn.
+    // In task execution conversations, host-intercepted plugin slash commands (e.g. `/review`)
+    // must never leak into a Worker CLI turn.
     const reservedSlashes = this.#pluginSlashNames?.();
     if (
       scheduler !== undefined &&

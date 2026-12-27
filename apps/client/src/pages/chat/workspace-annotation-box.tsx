@@ -1,17 +1,5 @@
-import type { DiffExplainLocalResult } from "@yuki/client-contracts";
-import { effect, type InputRef, type JSX, signal, untracked, View } from "nsh";
-import {
-  PluginActionSlot,
-  diffExplainSelectionLabel,
-  isLocalExplainResult,
-} from "../../plugins";
-import {
-  border,
-  control,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+import { effect, type InputRef, type JSX, untracked, View } from "nsh";
+import { control, space, weight } from "../../components/tokens";
 import {
   Button,
   colors,
@@ -68,7 +56,6 @@ function AnnotationLayer(props: {
   const fonts = useFonts();
   const layout = useScreen();
   const type = textFaces();
-  const localExplain = signal<DiffExplainLocalResult | null>(null);
   createDismissable({
     onDismiss: () => {
       state.cancelAnnotation();
@@ -158,25 +145,6 @@ function AnnotationLayer(props: {
               state.extendingRange.set(!state.extendingRange());
             }}
           />
-          <PluginActionSlot
-            slot="diff.annotation"
-            compact
-            tone="ghost"
-            labelFor={diffExplainSelectionLabel}
-            context={() => ({
-              ...(access().writable
-                ? { taskId: (access() as { taskId: string }).taskId }
-                : {}),
-              ...(state.diff()?.path ? { path: state.diff()!.path } : {}),
-              snippet: state.annotationPreview(),
-              lineRange: state.annotationFormatted()?.summary ?? "",
-            })}
-            onResult={(result) => {
-              if (isLocalExplainResult(result.data)) {
-                localExplain.set(result.data);
-              }
-            }}
-          />
           <If when={current().customPreview !== null}>
             <Button
               size={control.sm}
@@ -197,47 +165,6 @@ function AnnotationLayer(props: {
           {subtitle()}
         </Label>
       </View>
-      <If when={localExplain()}>
-        {(explained) => (
-          <View
-            testID="diff-local-explain-card"
-            style={{
-              borderWidth: border.hair,
-              borderColor: c().border,
-              borderRadius: radius.md,
-              backgroundColor: c().canvas,
-              padding: space[8],
-              gap: space[4],
-            }}
-          >
-            <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-              <Label
-                variant="caption"
-                weight={weight.strong}
-                style={{ flex: 1, minWidth: 0 }}
-              >
-                {uiText("diffExplainLocalTitle")}
-              </Label>
-              <Button
-                label={uiText("diffExplainLocalDismiss")}
-                tone="ghost"
-                size={control.sm}
-                onPress={() => localExplain.set(null)}
-              />
-            </View>
-            <Label variant="small" tone="mutedInk">
-              {explained().explanation}
-            </Label>
-            <If when={explained().impact}>
-              {(impact) => (
-                <Label variant="caption" tone="muted">
-                  {impact()}
-                </Label>
-              )}
-            </If>
-          </View>
-        )}
-      </If>
       <If when={state.extendingRange()}>
         <Label variant="caption" tone="muted">
           {uiText("workspaceSelectEndHint")}

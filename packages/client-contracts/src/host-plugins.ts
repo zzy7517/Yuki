@@ -17,7 +17,6 @@ export type PluginActionSlotId =
   | "task.review_banner"
   | "changes.toolbar"
   | "diff.toolbar"
-  | "diff.annotation"
   | "inbox.toolbar"
   | "tasks.toolbar";
 
@@ -75,7 +74,6 @@ export interface PluginActionContext {
 /** Built-in read-only presentation protocols returned by plugin actions. */
 export type PluginActionResultKind =
   | "diff_annotations"
-  | "diff_groups"
   | "report_card"
   | "notice";
 
@@ -126,76 +124,6 @@ export interface CodeReviewReport {
   cached: boolean;
   createdAt: number;
   updatedAt: number;
-}
-
-/* ---------------------------------------------------- yuki.diff-explain */
-
-export interface DiffExplainFileEntry {
-  path: string;
-  role: string;
-  plus: number;
-  minus: number;
-}
-
-export interface DiffExplainLayer {
-  id: string;
-  title: string;
-  summary: string;
-  files: DiffExplainFileEntry[];
-}
-
-export interface DiffExplainReport {
-  id: string;
-  taskId: string;
-  directoryId: string;
-  baseRef: string;
-  headSha: string;
-  overview: string;
-  layers: DiffExplainLayer[];
-  viewedFiles: string[];
-  cached: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface DiffExplainLocalResult {
-  path: string;
-  lineRange?: string;
-  title: string;
-  explanation: string;
-  impact?: string;
-}
-
-/* ---------------------------------------------------------- yuki.triage */
-
-export type TriageCandidateKind = "duplicate" | "superseded" | "drifted";
-
-export interface TriageCandidate {
-  id: string;
-  kind: TriageCandidateKind;
-  taskId: string;
-  taskNumber: number;
-  taskTitle: string;
-  taskStatus: string;
-  projectId: string | null;
-  relatedTaskNumber?: number;
-  reason: string;
-  suggestion: string;
-  metrics?: {
-    ahead?: number;
-    behind?: number;
-    uncommitted?: number;
-    idleDays?: number;
-  };
-}
-
-export interface TriageReport {
-  id: string;
-  projectId: string | null;
-  scannedTasks: number;
-  summary: string;
-  candidates: TriageCandidate[];
-  createdAt: number;
 }
 
 /** Runtime status of one registered host plugin as shown on the wire. */

@@ -87,16 +87,37 @@ function Fixture() {
             },
           ]
         : defaultPlugins();
-  if (mode === "office")
-    pluginList.push({
-      id: "yuki.pixel-office",
-      name: "pixels",
-      description: "",
-      version: "1.0.0",
-      toggleable: true,
-      enabled: true,
-      capabilities: [],
-    });
+  if (mode === "office") {
+    pluginList.push(
+      {
+        id: "yuki.pixel-office",
+        name: "pixels",
+        description: "",
+        version: "1.0.0",
+        toggleable: true,
+        enabled: true,
+        capabilities: [],
+      },
+      {
+        id: "yuki.diff-explain",
+        name: "Diff Explain",
+        description: "Legacy diff walkthrough plugin",
+        version: "1.0.0",
+        toggleable: true,
+        enabled: true,
+        capabilities: ["storage:own", "wire:ops", "ui:actions"],
+      },
+      {
+        id: "yuki.triage",
+        name: "Task Triage",
+        description: "Legacy triage plugin",
+        version: "1.0.0",
+        toggleable: true,
+        enabled: true,
+        capabilities: ["storage:own", "wire:ops", "ui:actions"],
+      },
+    );
+  }
   if (mode === "market")
     pluginList.push({
       id: "yuki.market-watch",

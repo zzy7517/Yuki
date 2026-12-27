@@ -224,7 +224,7 @@ export class HostPluginManager {
     };
   }
 
-  /** Run a host-intercepted plugin slash command (e.g. `/review`, `/explain`, `/triage`). */
+  /** Run a host-intercepted plugin slash command (e.g. `/review`). */
   async runSlash(
     command: string,
     context: PluginActionContext = {},

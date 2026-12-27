@@ -99,7 +99,7 @@ export function diffTarget(args: Args): DiffTarget {
 export function diffAction(
   workspace: PluginWorkspaceService,
   context: PluginActionContext,
-  command: "/review" | "/explain",
+  command: "/review",
 ) {
   const taskId = workspace.resolveTaskId(context);
   if (!taskId) {

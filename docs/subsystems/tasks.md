@@ -237,7 +237,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 验证见[主机看板](../../apps/host/test/tasks.test.ts)、[执行轮次](../../apps/host/test/task-runs.test.ts)、[计时和日期边界](../../apps/client/test/task-overview-model.test.ts)与[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
-## Priority 与 Next Action 解耦及可选 Triage 插件
+## Priority 与 Next Action 解耦
 
 核心任务契约（[tasks.ts](../../packages/client-contracts/src/tasks.ts)、[inbox.ts](../../packages/client-contracts/src/inbox.ts)）将「Priority（人工置顶 `pinned` 与下游阻塞任务数 `downstreamBlockCount`）」与「Next Action（`deriveTaskNextAction` 派生的 `answer_question` / `unblock` / `review` / `fix_failure` / `in_progress` / `queued` / `later` / `backlog` / `done`）」清晰解耦，分别由 [TaskBoard](../../apps/host/src/tasks/board.ts) 与 [Tasks](../../apps/host/src/tasks/index.ts) 投影至看板与收件箱，并通过 [TaskTriageBadges](../../apps/client/src/pages/tasks/priority-badge.tsx) 展示。
 
@@ -258,7 +258,5 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - **权限与父子关系**：Agent 工具不能将任务设为 `later`；子任务切入 `later` 不改写纯计划父任务的状态（[`board.ts`](../../apps/host/src/tasks/board.ts) `update`、[`graph.ts`](../../apps/host/src/tasks/graph.ts) `derive`）。
 - **排序与时间边界**：纯状态切入 `later`、`done` 或 `cancelled` 时保留原 `updated_at` 且不抬升 `lastActivityAt`（[`store.ts`](../../apps/host/src/tasks/store.ts) `TaskStore.update` 与 `SELECT_TASK`），避免老任务或其所属项目在搁置/关闭时跳到列表顶部；时间线 `task_activity` 记录、`completedAt`、收件箱清理、实时同步及 `archiveStale` 自动归档静默期仍按实际状态变更时间正常生效。离开上述状态或产生真实进展（编辑内容、评论、新运行等）时照常刷新 `updated_at` 与 `lastActivityAt`。
 - **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；左侧栏「任务」视图（[`task-tree.ts`](../../apps/client/src/navigation/task-tree.ts)）默认不再因当前选中态滞留无活跃子任务的 `done` / `cancelled` 任务，标为完成或取消后即从活跃列表移出（勾选「历史」或存在活跃子任务时仍可见且不跳顶）；任务详情顶栏与「待我处理」审核卡片提供一键切入 `later` 入口。
-
-可选内置宿主插件 `yuki.triage`（[triage/index.ts](../../apps/host/src/plugins/triage/index.ts)、[triage/analyzer.ts](../../apps/host/src/plugins/triage/analyzer.ts)）在收件箱与任务顶栏、`Cmd/Ctrl+K` 及 `/triage` 提供按需只读分诊扫描，结合任务列表、`workspace-comparison` 与 `cleanup` 事实标出重复、已被覆盖、基线严重漂移的可关闭/可清理候选并附原因说明，绝不自动关闭任务或删除 worktree。
 
 - 同机同运行方式的任务派工、派工档位（`TaskTierRuntimeCandidate` / `TaskDispatch`）与附属 Bug Review 全链路保留并透传 `profileId`（[worker-runtime.ts](../../apps/host/src/tasks/worker-runtime.ts)）；跨机器或切换运行方式时自动清零，绝不将账号 Profile 带到其他机器。

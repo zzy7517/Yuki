@@ -701,14 +701,4 @@ export const taskWorkspaceMessages = {
     "Sent finishing request to {{name}}",
     "已将收尾请求交由 {{name}} 执行",
   ],
-  diffViewFlat: ["By file", "按文件平铺"],
-  diffViewLayers: ["By layer", "按逻辑层导读"],
-  diffExplainProgress: [
-    "{{viewed}}/{{total}} viewed",
-    "已阅 {{viewed}}/{{total}}",
-  ],
-  diffExplainMarkViewed: ["Viewed", "已阅"],
-  diffExplainGenerating: ["Building logical layers…", "正在生成逻辑层导读…"],
-  diffExplainLocalTitle: ["Selection explanation", "局部代码解释"],
-  diffExplainLocalDismiss: ["Close explanation", "关闭解释"],
 };

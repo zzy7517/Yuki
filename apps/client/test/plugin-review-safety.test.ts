@@ -1,21 +1,18 @@
 import type {
   CodeReviewFinding,
   CodeReviewReport,
-  DiffExplainReport,
   PluginActionView,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
-  cachedExplainReport,
   cachedReviewReport,
   clearSelectedReviewFindings,
   diffContainsFindingLine,
   isReviewBaselineFresh,
   isReviewFindingSelected,
   matchPluginSlash,
-  rememberExplainReport,
   rememberReviewReport,
   toggleReviewFindingSelected,
   type ClientHost,
@@ -194,7 +191,7 @@ test("isReviewBaselineFresh rejects moved HEAD, changed baseRef, and missing fil
   ).toBe(true);
 });
 
-test("matchPluginSlash keeps direct-chat /review untouched while intercepting task-chat /review, /explain, and global /triage", () => {
+test("matchPluginSlash keeps direct-chat /review untouched, intercepts task-chat /review and global plugin slashes, and ignores retired diff-explain/triage actions", () => {
   const actions: PluginActionView[] = [
     {
       id: "yuki.code-review:run",
@@ -203,6 +200,14 @@ test("matchPluginSlash keeps direct-chat /review untouched while intercepting ta
       slots: ["diff.toolbar"],
       slash: "review",
       scopes: ["task", "workspace", "diff"],
+    },
+    {
+      id: "acme.custom:ping",
+      pluginId: "acme.custom",
+      label: "Ping",
+      slots: ["inbox.toolbar", "tasks.toolbar"],
+      slash: "ping",
+      scopes: ["inbox", "tasks"],
     },
     {
       id: "yuki.diff-explain:run",
@@ -223,27 +228,30 @@ test("matchPluginSlash keeps direct-chat /review untouched while intercepting ta
   ];
   const host = fakeHost("http://127.0.0.1:4100", { actions });
 
-  // Direct chat: /review and /explain are NOT hijacked; /triage works everywhere
+  // Direct chat: /review is NOT hijacked; global custom slash works everywhere
   expect(
     matchPluginSlash(host, "/review", { isTaskChat: false }),
   ).toBeUndefined();
   expect(
-    matchPluginSlash(host, "/explain", { isTaskChat: false }),
-  ).toBeUndefined();
-  expect(
-    matchPluginSlash(host, "/triage", { isTaskChat: false })?.action.id,
-  ).toBe("yuki.triage:run");
+    matchPluginSlash(host, "/ping", { isTaskChat: false })?.action.id,
+  ).toBe("acme.custom:ping");
 
-  // Task chat: all three plugin slashes match
+  // Task chat: /review and global custom slash match; retired plugins never match
   expect(
     matchPluginSlash(host, "/review", { isTaskChat: true })?.action.id,
   ).toBe("yuki.code-review:run");
+  expect(matchPluginSlash(host, "/ping", { isTaskChat: true })?.action.id).toBe(
+    "acme.custom:ping",
+  );
   expect(
-    matchPluginSlash(host, "/explain", { isTaskChat: true })?.action.id,
-  ).toBe("yuki.diff-explain:run");
+    matchPluginSlash(host, "/explain", { isTaskChat: true }),
+  ).toBeUndefined();
   expect(
-    matchPluginSlash(host, "/triage", { isTaskChat: true })?.action.id,
-  ).toBe("yuki.triage:run");
+    matchPluginSlash(host, "/triage", { isTaskChat: false }),
+  ).toBeUndefined();
+  expect(
+    matchPluginSlash(host, "/triage", { isTaskChat: true }),
+  ).toBeUndefined();
 
   // Legacy host without plugins.runSlash never intercepts
   const legacy = fakeHost("http://127.0.0.1:4100", { ops: [], actions });
@@ -252,7 +260,7 @@ test("matchPluginSlash keeps direct-chat /review untouched while intercepting ta
   ).toBeUndefined();
 });
 
-test("review/explain caches and checked finding selections are isolated per host and directory", () => {
+test("review caches and checked finding selections are isolated per host and directory", () => {
   const hostA = fakeHost("http://host-a.local:4100");
   const hostB = fakeHost("http://host-b.local:4100");
 
@@ -283,25 +291,6 @@ test("review/explain caches and checked finding selections are isolated per host
   expect(cachedReviewReport(hostA, "task-1", "dir-1")?.id).toBe("r-a");
   expect(cachedReviewReport(hostA, "task-1", "dir-2")?.id).toBe("r-a-2");
   expect(cachedReviewReport(hostB, "task-1", "dir-1")).toBeUndefined();
-
-  const explainA: DiffExplainReport = {
-    id: "e-a",
-    taskId: "task-1",
-    directoryId: "dir-1",
-    baseRef: "origin/main",
-    headSha: "aaa111",
-    overview: "Overview",
-    layers: [],
-    viewedFiles: ["src/index.ts"],
-    createdAt: 1,
-    updatedAt: 1,
-    cached: false,
-  };
-  rememberExplainReport(hostA, explainA);
-  expect(cachedExplainReport(hostA, "task-1", "dir-1")?.overview).toBe(
-    "Overview",
-  );
-  expect(cachedExplainReport(hostB, "task-1", "dir-1")).toBeUndefined();
 
   // Selection state is isolated per host
   clearSelectedReviewFindings(hostA);

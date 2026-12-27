@@ -15,12 +15,6 @@ export {
   type FinishingTouchKind,
 } from "./code-review";
 export {
-  diffExplainSelectionLabel,
-  ensureTaskDiffExplain,
-  isDiffExplainEnabled,
-  setDiffExplainFileViewed,
-} from "./diff-explain";
-export {
   diffInlineTokens,
   diffRowsOfHunk,
   evaluateOpenUiCached,
@@ -44,23 +38,17 @@ export {
   pluginActionLabel,
 } from "./slot";
 export {
+  RETIRED_PLUGIN_IDS,
   activePluginReport,
-  cachedExplainReport,
   cachedReviewReport,
-  cachedTriageReport,
   invokePluginAction,
   invokePluginSlash,
   isCodeReviewReport,
-  isDiffExplainReport,
-  isLocalExplainResult,
   isPluginActionActive,
   isTaskOnlyPluginAction,
-  isTriageReport,
   matchPluginSlash,
   pluginActionsOf,
-  rememberExplainReport,
   rememberReviewReport,
-  rememberTriageReport,
   type ActivePluginReport,
   type ClientHost,
 } from "./triggers";

@@ -27,6 +27,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { RETIRED_PLUGIN_IDS } from "../../plugins";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
@@ -42,8 +43,6 @@ function pluginIcon(id: string): IconName {
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
   if (id === "yuki.code-review") return "search";
-  if (id === "yuki.diff-explain") return "book";
-  if (id === "yuki.triage") return "funnel";
   return "plugins";
 }
 
@@ -57,12 +56,6 @@ function pluginDescription(plugin: HostPluginView): string {
   }
   if (plugin.id === "yuki.code-review") {
     return uiText("pluginsCodeReviewDescription");
-  }
-  if (plugin.id === "yuki.diff-explain") {
-    return uiText("pluginsDiffExplainDescription");
-  }
-  if (plugin.id === "yuki.triage") {
-    return uiText("pluginsTriageDescription");
   }
   return plugin.description;
 }
@@ -286,11 +279,11 @@ export function PluginsSettings(props: {
     op: "plugins.setEnabled",
   });
   const busy = signal<Record<string, boolean>>({});
-  // An older host may still advertise the retired client-only view.
+  // An older host may still advertise retired built-in plugins.
   const plugins = computed(() =>
     host
       .list<HostPluginView>("plugins")
-      .filter((item) => item.id !== "yuki.pixel-office"),
+      .filter((item) => !RETIRED_PLUGIN_IDS.has(item.id)),
   );
   const enabledCount = () => plugins().filter((item) => item.enabled).length;
   const groups = computed(() => {

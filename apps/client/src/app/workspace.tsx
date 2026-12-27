@@ -1841,13 +1841,7 @@ export function Workspace(props: {
                   openTask(id);
                 }}
               />
-              <PluginReportModal
-                phone={phone()}
-                onOpenTask={(id) => {
-                  taskTabs(host, id).select(MAIN_TAB_ID);
-                  openTask(id);
-                }}
-              />
+              <PluginReportModal phone={phone()} />
             </View>
           </ZenHeaderLeading.Provider>
         </WindowChrome.Provider>

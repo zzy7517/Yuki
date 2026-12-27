@@ -467,8 +467,6 @@ test("layers claim each file once, keep unclassified files and honor per-file fo
   const first = change("a.ts"),
     second = change("b.ts");
   const key = fileKeyOf(second);
-  const layerFile = { path: second.path, role: "entry", plus: 1, minus: 0 };
-  const layer = { id: "one", title: "One", summary: "", files: [layerFile] };
   const hunk: WorkspaceDiffHunk = {
     oldStart: 1,
     oldLines: 6,
@@ -482,8 +480,6 @@ test("layers claim each file once, keep unclassified files and honor per-file fo
   };
   const input: Parameters<typeof changeRows>[0] = {
     items: [first, second],
-    layers: [layer, { ...layer, id: "two" }],
-    viewed: new Set([second.path]),
     collapsed: new Set([fileKeyOf(first)]),
     errors: new Map(),
     diffs: new Map([
@@ -498,21 +494,13 @@ test("layers claim each file once, keep unclassified files and honor per-file fo
   };
   const rows = changeRows(input);
   expect(rows.map((row) => row.kind)).toEqual([
-    "layer-header",
+    "file-header",
+    "file-spacer",
     "file-header",
     "diff-heading",
     "diff-fold",
-    "file-spacer",
-    "file-header",
     "truncated",
   ]);
-  expect(rows[0]).toEqual({
-    kind: "layer-header",
-    key: "layer:one",
-    layer,
-    fileCount: 1,
-    viewedCount: 1,
-  });
   const fold = rows.find((row) => row.kind === "diff-fold");
   if (!fold || fold.kind !== "diff-fold") throw new Error("missing fold");
   expect(fold.hidden).toBe(6);
