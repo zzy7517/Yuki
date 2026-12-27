@@ -135,7 +135,11 @@ export function remoteStanding(
   version: string | null | undefined,
   build: string | null,
 ): UpgradeRemoteView["state"] {
-  if (program == null || program.status === "failed") {
+  if (
+    program === null ||
+    program === undefined ||
+    program.status === "failed"
+  ) {
     return "offline";
   }
   if (program.status === "update-pending") {
@@ -251,6 +255,12 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
       signal.addEventListener("abort", stop, { once: true });
     }
   });
+
+function ensureRunning(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new UpgradeFailure("stopped");
+  }
+}
 
 const short = (commit: string): string => commit.slice(0, 7);
 const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
@@ -664,9 +674,7 @@ export class Upgrader {
         }
       }
 
-      if (signal.aborted) {
-        throw new UpgradeFailure("stopped");
-      }
+      ensureRunning(signal);
       writer.phase("fetching");
       const branch = await branchOf(this.#git());
       if (
@@ -710,9 +718,7 @@ export class Upgrader {
         writer.finish("done");
         return;
       }
-      if (signal.aborted) {
-        throw new UpgradeFailure("stopped");
-      }
+      ensureRunning(signal);
       moved = true;
       const forward = await fastForward(this.#git(), target, signal);
       if (!forward.ok) {
@@ -720,9 +726,7 @@ export class Upgrader {
       }
       writer.log(`the checkout is on ${short(target)}`);
 
-      if (signal.aborted) {
-        throw new UpgradeFailure("stopped");
-      }
+      ensureRunning(signal);
       writer.phase("installing");
       await this.#program(run, writer, ["install", "--frozen-lockfile"], {
         cwd: options.root,
@@ -730,9 +734,7 @@ export class Upgrader {
         env: { CI: "true" },
       });
 
-      if (signal.aborted) {
-        throw new UpgradeFailure("stopped");
-      }
+      ensureRunning(signal);
       writer.phase("building");
       if (options.webDir === undefined) {
         // The client's own `package:web`, written beside the build that is being served.
@@ -783,14 +785,12 @@ export class Upgrader {
       writer.log("the new host loads");
 
       // A turn or native child may have started during the build.
-      if (!force && options.busy().length) {
+      if (!force && options.busy().length > 0) {
         throw new UpgradeFailure(
           "work started while building: retry the update when it finishes",
         );
       }
-      if (signal.aborted) {
-        throw new UpgradeFailure("stopped");
-      }
+      ensureRunning(signal);
       const handoffDeferred = Promise.withResolvers<"confirmed" | "none">();
       run.handoffSettled = handoffDeferred.promise;
       run.handoff = "asking";

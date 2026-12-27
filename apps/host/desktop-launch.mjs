@@ -43,10 +43,7 @@ async function yukiUp() {
 
 function token() {
   const file = join(dataDir, "access-token");
-  if (!existsSync(file)) {
-    return undefined;
-  }
-  const value = readFileSync(file, "utf8").trim();
+  const value = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
   return value || undefined;
 }
 

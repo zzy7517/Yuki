@@ -58,7 +58,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -110,17 +110,20 @@ const MANIFEST = "yuki-swap.json";
 const STATUS_FILE = "upgrade-status.json";
 
 const hostDir = dirname(fileURLToPath(import.meta.url));
-const root = resolve(hostDir, "..", "..");
 
 /** Where the host keeps everything, as its own flag says; `~/.yuki` as it does by default. */
 function dataDirOf(args) {
   const at = args.indexOf("--data-dir");
-  if (at >= 0 && args[at + 1] !== undefined && !args[at + 1].startsWith("-")) {
-    return resolve(args[at + 1]);
+  if (
+    at !== -1 &&
+    args[at + 1] !== undefined &&
+    !args[at + 1].startsWith("-")
+  ) {
+    return resolvePath(args[at + 1]);
   }
   const equals = args.find((arg) => arg.startsWith("--data-dir="));
   return equals
-    ? resolve(equals.slice("--data-dir=".length))
+    ? resolvePath(equals.slice("--data-dir=".length))
     : join(homedir(), ".yuki");
 }
 
@@ -357,7 +360,7 @@ function swapDone(dir) {
 
 /** A program to its end: killed at `ms`; what it says is given line by line. */
 function run(program, args, options) {
-  return new Promise((resolvePromise) => {
+  return new Promise((resolve) => {
     const child = spawn(program, args, {
       cwd: options.cwd,
       env: { ...process.env, ...(options.env ?? {}) },
@@ -380,11 +383,11 @@ function run(program, args, options) {
     }, options.ms);
     child.once("error", (error) => {
       clearTimeout(timer);
-      resolvePromise({ code: 127, error: error.message });
+      resolve({ code: 127, error: error.message });
     });
     child.once("close", (code, signal) => {
       clearTimeout(timer);
-      resolvePromise({ code: code ?? (signal ? 128 : 1) });
+      resolve({ code: code ?? (signal ? 128 : 1) });
     });
   });
 }
@@ -607,7 +610,7 @@ async function up(port) {
 
 /** The host started is asked until it says it is ready (its commit and port), or ends, or has had its time. */
 function ready(started, ms) {
-  return new Promise((resolvePromise, reject) => {
+  return new Promise((resolve, reject) => {
     let finished = false;
     const timer = setTimeout(() => {
       if (finished) {
@@ -635,7 +638,7 @@ function ready(started, ms) {
       finished = true;
       clearTimeout(timer);
       clearInterval(look);
-      resolvePromise(told);
+      resolve(told);
     }, 20);
   });
 }
@@ -653,7 +656,7 @@ async function hostEndedAfterProbeFailure(started, pid, graceMs = 250) {
   if (gone()) {
     return true;
   }
-  return new Promise((resolvePromise) => {
+  return new Promise((resolve) => {
     let settled = false;
     const finish = (ended) => {
       if (settled) {
@@ -663,7 +666,7 @@ async function hostEndedAfterProbeFailure(started, pid, graceMs = 250) {
       clearTimeout(timer);
       clearInterval(poll);
       started.off("exit", onExit);
-      resolvePromise(ended);
+      resolve(ended);
     };
     const onExit = () => {
       finish(true);
@@ -701,10 +704,10 @@ async function verifies(commit) {
         : "it stopped answering /up";
     }
     if (Date.now() >= until) {
-      return undefined;
+      break;
     }
-    await new Promise((resolvePromise) => {
-      setTimeout(resolvePromise, TIME.pollMs);
+    await new Promise((resolve) => {
+      setTimeout(resolve, TIME.pollMs);
     });
   }
 }
@@ -723,9 +726,9 @@ function stopHost() {
       started.exitCode !== null ||
       started.signalCode !== null) &&
     (pid === undefined || !alive(pid));
-  return new Promise((resolvePromise) => {
+  return new Promise((resolve) => {
     if (gone()) {
-      resolvePromise();
+      resolve();
       return;
     }
     askHost("SIGTERM");
@@ -735,7 +738,7 @@ function stopHost() {
     const look = setInterval(() => {
       if (gone()) {
         clearInterval(look);
-        resolvePromise();
+        resolve();
         return;
       }
       if (killed || Date.now() < until) {
@@ -754,25 +757,29 @@ function stopHost() {
  * is waited on first (so a host that goes on is given its time before it is made to stop); the
  * host's end is made sure of after, as a pnpm that is a script can end first and leave it.
  */
-function awaitOldHost() {
+async function awaitOldHost() {
   const started = child;
-  if (started === undefined) {
-    return stopHost();
-  }
-  return new Promise((resolvePromise) => {
-    const settled = () => stopHost().then(resolvePromise, resolvePromise);
-    if (started.exitCode !== null || started.signalCode !== null) {
-      return settled();
+  if (started && started.exitCode === null && started.signalCode === null) {
+    await new Promise((resolve) => {
+      const finished = () => {
+        clearTimeout(timer);
+        started.off("exit", finished);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (child === started) {
+          say("the old host did not stop for the restart: stopping it");
+        }
+        finished();
+      }, TIME.exitMs);
+      timer.unref();
+      started.once("exit", finished);
+    });
+    if (child !== started && child !== undefined) {
+      return;
     }
-    started.once("exit", settled);
-    setTimeout(() => {
-      if (child !== started) {
-        return;
-      }
-      say("the old host did not stop for the restart: stopping it");
-      settled();
-    }, TIME.exitMs).unref();
-  });
+  }
+  await stopHost();
 }
 
 const short = (commit) => (commit ?? "").slice(0, 7);
@@ -854,7 +861,9 @@ async function restart(request) {
       status.phase("rolling-back");
       await stopHost();
       if (swapped) {
-        for (const dir of request.swaps) swapBack(dir);
+        for (const dir of request.swaps) {
+          swapBack(dir);
+        }
       }
       const back = await run("git", ["reset", "--keep", request.from], {
         cwd: request.root,
@@ -990,9 +999,9 @@ const server = createServer(async (request, response) => {
   response.writeHead(404).end();
 });
 
-const port = await new Promise((resolvePromise) => {
+const port = await new Promise((resolve) => {
   server.listen(0, "127.0.0.1", () => {
-    resolvePromise(server.address().port);
+    resolve(server.address().port);
   });
 });
 

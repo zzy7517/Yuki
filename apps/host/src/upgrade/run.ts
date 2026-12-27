@@ -32,10 +32,10 @@ export interface CommandOptions {
  * spaces; refused otherwise, since what it would run is not what was meant.
  */
 export function shellWord(word: string): string {
-  if (!/[\s"&|<>^%`()!$;?*\[\]{}]/u.test(word)) {
+  if (!/[\s"&|<>^%`()!$;?*[\]{}]/u.test(word)) {
     return word;
   }
-  if (!/["&|<>^%`()!$;?*\[\]{}\r\n]/u.test(word)) {
+  if (!/["&|<>^%`()!$;?*[\]{}\r\n]/u.test(word)) {
     return `"${word}"`;
   }
   throw new Error(

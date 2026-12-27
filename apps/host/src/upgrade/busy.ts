@@ -54,11 +54,12 @@ export function interruptibleWork({
           row.agentId === null
             ? undefined
             : conversations.participant(row.conversationId, row.agentId);
+        const sessionId = participant?.sessionId;
         const session =
-          participant?.sessionId == null
+          sessionId === null || sessionId === undefined
             ? undefined
-            : sessions.get(participant.sessionId);
-        if (session?.nativeId != null) {
+            : sessions.get(sessionId);
+        if (session !== undefined && session.nativeId !== null) {
           return [];
         }
       }

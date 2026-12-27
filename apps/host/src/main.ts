@@ -95,7 +95,7 @@ function parse(argv: readonly string[]): Flags | string {
         return `${name} needs a URL`;
       }
       flags.allowOrigins.push(value);
-      if (equals < 0) {
+      if (equals === -1) {
         at += 1;
       }
       continue;
@@ -107,7 +107,7 @@ function parse(argv: readonly string[]): Flags | string {
       return `${name} needs a value`;
     }
     words[one[name as keyof typeof one]] = value;
-    if (equals < 0) {
+    if (equals === -1) {
       at += 1;
     }
   }
