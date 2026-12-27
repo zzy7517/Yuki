@@ -27,6 +27,9 @@ export function chatFolderId(
   return projects.get(id)?.kind === "agent_home" ? freeChats : id;
 }
 
+const touched = (folder: ChatFolder): number =>
+  folder.project?.lastActivityAt ?? folder.project?.updatedAt ?? 0;
+
 /**
  * Chats arrive in their own order. The desktop project tree also receives the board:
  * a project in `quiet` can have active tasks before it has its first chat.
@@ -99,7 +102,7 @@ export function chatFolders(
         id === undefined ||
         id === null ||
         id === "" ||
-        task.archivedAt != null
+        typeof task.archivedAt === "number"
       ) {
         continue;
       }
@@ -120,8 +123,6 @@ export function chatFolders(
         a.id.localeCompare(b.id),
     );
   } else {
-    const touched = (folder: ChatFolder): number =>
-      folder.project?.lastActivityAt ?? folder.project?.updatedAt ?? 0;
     // Stable for the folders with chats: they keep the order of their newest chat.
     result.sort((a, b) => {
       const aQuiet = a.chats.length === 0;

@@ -84,7 +84,7 @@ export function foldProjects(
     selected: readonly string[],
     add: boolean,
   ): void => {
-    if (!selected.length) {
+    if (selected.length === 0) {
       return;
     }
     const next = new Set(preference.get());

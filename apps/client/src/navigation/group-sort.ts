@@ -46,8 +46,8 @@ function compareFolded(a: string, b: string): number {
   const left = a.match(/\d+|\D+/gu) ?? [];
   const right = b.match(/\d+|\D+/gu) ?? [];
   for (let index = 0; index < Math.min(left.length, right.length); index++) {
-    const one = left[index] as string;
-    const other = right[index] as string;
+    const one = left[index];
+    const other = right[index];
     if (one === other) {
       continue;
     }
@@ -94,10 +94,10 @@ export function arrangeGroups(
     compareGroupNames(a.name, b.name) ||
     a.id.localeCompare(b.id);
   if (mode === "recent") {
-    return [...groups].sort(recent);
+    return groups.toSorted(recent);
   }
   if (mode === "az") {
-    return [...groups].sort(
+    return groups.toSorted(
       (a, b) => compareGroupNames(a.name, b.name) || a.id.localeCompare(b.id),
     );
   }
@@ -105,8 +105,10 @@ export function arrangeGroups(
   const kept = groups.filter((group) => placed.has(group.id));
   const rest = groups.filter((group) => !placed.has(group.id));
   return [
-    ...kept.sort((a, b) => placed.get(a.id)! - placed.get(b.id)!),
-    ...rest.sort(recent),
+    ...kept.toSorted(
+      (a, b) => (placed.get(a.id) ?? 0) - (placed.get(b.id) ?? 0),
+    ),
+    ...rest.toSorted(recent),
   ];
 }
 
@@ -125,7 +127,7 @@ export function moveGroupTo(
   const without = ids.filter((each) => each !== id);
   const counted = new Set(among);
   const staying = without.filter((each) => counted.has(each));
-  const next = staying[Math.max(0, Math.min(to, staying.length))];
+  const next = staying.at(Math.max(0, Math.min(to, staying.length)));
   const at = next === undefined ? without.length : without.indexOf(next);
   return [...without.slice(0, at), id, ...without.slice(at)];
 }

@@ -49,21 +49,27 @@ export function GlobalLeaderRow(props: {
   const narrow = (): boolean => props.width < sizes.sidebar;
   const captionMark = (): string | undefined =>
     narrow() ? undefined : props.agentMark;
-  const captionText = (): string | undefined =>
-    narrow()
-      ? undefined
-      : props.agentMark !== undefined && props.agentMark !== ""
-        ? props.agentText
-        : props.agent;
-  const face = (): 48 | 36 | 52 =>
-    props.collapsed === true ? railPortrait : narrow() ? space[48] : portrait;
+  const captionText = (): string | undefined => {
+    if (narrow()) {
+      return undefined;
+    }
+    return props.agentMark !== undefined && props.agentMark !== ""
+      ? props.agentText
+      : props.agent;
+  };
+  const face = (): 48 | 36 | 52 => {
+    if (props.collapsed === true) {
+      return railPortrait;
+    }
+    return narrow() ? space[48] : portrait;
+  };
   const count = (): number => props.group?.unread ?? 0;
   const preview = (): string =>
-    (props.group?.preview?.trim().replaceAll(/\s+/gu, " ") ?? "") ||
+    (props.group?.preview.trim().replaceAll(/\s+/gu, " ") ?? "") ||
     uiText("noMessagesYet");
   const time = (): string => {
     const at = props.group?.lastMessageAt;
-    if (at === undefined || at === null || !Boolean(at)) {
+    if (at === undefined || at === null || at === 0) {
       return "";
     }
     return new Date(at).toDateString() === new Date().toDateString()

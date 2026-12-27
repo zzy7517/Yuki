@@ -35,6 +35,10 @@ const rowHeight = space[40];
 /** The section's header, and the row of "show more" under its rows. */
 const headerHeight = space[32];
 
+const now = (): number => Date.now();
+
+const folded = (): boolean => inboxSectionFolded();
+
 /**
  * The inbox section in the expanded desktop sidebar: the rows of the inbox's open list. A row
  * opens the existing task page; the list stays here. The title folds and unfolds the section — it
@@ -63,7 +67,6 @@ export function InboxSection(props: {
   const load = useLoadState({ targets: () => ["inbox"] });
   const items = (): InboxItemView[] =>
     host.list<InboxItemView>("inbox", "items");
-  const now = (): number => Date.now();
   /** The rows of the open list, newest first. The count beside the title is of these. */
   const rows = (): InboxItemView[] => selectOpenRows(items(), now());
   const unread = (): number => rows().filter((item) => item.unread).length;
@@ -85,7 +88,6 @@ export function InboxSection(props: {
     return head;
   };
   const hidden = (): number => rows().length - visible().length;
-  const folded = (): boolean => inboxSectionFolded();
 
   function openRow(item: InboxItemView): void {
     if (item.conversationId !== null && item.conversationId !== "") {

@@ -88,6 +88,8 @@ function FoldArrow(props: {
   );
 }
 
+const draggable = (): boolean => canHover;
+
 /** The project's name: a title, pressed for nothing. The arrow folds, the + makes a chat. */
 export function ProjectHeading(props: {
   folder: ChatFolder;
@@ -108,7 +110,6 @@ export function ProjectHeading(props: {
 }): JSX.Element {
   const c = colors();
   const id = (): string => props.folder.id;
-  const draggable = (): boolean => canHover;
   const held = props.drag.gesture(id());
   const topicLabel = (): string =>
     uiText("newTopicIn", {
@@ -194,6 +195,12 @@ export function ProjectHeading(props: {
       }}
     />
   );
+  const resolveHeight = (): number => {
+    if (props.phone === true) {
+      return control.touch;
+    }
+    return props.work ? space[48] : space[32];
+  };
   return (
     <View
       testID={`project-heading-${id()}`}
@@ -211,12 +218,7 @@ export function ProjectHeading(props: {
       }}
       style={{
         ...row,
-        height:
-          props.phone === true
-            ? control.touch
-            : props.work
-              ? space[48]
-              : space[32],
+        height: resolveHeight(),
         flexShrink: 0,
         ...(props.phone === true
           ? {

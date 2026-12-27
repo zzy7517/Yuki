@@ -212,6 +212,45 @@ function TaskStreamingRing(props: {
   );
 }
 
+/** Prefer live usage while a task is running, then its latest run or execution conversation. */
+function sessionForTask(
+  host: ReturnType<typeof useHost>,
+  task: BoardTaskView,
+): string | undefined {
+  const live = task.usage?.liveSessionId;
+  if (live !== undefined && live !== null && live !== "") {
+    return live;
+  }
+  const detail = host.section<BoardTaskDetail>(`tasks.${task.id}`, "task");
+  const fromRuns = detail?.runs.findLast((run) =>
+    Boolean(run.sessionId),
+  )?.sessionId;
+  if (fromRuns !== undefined && fromRuns !== null && fromRuns !== "") {
+    return fromRuns;
+  }
+  const execId = detail?.executionConversationId;
+  if (execId !== undefined && execId !== "") {
+    const members = host.section<MemberView[]>(
+      `conversations.${execId}`,
+      "members",
+    );
+    const fromMember = members?.find((member) =>
+      Boolean(member.sessionId),
+    )?.sessionId;
+    if (fromMember !== undefined && fromMember !== null && fromMember !== "") {
+      return fromMember;
+    }
+  }
+  return undefined;
+}
+
+function taskChatWeight(unread: number, selected: boolean): 400 | 500 | 600 {
+  if (unread > 0) {
+    return weight.strong;
+  }
+  return selected ? weight.medium : weight.regular;
+}
+
 /**
  * L2 child items nested under an active task row in the left sidebar:
  * 1) Task-workspace free chats (agent/runtime icon + chat name + running/unread)
@@ -230,36 +269,8 @@ export function TaskL2Children(props: {
 }): JSX.Element {
   const c = colors();
   const host = useHost();
-  const taskSessionId = (): string | undefined => {
-    const live = props.task.usage?.liveSessionId;
-    if (live !== undefined && live !== null && live !== "") {
-      return live;
-    }
-    const detail = host.section<BoardTaskDetail>(
-      `tasks.${props.task.id}`,
-      "task",
-    );
-    const fromRuns = detail?.runs.findLast((run) => run.sessionId)?.sessionId;
-    if (fromRuns !== undefined && fromRuns !== null && fromRuns !== "") {
-      return fromRuns;
-    }
-    const execId = detail?.executionConversationId;
-    if (execId !== undefined && execId !== "") {
-      const members = host.section<MemberView[]>(
-        `conversations.${execId}`,
-        "members",
-      );
-      const fromMember = members?.find((member) => member.sessionId)?.sessionId;
-      if (
-        fromMember !== undefined &&
-        fromMember !== null &&
-        fromMember !== ""
-      ) {
-        return fromMember;
-      }
-    }
-    return undefined;
-  };
+  const taskSessionId = (): string | undefined =>
+    sessionForTask(host, props.task);
   followSession(() =>
     host.can("sessions.nativeChildDetail") ? taskSessionId() : undefined,
   );
@@ -274,7 +285,7 @@ export function TaskL2Children(props: {
               chat.kind === "group" &&
               chat.workspaceTask?.taskId === props.task.id,
           )
-          .sort((a, b) => activityOf(b) - activityOf(a)),
+          .toSorted((a, b) => activityOf(b) - activityOf(a)),
   );
   const parentRunning = computed(() => {
     if (running(props.task)) {
@@ -389,13 +400,7 @@ export function TaskL2Children(props: {
                 <Label
                   variant="caption"
                   tone={selected() || chat().unread > 0 ? "ink" : "mutedInk"}
-                  weight={
-                    chat().unread > 0
-                      ? weight.strong
-                      : selected()
-                        ? weight.medium
-                        : weight.regular
-                  }
+                  weight={taskChatWeight(chat().unread, selected())}
                   lines={1}
                   style={{ flex: 1, minWidth: 0 }}
                 >
@@ -812,7 +817,7 @@ function ProjectTask(props: {
                       child.task.parentId === undefined ||
                       child.task.parentId === null ||
                       child.task.parentId === "",
-                  )
+                  ) === true
                     ? "sidebarRelatedTasks"
                     : "sidebarChildren",
                   { count: count() },
@@ -832,7 +837,7 @@ function ProjectTask(props: {
                     testID={`child-alert-${props.task.id}`}
                   />
                 </If>
-                <If when={folded() !== true || !Boolean(branch()?.active)}>
+                <If when={folded() !== true || (branch()?.active ?? 0) === 0}>
                   <Label variant="caption" tone="muted">
                     {count()}
                   </Label>
@@ -1041,7 +1046,7 @@ export function WorkingAgents(props: {
           task.projectId === undefined ||
           task.projectId === null ||
           task.projectId === "" ||
-          task.archivedAt != null ||
+          typeof task.archivedAt === "number" ||
           !running(task)
         ) {
           continue;

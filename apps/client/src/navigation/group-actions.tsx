@@ -10,9 +10,7 @@ import {
   Modal,
   row,
   FieldDialog,
-  colors,
   control,
-  shadow,
   space,
   weight,
 } from "../ui";
@@ -60,10 +58,7 @@ export function GroupMenu(props: {
   onResetContext: () => void;
   /** The chat works in folders of its own (a project's chat on this host): the way to change them. */
   onDirectories?: () => void;
-  /** What stands first in the menu: a project's own choices, for its row in the rail. */
-  project?: JSX.Element;
 }): JSX.Element {
-  const c = colors();
   const host = useHost();
   const editable = useGroupsEditable();
   const notes = NotificationPreferences();
@@ -143,7 +138,6 @@ export function GroupMenu(props: {
         }
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
-        {props.project}
         <If when={props.pinned !== true && props.history !== true}>
           <ActionItem
             label={uiText("renameGroupMenu")}
@@ -207,7 +201,7 @@ export function RenameGroup(props: {
   const busy = signal(false);
   const error = signal("");
   const valid = (): boolean =>
-    !!name().trim() && name().trim() !== props.group.name;
+    name().trim() !== "" && name().trim() !== props.group.name;
   async function save(): Promise<void> {
     if (busy() || !valid()) {
       return;
@@ -423,11 +417,10 @@ export function ResetGroupContext(props: {
     }
     const tookPart = props.group.participants.map((one) => one.agentId);
     const leader = leaderOf(props.group);
-    return tookPart.length
-      ? tookPart
-      : leader !== null && leader !== ""
-        ? [leader]
-        : [];
+    if (tookPart.length > 0) {
+      return tookPart;
+    }
+    return leader !== null && leader !== "" ? [leader] : [];
   };
   const agentNames = (): string[] =>
     agents().map((id) => host.agent(id)?.name ?? id);
@@ -562,20 +555,52 @@ export function ResetGroupContext(props: {
 
 type Host = ReturnType<typeof useHost>;
 
+const problemBody = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 /** Marks a group archived or live ahead of the host: it moves in the list at once, and the host's
  * copy says the same a moment later (`optimistic`). */
-function markArchived(
+async function markArchived(
   host: Host,
   id: string,
   archived: boolean,
-): Promise<{ conversation: ConversationSummary }> {
-  return host.optimistic(id, { archived }, () =>
-    host.call("conversations", "update", { conversationId: id, archived }),
-  );
+): Promise<void> {
+  await host.optimistic(id, { archived }, async () => {
+    await host.call("conversations", "update", {
+      conversationId: id,
+      archived,
+    });
+  });
 }
 
-const problemBody = (problem: unknown): string =>
-  problem instanceof Error ? problem.message : String(problem);
+/** The archive toast appears immediately. A failed write rolls back on the host and can be retried. */
+async function confirmArchiveChange(
+  host: Host,
+  group: ConversationSummary,
+  archived: boolean,
+): Promise<boolean> {
+  try {
+    await markArchived(host, group.id, archived);
+    return true;
+  } catch (error) {
+    showToast({
+      title: uiText(archived ? "groupArchiveFailed" : "groupRestoreFailed"),
+      body: problemBody(error),
+      tone: "red",
+      action: {
+        label: uiText("retry"),
+        onPress: () => {
+          if (archived) {
+            archiveGroupAhead(host, group);
+          } else {
+            restoreGroup(host, group);
+          }
+        },
+      },
+    });
+    return false;
+  }
+}
 
 /**
  * Archives a group ahead of the host: it leaves the sidebar at once, and a toast can bring it
@@ -587,27 +612,24 @@ export function archiveGroupAhead(
   host: Host,
   group: ConversationSummary,
 ): void {
-  const archived = markArchived(host, group.id, true);
-  archived.catch((problem: unknown) => {
-    showToast({
-      title: uiText("groupArchiveFailed"),
-      body: problemBody(problem),
-      tone: "red",
-      action: {
-        label: uiText("retry"),
-        onPress: () => archiveGroupAhead(host, group),
-      },
-    });
-  });
+  const archived = confirmArchiveChange(host, group, true);
+  async function undo(): Promise<void> {
+    if (await archived) {
+      try {
+        await markArchived(host, group.id, false);
+      } catch {
+        // The host drops its optimistic change on failure, leaving the row archived.
+      }
+    }
+  }
   showToast({
     title: uiText("groupArchivedToast", { name: group.name }),
     duration: undoMs,
     action: {
       label: uiText("undo"),
-      onPress: () =>
-        void archived
-          .then(() => markArchived(host, group.id, false))
-          .catch(() => {}),
+      onPress: () => {
+        void undo();
+      },
     },
   });
 }
@@ -617,16 +639,6 @@ export function archiveGroupAhead(
  * the group goes back into a section that may be folded, where its row may not show.
  */
 export function restoreGroup(host: Host, group: ConversationSummary): void {
-  markArchived(host, group.id, false).catch((problem: unknown) => {
-    showToast({
-      title: uiText("groupRestoreFailed"),
-      body: problemBody(problem),
-      tone: "red",
-      action: {
-        label: uiText("retry"),
-        onPress: () => restoreGroup(host, group),
-      },
-    });
-  });
+  void confirmArchiveChange(host, group, false);
   showToast({ title: uiText("groupRestoredToast", { name: group.name }) });
 }
