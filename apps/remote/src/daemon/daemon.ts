@@ -39,22 +39,22 @@
 
 import {
   daemonInstance,
-  startExclusive,
   type DaemonEnd,
   type DaemonInstance,
   type DaemonOptions,
-} from "./daemon-instance";
+} from "./daemon-settings";
+import { startExclusive } from "./daemon-instance";
 import { serve } from "./daemon-lifecycle";
 import { daemonListener } from "./daemon-listener";
 import { daemonMonitor } from "./daemon-monitor";
-import { daemonHandlers } from "./daemon-rpc";
+
 import { daemonServices } from "./daemon-services";
 import { DaemonState } from "./daemon-state";
 import { McpBridges } from "./mcp-bridges";
 import { createDelivery } from "./session-delivery";
 import { sessionLifecycle } from "./session-lifecycle";
 
-export type { DaemonEnd, DaemonOptions } from "./daemon-instance";
+export type { DaemonEnd, DaemonOptions } from "./daemon-settings";
 
 async function start(
   instance: DaemonInstance,
@@ -75,13 +75,11 @@ async function start(
   const monitor = daemonMonitor(shared);
   const sessions = sessionLifecycle(shared);
   const deps = { ...shared, monitor, sessions };
-  return serve(deps, (shutdown) =>
-    daemonListener(shared, daemonHandlers({ ...deps, shutdown })),
-  );
+  return serve(deps, (shutdown) => daemonListener(deps, shutdown));
 }
 
 export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const instance = await daemonInstance(options);
-  const result = await startExclusive(instance, async () => start(instance));
+  const result = await startExclusive(instance, start);
   return "ended" in result ? result.ended : result;
 }

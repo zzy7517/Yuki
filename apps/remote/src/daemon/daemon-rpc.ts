@@ -3,37 +3,15 @@ import {
   type MethodName,
   type DaemonStatus,
 } from "@yuki/remote-protocol";
-import { browserHandlers } from "./browser-rpc";
-import type { DaemonInstance } from "./daemon-instance";
-import type { DaemonMonitor } from "./daemon-monitor";
-import type { DaemonServices } from "./daemon-services";
-import {
-  underWay,
-  unread,
-  type DaemonState,
-  type Shutdown,
-} from "./daemon-state";
+import type { DaemonRuntime } from "./daemon-lifecycle";
+import { underWay, unread, type Shutdown } from "./daemon-state";
 import { Refused } from "./errors";
-import { machineHandlers } from "./machine-rpc";
-import type { McpBridges } from "./mcp-bridges";
 import { rpcGroup, type Handling } from "./rpc";
-import { rustHandlers } from "./rust-rpc";
-import { scheduleHandlers } from "./schedule-rpc";
-import type { Delivery } from "./session-delivery";
-import type { SessionLifecycle } from "./session-lifecycle";
+import { serviceHandlers } from "./service-rpc";
 import { sessionHandlers } from "./session-rpc";
 import { sessionLauncher } from "./session-start";
-import { workspaceHandlers } from "./workspace-rpc";
-import { worktreeHandlers } from "./worktree-rpc";
 
-interface DaemonDeps {
-  instance: DaemonInstance;
-  state: DaemonState;
-  monitor: DaemonMonitor;
-  machine: DaemonServices;
-  bridges: McpBridges;
-  delivery: Delivery;
-  sessions: SessionLifecycle;
+interface DaemonDeps extends DaemonRuntime {
   shutdown: Shutdown;
 }
 
@@ -63,7 +41,7 @@ function daemonStatus({
       pathSegments: login.pathSegments.length,
       overlayNames: Object.keys(login.overlay),
     },
-    sessions: [...entries.values()].map((entry) => ({
+    sessions: Array.from(entries.values(), (entry) => ({
       sessionId: entry.sessionId,
       hostId: entry.hostId,
       runtimeId: entry.runtimeId,
@@ -128,17 +106,10 @@ export function daemonHandlers(deps: DaemonDeps): DaemonHandlers {
   const { log, self, own, idleMs, unattendedMs, retainBytes, startedAt } =
     instance;
   const { entries, liveSessions } = state;
-  const { machineSampler, resourceMonitor } = monitor;
-  const { services, login, library, remoteSchedules, remoteBrowsers } = machine;
-  const { observe, markDead } = sessions;
-  const startSession = sessionLauncher({
-    instance,
-    state,
-    machine,
-    bridges,
-    delivery: transport,
-    observe,
-  });
+  const { machineSampler } = monitor;
+  const { services, login, remoteSchedules, remoteBrowsers } = machine;
+  const { markDead } = sessions;
+  const startSession = sessionLauncher(deps);
   const handling: DaemonHandlers = {
     ...rpcGroup<DaemonMethod>(transport, {
       hello: ({ reply }) => {
@@ -178,7 +149,7 @@ export function daemonHandlers(deps: DaemonDeps): DaemonHandlers {
         if (
           params.ifIdle === true &&
           (state.startingOrControlling > 0 ||
-            live.some(underWay) ||
+            live.some((entry) => underWay(entry)) ||
             remoteSchedules.hasInFlightRuns() ||
             remoteBrowsers.hasLiveTabs() ||
             remoteBrowsers.hasInFlightCommands() ||
@@ -204,7 +175,7 @@ export function daemonHandlers(deps: DaemonDeps): DaemonHandlers {
         shutdown("request", params.force === true && live.length > 0);
       },
     }),
-    ...machineHandlers(transport, services, library, resourceMonitor),
+    ...serviceHandlers(deps),
     ...sessionHandlers(transport, {
       entries,
       bridges,
@@ -213,12 +184,6 @@ export function daemonHandlers(deps: DaemonDeps): DaemonHandlers {
       startSession,
       markDead,
     }),
-
-    ...workspaceHandlers(transport, services),
-    ...worktreeHandlers(transport, services.worktrees),
-    ...rustHandlers(transport, services),
-    ...scheduleHandlers(transport, remoteSchedules),
-    ...browserHandlers(transport, remoteBrowsers),
   };
   return handling;
 }

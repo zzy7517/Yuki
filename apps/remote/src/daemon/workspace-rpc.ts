@@ -1,5 +1,5 @@
 import { isRecord, isList, isStringArray } from "@yuki/json";
-import type { MethodName } from "@yuki/remote-protocol";
+import type { MethodName, ParamsOf } from "@yuki/remote-protocol";
 import { badRequest } from "./errors";
 import { rpcGroup, text, type Handling } from "./rpc";
 import type { Services } from "./services";
@@ -33,7 +33,9 @@ const pullRequestBinding = (
     : { remoteName: text(params, "remoteName") }),
 });
 
-const comparisonOptions = (params: Record<string, unknown>) => ({
+const comparisonOptions = (
+  params: Record<string, unknown>,
+): ParamsOf<"workspace.status"> => ({
   root: text(params, "root"),
   scope: text(params, "scope"),
   ...(params.remoteName === undefined
@@ -104,17 +106,15 @@ export function workspaceHandlers(
       reply(await services.reposRoot(params.path));
     },
     "git.run": async ({ reply, params }) => {
-      const args = params.args ?? [];
+      const args = params.args;
       if (!isStringArray(args)) {
         throw badRequest("git arguments must be strings");
       }
       reply(
         await services.git({
           args,
-          cwd: String(params.cwd ?? ""),
-          ...(params.limitMs === undefined
-            ? {}
-            : { limitMs: Number(params.limitMs) }),
+          cwd: text(params, "cwd"),
+          ...(params.limitMs === undefined ? {} : { limitMs: params.limitMs }),
         }),
       );
     },
@@ -127,10 +127,11 @@ export function workspaceHandlers(
       );
     },
     "workspace.diff": async ({ reply, params }) => {
+      const input = { ...params };
       reply(
         await services.workspaceDiff({
-          ...comparisonOptions({ ...params }),
-          path: text(params, "path"),
+          ...comparisonOptions(input),
+          path: text(input, "path"),
           ...(typeof params.from === "string" ? { from: params.from } : {}),
           ...(typeof params.committed === "string"
             ? { committed: params.committed }
@@ -175,18 +176,17 @@ export function workspaceHandlers(
             ? {}
             : {
                 branch:
-                  typeof params.branch === "string" || params.branch === null
-                    ? params.branch
-                    : null,
+                  typeof params.branch === "string" ? params.branch : null,
               }),
         }),
       );
     },
     "workspace.pullRequestDetails": async ({ reply, params }) => {
+      const input = { ...params };
       reply(
         await services.workspacePullRequestDetails({
-          ...pullRequestBinding({ ...params }),
-          branch: text(params, "branch"),
+          ...pullRequestBinding(input),
+          branch: text(input, "branch"),
         }),
       );
     },

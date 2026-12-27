@@ -6,10 +6,37 @@ import { leftOut } from "./records";
 import type { Transport } from "./rpc";
 
 export interface Delivery extends Transport {
-  pump(client: Client): void;
-  notify(client: Client, method: string, params: Record<string, unknown>): void;
-  reject(client: Client, id: number, error: RefusalShape): void;
-  nextId(): number;
+  readonly pump: (client: Client) => void;
+  readonly notify: (
+    client: Client,
+    method: string,
+    params: Record<string, unknown>,
+  ) => void;
+  readonly reject: (client: Client, id: number, error: RefusalShape) => void;
+  readonly nextId: () => number;
+}
+
+/** A deferred callback may remove its cursor. Ready replies preserve insertion order. */
+function flush(
+  client: Client,
+  failed?: { sessionId: string; gap: RefusalShape },
+): boolean {
+  let progress = false;
+  const pending = [...client.deferred];
+  for (const waiting of pending) {
+    const sent = client.attached.get(waiting.sessionId);
+    if (
+      failed
+        ? waiting.sessionId !== failed.sessionId
+        : sent !== undefined && sent < waiting.targetSeq
+    ) {
+      continue;
+    }
+    client.deferred.splice(client.deferred.indexOf(waiting), 1);
+    waiting.run(failed?.gap);
+    progress = true;
+  }
+  return progress;
 }
 
 /** The ring is the only replay buffer. A reply waits until the corresponding records have been delivered. */
@@ -82,13 +109,7 @@ export function createDelivery(
           entry.gaps.set(client, gap);
           notify(client, "session.gap", data);
           // Refuse pending replies before a new attach can clear the gap.
-          for (const waiting of [...client.deferred]) {
-            if (waiting.sessionId !== sessionId) {
-              continue;
-            }
-            client.deferred.splice(client.deferred.indexOf(waiting), 1);
-            waiting.run(gap);
-          }
+          flush(client, { sessionId, gap });
           continue;
         }
         const record = entry.ring.next(sent);
@@ -104,17 +125,7 @@ export function createDelivery(
         progress = true;
       }
       // Replies wait for the records that precede them.
-      for (const waiting of [...client.deferred]) {
-        // A normal close removes the cursor only after sending the last record.
-        const sent = client.attached.get(waiting.sessionId);
-        if (sent !== undefined && sent < waiting.targetSeq) {
-          continue;
-        }
-        client.deferred.splice(client.deferred.indexOf(waiting), 1);
-        waiting.run();
-        progress = true;
-      }
-      if (!progress) {
+      if (!flush(client) && !progress) {
         return;
       }
     }

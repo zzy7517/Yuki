@@ -282,13 +282,15 @@ function encodeWsTextFrame(text: string): Buffer {
   return Buffer.concat([header, payload]);
 }
 
+const OPCODE_MASK = 15;
+const PAYLOAD_LENGTH_MASK = 127;
 function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer } {
   const messages: string[] = [];
   let offset = 0;
   while (offset + 2 <= buf.length) {
-    const opcode = expectPresent(buf[offset]) & 0x0f;
+    const opcode = expectPresent(buf[offset]) & OPCODE_MASK;
     const masked = (expectPresent(buf[offset + 1]) & 0x80) !== 0;
-    let len = expectPresent(buf[offset + 1]) & 0x7f;
+    let len = expectPresent(buf[offset + 1]) & PAYLOAD_LENGTH_MASK;
     let cursor = offset + 2;
     if (len === 126) {
       if (cursor + 2 > buf.length) {
@@ -494,9 +496,9 @@ function decodeWs(buf) {
   const messages = [];
   let offset = 0;
   while (offset + 2 <= buf.length) {
-    const opcode = buf[offset] & 0x0f;
+    const opcode = buf[offset] & 0x0F;
     const masked = (buf[offset + 1] & 0x80) !== 0;
-    let len = buf[offset + 1] & 0x7f;
+    let len = buf[offset + 1] & 0x7F;
     let cursor = offset + 2;
     if (len === 126) {
       if (cursor + 2 > buf.length) break;

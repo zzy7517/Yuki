@@ -25,7 +25,6 @@ import {
   SENTINEL,
   SENTINEL_REFUSED,
   type Frame,
-  type JsonRpcMessage,
 } from "@yuki/remote-protocol";
 import { built, until } from "./yard";
 
@@ -121,9 +120,7 @@ describe("the relay", { timeout: 60_000 }, () => {
     expect(run.out().subarray(0, SENTINEL.length).toString()).toBe(SENTINEL);
     // First through: the relay's hello, as a handshake frame.
     await until(() => daemon.frames.length >= 1, "the relay's hello");
-    const hello = parseJson(
-      expectPresent(daemon.frames[0]).payload,
-    ) as JsonRpcMessage;
+    const hello = parseJson(expectPresent(daemon.frames[0]).payload);
     expect(expectPresent(daemon.frames[0]).type).toBe(FrameType.Handshake);
     expect(hello).toMatchObject({
       method: "client.hello",

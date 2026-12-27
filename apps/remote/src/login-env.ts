@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 /*
  * The login shell's environment, as `ssh host cmd` does not give it: a program started over ssh
  * begins with sshd's spare environment (PATH, HOME, SHELL, a few SSH_* variables), not with
@@ -152,9 +153,14 @@ function parseNulEnvironment(output: Buffer): Record<string, string> | null {
 
 /** ANSI escapes and other control characters a prompt or a banner can leave in captured output. */
 function stripAnsi(text: string): string {
-  return text
-    .replaceAll(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/[\x00-\x08\x0b-\x1f\x7f]/gu, "");
+  let result = "";
+  for (const char of stripVTControlCharacters(text)) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code === 9 || code === 10 || (code >= 32 && code !== 127)) {
+      result += char;
+    }
+  }
+  return result;
 }
 
 function parseCapturedPath(stdout: string, delimiter: string): string[] {

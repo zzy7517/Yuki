@@ -1,10 +1,6 @@
 import type { Server } from "node:net";
-import {
-  listen,
-  takeAway,
-  type DaemonEnd,
-  type DaemonInstance,
-} from "./daemon-instance";
+import { listen, takeAway } from "./daemon-instance";
+import type { DaemonInstance, DaemonEnd } from "./daemon-settings";
 import type { DaemonMonitor } from "./daemon-monitor";
 import type { DaemonServices } from "./daemon-services";
 import {
@@ -17,7 +13,7 @@ import type { McpBridges } from "./mcp-bridges";
 import type { Delivery } from "./session-delivery";
 import type { SessionLifecycle } from "./session-lifecycle";
 
-interface LifecycleDeps {
+export interface DaemonRuntime {
   state: DaemonState;
   instance: DaemonInstance;
   machine: DaemonServices;
@@ -33,7 +29,7 @@ interface Maintenance {
 }
 
 /** Wait for an active dependency tidy during shutdown, and never overlap two sweeps. */
-function maintenance(deps: LifecycleDeps, shutdown: Shutdown): Maintenance {
+function maintenance(deps: DaemonRuntime, shutdown: Shutdown): Maintenance {
   const {
     state,
     instance: { log, idleMs, unattendedMs, depsTidyIntervalMs },
@@ -42,7 +38,7 @@ function maintenance(deps: LifecycleDeps, shutdown: Shutdown): Maintenance {
     monitor,
   } = deps;
   const { entries, hostClients, liveSessions } = state;
-  let sweep: ReturnType<typeof setInterval> | undefined;
+  let sweep: ReturnType<typeof setInterval> | undefined = undefined;
   let activeDepsTidy: Promise<void> | null = null;
   let lastDepsTidyAt = Date.now();
   const triggerDepsTidy = (now: number): void => {
@@ -50,15 +46,16 @@ function maintenance(deps: LifecycleDeps, shutdown: Shutdown): Maintenance {
       return;
     }
     lastDepsTidyAt = now;
-    const job = services
-      .evictKeptDeps(now)
-      .catch(() => undefined)
-      .finally(() => {
-        if (activeDepsTidy === job) {
-          activeDepsTidy = null;
-        }
-      });
-    activeDepsTidy = job;
+    const tidy = async (): Promise<void> => {
+      try {
+        await services.evictKeptDeps(now);
+      } catch {
+        /* Installation can continue if cached dependencies cannot be pruned. */
+      } finally {
+        activeDepsTidy = null;
+      }
+    };
+    activeDepsTidy = tidy();
   };
 
   const tick = (): void => {
@@ -115,7 +112,7 @@ function maintenance(deps: LifecycleDeps, shutdown: Shutdown): Maintenance {
       remoteSchedules.hasActiveWork() ||
       remoteBrowsers.hasLiveTabs() ||
       remoteBrowsers.hasInFlightCommands() ||
-      [...entries.values()].some(unread);
+      [...entries.values()].some((entry) => unread(entry));
     if (busy) {
       state.idleSince = null;
     } else if (state.idleSince === null) {
@@ -140,7 +137,7 @@ function maintenance(deps: LifecycleDeps, shutdown: Shutdown): Maintenance {
 }
 
 async function closeResources(
-  { state, machine, bridges, delivery: { notify }, instance }: LifecycleDeps,
+  { state, machine, bridges, delivery: { notify }, instance }: DaemonRuntime,
   server: Server,
   upkeep: Maintenance,
   why: string,
@@ -155,7 +152,9 @@ async function closeResources(
   await library.stop();
   // Every session is the daemon's: oar's dispose ends the CLI's process group.
   await Promise.allSettled(
-    liveSessions().map((entry) => entry.session.dispose()),
+    liveSessions().map(async (entry) => {
+      await entry.session.dispose();
+    }),
   );
   bridges.clearTimers();
   await Promise.allSettled(
@@ -169,7 +168,7 @@ async function closeResources(
     entry.unsubscribe();
     entry.ring.forget();
   }
-  for (const client of [...clients]) {
+  for (const client of clients) {
     notify(client, "daemon.stopping", { why });
     client.socket.end();
   }
@@ -210,7 +209,7 @@ function installSignals(
 
 /** Signal handling spans binding and cleanup. Every exit path waits for our own bind attempt. */
 export async function serve(
-  deps: LifecycleDeps,
+  deps: DaemonRuntime,
   makeServer: (shutdown: Shutdown) => Server,
 ): Promise<{ ended: Promise<DaemonEnd> }> {
   const { instance, state } = deps;
@@ -227,18 +226,24 @@ export async function serve(
       sessions: state.entries.size,
       live: state.liveSessions().length,
     });
-    void bound.promise
-      .then(async () => {
+    const finish = async (): Promise<void> => {
+      try {
+        await bound.promise;
         await closeResources(deps, server, upkeep, why);
         await instance.writeLog("daemon", "stopped", { why });
-        return { code: 0, why };
-      })
-      .then(ended.resolve, ended.reject);
+        ended.resolve({ code: 0, why });
+      } catch (error) {
+        ended.reject(error);
+      } finally {
+        unbindSignals();
+      }
+    };
+    void finish();
   };
   const upkeep = maintenance(deps, shutdown);
   const server = makeServer(shutdown);
   const unbindSignals = installSignals(instance, shutdown);
-  const ending = ended.promise.finally(unbindSignals);
+  const ending = ended.promise;
   try {
     await listen(instance, server);
   } catch (error) {

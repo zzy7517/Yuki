@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { ScheduleFiles } from "./schedule-files";
 import type {
   RemoteScheduleRun,
   RemoteScheduleSpec,
@@ -32,26 +31,6 @@ interface HeldChange {
   saving?: Promise<void>;
 }
 
-/** Stable for the lifetime of this remote root, including daemon restarts and downgrades. */
-async function scheduleEndpoint(dir: string): Promise<string> {
-  const path = join(dir, "endpoint");
-  await mkdir(dir, { recursive: true });
-  const id = randomUUID();
-  try {
-    await writeFile(path, id, { flag: "wx", mode: 0o600 });
-    return id;
-  } catch (error) {
-    if (!isRecord(error) || error.code !== "EEXIST") {
-      throw error;
-    }
-  }
-  const stored = await readFile(path, "utf8");
-  if (!/^[a-f\d-]{36}$/u.test(stored)) {
-    throw new Error("The remote schedule endpoint cannot be verified");
-  }
-  return stored;
-}
-
 interface PersistedState {
   readonly version: 2;
   readonly owners: Readonly<Record<string, string>>;
@@ -62,14 +41,11 @@ interface PersistedState {
 /** Owns the v2 snapshot. A schedule's definition and its last receipt can
  * outlive each other, so owner validation and pruning must consider both. */
 export class ScheduleStore {
-  readonly #dir: string;
-  readonly #stateFile: string;
+  readonly #files: ScheduleFiles;
   readonly #schedules = new Map<string, RemoteScheduleSpec>();
   readonly #pendingRuns = new Map<string, StoredRun>();
   readonly #owners = new Map<string, string>();
   readonly #held = new Map<string, HeldChange>();
-  #endpoint: Promise<string> | undefined;
-  #saveChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly options: Pick<
@@ -79,8 +55,8 @@ export class ScheduleStore {
     private readonly now: () => number,
     private readonly claims: ReadonlyMap<string, AbortController>,
   ) {
-    this.#dir = join(options.root, "schedules");
-    this.#stateFile = join(this.#dir, "state.json");
+    this.#files = new ScheduleFiles(options);
+    this.endpoint = this.#files.endpoint;
   }
 
   #liveIds(): Set<string> {
@@ -106,35 +82,14 @@ export class ScheduleStore {
       schedules: [...this.#schedules.values()],
       pendingRuns: [...this.#pendingRuns.values()],
     };
-    this.#saveChain = this.#write(snapshot, this.#saveChain);
-    await this.#saveChain;
-  }
-
-  async #write(
-    snapshot: PersistedState,
-    previous: Promise<void>,
-  ): Promise<void> {
-    // Each caller observes its own write failure. Later saves can still succeed.
-    await previous.catch(() => null);
-    await mkdir(this.#dir, { recursive: true });
-    const tmp = `${this.#stateFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-    await writeFile(tmp, JSON.stringify(snapshot, null, 2), {
-      mode: 0o600,
-    });
-    await rename(tmp, this.#stateFile);
+    await this.#files.save(snapshot);
   }
 
   async drain(): Promise<void> {
-    await this.#saveChain.catch(() => null);
+    await this.#files.drain();
   }
 
-  readonly endpoint = (): Promise<string> => {
-    this.#endpoint ??= scheduleEndpoint(this.#dir).catch((error: unknown) => {
-      this.#endpoint = undefined;
-      throw error;
-    });
-    return this.#endpoint;
-  };
+  readonly endpoint: RemoteSchedules["endpoint"];
 
   guarded(id: string): boolean {
     for (const held of this.#held.values()) {
@@ -248,35 +203,8 @@ export class ScheduleStore {
 
   readonly init = async (): Promise<void> => {
     const currentNow = this.now();
-    let raw = "";
-    try {
-      raw = await readFile(this.#stateFile, "utf8");
-    } catch (error) {
-      const code =
-        typeof error === "object" && error !== null && "code" in error
-          ? error.code
-          : undefined;
-      if (code === "ENOENT") {
-        return;
-      }
-      this.options.log("schedules.load_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return;
-    }
-    let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(raw);
-      if (!isRecord(parsed)) {
-        throw new Error("Invalid schedule state");
-      }
-    } catch {
-      const backup = `${this.#stateFile}.corrupt.${String(currentNow)}`;
-      await rename(this.#stateFile, backup).catch(() => null);
-      this.options.log("schedules.corrupt_state", {
-        file: this.#stateFile,
-        backup,
-      });
+    const parsed = await this.#files.read(currentNow);
+    if (!parsed) {
       return;
     }
     if (parsed.version === 2) {

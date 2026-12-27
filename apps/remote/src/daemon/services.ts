@@ -42,7 +42,7 @@ import {
 import { Places } from "@yuki/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { directory } from "./rpc";
+import { availableInstallation, directory } from "./rpc";
 import type { WorktreeDeps } from "./worktree-rpc";
 import {
   type AvailableInstallation,
@@ -731,7 +731,10 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           `no auth status for ${runtime.id}`,
         );
       }
-      return runtime.authStatus(installation as AvailableInstallation, {});
+      return runtime.authStatus(
+        availableInstallation(installation, "authStatus"),
+        {},
+      );
     },
     placesRunning: () => [...running.keys()],
     rustStatus: (checkLatest) =>

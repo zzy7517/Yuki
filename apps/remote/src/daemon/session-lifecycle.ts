@@ -1,7 +1,7 @@
 import type { RawEvent } from "@botiverse/oar";
 import { errorMessage } from "@yuki/remote-protocol";
 import type { DaemonState, Entry } from "./daemon-state";
-import type { DaemonInstance } from "./daemon-instance";
+import type { DaemonInstance } from "./daemon-settings";
 import type { McpBridges } from "./mcp-bridges";
 import type { Delivery } from "./session-delivery";
 
@@ -25,6 +25,14 @@ export const trackPendingRequest = (entry: Entry, record: RawEvent): void => {
     entry.pendingRequests.clear();
   }
 };
+
+async function closeReleasedBridge(close: () => Promise<void>): Promise<void> {
+  try {
+    await close();
+  } catch {
+    /* The runtime has already released the session. */
+  }
+}
 
 export interface SessionLifecycle {
   observe: (entry: Entry) => void;
@@ -93,7 +101,7 @@ export function sessionLifecycle(deps: {
     const closeLocal = entry.closeLocalMcp;
     entry.closeLocalMcp = undefined;
     if (closeLocal !== undefined) {
-      void closeLocal().catch(() => undefined);
+      void closeReleasedBridge(closeLocal);
     }
     for (const client of hostClients()) {
       if (!client.attached.has(entry.sessionId)) {

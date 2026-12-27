@@ -175,10 +175,10 @@ export async function startDaemon(
     },
   });
   let output = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
+  child.stdout.on("data", (chunk: Buffer) => {
     output += chunk.toString("utf8");
   });
-  child.stderr?.on("data", (chunk: Buffer) => {
+  child.stderr.on("data", (chunk: Buffer) => {
     output += chunk.toString("utf8");
   });
   const exited = new Promise<{ code: number | null; signal: string | null }>(

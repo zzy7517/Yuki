@@ -97,9 +97,7 @@ export class MachinePresenceResourceSampler {
         freeBytes: freemem(),
       }));
     this.#readMemoryPressure =
-      deps.readMemoryPressure ??
-      ((): Promise<MemoryPressureReading> =>
-        readMemoryPressureReading(platform));
+      deps.readMemoryPressure ?? readMemoryPressureReading.bind(null, platform);
     this.#readDisk = deps.readDisk ?? readDiskSnapshot;
     this.#memoryRefreshMs = deps.memoryRefreshMs ?? DEFAULT_MEMORY_REFRESH_MS;
     this.#diskRefreshMs = deps.diskRefreshMs ?? DEFAULT_DISK_REFRESH_MS;

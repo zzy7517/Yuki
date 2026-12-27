@@ -1,3 +1,4 @@
+import type { WorkspaceReply } from "@yuki/reposcan/workspace-file";
 /*
  * The daemon (`daemon/daemon.ts`), run from the built bundle on a scratch directory with the
  * scripted runtime: what it says of itself; one daemon to a socket; the places, repositories
@@ -53,6 +54,14 @@ import {
   type Daemon,
   type Note,
 } from "./yard";
+
+const journal = (root: string): string => {
+  const dir = join(root, "journal", "unread");
+  mkdirSync(dir, { recursive: true });
+  const segment = join(dir, "0.jsonl");
+  writeFileSync(segment, "pending");
+  return segment;
+};
 
 const daemons: Daemon[] = [];
 const dirs: string[] = [];
@@ -704,13 +713,6 @@ describe("the daemon", { timeout: 90_000 }, () => {
 
   it("is one to a socket: a second leaves the first to it, and a pid file naming the living one is refused", async () => {
     const one = await daemon();
-    const journal = (root: string): string => {
-      const dir = join(root, "journal", "unread");
-      mkdirSync(dir, { recursive: true });
-      const segment = join(dir, "0.jsonl");
-      writeFileSync(segment, "pending");
-      return segment;
-    };
     const liveSegment = journal(one.paths.root);
     const second = await startDaemon({
       root: one.paths.root,
@@ -901,7 +903,8 @@ describe("the daemon", { timeout: 90_000 }, () => {
       (one) => body(one.record).type === "yuki/record-left-out",
     );
     expect(left).toHaveLength(1);
-    expect(body(expectPresent(left[0]).record)).toMatchObject({
+    const omitted = expectPresent(left[0]);
+    expect(body(omitted.record)).toMatchObject({
       type: "yuki/record-left-out",
       events: [],
       native: {
@@ -911,17 +914,14 @@ describe("the daemon", { timeout: 90_000 }, () => {
         bytes: expect.any(Number),
       },
     });
-    expect(
-      (body(expectPresent(left[0]).record).native.bytes as number) >
-        4 * 1024 * 1024,
-    ).toBe(true);
+    expect(body(omitted.record).native.bytes).toBeGreaterThan(4 * 1024 * 1024);
     // The host is told as it happens, and the daemon keeps it in its log.
     expect(client.notes).toContainEqual(
       expect.objectContaining({
         method: "session.record_left_out",
         params: expect.objectContaining({
           sessionId,
-          seq: expectPresent(left[0]).seq,
+          seq: omitted.seq,
           kind: "frame",
         }),
       }),
@@ -1083,19 +1083,19 @@ describe("the daemon", { timeout: 90_000 }, () => {
       );
     }
     // What cannot be cloned is the machine's answer too.
-    expect(
-      await client.ask("places.serve", {
-        callId: "clone-again",
-        op: {
-          op: "clone",
-          url: `file://${source}`,
-          target: join(home, "cloned"),
-        },
-      }),
-    ).toMatchObject({
-      ok: false,
-      failure: { code: expect.stringMatching(/^(exists|other)$/u) },
+    const failedClone = await client.ask<{
+      ok: boolean;
+      failure: { code: string };
+    }>("places.serve", {
+      callId: "clone-again",
+      op: {
+        op: "clone",
+        url: `file://${source}`,
+        target: join(home, "cloned"),
+      },
     });
+    expect(failedClone.ok).toBe(false);
+    expect(failedClone.failure.code).toMatch(/^(exists|other)$/u);
     client.end();
   });
 
@@ -1108,7 +1108,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     symlinkSync(one.dir, join(root, "outside"));
     const ask = (path: string, save?: { version: string; text: string }) =>
       client.ask<{
-        value: import("@yuki/reposcan/workspace-file").WorkspaceReply;
+        value: WorkspaceReply;
       }>("places.serve", {
         callId: "edit",
         op: { op: "workspace", root, scope: "chat", path, save },
@@ -1243,12 +1243,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
         cwd: join(home, "a"),
       }),
     ).toMatchObject({ code: 128 });
-    expect(
-      await client.ask("git.run", { args: ["--version"], cwd: home }),
-    ).toMatchObject({
-      code: 0,
-      stdout: expect.stringMatching(/^git version /u),
-    });
+    const version = await client.ask<{ code: number; stdout: string }>(
+      "git.run",
+      { args: ["--version"], cwd: home },
+    );
+    expect(version.code).toBe(0);
+    expect(version.stdout).toMatch(/^git version /u);
     expect(
       await client.ask("git.run", {
         args: ["log", "--oneline"],

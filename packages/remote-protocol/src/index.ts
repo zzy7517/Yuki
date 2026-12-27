@@ -1321,11 +1321,44 @@ export function encodeJson(
   return encodeFrame(FrameType.Regular, id, ack, JSON.stringify(message));
 }
 
+/** Check the envelope here; the receiving method owns validation of its parameters. */
+function isRpcMessage(raw: unknown): raw is JsonRpcMessage {
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    !("jsonrpc" in raw) ||
+    raw.jsonrpc !== "2.0"
+  ) {
+    return false;
+  }
+  if ("id" in raw && typeof raw.id !== "number") {
+    return false;
+  }
+  if ("method" in raw) {
+    return typeof raw.method === "string";
+  }
+  if (!("id" in raw)) {
+    return false;
+  }
+  if (!("error" in raw) || raw.error === undefined) {
+    return true;
+  }
+  const error = raw.error;
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "number" &&
+    "message" in error &&
+    typeof error.message === "string"
+  );
+}
+
 /** One frame's payload as a message; what is not JSON-RPC 2.0 throws. */
 export function parseJson(payload: Buffer): JsonRpcMessage {
-  const message = JSON.parse(payload.toString("utf8")) as JsonRpcMessage;
-  if (message.jsonrpc !== "2.0") {
-    throw new Error(`not JSON-RPC 2.0: ${String(message.jsonrpc)}`);
+  const message: unknown = JSON.parse(payload.toString("utf8"));
+  if (!isRpcMessage(message)) {
+    throw new Error("not JSON-RPC 2.0: invalid envelope");
   }
   return message;
 }

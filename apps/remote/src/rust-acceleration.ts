@@ -190,8 +190,12 @@ export function parseForkReleaseVersion(
   if (!/^\d+$/u.test(revPart)) {
     return null;
   }
+  const [major, minor, patch] = nums;
+  if (major === undefined || minor === undefined || patch === undefined) {
+    return null;
+  }
   return {
-    semver: [nums[0]!, nums[1]!, nums[2]!],
+    semver: [major, minor, patch],
     rev: Number(revPart),
   };
 }
@@ -202,9 +206,9 @@ export function isNewerForkVersion(latest: string, current: string): boolean {
   if (a === null || b === null) {
     return false;
   }
-  for (let i = 0; i < 3; i++) {
-    if (a.semver[i]! !== b.semver[i]!) {
-      return a.semver[i]! > b.semver[i]!;
+  for (const i of [0, 1, 2] as const) {
+    if (a.semver[i] !== b.semver[i]) {
+      return a.semver[i] > b.semver[i];
     }
   }
   return a.rev > b.rev;
@@ -217,7 +221,7 @@ export function parseSha256Sums(sums: string, asset: string): string | null {
       continue;
     }
     if (match[2] === asset) {
-      return match[1]!.toLowerCase();
+      return match[1]?.toLowerCase() ?? null;
     }
   }
   return null;

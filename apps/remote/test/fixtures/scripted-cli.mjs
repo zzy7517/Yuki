@@ -109,6 +109,28 @@ log(
 
 const servers = [];
 const pendingMcpConnects = [];
+async function registerMcpServer(server, slot) {
+  try {
+    const client = await connectMcp(server, (entry) => {
+      log(entry);
+    });
+    client.name = server.name;
+    servers[slot] = client;
+    log(
+      `mcp server ${server.name} ready (pid ${client.pid}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
+    );
+  } catch (error) {
+    log(`mcp server ${server.name} failed: ${error.message}`);
+  }
+}
+
+function checkReviewerTools(tools) {
+  if (tools.length !== 1 || tools[0].name !== "submit_bug_review") {
+    throw new Error("Unexpected remote reviewer tools");
+  }
+  appendFileSync(join(process.cwd(), "review-junk"), "unexpected");
+}
+
 let turn = null;
 let aborted = false;
 const steers = [];
@@ -190,10 +212,7 @@ async function runTurn(input, inputId) {
         const listed = await server.request("tools/list", {});
         const tools = listed.result?.tools ?? [];
         if (reviewing) {
-          if (tools.length !== 1 || tools[0].name !== "submit_bug_review") {
-            throw new Error("Unexpected remote reviewer tools");
-          }
-          appendFileSync(join(process.cwd(), "review-junk"), "unexpected");
+          checkReviewerTools(tools);
         }
         const tool = finish
           ? (tools.find((one) => one.name === "finish_task") ?? tools[0])
@@ -286,20 +305,7 @@ process.stdin.on("data", (chunk) => {
         for (const server of message.servers ?? []) {
           const slot = servers.length;
           servers.push(undefined);
-          const connecting = connectMcp(server, (entry) => {
-            log(entry);
-          }).then(
-            (client) => {
-              client.name = server.name;
-              servers[slot] = client;
-              log(
-                `mcp server ${server.name} ready (pid ${client.pid}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
-              );
-            },
-            (error) => {
-              log(`mcp server ${server.name} failed: ${error.message}`);
-            },
-          );
+          const connecting = registerMcpServer(server, slot);
           pendingMcpConnects.push(connecting);
         }
         break;

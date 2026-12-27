@@ -18,7 +18,8 @@ export class Writer {
     socket.on("drain", () => {
       this.#waiting = false;
       this.#flush();
-      for (const listener of [...this.onWritable]) {
+      const listeners = [...this.onWritable];
+      for (const listener of listeners) {
         listener();
       }
     });

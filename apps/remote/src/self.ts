@@ -72,9 +72,7 @@ let sha: string | undefined;
 
 /** sha256 of this file: the content hash the host names a build by, and checks `hello` against. */
 function selfSha256(): string {
-  if (sha === undefined) {
-    sha = createHash("sha256").update(readFileSync(selfPath())).digest("hex");
-  }
+  sha ??= createHash("sha256").update(readFileSync(selfPath())).digest("hex");
   return sha;
 }
 
@@ -136,7 +134,7 @@ export function libc(): "glibc" | "musl" | "darwin" | "unknown" | null {
     typeof report === "object" &&
     report !== null &&
     report.header?.glibcVersionRuntime !== undefined &&
-    report.header?.glibcVersionRuntime !== ""
+    report.header.glibcVersionRuntime !== ""
   ) {
     return "glibc";
   }

@@ -5,9 +5,10 @@
  * - `artifact.writeWorkspace`: nested directory creation, `file_exists` refusal without
  *   `overwrite`, overwrite when requested, symlink rejection, and live daemon RPC dispatch.
  */
-import { expectPresent } from "../../../test/expect-present";
+import { Client, until } from "./yard";
 import { MAX_BINARY_ARTIFACT_BYTES } from "@yuki/client-contracts";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,7 +17,7 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection } from "node:net";
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -26,13 +27,6 @@ import {
 } from "../src/daemon/artifacts";
 import { runDaemon } from "../src/daemon/daemon";
 import { Refused } from "../src/daemon/errors";
-import {
-  decodeAllFrames,
-  encodeJson,
-  FrameDecoder,
-  FrameType,
-  parseJson,
-} from "@yuki/remote-protocol";
 import { paths } from "../src/self";
 
 let root: string;
@@ -62,7 +56,7 @@ async function expectRefusedCode(
     caught = error;
   }
   expect(caught).toBeInstanceOf(Refused);
-  expect((caught as Refused).shape.data?.code).toBe(code);
+  expect(caught).toMatchObject({ shape: { data: { code } } });
 }
 
 describe("artifact.pullChunk", () => {
@@ -270,9 +264,9 @@ describe("artifact.writeWorkspace", () => {
     const err = settled.filter((r) => r.status === "rejected");
     expect(ok).toHaveLength(1);
     expect(err).toHaveLength(1);
-    expect((expectPresent(err[0]).reason as Refused).shape.data?.code).toBe(
-      "file_exists",
-    );
+    expect(err[0]).toMatchObject({
+      reason: { shape: { data: { code: "file_exists" } } },
+    });
     expect(["writer-A", "writer-B"]).toContain(
       readFileSync(join(workspace, "race.txt"), "utf8"),
     );
@@ -302,79 +296,14 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
       build: "remote",
     });
 
-    // Wait for daemon Unix socket to start accepting connections.
-    const socket = await new Promise<ReturnType<typeof createConnection>>(
-      (resolve, reject) => {
-        const deadline = Date.now() + 10_000;
-        const attempt = (): void => {
-          const s = createConnection(at.socket);
-          s.once("connect", () => {
-            resolve(s);
-          });
-          s.once("error", () => {
-            s.destroy();
-            if (Date.now() > deadline) {
-              reject(new Error("timed out connecting to test daemon"));
-              return;
-            }
-            setTimeout(attempt, 25);
-          });
-        };
-        attempt();
-      },
-    );
-
-    const decoder = new FrameDecoder();
-    const pending = new Map<
-      number,
-      {
-        resolve: (value: unknown) => void;
-        reject: (err: unknown) => void;
-      }
-    >();
-    socket.on("data", (chunk: Buffer) => {
-      for (const frame of decodeAllFrames(decoder, chunk)) {
-        if (frame.type !== FrameType.Regular) {
-          continue;
-        }
-        const msg = parseJson(frame.payload);
-        if ("id" in msg && !("method" in msg)) {
-          const entry = pending.get(msg.id as number);
-          if (!entry) {
-            continue;
-          }
-          pending.delete(msg.id as number);
-          if (msg.error !== undefined) {
-            entry.reject(msg.error);
-          } else {
-            entry.resolve(msg.result);
-          }
-        }
-      }
-    });
-
-    let reqId = 1;
-    const rpc = <T>(
-      method: string,
-      params: Record<string, unknown>,
-    ): Promise<T> =>
-      new Promise<T>((resolve, reject) => {
-        const id = reqId++;
-        pending.set(id, {
-          resolve: (v) => {
-            resolve(v as T);
-          },
-          reject,
-        });
-        socket.write(encodeJson({ jsonrpc: "2.0", id, method, params }, id, 0));
-      });
-
+    await until(() => existsSync(at.socket), "daemon listening");
+    const client = await Client.open(at.socket);
     try {
-      const hello = await rpc<{ capabilities: string[] }>("hello", {});
+      const hello = await client.ask<{ capabilities: string[] }>("hello", {});
       expect(hello.capabilities).toContain("artifact.pullChunk");
       expect(hello.capabilities).toContain("artifact.writeWorkspace");
 
-      const written = await rpc<{ path: string; size: number }>(
+      const written = await client.ask<{ path: string; size: number }>(
         "artifact.writeWorkspace",
         {
           root: workspace,
@@ -384,7 +313,7 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
       );
       expect(written).toEqual({ path: "out/report.md", size: 14 });
 
-      const pulled = await rpc<{
+      const pulled = await client.ask<{
         dataBase64: string;
         done: boolean;
         size: number;
@@ -400,9 +329,9 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
         "hello over rpc",
       );
 
-      await rpc("daemon.stop", { force: true });
+      await client.ask("daemon.stop", { force: true });
     } finally {
-      socket.destroy();
+      client.end();
       await daemonPromise;
       rmSync(daemonHome, { recursive: true, force: true });
     }

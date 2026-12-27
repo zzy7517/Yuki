@@ -73,7 +73,7 @@ const codecs = [
     (message, { option, resumeCwd }) => {
       if (resumeCwd === undefined) {
         if (typeof option !== "string") {
-          return undefined;
+          return;
         }
         // A newer peer can name options unknown to this version of OAR.
         return new UnsupportedOptionError(
@@ -92,7 +92,7 @@ const codecs = [
         (resumeCwd.savedCwd !== undefined &&
           typeof resumeCwd.savedCwd !== "string")
       ) {
-        return undefined;
+        return;
       }
       const { sessionId, requestedCwd, reason, savedCwd } = resumeCwd;
       if (reason !== "other_cwd") {
@@ -120,7 +120,7 @@ const codecs = [
     ({ sessionId }) => ({ sessionId }),
     (message, { sessionId }) => {
       if (typeof sessionId !== "string") {
-        return undefined;
+        return;
       }
       return new SessionNotFoundError(sessionId, message, {
         method: "oar/open",
@@ -137,7 +137,7 @@ const codecs = [
         typeof sessionId !== "string" ||
         (reason !== "archived" && reason !== "in_use")
       ) {
-        return undefined;
+        return;
       }
       return new SessionUnavailableError(sessionId, message, {
         reason,
@@ -152,7 +152,7 @@ const codecs = [
     ({ failure, status }) => ({ failure, status }),
     (message, { failure, status }) => {
       if (!isFailureClass(failure)) {
-        return undefined;
+        return;
       }
       return new RuntimeFailureError(
         failure,
@@ -172,7 +172,7 @@ const codecs = [
           reported !== null &&
           typeof reported !== "string")
       ) {
-        return undefined;
+        return;
       }
       return new ModelConfirmationError(message, {
         requested,

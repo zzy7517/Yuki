@@ -34,11 +34,13 @@ import {
   type DaemonNotificationParamsOf,
   type ExtendedDaemonNotificationName,
   type ExtendedDaemonNotificationParamsOf,
-  type JsonRpcMessage,
   type ParamsOf,
   type ReplyOf,
 } from "@yuki/remote-protocol";
-import * as legacy from "@yuki/remote/protocol";
+import {
+  FrameDecoder as LegacyFrameDecoder,
+  PROTOCOL as legacyProtocol,
+} from "@yuki/remote/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
   encodeFrame(type, id, ack, text);
@@ -58,10 +60,10 @@ describe("session.control", () => {
         method: "session.control",
         params,
       } as const;
-      const frame = expectPresent(
+      const encoded = expectPresent(
         new FrameDecoder().feed(encodeJson(message, 1, 0))[0],
       );
-      expect(parseJson(frame.payload)).toEqual(message);
+      expect(parseJson(encoded.payload)).toEqual(message);
     }
     expectTypeOf<{
       sessionId: string;
@@ -77,9 +79,9 @@ describe("session.control", () => {
 
 describe("frames", () => {
   it("keeps the original daemon entry point on the shared wire format", () => {
-    expect(legacy.PROTOCOL).toBe(PROTOCOL);
+    expect(legacyProtocol).toBe(PROTOCOL);
     expect(
-      new legacy.FrameDecoder().feed(
+      new LegacyFrameDecoder().feed(
         encodeFrame(FrameType.Regular, 1, 0, "hello"),
       ),
     ).toEqual([
@@ -119,9 +121,7 @@ describe("frames", () => {
       [FrameType.Regular, 3, 1],
     ]);
     expect(got[2]?.payload.toString()).toContain('"ok":true');
-    expect(
-      (parseJson(expectPresent(got[2]).payload) as JsonRpcMessage).jsonrpc,
-    ).toBe("2.0");
+    expect(parseJson(expectPresent(got[2]).payload).jsonrpc).toBe("2.0");
     expect(decoder.hasPending).toBe(false);
     expect(decoder.buffered).toBe(0);
   });
@@ -193,6 +193,17 @@ describe("frames", () => {
     expect(() => parseJson(Buffer.from('{"jsonrpc":"1.0"}'))).toThrow(
       /not JSON-RPC/u,
     );
+  });
+
+  it("rejects envelopes with invalid method, response id or refusal fields", () => {
+    for (const invalid of [
+      { method: 42 },
+      { id: "not-a-number" },
+      { id: 1, error: { message: "missing code" } },
+    ]) {
+      const bytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...invalid }));
+      expect(() => parseJson(bytes)).toThrow(/not JSON-RPC/u);
+    }
   });
 
   it("have codes of their own from -32001", () => {

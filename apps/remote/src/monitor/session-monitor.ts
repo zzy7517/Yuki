@@ -203,16 +203,11 @@ export class SessionResourceMonitor {
     this.#now = deps.now ?? ((): number => Date.now());
     this.#maxSessions = deps.maxSessions ?? MAX_SESSION_RESOURCE_ROWS;
     this.#readProcessTable =
-      deps.readProcessTable ??
-      ((): Promise<ProcessTableSnapshot> => readProcessTable(this.#platform));
+      deps.readProcessTable ?? readProcessTable.bind(null, this.#platform);
     this.#readDaemonCgroupPath =
       deps.readDaemonCgroupPath ??
-      ((): Promise<string | null> =>
-        defaultReadDaemonCgroupPath(this.#platform));
-    this.#readCgroupSession =
-      deps.readCgroupSession ??
-      ((rootPid, daemonPath): Promise<CgroupSessionReading | null> =>
-        readCgroupSessionUsage(rootPid, daemonPath));
+      defaultReadDaemonCgroupPath.bind(null, this.#platform);
+    this.#readCgroupSession = deps.readCgroupSession ?? readCgroupSessionUsage;
     this.#readOwnMemoryBytes =
       deps.readOwnMemoryBytes ?? ((): number => process.memoryUsage.rss());
     this.#readOwnCpuTimeMicros =

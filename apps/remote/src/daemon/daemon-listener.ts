@@ -9,26 +9,24 @@ import {
   FrameType,
   isJsonFrame,
   parseJson,
+  type Frame,
   type JsonRpcRequest,
   type JsonRpcMessage,
   type NotificationName,
 } from "@yuki/remote-protocol";
-import type { DaemonInstance } from "./daemon-instance";
-import type { DaemonHandlers } from "./daemon-rpc";
-import type { DaemonServices } from "./daemon-services";
-import type { Client, DaemonState } from "./daemon-state";
+import type { DaemonRuntime } from "./daemon-lifecycle";
+import { daemonHandlers, type DaemonHandlers } from "./daemon-rpc";
+import type { Client, Shutdown } from "./daemon-state";
 import { badRequest, Refused, shapeOf } from "./errors";
-import type { McpBridges } from "./mcp-bridges";
-import type { Delivery } from "./session-delivery";
 import { Writer } from "./writer";
 
-interface ConnectionDeps {
-  state: DaemonState;
-  instance: Pick<DaemonInstance, "log" | "writeLog" | "ackWindow">;
-  machine: DaemonServices;
-  delivery: Delivery;
-  bridges: McpBridges;
-}
+type ConnectionDeps = Pick<
+  DaemonRuntime,
+  "state" | "instance" | "machine" | "delivery" | "bridges"
+>;
+type Notification = (client: Client, params: Record<string, unknown>) => void;
+const stringField = (raw: unknown): string =>
+  typeof raw === "string" ? raw : "";
 
 function known<T extends string>(
   methods: Record<T, unknown>,
@@ -61,8 +59,8 @@ function messageHandler(
    * What the daemon does for each notification of the host's (`Notifications`), by name: one it
    * does not know is a line in the log, as it always was.
    */
-  const notified = {
-    "client.hello": (client, params) => {
+  const notified: Record<NotificationName, Notification> = {
+    "client.hello": (client, params): void => {
       recordProcess(client, params);
       log("client", "hello", {
         client: client.id,
@@ -71,34 +69,29 @@ function messageHandler(
         ppid: params.ppid,
       });
     },
-    "mcp.open": (client, params) => {
+    "mcp.open": (client, params): void => {
       recordProcess(client, params);
-      bridges.openShim(client, String(params.bridgeId ?? ""));
+      bridges.openShim(client, stringField(params.bridgeId));
     },
-    "mcp.write": (client, params) => {
+    "mcp.write": (client, params): void => {
       bridges.write(
         client,
-        String(params.bridgeId ?? ""),
-        String(params.data ?? ""),
+        stringField(params.bridgeId),
+        stringField(params.data),
       );
     },
-    "mcp.claim": (client, params) => {
-      const entry = entries.get(String(params.sessionId ?? ""));
+    "mcp.claim": (client, params): void => {
+      const entry = entries.get(stringField(params.sessionId));
       if (entry) {
         bridges.claim(client, entry.bridges);
       }
     },
-    "mcp.close": (client, params) => {
-      bridges.close(client, String(params.bridgeId ?? ""), params.reason);
+    "mcp.close": (client, params): void => {
+      bridges.close(client, stringField(params.bridgeId), params.reason);
     },
-    "places.cancel": (_client, params) => {
-      services.cancelPlace(String(params.callId ?? ""));
+    "places.cancel": (_client, params): void => {
+      services.cancelPlace(stringField(params.callId));
     },
-  } satisfies {
-    readonly [M in NotificationName]: (
-      client: Client,
-      params: Record<string, unknown>,
-    ) => void;
   };
 
   const onNotification = (
@@ -159,9 +152,7 @@ function messageHandler(
       if (shaped.code !== ErrorCode.busy && request.method !== "ping") {
         const data = shaped.data;
         const said =
-          typeof data === "object" &&
-          data !== null &&
-          "said" in data &&
+          data !== undefined &&
           typeof data.said === "string" &&
           data.said !== ""
             ? data.said.slice(0, 500)
@@ -215,9 +206,10 @@ function closeClient(
 }
 
 export function daemonListener(
-  deps: ConnectionDeps,
-  handling: DaemonHandlers,
+  deps: DaemonRuntime,
+  shutdown: Shutdown,
 ): Server {
+  const handling = daemonHandlers({ ...deps, shutdown });
   const {
     state,
     instance: { log, ackWindow },
@@ -252,7 +244,7 @@ export function daemonListener(
     const decoder = new FrameDecoder({ maxFramesPerTurn: 1024 });
     socket.on("data", (chunk: Buffer) => {
       client.bytesIn += chunk.length;
-      let frames;
+      let frames: Frame[] = [];
       try {
         frames = decodeAllFrames(decoder, chunk);
       } catch (error) {
@@ -282,17 +274,15 @@ export function daemonListener(
         if (!isJsonFrame(frame)) {
           continue;
         }
-        let message: JsonRpcMessage;
         try {
-          message = parseJson(frame.payload);
+          const message = parseJson(frame.payload);
+          void handleMessage(client, message);
         } catch (error) {
           log("protocol", "undecodable frame", {
             client: client.id,
             error: errorMessage(error),
           });
-          continue;
         }
-        void handleMessage(client, message);
       }
     });
     socket.on("error", (error) => {

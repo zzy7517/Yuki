@@ -26,7 +26,7 @@ export function selectMcpServers(
       : server;
 
   const local: McpServer[] = [];
-  if (hostBuild && canBridgeLocalStdio && Array.isArray(given.mcpServers)) {
+  if (hostBuild && canBridgeLocalStdio && given.mcpServers !== undefined) {
     const kept: McpServer[] = [];
     for (const server of given.mcpServers) {
       if (
@@ -63,8 +63,7 @@ export function machineOptions(
 ): SessionOptions {
   if (
     isLeaderLaunch(given) &&
-    ((given.mcpServers?.length !== undefined &&
-      Boolean(given.mcpServers?.length)) ||
+    ((given.mcpServers?.length ?? 0) > 0 ||
       bridged.length > 1 ||
       bridged.some((server) => server.name !== YUKI_MCP_BRIDGE_NAME))
   ) {

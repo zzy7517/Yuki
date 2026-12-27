@@ -13,7 +13,8 @@ async function withDaemon(
   decorate: (session: Session) => Session,
   verify: (host: Client, at: Paths) => Promise<void>,
 ): Promise<void> {
-  const at = paths(mkdtempSync(join(tmpdir(), "yuki-session-owner-")));
+  const root = mkdtempSync(join(tmpdir(), "yuki-session-owner-"));
+  const at = paths(root);
   const scripted = scriptedRuntime({ id: "scripted", turn: () => undefined });
   const runtime: Runtime = {
     ...scripted,

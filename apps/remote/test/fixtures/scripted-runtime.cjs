@@ -168,7 +168,8 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
     };
 
     const native = (message) => {
-      for (const hook of [...readyHooks]) {
+      const hooks = [...readyHooks];
+      for (const hook of hooks) {
         hook(message);
       }
       const kind = String(message.n ?? "unknown");

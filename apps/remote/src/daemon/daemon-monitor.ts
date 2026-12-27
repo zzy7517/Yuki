@@ -2,8 +2,9 @@ import {
   MachinePresenceResourceSampler,
   resourcesMeaningfullyChanged,
   SessionResourceMonitor,
+  type MonitoredSessionInput,
 } from "../monitor";
-import type { DaemonInstance } from "./daemon-instance";
+import type { DaemonInstance } from "./daemon-settings";
 import { underWay, type DaemonState } from "./daemon-state";
 import type { McpBridges } from "./mcp-bridges";
 import type { Delivery } from "./session-delivery";
@@ -33,8 +34,8 @@ export function daemonMonitor({
   let lastResourcePushAt = Date.now();
   const resourceMonitor = new SessionResourceMonitor({
     sampler: machineSampler,
-    listSessions: () =>
-      liveSessions().map((entry) => {
+    listSessions: (): MonitoredSessionInput[] =>
+      Array.from(liveSessions(), (entry) => {
         const readOarResources = entry.session.resources?.bind(entry.session);
         return {
           sessionId: entry.sessionId,

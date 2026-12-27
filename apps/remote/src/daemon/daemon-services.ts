@@ -1,5 +1,3 @@
-import * as oar from "@botiverse/oar";
-import * as kernel from "@botiverse/oar/kernel";
 import { machineLibrary } from "@yuki/machine-library";
 import {
   BROWSER_OPENED_NOTIFICATION,
@@ -10,7 +8,7 @@ import {
 } from "@yuki/remote-protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
 import { createRemoteBrowsers, type RemoteBrowsers } from "./browsers";
-import type { DaemonInstance } from "./daemon-instance";
+import type { DaemonInstance } from "./daemon-settings";
 import type { Client, DaemonState } from "./daemon-state";
 import { createRemoteSchedules } from "./schedules";
 import type { RemoteSchedules } from "./schedule-types";
@@ -81,8 +79,8 @@ export async function daemonServices(
     warn: (message) => {
       log("deps", message);
     },
-    oar,
-    kernel,
+    oar: await import("@botiverse/oar"),
+    kernel: await import("@botiverse/oar/kernel"),
   });
 
   const library = machineLibrary(
@@ -158,9 +156,9 @@ export async function daemonServices(
       }
       notify(client, "browser.frame", frame);
     },
-    onState: (state) => {
+    onState: (snapshot) => {
       for (const client of hostClients()) {
-        notify(client, "browser.state", state);
+        notify(client, "browser.state", snapshot);
       }
     },
     onSelectPopup: (popup) => {

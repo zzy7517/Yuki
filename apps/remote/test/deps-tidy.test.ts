@@ -65,8 +65,8 @@ describe("remote daemon DepsTidy integration", () => {
         });
         break;
       } catch {
-        await new Promise((r) => {
-          setTimeout(r, 25);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
         });
       }
     }
@@ -74,8 +74,8 @@ describe("remote daemon DepsTidy integration", () => {
 
     try {
       for (let i = 0; i < 40 && existsSync(staleDir); i += 1) {
-        await new Promise((r) => {
-          setTimeout(r, 25);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
         });
       }
       expect(existsSync(staleDir)).toBe(false);

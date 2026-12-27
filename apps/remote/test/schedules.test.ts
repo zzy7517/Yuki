@@ -875,11 +875,8 @@ describe("remote independent schedules", () => {
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]?.status).toBe("succeeded");
-    expect(
-      new Date(
-        expectPresent(expectPresent(emitted[0]).nextRunAt),
-      ).toISOString(),
-    ).toBe("2026-11-02T06:30:00.000Z");
+    const nextRunAt = expectPresent(expectPresent(emitted[0]).nextRunAt);
+    expect(new Date(nextRunAt).toISOString()).toBe("2026-11-02T06:30:00.000Z");
   });
 
   it("enforces run timeout and aborts/disposes active sessions on timeout and stop()", async () => {

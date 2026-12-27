@@ -149,7 +149,7 @@ export function worktreeHandlers(
       return layerGuide(root, parseLayerPackages(params.packages), layerGuard);
     }),
     "worktree.layerfs": handle(async (params) => {
-      const action = params.action;
+      const action: unknown = params.action;
       if (action !== "status" && action !== "install" && action !== "disable") {
         throw badRequest("Unknown LayerFS action");
       }
