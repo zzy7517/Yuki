@@ -95,7 +95,7 @@ import { lookupSessionOwner } from "../sessions/owner";
 import { type Row, type Store, newId, sqlNumber } from "@yuki/host-core/store";
 
 import { hasControlCharacters } from "./shell-output";
-import { op as registerOp, publish, Refusal } from "@yuki/host-core/wire";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import { Askpass, type Channel, type Word } from "./askpass";
 import { type SshConfigHost } from "./config";
 import {
@@ -809,7 +809,7 @@ export class SshHosts {
    */
   async serve(
     machineId: string,
-    op: MachinePlaceOp,
+    operation: MachinePlaceOp,
     hooks: {
       emit?: ((event: unknown) => void) | undefined;
       signal?: AbortSignal | undefined;
@@ -832,7 +832,11 @@ export class SshHosts {
     hooks.signal?.addEventListener("abort", cancel);
     try {
       // A clone may take its minutes.
-      return await program.request("places.serve", { callId, op }, 10 * 60_000);
+      return await program.request(
+        "places.serve",
+        { callId, op: operation },
+        10 * 60_000,
+      );
     } catch (error) {
       throw this.#unreached(error);
     } finally {
@@ -846,25 +850,17 @@ export class SshHosts {
    * the ops that do not stream. How the machine is asked is decided here, and nowhere else: by
    * its remote program where one runs (the same `@yuki/places` as this machine's,
    * `places.serve`), and where none can, by `sh -c` alone for what a script can answer
-   * (`#walked`); an op that needs the program is refused as `requireProgram` refuses it. What a
+   * (`walkShellPlace`); an op that needs the program is refused as `requireProgram` refuses it. What a
    * machine answers is the machine's own, as the contracts have it (`places.ts` adds what is the
    * host's).
    */
-  async place(machineId: string, op: MachinePlaceOp): Promise<unknown> {
+  async place(machineId: string, operation: MachinePlaceOp): Promise<unknown> {
     const record = this.requireMachine(machineId);
     const program = this.#joined(record);
-    return program !== null
-      ? this.#place(program, op)
-      : this.#walked(record, op);
-  }
-
-  /**
-   * A machine that cannot run the program, asked with `sh -c` alone as its folders were walked
-   * before there was one: what it can do, a path, and a folder's listing. Anything else needs
-   * the program, and is refused as that is (`#noProgram`).
-   */
-  async #walked(record: SshHostRecord, op: MachinePlaceOp): Promise<unknown> {
-    return walkShellPlace(op, {
+    if (program !== null) {
+      return this.#place(program, operation);
+    }
+    const result = await walkShellPlace(operation, {
       facts: () => this.facts(record),
       rules: () => this.rules(record),
       run: (script) => this.run(record, script),
@@ -872,15 +868,16 @@ export class SshHosts {
         throw this.#noProgram(record);
       },
     });
+    return result;
   }
 
   /** A machine's answer of its own (`ok: false` being its failure), turned into the refusal this machine's would throw. */
   #place(
     program: RemoteProgram,
-    op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
+    operation: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
   ): Promise<unknown> {
     return program
-      .request("places.serve", { callId: newId(), op })
+      .request("places.serve", { callId: newId(), op: operation })
       .then((reply) => {
         if (reply.ok) {
           return reply.value;
@@ -923,10 +920,13 @@ export class SshHosts {
   }
 
   /** Run the entire version check and write on the host that owns the file. */
-  async workspace(machineId: string, op: WorkspaceOp): Promise<WorkspaceReply> {
+  async workspace(
+    machineId: string,
+    operation: WorkspaceOp,
+  ): Promise<WorkspaceReply> {
     return (await this.#place(
       this.requireProgram(machineId),
-      op,
+      operation,
     )) as WorkspaceReply;
   }
 
@@ -2187,7 +2187,7 @@ export class SshHosts {
         { list: () => this.views(), prompt: () => this.prompt() },
         { eager: true },
       ),
-      registerOp(this.#wire, "sshHosts", "add", (args) => {
+      op(this.#wire, "sshHosts", "add", (args) => {
         const { record, existed } = this.add({
           label: args.optionalString("name"),
           // Blank is refused as a host that is not there (`host_required`), not as a bad call.
@@ -2201,7 +2201,7 @@ export class SshHosts {
         moved();
         return { host: this.view(record), existed };
       }),
-      registerOp(this.#wire, "sshHosts", "update", (args) => {
+      op(this.#wire, "sshHosts", "update", (args) => {
         const record = this.update(args.string("hostId"), {
           label: args.optionalString("name"),
           host: args.optionalString("host"),
@@ -2214,19 +2214,19 @@ export class SshHosts {
         moved();
         return { host: this.view(record) };
       }),
-      registerOp(this.#wire, "sshHosts", "remove", (args) => {
+      op(this.#wire, "sshHosts", "remove", (args) => {
         const removed = this.remove(args.string("hostId"));
         moved();
         return removed;
       }),
       // Bringing a connection up returns at once: how it goes is read off the host's
       // `connection`, never thrown. Taking it down may wait for what runs on the host to stop.
-      registerOp(this.#wire, "sshHosts", "connect", (args) => {
+      op(this.#wire, "sshHosts", "connect", (args) => {
         const record = this.connect(args.string("hostId"));
         this.#wire.pushNow("sshHosts");
         return { host: this.view(record) };
       }),
-      registerOp(
+      op(
         this.#wire,
         "sshHosts",
         "disconnect",
@@ -2235,16 +2235,16 @@ export class SshHosts {
         }),
         { unordered: true },
       ),
-      registerOp(this.#wire, "sshHosts", "submit", (args) => {
+      op(this.#wire, "sshHosts", "submit", (args) => {
         this.submit(args.string("promptId"), args.nullableString("value"));
         return {};
       }),
-      registerOp(this.#wire, "sshHosts", "details", (args) => ({
+      op(this.#wire, "sshHosts", "details", (args) => ({
         ...this.details(args.string("hostId")),
       })),
       // The sessions the remote program has on the computer, and an end to one of them: refused
       // as a place on the computer is when it is not linked.
-      registerOp(
+      op(
         this.#wire,
         "sshHosts",
         "sessions",
@@ -2253,7 +2253,7 @@ export class SshHosts {
         }),
         { unordered: true },
       ),
-      registerOp(
+      op(
         this.#wire,
         "sshHosts",
         "stopSession",
@@ -2269,7 +2269,7 @@ export class SshHosts {
       // The calls that may wait on a connection are `unordered` (`pipe/types.ts`): a host that
       // does not answer holds up nothing else on the same connection. Each of them waits for a
       // connection only (`test` writes what came of it, and re-reads its host before it does).
-      registerOp(
+      op(
         this.#wire,
         "sshHosts",
         "test",
@@ -2280,23 +2280,17 @@ export class SshHosts {
         },
         { unordered: true },
       ),
-      registerOp(
-        this.#wire,
-        "sshHosts",
-        "configHosts",
-        this.configHosts.bind(this),
-        {
-          unordered: true,
-        },
-      ),
-      registerOp(
+      op(this.#wire, "sshHosts", "configHosts", this.configHosts.bind(this), {
+        unordered: true,
+      }),
+      op(
         this.#wire,
         "sshHosts",
         "resolveConfigHost",
         (args) => this.resolveConfigHost(args.string("alias")),
         { unordered: true },
       ),
-      registerOp(this.#wire, "sshHosts", "importConfig", async (args) => {
+      op(this.#wire, "sshHosts", "importConfig", async (args) => {
         const { records, added, existed } = await this.importConfig(
           args.strings("aliases"),
         );
