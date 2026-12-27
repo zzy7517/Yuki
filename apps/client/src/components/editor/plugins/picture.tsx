@@ -133,7 +133,7 @@ function shownPictures(): ShownPart {
   let all: () => ShownPicture[] = () => [];
   const open = (key: string): void => {
     const at = all().findIndex((picture) => picture.key === key);
-    if (at >= 0) {
+    if (at !== -1) {
       opened.set(at);
     }
   };
@@ -169,7 +169,7 @@ function shownPictures(): ShownPart {
         });
         return out;
       });
-      const row = computed(() => {
+      const attachments = computed(() => {
         if (expanded()) {
           return [];
         }
@@ -199,7 +199,7 @@ function shownPictures(): ShownPart {
           <If when={expanded() && list().length > 0}>
             <PictureCards pictures={list()} onOpen={open} />
           </If>
-          <If when={row().length > 0}>
+          <If when={attachments().length > 0}>
             <View
               style={{
                 ...row,
@@ -211,7 +211,7 @@ function shownPictures(): ShownPart {
               }}
             >
               <Each
-                of={row()}
+                of={attachments()}
                 key={(item) =>
                   item.kind === "picture" ? item.picture.key : item.file.id
                 }

@@ -56,6 +56,11 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
     expect(box).toBeTruthy();
     return expectPresent(box);
   });
+  // All three compact attachments fit on one line on a desktop.
+  const [first, second, third] = boxes;
+  expect(first.y).toBe(second.y);
+  expect(second.y).toBe(third.y);
+  expect(first.x < second.x && second.x < third.x).toBe(true);
   for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
       const a = expectPresent(boxes[i]);
