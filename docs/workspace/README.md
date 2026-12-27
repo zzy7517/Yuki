@@ -90,6 +90,8 @@
 
 启用内置宿主插件 `yuki.diff-explain`（[diff-explain/index.ts](../../apps/host/src/plugins/diff-explain/index.ts)）后，「查看全部」支持在「按文件平铺」与「按逻辑层导读」间切换，按 `(taskId, directoryId, baseRef, headSha)` 缓存逻辑层摘要与文件级已阅进度；选行批注栏（[workspace-annotation-box.tsx](../../apps/client/src/pages/chat/workspace-annotation-box.tsx)）支持触发局部只读解释而不影响批注草稿。停用任一插件或连接旧主机时自动退回原有差异与瀑布流体验。
 
+[审查和导读](../../apps/host/src/plugins/diff-reports.ts)按实际差异区分工作区版本。改动行数相同也会刷新报告和已阅状态。工作区包含二进制或截断的差异时不复用旧报告。已提交的差异按合并基点和 HEAD 区分。单文件复审只替换该文件的结论。单文件报告、截断的审查和覆盖范围不明的旧报告都不能用于全量缓存。见[复盘 069](../../postmortem/069-incomplete-review-cache.md)。
+
 ## 遇到外部修改
 
 未保存的草稿按主机、会话或任务、项目、目录和文件分别保留。切换文件或收起面板后，可从列表顶部继续编辑。草稿只留在客户端内存中，刷新页面或退出应用前请保存。

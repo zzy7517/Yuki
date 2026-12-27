@@ -34,6 +34,8 @@ import { lookupSessionOwner } from "./sessions/owner";
 import type { SshHosts } from "./ssh/hosts";
 import type { Store } from "./store";
 
+export { isValidMachineResources } from "./ssh/machine-resources";
+
 const DEFAULT_PRIMARY_POLL_MS = 15_000;
 const REMOTE_RESOURCES_TIMEOUT_MS = 8_000;
 
@@ -319,50 +321,4 @@ export class MachineResourceService {
       ...(entry.shared === true ? { shared: true } : {}),
     };
   }
-}
-
-function isFiniteNonNegative(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-export function isValidMachineResources(
-  value: unknown,
-): value is MachineResourcesView {
-  if (typeof value !== "object" || value === null) return false;
-  const record = value as Record<string, unknown>;
-  if (!isFiniteNonNegative(record.sampledAt)) return false;
-  const cpu = record.cpu as Record<string, unknown> | undefined;
-  const memory = record.memory as Record<string, unknown> | undefined;
-  if (
-    typeof cpu !== "object" ||
-    cpu === null ||
-    !isFiniteNonNegative(cpu.logicalCores) ||
-    cpu.logicalCores < 1
-  ) {
-    return false;
-  }
-  if (
-    typeof memory !== "object" ||
-    memory === null ||
-    !isFiniteNonNegative(memory.usedBytes) ||
-    !isFiniteNonNegative(memory.totalBytes) ||
-    memory.totalBytes <= 0 ||
-    !isFiniteNonNegative(memory.availableBytes) ||
-    !isFiniteNonNegative(memory.usedPercent)
-  ) {
-    return false;
-  }
-  if (record.disk !== undefined && record.disk !== null) {
-    const disk = record.disk as Record<string, unknown>;
-    if (
-      typeof disk !== "object" ||
-      !isFiniteNonNegative(disk.freeBytes) ||
-      !isFiniteNonNegative(disk.totalBytes) ||
-      disk.totalBytes <= 0 ||
-      !isFiniteNonNegative(disk.usedPercent)
-    ) {
-      return false;
-    }
-  }
-  return true;
 }

@@ -48,6 +48,7 @@ export function isRemoteScheduleRun(
     (input.finishedAt === null || Number.isFinite(input.finishedAt)) &&
     SCHEDULE_RUN_STATUSES.some((status) => status === input.status) &&
     typeof input.runtimeId === "string" &&
+    (input.profileId === undefined || nullableText(input.profileId)) &&
     typeof input.cwd === "string" &&
     nullableText(input.nativeSessionId) &&
     nullableText(input.output) &&

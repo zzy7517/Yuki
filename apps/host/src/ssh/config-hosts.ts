@@ -20,7 +20,7 @@ import {
   type SshConfigHost,
 } from "./config";
 import { SshRefused } from "./failure";
-import type { SshHostRecord } from "./hosts";
+import type { SshHostRecord } from "./record";
 import {
   CONFIG_MS,
   configArgs,

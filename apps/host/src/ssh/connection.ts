@@ -56,7 +56,7 @@ import {
   TOO_SLOW,
 } from "./failure";
 import { type Deployed, type Machine, putBytes } from "./deploy";
-import type { SshHostRecord } from "./hosts";
+import type { SshHostRecord } from "./record";
 import { KnownHosts } from "./knownhosts";
 import type { RemoteProgram } from "./remote";
 import {

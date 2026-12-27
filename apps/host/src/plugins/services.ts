@@ -4,12 +4,15 @@ import {
   parseComparisonSnapshot,
   type BoardTaskDetail,
   type BoardTaskView,
+  type TaskWorkspaceDiffBatchItem,
+  type TaskWorkspaceDiffBatchResult,
   type WorkspaceChangeView,
   type WorkspaceDiffView,
   type WorkspaceFileView,
   type WorkspaceStatusView,
   type WorkspaceView,
 } from "@yuki/client-contracts";
+import { diffBatchKey } from "@yuki/reposcan/workspace-ops";
 import type { Agents, AgentSnapshot } from "../agents";
 import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
@@ -47,6 +50,12 @@ export interface PluginWorkspaceServiceDeps {
     committed?: string,
     from?: string,
   ) => Promise<WorkspaceDiffView>;
+  diffBatch: (
+    taskId: string,
+    items: readonly TaskWorkspaceDiffBatchItem[],
+    directoryId?: string,
+    committed?: string,
+  ) => Promise<TaskWorkspaceDiffBatchResult>;
   file: (
     taskId: string,
     path: string,
@@ -110,17 +119,19 @@ export function createPluginWorkspaceService(
         "default";
       const status = await deps.status(input.taskId, input.directoryId);
       const committedAvailable = status.comparison?.committed;
-      // Prefer explicit committed snapshot if requested; otherwise review uncommitted
-      // changes when present, or fall back to committed branch changes at `in_review`.
+      if (
+        input.committed !== undefined &&
+        input.committed !== "" &&
+        input.committed !== committedAvailable?.snapshot
+      ) {
+        throw new Refusal("stale_comparison", "Refresh the comparison");
+      }
       const useCommitted =
-        input.committed !== undefined && input.committed !== ""
-          ? true
-          : status.changes.length === 0 &&
-            (committedAvailable?.changes.length ?? 0) > 0;
+        Boolean(input.committed) ||
+        (status.changes.length === 0 &&
+          (committedAvailable?.changes.length ?? 0) > 0);
       const effectiveCommitted = useCommitted
-        ? input.committed && input.committed !== ""
-          ? input.committed
-          : committedAvailable?.snapshot
+        ? committedAvailable?.snapshot
         : undefined;
       const changes = useCommitted
         ? (committedAvailable?.changes ?? [])
@@ -140,7 +151,7 @@ export function createPluginWorkspaceService(
           ? `${rawHead}+wt:${fingerprintWorkingChanges(changes)}`
           : rawHead;
 
-      return {
+      const snapshot: PluginWorkspaceSnapshot = {
         taskId: detail.id,
         taskNumber: detail.number,
         taskTitle: detail.title,
@@ -165,6 +176,27 @@ export function createPluginWorkspaceService(
             effectiveCommitted,
             from ?? undefined,
           ),
+        async readDiffs(batch) {
+          const items = batch.map(({ path, from }) =>
+            from === null ? { path } : { path, from },
+          );
+          const { results } = await deps.diffBatch(
+            input.taskId,
+            items,
+            input.directoryId,
+            effectiveCommitted,
+          );
+          const diffs: WorkspaceDiffView[] = [];
+          for (const { path, from } of batch) {
+            const entry = results[diffBatchKey(path, from)];
+            if (entry && !entry.ok) {
+              throw new Refusal(entry.code, entry.message);
+            }
+            // The checkout may cap a reply by bytes before the final file.
+            diffs.push(entry?.diff ?? (await snapshot.readDiff(path, from)));
+          }
+          return diffs;
+        },
         readProjectDocs: async (): Promise<readonly PluginProjectDoc[]> => {
           const docs: PluginProjectDoc[] = [];
           for (const docPath of PROJECT_CONVENTION_DOCS) {
@@ -193,6 +225,7 @@ export function createPluginWorkspaceService(
           return docs;
         },
       };
+      return snapshot;
     },
   };
 }

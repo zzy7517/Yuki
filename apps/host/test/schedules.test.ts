@@ -35,6 +35,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Machines } from "../src/machines";
 import { createWire } from "../src/pipe/wire-service";
 import { Projects } from "../src/projects";
+import { RuntimeProfiles } from "../src/runtime-profiles";
 import { RuntimeBindings } from "../src/runtime-bindings";
 import { HostSchedules, type LocalScheduleRunner } from "../src/schedules";
 import { Settings } from "../src/settings";
@@ -135,6 +136,11 @@ function createHarness(options: {
 
   const schedules = new HostSchedules({
     store,
+    runtimeProfiles: new RuntimeProfiles(store, {
+      primary,
+      dataDir: dir,
+      hostHomeDir: dir,
+    }),
     wire,
     projects,
     agents,
@@ -1402,6 +1408,9 @@ describe("host schedules", () => {
           notify = undefined;
         };
       },
+      discard(runId: string, scope: string): void {
+        notify?.("schedules.runDiscarded", { runId, scope });
+      },
       update(run: RemoteScheduleRun, scope: string): void {
         notify?.("schedules.runUpdated", { run, scope });
       },
@@ -1562,6 +1571,58 @@ describe("host schedules", () => {
     }
   });
 
+  it("releases revoked SSH claims, including when an older pull is in flight", async () => {
+    const { h, project, id, machineId, connection, runs, calls, foreign } =
+      remoteSchedule("bound");
+    try {
+      const scope = `${h.primary.id}:${machineId}`;
+      const directory = project.directories[0];
+      if (!directory) {
+        throw new Error("missing directory");
+      }
+      const run: RemoteScheduleRun = {
+        ...remoteReceipt("revoked", id, 20),
+        status: "running",
+        finishedAt: null,
+        output: null,
+        definition: {
+          ...foreign,
+          cwd: directory.path,
+          owner: {
+            projectId: project.id,
+            directoryId: directory.id,
+            agentId: null,
+          },
+        },
+      };
+      connection.update(run, scope);
+      connection.discard(run.id, "another-host");
+      expect(projectHasWork(h.store, project.id)).toBe(true);
+      runs.push(run);
+      const program = connection.program();
+      if (!program) {
+        throw new Error("missing program");
+      }
+      const request = program.request;
+      program.request = async (method, params) => {
+        const result = await request(method, params);
+        if (method === "schedules.pullRuns") {
+          connection.discard(run.id, scope);
+        }
+        return result;
+      };
+      await h.schedules.syncMachine(machineId);
+      expect(projectHasWork(h.store, project.id)).toBe(false);
+      expect(h.schedules.listRuns(id)).toEqual([]);
+      expect(calls.filter((call) => "ackRunIds" in call.params)).toEqual([]);
+      connection.update({ ...run, id: "new" }, scope);
+      connection.discard("new", scope);
+      expect(projectHasWork(h.store, project.id)).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
   it("protects verified SSH work until completion without acknowledging or importing a running receipt", async () => {
     const { h, project, id, machineId, runs, calls, connection, foreign } =
       remoteSchedule("bound");
@@ -1604,12 +1665,21 @@ describe("host schedules", () => {
       expect(agentHasWork(h.store, agent.id)).toBe(true);
       expect(agentHasWork(h.store, h.agent.id)).toBe(false);
       expect(profileHasWork(h.store, "account")).toBe(true);
+      h.store.run("UPDATE agent SET profile_id = NULL WHERE id = ?", agent.id);
+      await h.schedules.syncMachine(machineId);
+      expect(profileHasWork(h.store, "account")).toBe(true);
       expect(h.schedules.listRuns(id)).toEqual([]);
       expect(calls.filter((call) => "ackRunIds" in call.params)).toEqual([]);
       connection.online = false;
       expect(projectHasWork(h.store, project.id)).toBe(false);
       connection.online = true;
+      // A new daemon includes the original account even when the agent
+      // switched before the host first saw the claim.
+      connection.update({ ...run, id: "other", profileId: "account" }, scope);
       connection.update({ ...run, status: "succeeded", finishedAt: 21 }, scope);
+      expect(profileHasWork(h.store, "account")).toBe(true);
+      connection.discard("other", scope);
+      expect(profileHasWork(h.store, "account")).toBe(false);
       expect(h.schedules.listRuns(id)).toHaveLength(1);
       expect(projectHasWork(h.store, project.id)).toBe(false);
       // A delayed start cannot resurrect a completed run.

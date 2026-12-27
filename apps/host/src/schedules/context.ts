@@ -79,28 +79,22 @@ export function titleFor(schedule: ScheduleRecord): string {
   return line.length > 60 ? `${line.slice(0, 59)}…` : line || "Scheduled run";
 }
 
-function executorOf(
+/** Resolve the runtime and account from one version of the agent. */
+export function executionFor(
   schedule: ScheduleRecord,
   agents: Agents,
-): ReturnType<Agents["get"]> {
-  const { agentId } = schedule;
-  return agentId === null || agentId === "" ? undefined : agents.get(agentId);
-}
-
-export function profileIdFor(
-  schedule: ScheduleRecord,
-  agents: Agents,
-): string | null {
-  const profileId = executorOf(schedule, agents)?.profileId;
-  return profileId === "" ? null : (profileId ?? null);
-}
-
-export function runtimeIdFor(
-  schedule: ScheduleRecord,
-  agents: Agents,
-): string | null {
-  if (schedule.runtimeId !== null && schedule.runtimeId !== "") {
-    return schedule.runtimeId;
-  }
-  return executorOf(schedule, agents)?.runtime ?? null;
+): {
+  runtimeId: string | null;
+  profileId: string | null;
+} {
+  const { agentId, runtimeId } = schedule;
+  const agent =
+    agentId === null || agentId === "" ? undefined : agents.get(agentId);
+  return {
+    runtimeId:
+      runtimeId === null || runtimeId === ""
+        ? (agent?.runtime ?? null)
+        : runtimeId,
+    profileId: agent?.profileId === "" ? null : (agent?.profileId ?? null),
+  };
 }

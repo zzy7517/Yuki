@@ -30,15 +30,17 @@
 
 使用 [Git 隔离工作树](../../packages/reposcan/src/schedule-worktree.ts)时，调度器先独占创建临时目录，再从 HEAD 创建分离检出。撞名时本次运行失败，保留已有目录。清理前重新检查目录身份，工作树的清理与会话是否归档无关。见[复盘 040](../../postmortem/040-schedule-worktree-collision.md)。
 
-[共享执行器](../../packages/runtimes/src/scheduled-prompt.ts)在探测运行时前后以及创建会话后核对执行资格。暂停撤销准备中的自动运行，立即恢复也只允许后续触发。撤销的占位不计次，不生成历史和通知。用户可以手动触发暂停中的计划。无头会话收到交互请求时立即中止并记为失败。
+[共享执行器](../../packages/runtimes/src/scheduled-prompt.ts)在探测运行时前后以及创建会话后核对执行资格。暂停撤销准备中的自动运行，立即恢复也只允许后续触发。撤销的占位不计次，不生成历史或收件箱条目。用户可以手动触发暂停中的计划。无头会话收到交互请求时立即中止并记为失败。
 
 主机恢复时启动本机计时器并刷新 SSH 连接。两端停止时取消并释放活动会话。主机还会注销机器变化订阅和逐台机器的监听，迟到事件无法重新注册监听。见[复盘 042](../../postmortem/042-schedule-watch-after-stop.md)。
 
 ### 回执和会话
 
-SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执，再同步最新计划。单项编辑使用 `schedules.upsert`。远端持久化到 `~/.yuki-remote/schedules/state.json`，运行完成后用 `schedules.runUpdated` 通知在线主机。未确认的回执保留在 `pendingRuns`，重连拉取时主机按运行 ID 去重。主机跳过仍在运行的记录，断线期间无法仅凭本地历史判断远端是否正在执行。
+SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执，再同步最新计划。单项编辑使用 `schedules.upsert`。远端持久化到 `~/.yuki-remote/schedules/state.json`，运行完成后用 `schedules.runUpdated` 通知在线主机。未确认的回执保留在 `pendingRuns`，重连拉取时主机按运行 ID 去重。运行中的记录只用于判断占用。断线期间无法仅凭本地历史判断远端是否正在执行。
 
 主机和守护进程共用[回执校验](../../packages/remote-protocol/src/schedule-run.ts)。主机跳过残缺回执，不确认、不入库。手动执行收到无效或未完成的回执时返回 `bad_state`。守护进程恢复时保留有运行 ID 的损坏记录，并在可识别计划 ID 时保留归属。这些记录不发送，也不单独阻止守护进程空闲退出。见[复盘 045](../../postmortem/045-malformed-schedule-receipts.md)。
+
+本机在准备工作区前一次读取运行时和账号，直到释放占位都使用这份绑定。远端占位用 `profileId` 报告实际账号，`null` 表示默认账号。旧守护进程省略该字段，主机在当前连接内沿用首次观察到的绑定。见[复盘 067](../../postmortem/067-schedule-account-rebound.md)。
 
 远端占位保存 `RemoteScheduleRun.definition`，包括执行时的提示词、归档设置、项目、目录、执行者及调度参数。主机按执行时的归属生成独立会话，按当前计划判断是否完成。无法核实原目录时保留运行记录。旧守护进程没有快照，无法确认原文时标注不可用。
 
@@ -50,7 +52,7 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 已绑定的守护进程从本机快照中移除归档和删除项目的计划。[旧协议](../../apps/host/src/schedules/legacy-snapshot.ts)只能逐条删除。远端计划 ID、机器、项目及目录必须与本地记录一致，且回执不能指向其他目标。软删除后保留的计划可以用于核对删除目标，不能据此确认回执。
 
-新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../apps/host/src/schedules/remote.ts)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和执行者绑定的账号计入[在途工作](../../apps/host/src/work-in-flight.ts)。结束回执或后续快照移除占用。运行中不写完成历史、不确认。旧守护进程可能只通知结束，缺少可核实归属的占位不会产生删除限制。
+新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../apps/host/src/schedules/remote.ts)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和启动时使用的账号计入[在途工作](../../apps/host/src/work-in-flight.ts)。结束回执或后续快照移除占用。远端撤销准备中的占位后，向所属主机发送 `schedules.runDiscarded`。主机按运行 ID 立即释放占用，并忽略同一轮拉取中该运行的旧状态。见[复盘 068](../../postmortem/068-ssh-schedule-discard.md)。运行中不写完成历史、不确认。旧守护进程可能只通知结束，缺少可核实归属的占位不会产生删除限制。
 
 SSH 断开期间远端仍可独立触发，重连时重新同步。项目操作返回成功只表示本机状态已经更新。见[复盘 038](../../postmortem/038-remote-schedule-after-archive.md)。
 

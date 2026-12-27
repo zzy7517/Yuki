@@ -18,10 +18,10 @@ import {
   type ProfileEnvOverlay,
 } from "@yuki/runtimes";
 import { effectiveDirectoriesOf } from "../projects";
+import type { ScheduleWork } from "../work-in-flight";
 import { Refusal } from "../wire";
 import {
-  profileIdFor,
-  runtimeIdFor,
+  executionFor,
   titleFor,
   type LocalScheduleRunOutcome,
   type LocalScheduleRunRequest,
@@ -73,7 +73,10 @@ export class LocalSchedules {
   readonly #deps: LocalScheduleDeps;
   readonly #results: ScheduleResults;
   readonly #limit: number;
-  readonly #claims = new Map<string, AbortController>();
+  readonly #claims = new Map<
+    string,
+    { controller: AbortController; work: ScheduleWork }
+  >();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
   readonly #scheduledRuns = new Set<Promise<ScheduleRunView>>();
   #timer: ReturnType<typeof setInterval> | undefined;
@@ -123,6 +126,10 @@ export class LocalSchedules {
     void stopScheduledSessions(this.#activeSessions);
   }
 
+  work(): ScheduleWork[] {
+    return Array.from(this.#claims.values(), (claim) => claim.work);
+  }
+
   running(): { id: string; name: string }[] {
     return Array.from(this.#claims.keys(), (id) => {
       const schedule = this.#deps.store.get(id);
@@ -135,7 +142,7 @@ export class LocalSchedules {
   }
 
   revoke(id: string): void {
-    this.#claims.get(id)?.abort();
+    this.#claims.get(id)?.controller.abort();
   }
 
   async runNow(schedule: ScheduleRecord): Promise<ScheduleRunView> {
@@ -218,10 +225,21 @@ export class LocalSchedules {
     }
   }
 
-  #claim(schedule: ScheduleRecord, trigger: ScheduleRunTrigger): () => boolean {
+  #claim(
+    schedule: ScheduleRecord,
+    trigger: ScheduleRunTrigger,
+    profileId: string | null,
+  ): () => boolean {
     // Reserve before yielding. A pause followed by resume still revokes this automatic run.
     const claim = new AbortController();
-    this.#claims.set(schedule.id, claim);
+    this.#claims.set(schedule.id, {
+      controller: claim,
+      work: {
+        projectId: schedule.projectId,
+        agentId: schedule.agentId,
+        profileId,
+      },
+    });
     return () => {
       const latest = this.#deps.store.get(schedule.id);
       return (
@@ -241,7 +259,11 @@ export class LocalSchedules {
     scheduledFor: number,
     nextAfterClaim?: number | null,
   ): Promise<ScheduleRunView> {
-    const canStart = this.#claim(schedule, trigger);
+    const { runtimeId: selectedRuntime, profileId } = executionFor(
+      schedule,
+      this.#deps.agents,
+    );
+    const canStart = this.#claim(schedule, trigger, profileId);
     let workspace: Workspace | null = null;
     try {
       if (trigger === "schedule") {
@@ -256,9 +278,7 @@ export class LocalSchedules {
           : await this.#prepare(target.cwd, schedule.isolation, id);
 
       const runtimeId =
-        workspace.kind === "gone"
-          ? schedule.runtimeId
-          : runtimeIdFor(schedule, this.#deps.agents);
+        workspace.kind === "gone" ? schedule.runtimeId : selectedRuntime;
       const run: ScheduleRunView = {
         id,
         scheduleId: schedule.id,
@@ -308,6 +328,7 @@ export class LocalSchedules {
             model: schedule.model,
             thinkingLevel: schedule.thinkingLevel,
           },
+          profileId,
           canStart,
         );
       }
@@ -396,13 +417,13 @@ export class LocalSchedules {
 
   async #prompt(
     request: LocalScheduleRunRequest,
+    profileId: string | null,
     canStart: () => boolean,
   ): Promise<Outcome | null> {
     if (this.#deps.localRunner) {
       return this.#deps.localRunner(request);
     }
     const { schedule, runtimeId } = request;
-    const profileId = profileIdFor(schedule, this.#deps.agents);
     let env: ProfileEnvOverlay | undefined = undefined;
     if (profileId !== null) {
       const profiles = this.#deps.runtimeProfiles;

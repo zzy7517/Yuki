@@ -4,7 +4,7 @@ import type {
   ScheduleUpdateInput,
   ScheduleView,
 } from "@yuki/client-contracts";
-import { watchRemoteWork } from "../work-in-flight";
+import { watchScheduleWork } from "../work-in-flight";
 import { Refusal } from "../wire";
 import { type AgentSchedulePolicy, checkAgentPolicy } from "./agent-policy";
 import type {
@@ -71,7 +71,10 @@ export class HostSchedules implements SchedulePlans {
     this.#results = new ScheduleResults(context);
     this.#local = new LocalSchedules(context, this.#results);
     this.#remote = new RemoteSchedules(context, this.#results);
-    this.#unwatch = watchRemoteWork(deps.store, () => this.#remote.running());
+    this.#unwatch = watchScheduleWork(deps.store, () => [
+      ...this.#local.work(),
+      ...this.#remote.running(),
+    ]);
   }
 
   register(): () => void {

@@ -63,6 +63,8 @@ import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 import {
   ErrorCode,
   REMOTE_ROOT_NAME,
+  SCHEDULE_RUN_DISCARDED,
+  SCHEDULE_RUN_UPDATED,
   type ArtifactPullChunkReply,
   type ArtifactPullChunkRequest,
   type ArtifactWriteWorkspaceReply,
@@ -87,7 +89,7 @@ import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Wire } from "../pipe/wire-service";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
-import { isValidMachineResources } from "../machine-resources";
+import { isValidMachineResources } from "./machine-resources";
 import { lookupSessionOwner } from "../sessions/owner";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
@@ -142,25 +144,9 @@ import {
 } from "./shell-places";
 import { DEFAULT_PORT, hostOf, isValidPort, parseSshHostInput } from "./target";
 
-/** A host as it is kept. Nothing here is a secret: the identity file is a path. */
-export interface SshHostRecord {
-  id: string;
-  machineId: string;
-  /** What the list calls it; empty is `user@host`, else the host. */
-  label: string;
-  /** What ssh is given: a host name, or an alias of the user's ssh config. */
-  host: string;
-  port: number;
-  username: string;
-  identityFile: string;
-  proxyCommand: string;
-  jumpHost: string;
-  configHost: string | null;
-  source: "manual" | "ssh-config";
-  createdAt: number;
-  updatedAt: number;
-  lastTest: SshHostView["lastTest"];
-}
+import type { SshHostRecord } from "./record";
+
+export type { SshHostRecord } from "./record";
 
 /** How the remote program is put on machines and joined; a test gives a scripted Node and shorter times. */
 export type RemoteHostOptions = {
@@ -370,7 +356,8 @@ export class SshHosts {
           "mcp.hostLost",
           "host.note",
           "machine.resources",
-          "schedules.runUpdated",
+          SCHEDULE_RUN_UPDATED,
+          SCHEDULE_RUN_DISCARDED,
           "browser.frame",
           "browser.state",
           "browser.selectPopup",
@@ -379,6 +366,13 @@ export class SshHosts {
           "browser.opened",
         ])
           program.on(method, (params) => {
+            if (
+              (method === SCHEDULE_RUN_DISCARDED ||
+                method === SCHEDULE_RUN_UPDATED) &&
+              this.#activePrograms.get(hostId) !== program
+            ) {
+              return;
+            }
             for (const watcher of this.#watchers.get(hostId) ?? [])
               watcher(method, params);
           });

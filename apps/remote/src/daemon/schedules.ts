@@ -60,6 +60,7 @@ export interface RemoteSchedulesOptions {
   readonly maxConcurrentRuns?: number;
   readonly statCwd?: (path: string) => Promise<{ isDirectory(): boolean }>;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
+  readonly onRunDiscarded?: (runId: string, scope: string | undefined) => void;
   readonly onRunStarted?: RemoteSchedulesOptions["onRunUpdated"];
   readonly onRunUpdated: (
     run: RemoteScheduleRun,
@@ -230,7 +231,7 @@ class ScheduleStore {
   constructor(
     private readonly options: Pick<
       RemoteSchedulesOptions,
-      "root" | "log" | "onRunUpdated" | "onRunStarted"
+      "root" | "log" | "onRunUpdated" | "onRunStarted" | "onRunDiscarded"
     >,
     private readonly now: () => number,
     private readonly claims: ReadonlyMap<string, AbortController>,
@@ -627,6 +628,7 @@ class ScheduleStore {
       this.#schedules.set(scheduleId, claimedSpec);
     }
     const runningRun: RemoteScheduleRun = {
+      profileId: spec.profile?.id ?? null,
       definition: {
         ...(spec.owner ? { owner: spec.owner } : {}),
         prompt: spec.prompt,
@@ -678,8 +680,11 @@ class ScheduleStore {
     cwd: string,
   ): Promise<RemoteScheduleRun> {
     const latest = this.#schedules.get(run.scheduleId);
+    // The owner can be pruned during persistence if the plan was deleted.
+    const scope = this.#owners.get(run.scheduleId);
     this.#pendingRuns.delete(run.id);
     await this.#persist();
+    this.options.onRunDiscarded?.(run.id, scope);
     return {
       ...run,
       finishedAt: this.now(),

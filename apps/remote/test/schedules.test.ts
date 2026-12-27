@@ -1755,6 +1755,10 @@ describe("remote independent schedules", () => {
         entered.resolve();
         await gate.promise;
       };
+      const started = vi.fn<(run: RemoteScheduleRun, scope?: string) => void>();
+      const discarded = vi.fn<(runId: string, scope?: string) => void>();
+      const finished =
+        vi.fn<(run: RemoteScheduleRun, scope?: string) => void>();
       const manager = createRemoteSchedules({
         root,
         registry: makeFakeRegistry(
@@ -1774,12 +1778,17 @@ describe("remote independent schedules", () => {
           return { isDirectory: () => true };
         },
         log: () => undefined,
-        onRunUpdated: () => undefined,
+        onRunUpdated: finished,
+        onRunStarted: started,
+        onRunDiscarded: discarded,
       });
       await manager.init();
 
       const spec: RemoteScheduleSpec = {
         id: "sched-revoke",
+        ...(phase === "statCwd"
+          ? { profile: { id: "fe6da7a7-3772-49c0-b653-d0088393a708" } }
+          : {}),
         name: "Revoked mid-setup",
         prompt: "Check repo",
         cwd,
@@ -1796,18 +1805,26 @@ describe("remote independent schedules", () => {
         runCount: 0,
         updatedAt: clock,
       };
-      await manager.sync([spec]);
+      const scope = "owner";
+      await manager.sync([spec], scope);
       await manager.tick(clock);
       await entered.promise;
-      await manager.upsert({
-        ...spec,
-        status: "paused",
-        nextRunAt: null,
-        updatedAt: clock + 1,
-      });
+      await manager.upsert(
+        {
+          ...spec,
+          status: "paused",
+          nextRunAt: null,
+          updatedAt: clock + 1,
+        },
+        scope,
+      );
       const nextRunAt = clock + 86400000;
-      if (phase === "pause-resume")
-        await manager.upsert({ ...spec, nextRunAt, updatedAt: clock + 2 });
+      if (phase === "pause-resume") {
+        await manager.upsert(
+          { ...spec, nextRunAt, updatedAt: clock + 2 },
+          scope,
+        );
+      }
       gate.resolve();
       try {
         await vi.waitFor(() => expect(manager.hasInFlightRuns()).toBe(false));
@@ -1816,7 +1833,19 @@ describe("remote independent schedules", () => {
       }
 
       expect(prompted).toBe(0);
-      const pulled = await manager.pullRuns();
+      expect(started).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          status: "running",
+          profileId: spec.profile?.id ?? null,
+        }),
+        scope,
+      );
+      expect(discarded).toHaveBeenCalledExactlyOnceWith(
+        started.mock.calls[0]?.[0].id,
+        scope,
+      );
+      expect(finished).not.toHaveBeenCalled();
+      const pulled = await manager.pullRuns(undefined, scope);
       expect(pulled.runs).toEqual([]);
       if (phase === "pause-resume")
         expect(pulled.schedules[0]?.nextRunAt).toBe(nextRunAt);

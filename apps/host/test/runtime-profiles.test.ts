@@ -19,6 +19,86 @@ import {
 } from "./world";
 
 describe("runtime account profiles", () => {
+  it("retains a running schedule's original account after its agent switches profiles", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const claude: Runtime = {
+      ...runtimeOf("claude", async (turn) => {
+        entered.resolve();
+        await release.promise;
+        turn.say("Done");
+      }),
+      credentials: {
+        scope: "single_account",
+        management: "native",
+        signInPaste: "code",
+        usageDirectoryEnv: "CLAUDE_CONFIG_DIR",
+        env: [],
+        stores: [],
+      },
+      logout: async () => ({ kind: "logged_out" }),
+    };
+    const world = await World.start({
+      runtimes: registryOf(claude),
+      timer: false,
+    });
+    try {
+      const { profile } = await world.call<RuntimeProfileResults["create"]>(
+        "runtimeProfiles",
+        "create",
+        { runtime: "claude", label: "Work", sharedHostAssets: false },
+      );
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Reviewer", runtime: "claude", profileId: profile.id },
+      );
+      const { project } = await world.project();
+      const { schedule } = await world.call<{ schedule: { id: string } }>(
+        "schedules",
+        "create",
+        {
+          name: "Daily",
+          prompt: "Check",
+          projectId: project.id,
+          agentId: agent.id,
+          cron: "0 9 * * *",
+          timezone: "UTC",
+        },
+      );
+      const home = join(
+        world.dataDir,
+        "agent-profiles",
+        "claude",
+        profile.id,
+        "home",
+      );
+      const run = world.call("schedules", "runNow", { id: schedule.id });
+      const remove = async () =>
+        world.call("runtimeProfiles", "delete", {
+          profileId: profile.id,
+        });
+      try {
+        await Promise.race([entered.promise, run]);
+        await expect(lstat(home)).resolves.toBeDefined();
+        await world.call("agents", "update", {
+          agentId: agent.id,
+          profileId: null,
+        });
+        await expect(remove()).rejects.toMatchObject({
+          problem: { code: "profile_in_use" },
+        });
+        await expect(lstat(home)).resolves.toBeDefined();
+      } finally {
+        release.resolve();
+        await run;
+      }
+      await expect(remove()).resolves.toMatchObject({ profileId: profile.id });
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("creates isolated profiles, binds agents/runtime bindings, injects isolated env, scopes quotas, and cleans up while keeping history", async () => {
     const openedEnvs: Array<SessionOptions["env"] | undefined> = [];
     const loggedOutEnvs: Array<SessionOptions["env"] | undefined> = [];

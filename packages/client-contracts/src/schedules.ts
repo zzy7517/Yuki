@@ -173,6 +173,8 @@ export interface RemoteScheduleSpec {
 
 /** Run record produced independently by an SSH remote daemon and pulled by the host. */
 export interface RemoteScheduleRun {
+  /** Account used at claim time. Null means default, absent on old daemons. */
+  readonly profileId?: string | null;
   /** Immutable claim-time fields. Older daemons omit the snapshot. */
   definition?: Pick<
     RemoteScheduleSpec,

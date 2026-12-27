@@ -1650,6 +1650,7 @@ export class Tasks {
       committed?: string,
       from?: string,
     ) => ReturnType<TaskWorkspace["diff"]>;
+    diffBatch: TaskWorkspace["diffBatch"];
     file: (
       taskId: string,
       path: string,
@@ -1661,6 +1662,7 @@ export class Tasks {
         this.#workspacePanel.status(taskId, directoryId, false),
       diff: (taskId, path, directoryId, committed, from) =>
         this.#workspacePanel.diff(taskId, path, directoryId, committed, from),
+      diffBatch: this.#workspacePanel.diffBatch.bind(this.#workspacePanel),
       file: (taskId, path, directoryId) =>
         this.#workspacePanel.file(taskId, path, directoryId),
     };
