@@ -1,4 +1,4 @@
-import type { SessionRecord } from "./index";
+import type { SessionRecord } from "./record";
 
 /**
  * The chat a session's spending and changes are said of: its own, or — for an instance of an

@@ -72,6 +72,7 @@ it.each([
   { startedAt: Number.NaN },
   { output: {} },
   { targetGone: "false" },
+  { profileId: 42 },
   { definition: null },
   { definition: { ...definition, prompt: false } },
   { definition: { ...definition, owner: { ...owner, agentId: 3 } } },

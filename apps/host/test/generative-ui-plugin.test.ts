@@ -1199,6 +1199,9 @@ describe("Host plugins wire & World integration", () => {
             minus: 1,
             truncated: false,
           },
+          readDiffs() {
+            throw new Error("A single-file card does not need a batch");
+          },
           async readDiff(file) {
             diffCalls.set(file, (diffCalls.get(file) ?? 0) + 1);
             await Promise.resolve();

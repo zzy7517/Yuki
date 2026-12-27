@@ -28,7 +28,7 @@ import {
 } from "@yuki/remote-protocol";
 import type { SshBrowserRpcClient } from "../tasks/browser-nodes";
 import { Refusal } from "../wire";
-import type { SshHostRecord } from "./hosts";
+import type { SshHostRecord } from "./record";
 import { RemoteRefusal } from "./remote";
 
 export const SSH_BROWSER_NODE_PREFIX = "ssh:";

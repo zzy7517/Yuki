@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { openVoyage, type Session } from "@botiverse/oar";
 import { redactRecord } from "@botiverse/oar/observe";
-import type { SessionRecord } from "./index";
+import type { SessionRecord } from "./record";
 
 /** Snapshot only the records retained at the instant of the request. */
 export async function exportVoyage(

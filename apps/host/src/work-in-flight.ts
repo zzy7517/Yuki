@@ -2,19 +2,20 @@ import { IN_FLIGHT_SQL } from "./conversations/message-queries";
 import type { Store } from "./store";
 import { ACTIVE_RUN_SQL } from "./tasks/runs";
 
-export interface RemoteWork {
+export interface ScheduleWork {
   readonly projectId: string;
   readonly agentId: string | null;
+  readonly profileId: string | null;
 }
 
-// SSH runs belong to the live connection. Writing them to schedule_run would
-// make local restart recovery fail them before the daemon can send its result.
-type ReadRemoteWork = () => readonly RemoteWork[];
-const readers = new WeakMap<Store, ReadRemoteWork>();
+// The scheduler owns the identity used at launch, even if the agent is
+// reconfigured later. SSH observations live only as long as their connection.
+type ReadScheduleWork = () => readonly ScheduleWork[];
+const readers = new WeakMap<Store, ReadScheduleWork>();
 
-export function watchRemoteWork(
+export function watchScheduleWork(
   store: Store,
-  read: ReadRemoteWork,
+  read: ReadScheduleWork,
 ): () => void {
   readers.set(store, read);
   return () => {
@@ -24,7 +25,7 @@ export function watchRemoteWork(
   };
 }
 
-function remoteWork(store: Store): readonly RemoteWork[] {
+function scheduleWork(store: Store): readonly ScheduleWork[] {
   return readers.get(store)?.() ?? [];
 }
 
@@ -40,23 +41,10 @@ const AGENT_EXECUTING = `
      WHERE r.status IN (${ACTIVE_RUN_SQL})
        AND (r.agent_id = a.id
             OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = a.id))
-  )
-  OR EXISTS (
-    SELECT 1 FROM schedule_run WHERE agent_id = a.id AND status = 'running'
   )`;
 
 export function profileHasWork(store: Store, profileId: string): boolean {
-  const agents = remoteWork(store).flatMap((run) =>
-    run.agentId === null ? [] : [run.agentId],
-  );
-  if (
-    agents.length > 0 &&
-    store.value(
-      "SELECT 1 FROM agent WHERE profile_id = ? AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
-      profileId,
-      JSON.stringify(agents),
-    ) !== undefined
-  ) {
+  if (scheduleWork(store).some((run) => run.profileId === profileId)) {
     return true;
   }
   return (
@@ -70,13 +58,16 @@ export function profileHasWork(store: Store, profileId: string): boolean {
 // Pending questions and collaboration requests also depend on the agent's
 // identity, but do not by themselves need a live runtime account.
 export function agentHasWork(store: Store, agentId: string): boolean {
-  if (remoteWork(store).some((run) => run.agentId === agentId)) {
+  if (scheduleWork(store).some((run) => run.agentId === agentId)) {
     return true;
   }
   return (
     store.value(
       `SELECT 1 FROM (SELECT ? AS id) a WHERE
        ${AGENT_EXECUTING}
+       OR EXISTS (
+         SELECT 1 FROM schedule_run WHERE agent_id = a.id AND status = 'running'
+       )
        OR EXISTS (
          SELECT 1 FROM agent_request
           WHERE status IN ('queued', 'working')
@@ -91,7 +82,7 @@ export function agentHasWork(store: Store, agentId: string): boolean {
 }
 
 export function projectHasWork(store: Store, projectId: string): boolean {
-  if (remoteWork(store).some((run) => run.projectId === projectId)) {
+  if (scheduleWork(store).some((run) => run.projectId === projectId)) {
     return true;
   }
   const busy = store.value<number>(

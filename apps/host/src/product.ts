@@ -908,6 +908,7 @@ function assembleProduct(
       listWorkspaces: () => tasks.workspacesSnapshot(),
       status: readOnlyWs.status,
       diff: readOnlyWs.diff,
+      diffBatch: readOnlyWs.diffBatch,
       file: readOnlyWs.file,
     }),
     reviewSession: createPluginReviewSessionService({

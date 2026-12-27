@@ -146,6 +146,9 @@ export interface PluginWorkspaceSnapshot {
   readonly changes: readonly WorkspaceChangeView[];
   readonly status: WorkspaceStatusView;
   readDiff(path: string, from?: string | null): Promise<WorkspaceDiffView>;
+  readDiffs(
+    changes: readonly WorkspaceChangeView[],
+  ): Promise<readonly WorkspaceDiffView[]>;
   readProjectDocs(): Promise<readonly PluginProjectDoc[]>;
 }
 

@@ -4,13 +4,14 @@ import type {
   CodeReviewReport,
   PluginActionContext,
   PluginActionResult,
-  WorkspaceDiffView,
 } from "@yuki/client-contracts";
 import { Refusal } from "../../wire";
 import {
   diffAction,
   diffReportQuery,
   diffTarget,
+  readReportSnapshot,
+  MAX_REVIEW_FILES,
   type DiffTarget,
 } from "../diff-reports";
 import type { HostPlugin, HostPluginContext } from "../types";
@@ -32,8 +33,6 @@ export {
   CODE_REVIEW_PLUGIN_ID,
 } from "./manifest";
 export { CodeReviewStore } from "./store";
-
-const MAX_REVIEW_FILES = 32;
 
 function isValidFindingStatus(value: string): value is CodeReviewFindingStatus {
   return value === "open" || value === "dismissed" || value === "applied";
@@ -165,7 +164,11 @@ export class CodeReviewPlugin implements HostPlugin {
     if (!ctx || !store) {
       throw new Refusal("plugin_disabled", "Code Review plugin is disabled.");
     }
-    const snapshot = await ctx.readWorkspace().readSnapshot(target);
+    const { snapshot, diffs: workingDiffs } = await readReportSnapshot(
+      ctx.readWorkspace(),
+      target,
+      path,
+    );
 
     if (!force && !path) {
       const cached = store.findReport(
@@ -173,25 +176,25 @@ export class CodeReviewPlugin implements HostPlugin {
         snapshot.directoryId,
         snapshot.baseRef,
         snapshot.headSha,
+        true,
       );
       if (cached) return cached;
     }
 
-    const targets = path
-      ? snapshot.changes.filter((item) => item.path === path)
-      : snapshot.changes.slice(0, MAX_REVIEW_FILES);
-
-    const diffs: WorkspaceDiffView[] = [];
-    for (const item of targets) {
-      try {
-        diffs.push(await snapshot.readDiff(item.path, item.from));
-      } catch (error) {
-        ctx.warn(
-          `skipped diff ${item.path}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-
+    const diffs =
+      workingDiffs ??
+      (await snapshot.readDiffs(
+        path === undefined
+          ? snapshot.changes.slice(0, MAX_REVIEW_FILES)
+          : snapshot.changes.filter((item) => item.path === path),
+      ));
+    const complete =
+      path === undefined &&
+      diffs.length === snapshot.changes.length &&
+      (snapshot.committedSnapshot === undefined
+        ? snapshot.status.truncated
+        : snapshot.status.comparison?.committed?.truncated) === false &&
+      diffs.every((diff) => !diff.truncated);
     const docs = await snapshot.readProjectDocs();
     const standardsUsed = docs.map((d) => d.path);
 
@@ -206,12 +209,13 @@ export class CodeReviewPlugin implements HostPlugin {
         summary: "No changed files to review in the current workspace diff.",
         standardsUsed,
         findings: [],
+        complete,
         ...(path === undefined ? {} : { replaceFilePath: path }),
       });
     }
 
     const validFiles = new Set(diffs.map((d) => d.path));
-    const prompt = buildCodeReviewPrompt({
+    const { prompt, truncated } = buildCodeReviewPrompt({
       snapshot,
       diffs,
       docs,
@@ -250,6 +254,7 @@ export class CodeReviewPlugin implements HostPlugin {
       summary: evaluated.summary,
       standardsUsed,
       findings: evaluated.findings,
+      complete: complete && (!parsedModel || !truncated),
       ...(path === undefined ? {} : { replaceFilePath: path }),
     });
   }

@@ -44,7 +44,7 @@ export function buildCodeReviewPrompt(input: {
   diffs: readonly WorkspaceDiffView[];
   docs: readonly PluginProjectDoc[];
   focusPath?: string;
-}): string {
+}): { prompt: string; truncated: boolean } {
   const sections: string[] = [
     "You are an independent read-only code reviewer providing a second perspective.",
     "DO NOT modify any files or run write commands. Return ONLY valid JSON matching the schema below.",
@@ -62,12 +62,13 @@ export function buildCodeReviewPrompt(input: {
   }
   sections.push("\n## Diff Excerpts");
   let budget = MAX_PROMPT_DIFF_CHARS;
+  let truncated = false;
   for (const diff of input.diffs) {
     const formatted = formatDiffForPrompt(diff);
-    if (budget <= 0) break;
     if (formatted.length > budget) {
+      truncated = true;
       sections.push(`${formatted.slice(0, budget)}\n…(truncated)`);
-      budget = 0;
+      break;
     } else {
       sections.push(formatted);
       budget -= formatted.length;
@@ -93,7 +94,7 @@ Return ONLY a JSON object (no markdown prose outside JSON):
     }
   ]
 }`);
-  return sections.join("\n");
+  return { prompt: sections.join("\n"), truncated };
 }
 
 function asSeverity(value: unknown): CodeReviewFindingSeverity {

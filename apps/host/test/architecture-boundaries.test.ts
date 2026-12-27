@@ -246,3 +246,35 @@ test("applications respect private sources and navigation stays independent of p
   expect(scanned).toBeGreaterThan(0);
   expect(violations).toEqual([]);
 });
+
+test.each(["sessions/index", "ssh/hosts"])(
+  "host modules below %s do not import it back, even for types",
+  (entry) => {
+    const root = path.resolve("apps/host/src", `${entry}.ts`);
+    const visited = new Set<string>();
+    function visit(file: string): void {
+      if (visited.has(file)) {
+        return;
+      }
+      visited.add(file);
+      const imports = ts.preProcessFile(
+        readFileSync(file, "utf8"),
+      ).importedFiles;
+      for (const { fileName } of imports) {
+        if (!fileName.startsWith(".")) {
+          continue;
+        }
+        const base = path.resolve(path.dirname(file), fileName);
+        const target = [`${base}.ts`, path.join(base, "index.ts")].find(
+          (candidate) => existsSync(candidate),
+        );
+        if (target === undefined) {
+          continue;
+        }
+        expect(target, `${file} imports ${fileName}`).not.toBe(root);
+        visit(target);
+      }
+    }
+    visit(root);
+  },
+);

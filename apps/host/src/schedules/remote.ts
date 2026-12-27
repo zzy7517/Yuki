@@ -6,14 +6,15 @@ import type {
 import {
   errorMessage,
   SCHEDULE_BIND_METHOD,
+  SCHEDULE_RUN_DISCARDED,
   SCHEDULE_RUN_UPDATED,
 } from "@yuki/remote-protocol";
 import { isRemoteScheduleRun } from "@yuki/remote-protocol/schedule-run";
 import { effectiveDirectoriesOf } from "../projects";
 import type { RemoteProgram } from "../ssh/remote";
-import type { RemoteWork } from "../work-in-flight";
+import type { ScheduleWork } from "../work-in-flight";
 import { Refusal } from "../wire";
-import { profileIdFor, runtimeIdFor, type ScheduleContext } from "./context";
+import { executionFor, type ScheduleContext } from "./context";
 import { isLocalOwner, LegacyScheduleSnapshot } from "./legacy-snapshot";
 import type { ScheduleResults } from "./results";
 import type { ScheduleRecord } from "./store";
@@ -37,13 +38,13 @@ export class RemoteSchedules {
   readonly #results: ScheduleResults;
   readonly #running = new Map<
     string,
-    { program: RemoteProgram; runs: Map<string, RemoteWork> }
+    { program: RemoteProgram; runs: Map<string, ScheduleWork> }
   >();
   readonly #watches = new Map<string, () => void>();
   readonly #bindings = new WeakMap<RemoteProgram, Promise<void>>();
   readonly #syncInFlight = new Map<
     string,
-    { requested: boolean; done: Promise<void> }
+    { requested: boolean; done: Promise<void>; discarded: Set<string> }
   >();
   #offChange: (() => void) | undefined;
   #stopped = false;
@@ -86,8 +87,8 @@ export class RemoteSchedules {
     this.#running.clear();
   }
 
-  running(): RemoteWork[] {
-    const active: RemoteWork[] = [];
+  running(): ScheduleWork[] {
+    const active: ScheduleWork[] = [];
     for (const [machineId, observed] of this.#running) {
       if (this.#deps.ssh.program(machineId) === observed.program) {
         active.push(...observed.runs.values());
@@ -122,10 +123,28 @@ export class RemoteSchedules {
     const runs =
       current?.program === program
         ? current.runs
-        : new Map<string, RemoteWork>();
+        : new Map<string, ScheduleWork>();
+    const localAgent = agent?.machineId === machineId ? agent : undefined;
+    // Legacy daemons do not send the profile. Keep the first observation
+    // stable across pulls, including when it was the default account.
+    const previous = runs.get(run.id);
+    let profileId = previous
+      ? previous.profileId
+      : (localAgent?.profileId ?? null);
+    if (run.profileId !== undefined) {
+      const profile =
+        run.profileId === null
+          ? undefined
+          : this.#deps.runtimeProfiles?.get(run.profileId);
+      profileId =
+        profile?.machineId === machineId && profile.runtime === run.runtimeId
+          ? profile.id
+          : null;
+    }
     runs.set(run.id, {
       projectId: owner.projectId,
-      agentId: agent?.machineId === machineId ? agent.id : null,
+      agentId: localAgent?.id ?? null,
+      profileId,
     });
     this.#running.set(machineId, { program, runs });
   }
@@ -153,7 +172,28 @@ export class RemoteSchedules {
     }
     try {
       const off = this.#deps.ssh.watch(machineId, (method, params) => {
-        if (method !== SCHEDULE_RUN_UPDATED || this.#stopped) {
+        if (this.#stopped) {
+          return;
+        }
+        if (method === SCHEDULE_RUN_DISCARDED) {
+          const { runId, scope } = params;
+          const program = this.#deps.ssh.program(machineId);
+          if (
+            !program ||
+            scope !== this.#scope(machineId) ||
+            typeof runId !== "string"
+          ) {
+            return;
+          }
+          // A pull in transit can still contain the withdrawn claim.
+          this.#syncInFlight.get(machineId)?.discarded.add(runId);
+          const active = this.#running.get(machineId);
+          if (active?.program === program) {
+            active.runs.delete(runId);
+          }
+          return;
+        }
+        if (method !== SCHEDULE_RUN_UPDATED) {
           return;
         }
         const { run } = params;
@@ -299,18 +339,26 @@ export class RemoteSchedules {
       try {
         while (sync.requested && !this.#stopped) {
           sync.requested = false;
-          await this.#syncSnapshot(machineId);
+          sync.discarded.clear();
+          await this.#syncSnapshot(machineId, sync.discarded);
         }
       } finally {
         this.#syncInFlight.delete(machineId);
       }
     };
-    const sync = { requested: true, done: flush() };
+    const sync = {
+      requested: true,
+      done: flush(),
+      discarded: new Set<string>(),
+    };
     this.#syncInFlight.set(machineId, sync);
     await sync.done;
   }
 
-  async #syncSnapshot(machineId: string): Promise<void> {
+  async #syncSnapshot(
+    machineId: string,
+    discarded: ReadonlySet<string>,
+  ): Promise<void> {
     const program = this.#deps.ssh.program(machineId);
     if (!program || !program.hello.capabilities.includes("schedules.sync")) {
       return;
@@ -336,6 +384,7 @@ export class RemoteSchedules {
       for (const remoteRun of pulled.runs) {
         if (
           !isRemoteScheduleRun(remoteRun) ||
+          discarded.has(remoteRun.id) ||
           (legacy && !legacy.canUpdate(remoteRun.scheduleId))
         ) {
           continue;
@@ -513,11 +562,10 @@ export class RemoteSchedules {
     const directory = effectiveDirectoriesOf(project).find(
       (entry) => entry.id === schedule.directoryId,
     );
-    const runtimeId = runtimeIdFor(schedule, this.#deps.agents);
+    const { runtimeId, profileId } = executionFor(schedule, this.#deps.agents);
     if (!directory || runtimeId === null || runtimeId === "") {
       return null;
     }
-    const profileId = profileIdFor(schedule, this.#deps.agents);
     let profileRef: RemoteScheduleSpec["profile"] = undefined;
     if (profileId !== null) {
       if (!program.hello.capabilities.includes("runtime.profilePrepare")) {

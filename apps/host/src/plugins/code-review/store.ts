@@ -19,6 +19,7 @@ interface ReportRow {
   reviewer_model: string | null;
   summary: string;
   standards_used_json: string;
+  complete: number;
   created_at: number;
   updated_at: number;
 }
@@ -145,6 +146,19 @@ export class CodeReviewStore {
       CREATE INDEX IF NOT EXISTS idx_code_review_findings_report
         ON code_review_findings(report_id, file_path, line_start);
     `);
+    // Existing reports may cover just one file. Keep them readable, but
+    // require a fresh full review before reusing them.
+    if (
+      !this.#db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('code_review_reports') WHERE name = 'complete'",
+        )
+        .get()
+    ) {
+      this.#db.exec(
+        "ALTER TABLE code_review_reports ADD COLUMN complete INTEGER NOT NULL DEFAULT 0",
+      );
+    }
   }
 
   findReport(
@@ -152,6 +166,7 @@ export class CodeReviewStore {
     directoryId: string,
     baseRef: string,
     headSha: string,
+    requireComplete = false,
   ): CodeReviewReport | null {
     const row = this.#db
       .prepare(
@@ -159,6 +174,9 @@ export class CodeReviewStore {
           WHERE task_id = ? AND directory_id = ? AND base_ref = ? AND head_sha = ?`,
       )
       .get(taskId, directoryId, baseRef, headSha) as ReportRow | undefined;
+    if (requireComplete && row?.complete !== 1) {
+      return null;
+    }
     return row ? this.#hydrate(row, true) : null;
   }
 
@@ -193,6 +211,7 @@ export class CodeReviewStore {
     summary: string;
     standardsUsed: readonly string[];
     findings: readonly NewCodeReviewFinding[];
+    complete: boolean;
     /** When reviewing a single file, replace only findings for this path and keep other files intact. */
     replaceFilePath?: string;
     now?: number;
@@ -200,11 +219,11 @@ export class CodeReviewStore {
     const now = input.now ?? Date.now();
     const existing = this.#db
       .prepare(
-        `SELECT id, created_at FROM code_review_reports
+        `SELECT id, created_at, complete FROM code_review_reports
           WHERE task_id = ? AND directory_id = ? AND base_ref = ? AND head_sha = ?`,
       )
       .get(input.taskId, input.directoryId, input.baseRef, input.headSha) as
-      | { id: string; created_at: number }
+      | Pick<ReportRow, "id" | "created_at" | "complete">
       | undefined;
 
     const reportId = existing?.id ?? randomUUID();
@@ -212,33 +231,42 @@ export class CodeReviewStore {
 
     this.#db.exec("BEGIN");
     try {
-      this.#db
-        .prepare(
-          `INSERT INTO code_review_reports (
+      if (input.replaceFilePath !== undefined && existing?.complete === 1) {
+        // A focused refresh replaces its findings, not the overall assessment.
+        this.#db
+          .prepare("UPDATE code_review_reports SET updated_at = ? WHERE id = ?")
+          .run(now, reportId);
+      } else {
+        this.#db
+          .prepare(
+            `INSERT INTO code_review_reports (
              id, task_id, directory_id, base_ref, head_sha,
              reviewer_label, reviewer_model, summary, standards_used_json,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             created_at, updated_at, complete
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(task_id, directory_id, base_ref, head_sha) DO UPDATE SET
+             complete = excluded.complete,
              reviewer_label = excluded.reviewer_label,
              reviewer_model = excluded.reviewer_model,
              summary = excluded.summary,
              standards_used_json = excluded.standards_used_json,
              updated_at = excluded.updated_at`,
-        )
-        .run(
-          reportId,
-          input.taskId,
-          input.directoryId,
-          input.baseRef,
-          input.headSha,
-          input.reviewerLabel,
-          input.reviewerModel,
-          input.summary,
-          JSON.stringify([...input.standardsUsed]),
-          createdAt,
-          now,
-        );
+          )
+          .run(
+            reportId,
+            input.taskId,
+            input.directoryId,
+            input.baseRef,
+            input.headSha,
+            input.reviewerLabel,
+            input.reviewerModel,
+            input.summary,
+            JSON.stringify([...input.standardsUsed]),
+            createdAt,
+            now,
+            input.complete ? 1 : 0,
+          );
+      }
 
       if (input.replaceFilePath !== undefined) {
         this.#db

@@ -95,6 +95,7 @@ import {
   errorMessage,
   FrameDecoder,
   FrameType,
+  SCHEDULE_RUN_DISCARDED,
   SCHEDULE_RUN_UPDATED,
   isJsonFrame,
   parseJson,
@@ -106,6 +107,7 @@ import {
   type MethodName,
   type NotificationName,
   type ReplyOf,
+  type ScheduleRunDiscarded,
   type ScheduleRunUpdated,
   type SessionAlreadyExistsData,
 } from "@yuki/remote-protocol";
@@ -423,18 +425,19 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     services.env,
   );
   function notifySchedule(
-    run: ScheduleRunUpdated["run"],
+    change:
+      | Pick<ScheduleRunUpdated, "run">
+      | Pick<ScheduleRunDiscarded, "runId">,
     scope: string | undefined,
   ): void {
     if (scope === undefined) {
       return;
     }
+    const method =
+      "run" in change ? SCHEDULE_RUN_UPDATED : SCHEDULE_RUN_DISCARDED;
     for (const client of hostClients()) {
       if (client.scheduleScope === scope) {
-        notify(client, SCHEDULE_RUN_UPDATED, {
-          run,
-          scope,
-        } satisfies ScheduleRunUpdated);
+        notify(client, method, { ...change, scope });
       }
     }
   }
@@ -446,8 +449,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     log: (event, data) => {
       void log("schedules", event, data);
     },
-    onRunStarted: notifySchedule,
-    onRunUpdated: notifySchedule,
+    onRunStarted: (run, scope) => {
+      notifySchedule({ run }, scope);
+    },
+    onRunUpdated: (run, scope) => {
+      notifySchedule({ run }, scope);
+    },
+    onRunDiscarded: (runId, scope) => {
+      notifySchedule({ runId }, scope);
+    },
   });
   await remoteSchedules.init();
   const entries = new Map<string, Entry>();

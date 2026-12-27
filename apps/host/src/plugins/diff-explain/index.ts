@@ -10,6 +10,7 @@ import {
   diffAction,
   diffReportQuery,
   diffTarget,
+  readReportSnapshot,
   type DiffTarget,
 } from "../diff-reports";
 import type { HostPlugin, HostPluginContext } from "../types";
@@ -184,7 +185,7 @@ export class DiffExplainPlugin implements HostPlugin {
     if (!ctx || !store) {
       throw new Refusal("plugin_disabled", "Diff Explain plugin is disabled.");
     }
-    const snapshot = await ctx.readWorkspace().readSnapshot(target);
+    const { snapshot } = await readReportSnapshot(ctx.readWorkspace(), target);
 
     if (!force) {
       const cached = store.findReport(

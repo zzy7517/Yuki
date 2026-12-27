@@ -119,3 +119,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 064  | 2026-12-27 | [页签回收误关了仍在使用的页面](064-browser-tab-lifecycle-races.md)                                                    | #354              |
 | 065  | 2026-12-27 | [接管失败后页签仍显示忙碌，SSH 改名会丢页签](065-browser-host-state-races.md)                                         | #354              |
 | 066  | 2026-12-27 | [删除检查漏掉了正在执行的远端计划](066-ssh-schedule-work-visibility.md)                                               | 本地排查          |
+| 067  | 2026-12-27 | [执行中改绑智能体后可误删原账号](067-schedule-account-rebound.md)                                                     | 本地排查          |
+| 068  | 2026-12-27 | [暂停 SSH 计划后主机仍显示执行者忙碌](068-ssh-schedule-discard.md)                                                    | 本地排查          |
+| 069  | 2026-12-27 | [全量审查误用旧报告或单文件报告](069-incomplete-review-cache.md)                                                      | 本地排查          |

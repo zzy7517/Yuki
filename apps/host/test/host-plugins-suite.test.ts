@@ -1,5 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -321,6 +327,20 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
       const execConvId = task.executionConversationId;
       const beforeTimeline = execConvId ? world.timeline(execConvId).length : 0;
 
+      await expect(
+        world.call("codeReview", "run", {
+          taskId: task.id,
+          committed: "origin/main:aaaaaaa:bbbbbbb:ccccccc",
+        }),
+      ).rejects.toMatchObject({ problem: { code: "stale_comparison" } });
+
+      // A focused review must not satisfy a whole-workspace request.
+      await world.call("codeReview", "run", {
+        taskId: task.id,
+        path: "src/other.ts",
+      });
+      expect(reviewerPrompts[0]).not.toContain("src/index.ts");
+
       // Trigger via declarative action (`yuki.code-review:run`)
       const actionResult = (await world.call("plugins", "invokeAction", {
         actionId: CODE_REVIEW_ACTION_ID,
@@ -338,8 +358,9 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
           "LESSONS.md",
         ]),
       );
-      expect(reviewerPrompts.length).toBe(1);
-      expect(reviewerPrompts[0]).toContain("Forbid explicit `any`");
+      expect(reviewerPrompts).toHaveLength(2);
+      expect(reviewerPrompts[1]).toContain("src/index.ts");
+      expect(reviewerPrompts[1]).toContain("Forbid explicit `any`");
       expect(report.findings).toHaveLength(1);
       expect(report.findings[0]?.filePath).toBe("src/index.ts");
       expect(report.findings[0]?.lineStart).toBe(4);
@@ -353,7 +374,7 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         taskId: task.id,
       })) as { report: CodeReviewReport };
       expect(cachedRes.report.cached).toBe(true);
-      expect(reviewerPrompts.length).toBe(1);
+      expect(reviewerPrompts).toHaveLength(2);
 
       // Finding status update persists in SQLite
       const findingId = report.findings[0]!.id;
@@ -383,6 +404,17 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
           (f) => f.filePath === "src/other.ts" && f.status === "open",
         ),
       ).toBe(true);
+
+      const refreshed = await world.call<{ report: CodeReviewReport }>(
+        "codeReview",
+        "run",
+        { taskId: task.id },
+      );
+      expect(refreshed.report.cached).toBe(true);
+      expect(refreshed.report.summary).toBe(report.summary);
+      expect(refreshed.report.findings).toContainEqual(
+        expect.objectContaining({ id: findingId, status: "dismissed" }),
+      );
 
       // Phase 3: Diff Explain caches logical layers + tracks per-file viewed state + local selection explain
       const explainRes = (await world.call("plugins", "invokeAction", {
@@ -438,6 +470,36 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
           report: { headSha, baseRef },
         });
       }
+
+      const taskArgs = { taskId: task.id };
+      expect(await world.call("diffExplain", "run", taskArgs)).toMatchObject({
+        report: { cached: true, viewedFiles: ["src/index.ts"] },
+      });
+      // Replace one added line without changing either the paths or the counts.
+      const file = join(wtDir, "src", "index.ts");
+      writeFileSync(
+        file,
+        readFileSync(file, "utf8").replace("x: any", "x: unknown"),
+      );
+      const changed = await world.call<{ report: CodeReviewReport }>(
+        "codeReview",
+        "run",
+        taskArgs,
+      );
+      expect(changed.report.cached).toBe(false);
+      expect(changed.report.headSha).not.toBe(report.headSha);
+      expect(reviewerPrompts.at(-1)).toContain("x: unknown");
+      expect(await world.call("diffExplain", "run", taskArgs)).toMatchObject({
+        report: { cached: false, viewedFiles: [] },
+      });
+
+      // A model prompt cut short by the diff budget cannot cover the workspace.
+      writeFileSync(file, `// ${"x".repeat(1000)}\n`.repeat(40));
+      await world.call("codeReview", "run", taskArgs);
+      expect(reviewerPrompts.at(-1)).toContain("(truncated)");
+      expect(await world.call("codeReview", "run", taskArgs)).toMatchObject({
+        report: { cached: false },
+      });
 
       const localExplain = (await world.call(
         "diffExplain",

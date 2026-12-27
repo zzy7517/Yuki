@@ -785,6 +785,12 @@ export interface Notifications {
 export type NotificationName = keyof Notifications;
 
 export const SCHEDULE_BIND_METHOD = "schedules.bind" satisfies MethodName;
+/** A pending claim withdrawn before prompt delivery has no completion receipt. */
+export const SCHEDULE_RUN_DISCARDED = "schedules.runDiscarded";
+export interface ScheduleRunDiscarded {
+  readonly scope: string;
+  readonly runId: string;
+}
 export const SCHEDULE_RUN_UPDATED = "schedules.runUpdated";
 export type ScheduleRunUpdated = {
   readonly run: RemoteScheduleRun;
