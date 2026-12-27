@@ -18,7 +18,7 @@ import {
   ConversationOutline,
   createConversationOutline,
 } from "./conversation-outline";
-import { useChatColumn } from "../tasks/reading-column";
+import { chatGutter, useChatColumn } from "../tasks/reading-column";
 import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
@@ -90,7 +90,7 @@ import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { isActiveRunStatus } from "@yuki/client-contracts";
-import { flashQuestion } from "./question-card";
+import { flashQuestion, questionStripMaxHeight } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer, type AddressableAgent } from "./composer";
@@ -1530,9 +1530,19 @@ export function Conversation(props: {
                 </View>
               </If>
               <If when={questions().standalone.length}>
-                <View style={{ gap: space[8], flexShrink: 0 }}>
+                <View
+                  testID="conversation-questions"
+                  style={{
+                    gap: space[8],
+                    paddingTop: space[8],
+                    paddingHorizontal: phone() ? space[12] : chatGutter,
+                    flexShrink: 1,
+                    minHeight: 0,
+                    maxHeight: questionStripMaxHeight,
+                  }}
+                >
                   <Each of={questions().standalone} key={(entry) => entry.id}>
-                    {(entry) => <Question item={entry()} />}
+                    {(entry) => <Question item={entry()} docked />}
                   </Each>
                 </View>
               </If>

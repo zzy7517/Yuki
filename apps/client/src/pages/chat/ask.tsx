@@ -31,6 +31,8 @@ import { bindCardKeys, CardKeys as useCardKeys } from "./card-keys";
 interface AskCardProps {
   ask: ChatAsk;
   inline?: boolean;
+  /** Docked directly in a page column: scrolls questions while keeping actions visible. */
+  docked?: boolean;
   /** The docked panel owns shortcuts while it is open. */
   keys?: boolean;
   conversationId: string;
@@ -171,15 +173,40 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     <QuestionFrame
       id={cardId()}
       inline={props.inline}
+      docked={props.docked}
+      bodyTestID={`ask-body-${props.messageId}`}
+      separateActions
       testID={`ask-${props.messageId}`}
       agentId={props.agentId}
+      actions={
+        <>
+          <If when={!instant()}>
+            <Choice
+              label={uiText("send")}
+              disabled={busy() || !ready()}
+              busy={busy()}
+              onPress={() => {
+                void send(answer());
+              }}
+            />
+          </If>
+          <Choice
+            label={uiText("giveUp")}
+            quiet
+            disabled={busy()}
+            onPress={() => {
+              void send({ kind: "declined" });
+            }}
+          />
+        </>
+      }
     >
       <Each of={props.ask.questions}>
         {(question) => (
           <View
             style={{
-              paddingHorizontal: props.inline ? 0 : space[12],
-              paddingTop: props.inline ? 0 : space[8],
+              paddingHorizontal: props.inline === true ? 0 : space[12],
+              paddingTop: props.inline === true ? 0 : space[8],
             }}
           >
             <Selectable>
@@ -210,7 +237,9 @@ function AnswerCard(props: AskCardProps): JSX.Element {
                     showHint={props.inline === true || props.keys !== undefined}
                     selected={selected(question().id).includes(option().label)}
                     disabled={busy()}
-                    onPress={() => choose(question(), option().label)}
+                    onPress={() => {
+                      choose(question(), option().label);
+                    }}
                   />
                 )}
               </Each>
@@ -230,7 +259,9 @@ function AnswerCard(props: AskCardProps): JSX.Element {
                   );
                 }}
                 onSubmit={() => {
-                  if (ready()) void send(answer());
+                  if (ready()) {
+                    void send(answer());
+                  }
                 }}
                 style={{
                   width: answerWidth,
@@ -244,30 +275,6 @@ function AnswerCard(props: AskCardProps): JSX.Element {
           </View>
         )}
       </Each>
-      <View
-        style={{
-          ...row,
-          flexWrap: "wrap",
-          gap: space[4],
-          paddingHorizontal: props.inline ? 0 : space[12],
-          paddingBottom: props.inline ? 0 : space[12],
-        }}
-      >
-        <If when={!instant()}>
-          <Choice
-            label={uiText("send")}
-            disabled={busy() || !ready()}
-            busy={busy()}
-            onPress={() => void send(answer())}
-          />
-        </If>
-        <Choice
-          label={uiText("giveUp")}
-          quiet
-          disabled={busy()}
-          onPress={() => void send({ kind: "declined" })}
-        />
-      </View>
     </QuestionFrame>
   );
 }
