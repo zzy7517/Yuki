@@ -1,60 +1,38 @@
 import {
   SUBSCRIPTION_STANDS_MS,
-  subscriptionIsStale,
   type MachineView,
   type SubscriptionMachine,
-  type SubscriptionReading,
   type SubscriptionSource,
-  type SubscriptionWindow,
 } from "@yuki/client-contracts";
 import {
   cleanup,
   computed,
   effect,
-  Image,
   reduceMotion,
   Scroll,
   signal,
   untracked,
   View,
   windowSize,
-  type ViewStyle,
   type JSX,
 } from "nsh";
 import { HoverCard } from "nsh/base";
-
-import { canHover, touchSlop } from "../ui/pointer";
-import { logoSource } from "../components/model-logos";
-
-import { runtimeLogo } from "../components/runtime-logos";
-
 import { showToast } from "../components/toast";
-
 import { uiText, useText } from "../i18n";
 import { holdHostWhile } from "../pages/settings/host-switch";
-import { localTime, percentText } from "../pages/settings/quota";
 import { follow, useHost } from "../services/host";
 import {
   Button,
-  hint,
   Label,
-  Meter,
   Modal,
   SettingGroup,
   SettingRow,
   ToggleSwitch,
   colors,
-  Compact,
-  focusRing,
-  grow,
-  Icon,
   row,
   SmoothScroll,
-  curve,
-  hoverFade,
   motion,
   passing,
-  pressFade,
   dotSize,
   StatusDot,
   border,
@@ -63,597 +41,35 @@ import {
   radius,
   shadow,
   space,
-  weight,
 } from "../ui";
-import { createDismissable, createPressable } from "../ui/behaviors";
 import {
   nextCarouselMachineId,
   orderSubscriptionHosts,
-  poolName,
   readingKey,
-  readingProblem,
   resolvePreferredSubscriptionMachine,
-  subscriptionDisplayName,
-  subscriptionNames,
-  windowName,
-  windowUsedRatio,
-  type SubscriptionHostEntry,
   type SubscriptionSummary,
 } from "./subscription-machines";
+import {
+  SegmentGhost,
+  Segment,
+  AllHostsOverview,
+  Details,
+  overviewMotion,
+} from "./subscription-overview";
 
 const timeoutMs = 40_000;
 const carouselIntervalMs = 30_000;
 const fullWidth = 880;
-const valueWidth = 56;
-const resetWidth = 104;
 const overviewWidth = 360;
-const overviewMaxHeight = 360;
-const unknown = "--";
 
-function percentage(ratio: number | undefined): string {
-  return ratio === undefined ? unknown : percentText(ratio * 100);
-}
+const rise = (): ReturnType<typeof overviewMotion> =>
+  overviewMotion(reduceMotion());
 
-function overviewMotion(reduced: boolean) {
-  if (reduced) {
-    return { style: {}, starting: undefined, ending: undefined };
-  }
-  const away: ViewStyle = {
-    opacity: 0,
-    transform: [{ translateY: space[4] }, { scale: motion.menuScale }],
-  };
-  return {
-    style: {
-      transformOrigin: "bottom left",
-      transitionProperty: "opacity, transform",
-      transitionDuration: motion.menuIn,
-      transitionTimingFunction: curve(motion.open),
-    } satisfies ViewStyle,
-    starting: away,
-    ending: {
-      ...away,
-      transitionDuration: motion.menuOut,
-      transitionTimingFunction: curve(motion.close),
-    } satisfies ViewStyle,
-  };
-}
-
-function hostEmptyText(entry: SubscriptionHostEntry): string {
-  if (!entry.online) {
-    return uiText(entry.pending ? "machinePending" : "subOffline");
-  }
-  const readings = entry.subscription?.readings ?? [];
-  const firstProblem = readings.find(
-    (r) => r.status === "error" || r.status === "unavailable",
-  );
-  return firstProblem ? readingProblem(firstProblem) : uiText("subNoData");
-}
-
-function Mark(props: { source: SubscriptionSource }): JSX.Element {
-  const c = colors();
-  return (
-    <Image
-      fadeDuration={0}
-      src={logoSource(
-        runtimeLogo(props.source, subscriptionNames[props.source])!,
-        c().ink,
-      )}
-      style={{ width: icon.md, height: icon.md }}
-    />
-  );
-}
-
-function SegmentBody(props: {
-  data: SubscriptionSummary;
-  compact: boolean;
-  phone: boolean;
-}): JSX.Element {
-  const data = (): SubscriptionSummary => props.data;
-  const caption = (): string =>
-    [data().reading.profileLabel, data().label].filter(Boolean).join(" · ");
-  return (
-    <>
-      <Mark source={data().reading.source} />
-      <View
-        style={{
-          flexDirection: props.phone ? "column" : "row",
-          alignItems: "center",
-          gap: props.phone ? 0 : space[8],
-        }}
-      >
-        <If when={caption()}>
-          <Label
-            variant="caption"
-            lines={1}
-            tone="mutedInk"
-            style={{ maxWidth: props.phone ? resetWidth : resetWidth * 2 }}
-          >
-            {caption()}
-          </Label>
-        </If>
-        <If when={!props.compact}>
-          <View style={{ width: space[40] }}>
-            <Meter
-              linear
-              value={data().peak}
-              max={1}
-              tone={data().peak === 1 ? "warningInk" : "mutedInk"}
-            />
-          </View>
-        </If>
-        <Label variant="small" weight={weight.medium} tone="ink">
-          {percentage(data().peak)}
-        </Label>
-      </View>
-    </>
-  );
-}
-
-function SegmentGhost(props: {
-  data: SubscriptionSummary;
-  compact: boolean;
-  phone: boolean;
-}): JSX.Element {
-  return (
-    <View
-      style={{
-        ...row,
-        flexShrink: 0,
-        height: props.phone ? control.touch : control.md,
-        gap: space[4],
-        paddingHorizontal: props.compact ? space[4] : space[12],
-      }}
-    >
-      <SegmentBody
-        data={props.data}
-        compact={props.compact}
-        phone={props.phone}
-      />
-    </View>
-  );
-}
-
-function Segment(props: {
-  data: SubscriptionSummary;
-  now: number;
-  compact: boolean;
-  phone: boolean;
-  open: () => void;
-}): JSX.Element {
-  const c = colors();
-  const data = (): SubscriptionSummary => props.data;
-  const title = (): string =>
-    [
-      subscriptionDisplayName(data().reading),
-      data().label,
-      percentage(data().peak),
-      subscriptionIsStale(data().reading, props.now) ? uiText("subStale") : "",
-      data().reading.status === "ok" ? "" : readingProblem(data().reading),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  const press = createPressable({
-    label: title,
-    onPress: props.open,
-    focusRingKind: "inset",
-    hoverBackground: () => c().selected,
-  });
-  return (
-    <View
-      role="button"
-      accessibilityLabel={title()}
-      hitSlop={touchSlop(control.md)}
-      onMouseEnter={press.onMouseEnter}
-      onMouseLeave={press.onMouseLeave}
-      onPress={press.press}
-      focusVisibleStyle={press.focusVisibleStyle()}
-      hoverStyle={{ backgroundColor: c().selected }}
-      style={{
-        ...row,
-        flexShrink: 0,
-        height: props.phone ? control.touch : control.md,
-        gap: space[4],
-        paddingHorizontal: props.compact ? space[4] : space[12],
-        cursor: "pointer",
-      }}
-    >
-      <SegmentBody data={data()} compact={props.compact} phone={props.phone} />
-    </View>
-  );
-}
-
-function OverviewHostCard(props: {
-  entry: SubscriptionHostEntry;
-  current: boolean;
-  first: boolean;
-  onSelect: (machineId: string) => void;
-}): JSX.Element {
-  const c = colors();
-  const entry = (): SubscriptionHostEntry => props.entry;
-  const selectable = (): boolean => entry().summaries.length > 0;
-  const statusLabel = (): string =>
-    entry().online
-      ? uiText("machineOnline")
-      : entry().pending
-        ? uiText("machinePending")
-        : uiText("machineOffline");
-  const statusColor = (): string =>
-    entry().online ? c().green : entry().pending ? c().blue : c().faint;
-  const body = (): JSX.Element => (
-    <>
-      <View style={{ ...row, gap: space[8] }}>
-        <StatusDot color={statusColor()} running={entry().pending} />
-        <Label
-          variant="small"
-          weight={props.current ? weight.strong : weight.medium}
-          lines={1}
-          style={grow}
-        >
-          {entry().machine.name}
-        </Label>
-        <Label variant="caption" tone={entry().online ? "muted" : "faint"}>
-          {statusLabel()}
-        </Label>
-        <If when={props.current}>
-          <Icon name="check" size={icon.sm} tone="ink" />
-        </If>
-      </View>
-      <If
-        when={entry().summaries.length > 0}
-        else={
-          <Label
-            variant="caption"
-            tone="muted"
-            style={{ paddingLeft: space[16] }}
-          >
-            {hostEmptyText(entry())}
-          </Label>
-        }
-      >
-        <View style={{ gap: space[4], paddingLeft: space[16] }}>
-          <Each of={entry().summaries} key={(item) => item.key}>
-            {(item) => (
-              <View style={{ ...row, gap: space[8], minHeight: control.sm }}>
-                <Mark source={item().reading.source} />
-                <Label variant="caption" tone="mutedInk" lines={1} style={grow}>
-                  {[subscriptionDisplayName(item().reading), item().label]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Label>
-                <View style={{ width: space[48] }}>
-                  <Meter
-                    linear
-                    value={item().peak}
-                    max={1}
-                    tone={item().peak === 1 ? "warningInk" : "mutedInk"}
-                  />
-                </View>
-                <Label
-                  variant="caption"
-                  weight={weight.medium}
-                  tone={item().peak === 1 ? "warningInk" : "ink"}
-                  mono
-                  style={{ width: space[40], textAlign: "right" }}
-                >
-                  {percentage(item().peak)}
-                </Label>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
-    </>
-  );
-  const frameStyle = (): ViewStyle => ({
-    paddingHorizontal: space[12],
-    paddingVertical: space[8],
-    gap: space[4],
-    borderTopWidth: props.first ? 0 : border.hair,
-    borderColor: c().border,
-  });
-  return (
-    <If
-      when={selectable()}
-      else={
-        <View
-          testID={`subscription-overview-host-${entry().machine.id}`}
-          style={frameStyle()}
-        >
-          {body()}
-        </View>
-      }
-    >
-      <View
-        testID={`subscription-overview-host-${entry().machine.id}`}
-        role="button"
-        accessibilityLabel={[
-          uiText("subSwitchHost", { name: entry().machine.name }),
-          statusLabel(),
-        ].join(" · ")}
-        accessibilityState={{ selected: props.current }}
-        onPress={() => {
-          props.onSelect(entry().machine.id);
-        }}
-        hoverStyle={
-          canHover ? { backgroundColor: c().selectedSoft } : undefined
-        }
-        activeStyle={pressFade({ backgroundColor: c().selected })}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        style={{
-          ...frameStyle(),
-          cursor: "pointer",
-          ...hoverFade(),
-        }}
-      >
-        {body()}
-      </View>
-    </If>
-  );
-}
-
-function AllHostsOverview(props: {
-  entries: SubscriptionHostEntry[];
-  currentMachineId: string | undefined;
-  onSelect: (machineId: string) => void;
-  onClose: () => void;
-}): JSX.Element {
-  const c = colors();
-  createDismissable({ onDismiss: props.onClose });
-  const onlineCount = (): number =>
-    props.entries.filter((entry) => entry.online).length;
-  return (
-    <Compact>
-      <View testID="subscription-overview">
-        <View
-          style={{
-            ...row,
-            gap: space[8],
-            minHeight: control.lg,
-            paddingLeft: space[12],
-            paddingRight: canHover ? space[12] : space[4],
-            borderBottomWidth: border.hair,
-            borderColor: c().border,
-            backgroundColor: c().surface,
-          }}
-        >
-          <Label variant="small" weight={weight.strong} lines={1} style={grow}>
-            {uiText("subOverviewTitle")}
-          </Label>
-          <Label variant="caption" tone="muted" mono>
-            {uiText("machinesOnlineCount", { count: onlineCount() })}
-          </Label>
-          <If when={!canHover}>
-            <Button
-              label={uiText("close")}
-              icon="close"
-              iconOnly
-              tone="ghost"
-              size={control.sm}
-              labelTone="muted"
-              exit
-              onPress={props.onClose}
-            />
-          </If>
-        </View>
-        <SmoothScroll
-          style={{ maxHeight: overviewMaxHeight }}
-          scrollbar={false}
-        >
-          <Each of={props.entries} key={(entry) => entry.machine.id}>
-            {(entry, index) => (
-              <OverviewHostCard
-                entry={entry()}
-                current={entry().machine.id === props.currentMachineId}
-                first={index() === 0}
-                onSelect={props.onSelect}
-              />
-            )}
-          </Each>
-        </SmoothScroll>
-      </View>
-    </Compact>
-  );
-}
-
-function shortReset(at: number, now: number): string {
-  const date = new Date(at);
-  const day =
-    date.toDateString() === new Date(now).toDateString()
-      ? uiText("usageToday")
-      : [date.getMonth() + 1, date.getDate()].join("/");
-  return `${day} ${[date.getHours(), date.getMinutes()]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":")}`;
-}
-
-function WindowRow(props: {
-  label: string;
-  window: SubscriptionWindow;
-  now: number;
-}): JSX.Element {
-  const c = colors();
-  const expanded = signal(false);
-  const used = (): number | undefined =>
-    windowUsedRatio(props.window, props.now);
-  const at = (): number | undefined => props.window.resetsAt;
-  const reset = (): string => {
-    const time = at();
-    if (time === undefined) {
-      return unknown;
-    }
-    return time <= props.now
-      ? uiText("subExpired")
-      : shortReset(time, props.now);
-  };
-  const full = (): string =>
-    at() === undefined
-      ? ""
-      : uiText("subReset", { time: localTime(new Date(at()!).toISOString()) });
-  return (
-    <View
-      role={at() === undefined ? undefined : "button"}
-      accessibilityLabel={[props.label, percentage(used()), reset(), full()]
-        .filter(Boolean)
-        .join(" · ")}
-      accessibilityState={{ expanded: expanded() }}
-      tooltip={hint(full(), c)}
-      onPress={
-        at() === undefined
-          ? undefined
-          : (): void => {
-              expanded.set(!expanded());
-            }
-      }
-      focusVisibleStyle={focusRing(c(), "inset")}
-      hoverStyle={
-        at() === undefined ? undefined : { backgroundColor: c().selectedSoft }
-      }
-      style={{ cursor: at() === undefined ? "default" : "pointer" }}
-    >
-      <View style={{ ...row, gap: space[4], minHeight: control.lg }}>
-        <Label variant="caption" tone="mutedInk" style={{ width: space[64] }}>
-          {props.label}
-        </Label>
-        <View style={grow}>
-          <If when={used() !== undefined}>
-            <Meter
-              linear
-              value={used() ?? 0}
-              max={1}
-              tone={used() === 1 ? "warningInk" : "chartInput"}
-            />
-          </If>
-        </View>
-        <Label
-          variant="small"
-          weight={weight.medium}
-          style={{ width: valueWidth, textAlign: "right" }}
-        >
-          {percentage(used())}
-        </Label>
-        <Label
-          variant="caption"
-          tone="mutedInk"
-          style={{ width: resetWidth, textAlign: "right" }}
-        >
-          {reset()}
-        </Label>
-      </View>
-      <If when={expanded() && full()}>
-        <Label
-          variant="caption"
-          tone="mutedInk"
-          style={{ textAlign: "right", paddingBottom: space[4] }}
-        >
-          {full()}
-        </Label>
-      </If>
-    </View>
-  );
-}
-
-function Details(props: {
-  reading: SubscriptionReading;
-  now: number;
-}): JSX.Element {
-  const c = colors();
-  const reading = (): SubscriptionReading => props.reading;
-  const sample = (): number | undefined => reading().sampledAt;
-  const stamp = (): string =>
-    [
-      reading().viaMagpie === true ? "Magpie" : "",
-      reading().pools.length > 0 &&
-      (subscriptionIsStale(reading(), props.now) ||
-        reading().status === "error")
-        ? uiText("subStale")
-        : "",
-      Boolean(sample())
-        ? uiText("subSample", {
-            time: localTime(new Date(sample()!).toISOString()),
-          })
-        : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  return (
-    <View
-      style={{
-        padding: space[16],
-        gap: space[8],
-      }}
-    >
-      <View style={{ ...row, gap: space[8] }}>
-        <Mark source={reading().source} />
-        <Label weight={weight.strong} style={grow}>
-          {subscriptionDisplayName(reading())}
-        </Label>
-        <If when={reading().pools.length > 0}>
-          <Label
-            variant="caption"
-            tone="muted"
-            style={{ width: valueWidth, textAlign: "right" }}
-          >
-            {uiText("subUsed")}
-          </Label>
-          <Label
-            variant="caption"
-            tone="muted"
-            style={{ width: resetWidth, textAlign: "right" }}
-          >
-            {uiText("subResets")}
-          </Label>
-        </If>
-      </View>
-      <If when={reading().status !== "ok" || !reading().pools.length}>
-        <Label variant="small" tone="mutedInk">
-          {readingProblem(reading())}
-        </Label>
-      </If>
-      <Each of={reading().pools} key={(pool) => pool.id}>
-        {(pool) => (
-          <View
-            style={{
-              borderTopWidth: border.hair,
-              borderColor: c().border,
-              paddingTop: space[8],
-            }}
-          >
-            <If when={poolName(pool())}>
-              <Label variant="small" weight={weight.medium}>
-                {poolName(pool())}
-              </Label>
-            </If>
-            <If when={!pool().windows.length}>
-              <Label variant="small" tone="muted">
-                {uiText("subNoData")}
-              </Label>
-            </If>
-            <Each of={pool().windows} key={(w) => w.id}>
-              {(w) => (
-                <WindowRow
-                  window={w()}
-                  now={props.now}
-                  label={windowName(reading().source, pool(), w())}
-                />
-              )}
-            </Each>
-          </View>
-        )}
-      </Each>
-      <If when={stamp()}>
-        <Label variant="caption" tone="muted">
-          {stamp()}
-        </Label>
-      </If>
-    </View>
-  );
-}
-
-type SubscriptionTarget = {
+interface SubscriptionTarget {
   source: SubscriptionSource;
   profileId?: string;
   key: string;
-};
+}
 
 export function SubscriptionBar(props: {
   taskId?: string | null | undefined;
@@ -749,11 +165,28 @@ export function SubscriptionBar(props: {
     generations.set(machineId, generationOf(machineId) + 1);
   };
 
-  let lastPreferred: string | undefined;
+  let lastPreferred: string | undefined = undefined;
   let alignedPreferred = false;
   let manualChoice = false;
-  let previousDisplayedId: string | undefined;
+  let previousDisplayedId: string | undefined = undefined;
   let transitionRun = 0;
+
+  async function playExit(direction: 1 | -1, run: number): Promise<void> {
+    await leavingMotion.play(
+      {
+        keyframes: {
+          opacity: [1, 0],
+          translateY: [0, -direction * motion.carousel.shift],
+        },
+        duration: motion.carousel.exit,
+        easing: motion.close,
+      },
+      true,
+    );
+    if (run === transitionRun) {
+      leaving.set(null);
+    }
+  }
 
   function switchDisplayed(
     nextId: string | undefined,
@@ -777,23 +210,7 @@ export function SubscriptionBar(props: {
     if (shouldAnimate) {
       if (prevSummaries.length > 0) {
         leaving.set(prevSummaries);
-        void leavingMotion
-          .play(
-            {
-              keyframes: {
-                opacity: [1, 0],
-                translateY: [0, -direction * motion.carousel.shift],
-              },
-              duration: motion.carousel.exit,
-              easing: motion.close,
-            },
-            true,
-          )
-          .then(() => {
-            if (run === transitionRun) {
-              leaving.set(null);
-            }
-          });
+        void playExit(direction, run);
       } else {
         leaving.set(null);
       }
@@ -844,12 +261,19 @@ export function SubscriptionBar(props: {
       !ids.includes(currentId)
     ) {
       const primary = host.primaryId();
-      const fallback =
-        preferred !== undefined && preferred !== "" && ids.includes(preferred)
-          ? preferred
-          : primary !== undefined && primary !== "" && ids.includes(primary)
-            ? primary
-            : ids[0];
+      const chooseFallback = (): string => {
+        if (
+          preferred !== undefined &&
+          preferred !== "" &&
+          ids.includes(preferred)
+        ) {
+          return preferred;
+        }
+        return primary !== undefined && primary !== "" && ids.includes(primary)
+          ? primary
+          : ids[0];
+      };
+      const fallback = chooseFallback();
       if (fallback === preferred) {
         alignedPreferred = true;
       }
@@ -881,11 +305,12 @@ export function SubscriptionBar(props: {
     if (props.hidden || carouselHosts().length === 0) {
       overviewOpen.set(false);
     }
-    if (props.hidden || carouselHosts().length === 0 || reduceMotion()) {
-      if (untracked(leaving) !== null) {
-        ++transitionRun;
-        leaving.set(null);
-      }
+    if (
+      (props.hidden || carouselHosts().length === 0 || reduceMotion()) &&
+      untracked(leaving) !== null
+    ) {
+      ++transitionRun;
+      leaving.set(null);
     }
   });
 
@@ -1121,7 +546,7 @@ export function SubscriptionBar(props: {
     }
     const prevIdx = ids.indexOf(displayedMachineId() ?? "");
     const nextIdx = ids.indexOf(machineId);
-    const direction: 1 | -1 = prevIdx >= 0 && nextIdx < prevIdx ? -1 : 1;
+    const direction: 1 | -1 = prevIdx !== -1 && nextIdx < prevIdx ? -1 : 1;
     manualChoice = true;
     switchDisplayed(machineId, true, direction);
     overviewOpen.set(false);
@@ -1137,10 +562,9 @@ export function SubscriptionBar(props: {
     return uiText("subUsed");
   };
 
-  const rise = () => overviewMotion(reduceMotion());
   const showBar = (): boolean =>
     !props.hidden && (visible().length > 0 || hasSettings());
-  const settingsTitle = () => text("settings");
+  const settingsTitle = (): string => text("settings");
   const settingsAccessibilityLabel = (): string =>
     props.settingsUpdateAvailable === true
       ? `${settingsTitle()}, ${uiText("updateAvailable")}`
