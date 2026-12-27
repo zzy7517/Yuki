@@ -4,7 +4,7 @@ import { setGlobalProxyFromEnv } from "node:http";
 export const MARKET_CACHE_MS = 10 * 60_000;
 
 /** How long a single marketplace registry HTTP request may wait. */
-export const MARKET_WAIT_MS = 8_000;
+export const MARKET_WAIT_MS = 8000;
 
 const PROXY_ENV_NAMES = [
   "HTTPS_PROXY",
@@ -35,12 +35,16 @@ export class MarketCache<T> {
 
   /** Configure Node's global `fetch` proxy from environment variables once per catalog instance. */
   ensureProxy(env: NodeJS.ProcessEnv = process.env): void {
-    if (this.#proxied) return;
+    if (this.#proxied) {
+      return;
+    }
     this.#proxied = true;
     const named = PROXY_ENV_NAMES.some(
       (name) => env[name] !== undefined && env[name] !== "",
     );
-    if (!named) return;
+    if (!named) {
+      return;
+    }
     try {
       setGlobalProxyFromEnv();
     } catch (error) {
@@ -53,10 +57,13 @@ export class MarketCache<T> {
   async get(key: string, load: () => Promise<T>): Promise<T> {
     const ttl = this.deps.ttlMs ?? MARKET_CACHE_MS;
     const kept = this.#kept.get(key);
-    if (kept !== undefined && this.deps.now() - kept.at < ttl)
+    if (kept !== undefined && this.deps.now() - kept.at < ttl) {
       return kept.value;
+    }
     const inflight = this.#pending.get(key);
-    if (inflight !== undefined) return await inflight;
+    if (inflight !== undefined) {
+      return inflight;
+    }
     const promise = load();
     this.#pending.set(key, promise);
     try {

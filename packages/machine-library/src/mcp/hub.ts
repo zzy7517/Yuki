@@ -35,10 +35,14 @@ interface Rpc {
 }
 
 function authorized(header: string | undefined, secret: string): boolean {
-  if (header === undefined || !header.startsWith("Bearer ")) return false;
+  if (header === undefined || !header.startsWith("Bearer ")) {
+    return false;
+  }
   const got = Buffer.from(header.slice("Bearer ".length));
   const want = Buffer.from(secret);
-  if (got.length !== want.length || got.length === 0) return false;
+  if (got.length !== want.length || got.length === 0) {
+    return false;
+  }
   return timingSafeEqual(got, want);
 }
 
@@ -54,14 +58,16 @@ function argumentsOf(value: unknown): Record<string, unknown> {
         typeof parsed === "object" &&
         parsed !== null &&
         !Array.isArray(parsed)
-      )
+      ) {
         return parsed as Record<string, unknown>;
+      }
     } catch {
       return {};
     }
   }
-  if (typeof value === "object" && value !== null && !Array.isArray(value))
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     return value as Record<string, unknown>;
+  }
   return {};
 }
 
@@ -226,7 +232,9 @@ export async function listenHub(options: {
             : `Tools of ${said}. A tool's name is the server, then the tool.`,
       };
     }
-    if (method === "ping" || method === "notifications/initialized") return {};
+    if (method === "ping" || method === "notifications/initialized") {
+      return {};
+    }
     if (method === "tools/list") {
       const { tools, servers } = await listed(catalog, pool, checks, agentId);
       const demand = !search && tools.length > ON_DEMAND_OVER;
@@ -273,13 +281,15 @@ export async function listenHub(options: {
         const tool = tools.find(
           (one) => one.router === callName || one.tool === callName,
         );
-        if (tool === undefined)
+        if (tool === undefined) {
           return toolError(`There is no tool ${callName || name}.`);
+        }
         const server = catalog
           .sharedFor(agentId)
           .find((one) => one.name === tool.server);
-        if (server === undefined || server.disabledTools.includes(tool.tool))
+        if (server === undefined || server.disabledTools.includes(tool.tool)) {
           return toolError(`The tool ${tool.router} is off.`);
+        }
         const result = await pool.use(server, (backend) =>
           backend.call(tool.tool, callArgs),
         );
@@ -291,7 +301,7 @@ export async function listenHub(options: {
         );
       }
     }
-    return { error: { code: -32601, message: `unknown method ${method}` } };
+    return { error: { code: -32_601, message: `unknown method ${method}` } };
   }
 
   const server = createServer((req, res) => {
@@ -308,7 +318,7 @@ export async function listenHub(options: {
       return;
     }
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const match = /^\/mcp\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/mcp\/([^/]+)$/u.exec(url.pathname);
     if (req.method !== "POST" || match === null) {
       res.writeHead(req.method === "GET" ? 405 : 404);
       res.end();
@@ -334,7 +344,7 @@ export async function listenHub(options: {
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          error: { code: -32700, message: "parse error" },
+          error: { code: -32_700, message: "parse error" },
         }),
       );
       return;
@@ -370,7 +380,7 @@ export async function listenHub(options: {
           jsonrpc: "2.0",
           id: message.id,
           error: {
-            code: -32603,
+            code: -32_603,
             message: scrubSecrets(text, catalog.secretsFor(agentId)),
           },
         }),
@@ -379,7 +389,9 @@ export async function listenHub(options: {
   }
 
   await new Promise<void>((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve());
+    server.listen(0, "127.0.0.1", () => {
+      resolve();
+    });
   });
   const address = server.address() as AddressInfo;
 
@@ -396,7 +408,9 @@ export async function listenHub(options: {
     },
     close: () =>
       new Promise((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
+        server.close((error) => {
+          error ? reject(error) : resolve();
+        });
       }),
   };
 }

@@ -28,7 +28,13 @@ import {
   type NativeMcpFormat,
   type RuntimeEnv,
 } from "@yuki/runtimes";
-import { messageOf, type Row, type Store } from "@yuki/host-core/store";
+import {
+  messageOf,
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 import type { McpRow } from "./catalog";
 import {
   isTable,
@@ -48,12 +54,35 @@ export interface AppliedMcpRecord {
   updatedAt: number;
 }
 
-interface SqlAppliedRow extends Row {
-  runtime: string;
-  server_name: string;
-  server_id: string;
-  file_path: string;
-  updated_at: number;
+const readSqlAppliedRow = rowOf({
+  runtime: sqlText,
+  server_name: sqlText,
+  server_id: sqlText,
+  file_path: sqlText,
+  updated_at: sqlNumber,
+});
+type SqlAppliedRow = ReturnType<typeof readSqlAppliedRow>;
+
+function appliedRecord(row: SqlAppliedRow): AppliedMcpRecord {
+  return {
+    runtime: row.runtime,
+    serverName: row.server_name,
+    serverId: row.server_id,
+    filePath: row.file_path,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+/** A runtime can change its primary file when a user selects a new configuration directory. */
+export function ownsFile(
+  record: AppliedMcpRecord,
+  file: NativeMcpFile | undefined,
+): file is NativeMcpFile {
+  return (
+    file?.writable === true &&
+    file.runtime === record.runtime &&
+    file.path === record.filePath
+  );
 }
 
 /** Persistent ownership table for Yuki-written native MCP entries. */
@@ -65,40 +94,31 @@ export class McpAppliedStore {
 
   list(): AppliedMcpRecord[] {
     return this.store
-      .all<SqlAppliedRow>(
+      .readAll(
+        readSqlAppliedRow,
         "SELECT runtime, server_name, server_id, file_path, updated_at FROM mcp_applied ORDER BY runtime, server_name",
       )
-      .map((row) => ({
-        runtime: row.runtime,
-        serverName: row.server_name,
-        serverId: row.server_id,
-        filePath: row.file_path,
-        updatedAt: Number(row.updated_at),
-      }));
+      .map(appliedRecord);
   }
 
   forServer(serverId: string): AppliedMcpRecord[] {
     return this.store
-      .all<SqlAppliedRow>(
+      .readAll(
+        readSqlAppliedRow,
         "SELECT runtime, server_name, server_id, file_path, updated_at FROM mcp_applied WHERE server_id = ? ORDER BY runtime, server_name",
         serverId,
       )
-      .map((row) => ({
-        runtime: row.runtime,
-        serverName: row.server_name,
-        serverId: row.server_id,
-        filePath: row.file_path,
-        updatedAt: Number(row.updated_at),
-      }));
+      .map(appliedRecord);
   }
 
-  has(runtime: string, serverName: string): boolean {
-    const row = this.store.get<Row>(
-      "SELECT 1 AS ok FROM mcp_applied WHERE runtime = ? AND server_name = ?",
+  ownership(runtime: string, serverName: string): AppliedMcpRecord | undefined {
+    const row = this.store.readOne(
+      readSqlAppliedRow,
+      "SELECT runtime, server_name, server_id, file_path, updated_at FROM mcp_applied WHERE runtime = ? AND server_name = ?",
       runtime,
       serverName,
     );
-    return row !== undefined;
+    return row === undefined ? undefined : appliedRecord(row);
   }
 
   record(
@@ -195,160 +215,99 @@ function managedKeys(format: NativeMcpFormat, row: McpRow): Set<string> {
         "oauth",
         "oauth_resource",
         "auth",
-      ])
+      ]) {
         keys.add(k);
+      }
     } else {
-      for (const k of ["args", "env", "env_vars", "cwd"]) keys.add(k);
+      for (const k of ["args", "env", "env_vars", "cwd"]) {
+        keys.add(k);
+      }
     }
   }
   return keys;
 }
 
-/** Encode a server into one runtime's native JSON/object entry shape, preserving user extras. */
+function encodeLaunch(
+  format: NativeMcpFormat,
+  row: McpRow,
+): Record<string, unknown> {
+  if (format === "vibe") {
+    throw new Error("Vibe's [[mcp_servers]] format is read-only");
+  }
+  if (row.transport === "stdio") {
+    const hasEnv = Object.keys(row.env).length > 0;
+    if (format === "opencode") {
+      return {
+        type: "local",
+        command: [row.command ?? "", ...row.args],
+        ...(hasEnv ? { environment: { ...row.env } } : {}),
+      };
+    }
+    return {
+      ...(format === "claude" ? { type: row.transport } : {}),
+      command: row.command,
+      args: [...row.args],
+      ...(hasEnv || format === "claude" ? { env: { ...row.env } } : {}),
+      ...(format === "devin" ? { transport: row.transport } : {}),
+    };
+  }
+  const headers =
+    Object.keys(row.headers).length > 0
+      ? {
+          [format === "codex" ? "http_headers" : "headers"]: { ...row.headers },
+        }
+      : {};
+  switch (format) {
+    case "claude":
+    case "omp":
+      return { type: row.transport, url: row.url, ...headers };
+    case "opencode":
+      return { type: "remote", url: row.url, ...headers };
+    case "antigravity":
+      return {
+        ...(row.transport === "sse" ? { type: "sse" } : {}),
+        serverUrl: row.url,
+        ...headers,
+      };
+    case "gemini":
+    case "qwen":
+      if (row.transport === "http") {
+        return { httpUrl: row.url, ...headers };
+      }
+      return {
+        ...(format === "qwen" ? { type: "sse" } : {}),
+        url: row.url,
+        ...headers,
+      };
+    case "devin":
+    case "kimi":
+      return { url: row.url, transport: row.transport, ...headers };
+    case "cursor":
+    case "pi":
+    case "codex":
+    case "grok":
+      return { url: row.url, ...headers };
+  }
+}
+
+/** Encode the runtime's fields and preserve user-owned settings on existing entries. */
 export function encodeEntry(
   format: NativeMcpFormat,
   row: McpRow,
   old?: Record<string, unknown>,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  const remote = row.transport !== "stdio";
-  const hasEnv = Object.keys(row.env).length > 0;
-  const hasHeaders = Object.keys(row.headers).length > 0;
-
-  switch (format) {
-    case "claude": {
-      out.type = row.transport;
-      if (remote) {
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        out.env = { ...row.env };
-      }
-      break;
-    }
-    case "cursor":
-    case "pi": {
-      if (remote) {
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "antigravity": {
-      if (remote) {
-        if (row.transport === "sse") out.type = "sse";
-        out.serverUrl = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "gemini":
-    case "qwen": {
-      if (row.transport === "http") {
-        out.httpUrl = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else if (row.transport === "sse") {
-        if (format === "qwen") out.type = "sse";
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "opencode": {
-      if (remote) {
-        out.type = "remote";
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.type = "local";
-        out.command = [row.command ?? "", ...row.args];
-        if (hasEnv) out.environment = { ...row.env };
-      }
-      out.enabled = old?.enabled !== undefined ? old.enabled : true;
-      break;
-    }
-    case "omp": {
-      if (remote) {
-        out.type = row.transport;
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "devin": {
-      if (remote) {
-        out.url = row.url;
-        out.transport = row.transport;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-        out.transport = "stdio";
-      }
-      break;
-    }
-    case "kimi": {
-      if (remote) {
-        out.url = row.url;
-        out.transport = row.transport;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "codex": {
-      if (remote) {
-        out.url = row.url;
-        if (hasHeaders) out.http_headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "grok": {
-      if (remote) {
-        out.url = row.url;
-        if (hasHeaders) out.headers = { ...row.headers };
-      } else {
-        out.command = row.command;
-        out.args = [...row.args];
-        if (hasEnv) out.env = { ...row.env };
-      }
-      break;
-    }
-    case "vibe":
-      throw new Error("Vibe's [[mcp_servers]] format is read-only");
+  const out = encodeLaunch(format, row);
+  if (format === "opencode") {
+    out.enabled = old?.enabled !== undefined ? old.enabled : true;
   }
 
   // Merge back any unknown user-authored keys from the previous entry.
   if (old !== undefined) {
     const owned = managedKeys(format, row);
     for (const [k, v] of Object.entries(old)) {
-      if (owned.has(k) || k in out) continue;
+      if (owned.has(k) || k in out) {
+        continue;
+      }
       out[k] = v;
     }
   }
@@ -362,10 +321,14 @@ function readJsonObject(filePath: string): Record<string, unknown> | undefined {
   try {
     raw = readFileSync(filePath, "utf8");
   } catch (error) {
-    if (noFile(error)) return undefined;
+    if (noFile(error)) {
+      return undefined;
+    }
     throw error;
   }
-  if (raw.trim() === "") return {};
+  if (raw.trim() === "") {
+    return {};
+  }
   const parsed = loose(raw);
   if (!isTable(parsed)) {
     throw new Error(`${filePath} does not contain a JSON object`);
@@ -381,17 +344,23 @@ function jsonContainer(
   if (format === "opencode") {
     let mcp = isTable(doc.mcp) ? doc.mcp : undefined;
     if (mcp === undefined) {
-      if (!create) return undefined;
+      if (!create) {
+        return undefined;
+      }
       mcp = {};
       doc.mcp = mcp;
     }
     // Respect OpenCode 2's `mcp.servers` layout when already present.
-    if (isTable(mcp.servers)) return mcp.servers;
+    if (isTable(mcp.servers)) {
+      return mcp.servers;
+    }
     return mcp;
   }
   let servers = isTable(doc.mcpServers) ? doc.mcpServers : undefined;
   if (servers === undefined) {
-    if (!create) return undefined;
+    if (!create) {
+      return undefined;
+    }
     servers = {};
     doc.mcpServers = servers;
   }
@@ -410,10 +379,14 @@ function putJsonEntry(file: NativeMcpFile, row: McpRow): void {
 
 function delJsonEntry(file: NativeMcpFile, serverName: string): void {
   const doc = readJsonObject(file.path);
-  if (doc === undefined) return;
+  if (doc === undefined) {
+    return;
+  }
   if (file.format === "opencode") {
     const mcp = isTable(doc.mcp) ? doc.mcp : undefined;
-    if (mcp === undefined) return;
+    if (mcp === undefined) {
+      return;
+    }
     let changed = false;
     if (serverName in mcp && serverName !== "servers") {
       delete mcp[serverName];
@@ -423,12 +396,16 @@ function delJsonEntry(file: NativeMcpFile, serverName: string): void {
       delete mcp.servers[serverName];
       changed = true;
     }
-    if (!changed) return;
+    if (!changed) {
+      return;
+    }
     atomicWrite(file.path, `${JSON.stringify(doc, null, 2)}\n`);
     return;
   }
   const container = jsonContainer(doc, file.format, false);
-  if (container === undefined || !(serverName in container)) return;
+  if (container === undefined || !(serverName in container)) {
+    return;
+  }
   delete container[serverName];
   atomicWrite(file.path, `${JSON.stringify(doc, null, 2)}\n`);
 }
@@ -436,13 +413,16 @@ function delJsonEntry(file: NativeMcpFile, serverName: string): void {
 /* ---------------------------------------------------------------- TOML read / write / delete */
 
 function tomlKeySegment(segment: string): string {
-  return /^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment);
+  return /^[A-Za-z0-9_-]+$/u.test(segment) ? segment : JSON.stringify(segment);
 }
 
 function tomlScalar(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean")
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
     return String(value);
+  }
   if (Array.isArray(value)) {
     return `[${value.map((item) => tomlScalar(item)).join(", ")}]`;
   }
@@ -458,7 +438,9 @@ function tomlScalar(value: unknown): string {
 /** Parse a TOML section header line `[a.b."c"]` into its path segments, or undefined if not a header. */
 function parseTomlHeader(line: string): string[] | undefined {
   const trimmed = line.trim();
-  if (!trimmed.startsWith("[")) return undefined;
+  if (!trimmed.startsWith("[")) {
+    return undefined;
+  }
   const many = trimmed.startsWith("[[");
   const close = many ? "]]" : "]";
   // Strip trailing inline comment outside quotes before checking the closing bracket.
@@ -467,25 +449,35 @@ function parseTomlHeader(line: string): string[] | undefined {
   for (let i = many ? 2 : 1; i < trimmed.length; i += 1) {
     const ch = trimmed[i]!;
     if (quote !== undefined) {
-      if (ch === "\\" && quote === '"') i += 1;
-      else if (ch === quote) quote = undefined;
+      if (ch === "\\" && quote === '"') {
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
       continue;
     }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === "#") break;
-    else if (trimmed.startsWith(close, i)) {
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      break;
+    } else if (trimmed.startsWith(close, i)) {
       end = i;
       break;
     }
   }
-  if (end === -1) return undefined;
+  if (end === -1) {
+    return undefined;
+  }
   const inner = trimmed.slice(many ? 2 : 1, end).trim();
   const parts: string[] = [];
   let at = 0;
   while (at < inner.length) {
-    while (at < inner.length && (inner[at] === " " || inner[at] === "\t"))
+    while (at < inner.length && (inner[at] === " " || inner[at] === "\t")) {
       at += 1;
-    if (at >= inner.length) break;
+    }
+    if (at >= inner.length) {
+      break;
+    }
     const ch = inner[at]!;
     if (ch === '"' || ch === "'") {
       at += 1;
@@ -502,14 +494,19 @@ function parseTomlHeader(line: string): string[] | undefined {
       at += 1;
       parts.push(val);
     } else {
-      const match = /^[A-Za-z0-9_-]+/.exec(inner.slice(at));
-      if (!match) return undefined;
+      const match = /^[A-Za-z0-9_-]+/u.exec(inner.slice(at));
+      if (!match) {
+        return undefined;
+      }
       parts.push(match[0]);
       at += match[0].length;
     }
-    while (at < inner.length && (inner[at] === " " || inner[at] === "\t"))
+    while (at < inner.length && (inner[at] === " " || inner[at] === "\t")) {
       at += 1;
-    if (inner[at] === ".") at += 1;
+    }
+    if (inner[at] === ".") {
+      at += 1;
+    }
   }
   return parts.length > 0 ? parts : undefined;
 }
@@ -523,7 +520,9 @@ function serializeTomlSection(
   const subTables: [string, Record<string, unknown>][] = [];
 
   for (const [k, v] of Object.entries(entry)) {
-    if (v === undefined) continue;
+    if (v === undefined) {
+      continue;
+    }
     if (isTable(v)) {
       subTables.push([k, v]);
     } else {
@@ -532,7 +531,9 @@ function serializeTomlSection(
   }
   for (const [subKey, subObj] of subTables) {
     const entries = Object.entries(subObj).filter(([, v]) => v !== undefined);
-    if (entries.length === 0) continue;
+    if (entries.length === 0) {
+      continue;
+    }
     lines.push(`${tomlKeySegment(subKey)} = ${tomlScalar(subObj)}`);
   }
   return `${lines.join("\n")}\n`;
@@ -550,7 +551,7 @@ function stripTomlServer(
   removed: boolean;
   insertAt: number | undefined;
 } {
-  const lines = raw.split(/\r?\n/);
+  const lines = raw.split(/\r?\n/u);
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
   const kept: string[] = [];
   let skipping = false;
@@ -566,14 +567,18 @@ function stripTomlServer(
         header[0] === "mcp_servers" &&
         header[1] === serverName
       ) {
-        if (insertAt === undefined) insertAt = kept.length;
+        if (insertAt === undefined) {
+          insertAt = kept.length;
+        }
         skipping = true;
         removed = true;
         continue;
       }
       skipping = false;
     }
-    if (!skipping) kept.push(line);
+    if (!skipping) {
+      kept.push(line);
+    }
   }
   // Collapse redundant trailing blank lines left behind when a section is deleted.
   while (
@@ -602,12 +607,16 @@ function readTomlStrict(filePath: string):
   try {
     raw = readFileSync(filePath, "utf8");
   } catch (error) {
-    if (noFile(error)) return undefined;
+    if (noFile(error)) {
+      return undefined;
+    }
     throw error;
   }
   let parseError: string | undefined;
   const doc = toml(raw, (msg) => {
-    if (parseError === undefined) parseError = msg;
+    if (parseError === undefined) {
+      parseError = msg;
+    }
   });
   if (parseError !== undefined) {
     throw new Error(`${filePath} cannot be parsed cleanly (${parseError})`);
@@ -642,9 +651,13 @@ function putTomlEntry(file: NativeMcpFile, row: McpRow): void {
 
 function delTomlEntry(file: NativeMcpFile, serverName: string): void {
   const loaded = readTomlStrict(file.path);
-  if (loaded === undefined) return;
+  if (loaded === undefined) {
+    return;
+  }
   const stripped = stripTomlServer(loaded.raw, serverName);
-  if (!stripped.removed) return;
+  if (!stripped.removed) {
+    return;
+  }
   atomicWrite(file.path, stripped.text);
 }
 
@@ -658,7 +671,9 @@ function existingEntryMatches(
   try {
     raw = readFileSync(file.path, "utf8");
   } catch (error) {
-    if (noFile(error)) return "absent";
+    if (noFile(error)) {
+      return "absent";
+    }
     throw error;
   }
   const parsed = parseServers(raw, file.format);
@@ -668,7 +683,9 @@ function existingEntryMatches(
     );
   }
   const match = parsed.servers.find((one) => one.name === row.name);
-  if (match === undefined) return "absent";
+  if (match === undefined) {
+    return "absent";
+  }
   return sameDefinition(match, row) ? "same" : "conflict";
 }
 
@@ -693,60 +710,84 @@ export interface SyncOutcome {
   errors: Record<string, string>;
 }
 
+interface NativeLocation {
+  home: string;
+  env: RuntimeEnv;
+  applied: McpAppliedStore;
+}
+
+const LOCATION_CHANGED =
+  "The runtime's configuration path changed. Restore the previous location before syncing this server.";
+
+/** Retain the ownership record on failure so cleanup can retry at the original location. */
+function withdraw(
+  options: NativeLocation,
+  records: readonly AppliedMcpRecord[],
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const rec of records) {
+    const file = primaryMcpFile(rec.runtime, options.home, options.env);
+    if (!ownsFile(rec, file)) {
+      errors[rec.runtime] = LOCATION_CHANGED;
+      continue;
+    }
+    try {
+      deleteNative(file, rec.serverName);
+      options.applied.forget(rec.runtime, rec.serverName);
+    } catch (error) {
+      errors[rec.runtime] = messageOf(error);
+    }
+  }
+  return errors;
+}
+
 /**
  * Synchronize one catalog server across the requested runtimes' native configuration files.
  * - Removes Yuki-applied entries for runtimes no longer ticked (or when renamed / disabled).
  * - Leaves user-owned native entries untouched (never overwrites conflicts, never deletes originals).
  * - Writes/updates native entries for ticked runtimes and records ownership in `mcp_applied`.
  */
-export function syncServerNative(options: {
-  row: McpRow;
-  /** Target runtimes that should have this server active (empty when `row.enabled === false`). */
-  wantedRuntimes: ReadonlySet<string>;
-  /** Runtimes whose own native config already owns this server (not written by Yuki). */
-  nativeOwnedRuntimes: ReadonlySet<string>;
-  home: string;
-  env: RuntimeEnv;
-  applied: McpAppliedStore;
-}): SyncOutcome {
+export function syncServerNative(
+  options: NativeLocation & {
+    row: McpRow;
+    /** Target runtimes that should have this server active (empty when `row.enabled === false`). */
+    wantedRuntimes: ReadonlySet<string>;
+    /** Runtimes whose own native config already owns this server (not written by Yuki). */
+    nativeOwnedRuntimes: ReadonlySet<string>;
+  },
+): SyncOutcome {
   const { row, wantedRuntimes, nativeOwnedRuntimes, home, env, applied } =
     options;
-  const errors: Record<string, string> = {};
   const effectiveWanted = row.enabled ? wantedRuntimes : new Set<string>();
+  const errors = withdraw(
+    options,
+    applied
+      .forServer(row.id)
+      .filter(
+        (rec) =>
+          !effectiveWanted.has(rec.runtime) || rec.serverName !== row.name,
+      ),
+  );
 
-  // 1. Withdraw entries previously written by Yuki that are no longer wanted or were renamed.
-  for (const rec of applied.forServer(row.id)) {
-    const keep =
-      effectiveWanted.has(rec.runtime) && rec.serverName === row.name;
-    if (keep) continue;
-    const file = primaryMcpFile(rec.runtime, home, env);
-    if (file === undefined || !file.writable) {
-      applied.forget(rec.runtime, rec.serverName);
-      continue;
-    }
-    try {
-      deleteNative(file, rec.serverName);
-      applied.forget(rec.runtime, rec.serverName);
-    } catch (error) {
-      errors[rec.runtime] = messageOf(error);
-    }
-  }
-
-  // 2. Write or update entries for each wanted runtime.
   for (const runtime of effectiveWanted) {
-    // If this runtime already owns this server natively (not Yuki-applied), leave its original alone.
-    if (nativeOwnedRuntimes.has(runtime) && !applied.has(runtime, row.name)) {
+    const record = applied.ownership(runtime, row.name);
+    if (nativeOwnedRuntimes.has(runtime) && record === undefined) {
       continue;
     }
     const file = primaryMcpFile(runtime, home, env);
-    if (file === undefined) continue;
-    if (!file.writable) {
-      // Read-only native format (e.g. Vibe's `[[mcp_servers]]`): session routing still delivers it.
+    if (
+      record !== undefined &&
+      (record.serverId !== row.id || !ownsFile(record, file))
+    ) {
+      errors[runtime] = LOCATION_CHANGED;
+      continue;
+    }
+    // Discovery-only formats (e.g. Vibe) still receive servers via the session.
+    if (file === undefined || !file.writable) {
       continue;
     }
     try {
-      const ownedByYuki = applied.has(runtime, row.name);
-      if (!ownedByYuki) {
+      if (record === undefined) {
         const standing = existingEntryMatches(file, row);
         if (standing === "same") {
           // User already configured the exact same server natively: keep it user-owned.
@@ -772,26 +813,12 @@ export function syncServerNative(options: {
  * Remove every native entry that Yuki previously wrote for `serverId`.
  * User-owned entries (not in `mcp_applied`) are never touched.
  */
-export function removeServerNative(options: {
-  serverId: string;
-  home: string;
-  env: RuntimeEnv;
-  applied: McpAppliedStore;
-}): SyncOutcome {
-  const { serverId, home, env, applied } = options;
-  const errors: Record<string, string> = {};
-  for (const rec of applied.forServer(serverId)) {
-    const file = primaryMcpFile(rec.runtime, home, env);
-    if (file === undefined || !file.writable) {
-      applied.forget(rec.runtime, rec.serverName);
-      continue;
-    }
-    try {
-      deleteNative(file, rec.serverName);
-      applied.forget(rec.runtime, rec.serverName);
-    } catch (error) {
-      errors[rec.runtime] = messageOf(error);
-    }
-  }
-  return { errors };
+export function removeServerNative(
+  options: NativeLocation & {
+    serverId: string;
+  },
+): SyncOutcome {
+  return {
+    errors: withdraw(options, options.applied.forServer(options.serverId)),
+  };
 }

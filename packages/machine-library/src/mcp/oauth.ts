@@ -51,8 +51,9 @@ async function readJson(
 ): Promise<Record<string, unknown> | undefined> {
   try {
     const body: unknown = await res.json();
-    if (typeof body === "object" && body !== null && !Array.isArray(body))
+    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
       return body as Record<string, unknown>;
+    }
   } catch {
     return undefined;
   }
@@ -67,7 +68,9 @@ async function getJson(
     const res = await fetchImpl(url, {
       headers: { accept: "application/json" },
     });
-    if (!res.ok) return undefined;
+    if (!res.ok) {
+      return undefined;
+    }
     return await readJson(res);
   } catch {
     return undefined;
@@ -75,10 +78,14 @@ async function getJson(
 }
 
 function metadataFromHeader(header: string | null): string | undefined {
-  if (header === null) return undefined;
-  const quoted = /resource_metadata="([^"]+)"/i.exec(header);
-  if (quoted?.[1] !== undefined) return quoted[1];
-  const bare = /resource_metadata=([^\s,]+)/i.exec(header);
+  if (header === null) {
+    return undefined;
+  }
+  const quoted = /resource_metadata="([^"]+)"/iu.exec(header);
+  if (quoted?.[1] !== undefined) {
+    return quoted[1];
+  }
+  const bare = /resource_metadata=([^\s,]+)/iu.exec(header);
   return bare?.[1];
 }
 
@@ -88,7 +95,7 @@ function resourceMetadataUrls(
 ): string[] {
   const named = metadataFromHeader(header);
   const url = new URL(resource);
-  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/$/, "");
+  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/$/u, "");
   return [
     ...(named === undefined ? [] : [named]),
     `${url.origin}/.well-known/oauth-protected-resource${path}`,
@@ -98,7 +105,7 @@ function resourceMetadataUrls(
 
 function issuerUrls(issuer: string): string[] {
   const url = new URL(issuer);
-  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/$/, "");
+  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/$/u, "");
   return [
     `${url.origin}/.well-known/oauth-authorization-server${path}`,
     `${url.origin}/.well-known/openid-configuration${path}`,
@@ -150,13 +157,18 @@ export class OAuth {
 
   /** Stop waiting for every browser: the host is going away. */
   close(): void {
-    for (const pending of this.#pending.values()) this.#quiet(pending);
+    for (const pending of this.#pending.values()) {
+      this.#quiet(pending);
+    }
     this.#pending.clear();
   }
 
   #stoodSet(serverId: string, signIn: McpSignIn | null): void {
-    if (signIn === null) this.#stood.delete(serverId);
-    else this.#stood.set(serverId, signIn);
+    if (signIn === null) {
+      this.#stood.delete(serverId);
+    } else {
+      this.#stood.set(serverId, signIn);
+    }
     this.moved();
   }
 
@@ -164,7 +176,9 @@ export class OAuth {
   #quiet(pending: Pending): void {
     pending.listener?.close();
     pending.listener = undefined;
-    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+    }
     pending.timer = undefined;
   }
 
@@ -173,8 +187,9 @@ export class OAuth {
     serverId: string,
   ): Promise<{ pendingId: string; authorizationUrl: string }> {
     const row = catalog.require(serverId);
-    if (row.transport === "stdio" || row.url === null)
+    if (row.transport === "stdio" || row.url === null) {
       throw new Error("only a URL server signs in");
+    }
     const probe = await this.fetchImpl(row.url, {
       method: "GET",
       redirect: "manual",
@@ -189,8 +204,9 @@ export class OAuth {
       if (
         metadata !== undefined &&
         Array.isArray(metadata.authorization_servers)
-      )
+      ) {
         break;
+      }
       metadata = undefined;
     }
     const servers = metadata?.authorization_servers;
@@ -198,7 +214,9 @@ export class OAuth {
       ? servers.find((item): item is string => typeof item === "string")
       : undefined;
     if (issuer === undefined) {
-      if (challenged) catalog.setAuth(serverId, null, true);
+      if (challenged) {
+        catalog.setAuth(serverId, null, true);
+      }
       throw new Error(
         challenged
           ? "this server asked for a sign-in but did not say where"
@@ -217,8 +235,9 @@ export class OAuth {
         break;
       }
     }
-    if (asMeta === undefined)
+    if (asMeta === undefined) {
       throw new Error("the sign-in server did not answer");
+    }
     const authorizationEndpoint = stringField(
       asMeta,
       "authorization_endpoint",
@@ -269,7 +288,9 @@ export class OAuth {
       throw new Error("the sign-in timed out");
     }
     const prior = this.#pending.get(serverId);
-    if (prior !== undefined) this.#settle(prior);
+    if (prior !== undefined) {
+      this.#settle(prior);
+    }
     const verifier = base64url(randomBytes(32));
     const challenge = base64url(createHash("sha256").update(verifier).digest());
     const state = base64url(randomBytes(16));
@@ -332,7 +353,9 @@ export class OAuth {
         });
       });
       server.on("error", () => {
-        if (settled) return;
+        if (settled) {
+          return;
+        }
         settled = true;
         resolve({
           redirect: "http://127.0.0.1/callback",
@@ -366,7 +389,11 @@ export class OAuth {
         timer.unref?.();
         resolve({
           redirect: `http://127.0.0.1:${port}/callback`,
-          listener: { close: () => server.close() },
+          listener: {
+            close: () => {
+              server.close();
+            },
+          },
           timer,
           quiet: () => {
             clearTimeout(timer);
@@ -389,13 +416,20 @@ export class OAuth {
     url: string,
   ): Promise<boolean> {
     const pending = this.#pending.get(serverId);
-    if (pending === undefined) return false;
+    if (pending === undefined) {
+      return false;
+    }
     const came = new URL(url, "http://127.0.0.1");
-    if (came.pathname !== "/callback") return false;
+    if (came.pathname !== "/callback") {
+      return false;
+    }
     // Not this sign-in's answer: nothing is said of it, and the listener waits on for the real one.
-    if (came.searchParams.get("state") !== pending.state)
-      return new Promise<boolean>(() => undefined);
-    return await this.#complete(
+    if (came.searchParams.get("state") !== pending.state) {
+      return new Promise<boolean>(() => {
+        undefined;
+      });
+    }
+    return this.#complete(
       catalog,
       pending,
       `${pending.redirect}${came.search}`,
@@ -411,11 +445,15 @@ export class OAuth {
     const pending = this.#pending.get(serverId);
     if (pending === undefined) {
       // Signed in already, by the browser coming back: nothing is left to finish.
-      if (catalog.require(serverId).auth !== null) return;
+      if (catalog.require(serverId).auth !== null) {
+        return;
+      }
       throw new Error("start the sign-in again");
     }
     const done = await this.#complete(catalog, pending, callback);
-    if (!done) throw new Error("the sign-in did not complete: start it again");
+    if (!done) {
+      throw new Error("the sign-in did not complete: start it again");
+    }
   }
 
   /**
@@ -429,14 +467,17 @@ export class OAuth {
     callback: string,
   ): Promise<boolean> {
     const { serverId } = pending;
-    if (this.#pending.get(serverId) !== pending || pending.exchanging)
+    if (this.#pending.get(serverId) !== pending || pending.exchanging) {
       return false;
+    }
     let code: string;
     try {
       code = codeOf(callback, pending.state);
     } catch (error) {
       // Not this sign-in's answer (another state): it goes on waiting for its own.
-      if (/not the one this host started/.test(String(error))) return false;
+      if (/not the one this host started/u.test(String(error))) {
+        return false;
+      }
       this.#settle(pending);
       catalog.setAuth(serverId, catalog.require(serverId).auth, true);
       this.#stoodSet(serverId, {
@@ -485,17 +526,22 @@ export class OAuth {
   /** A sign-in is over, one way or the other: its listener and its wait go, and it is forgotten. */
   #settle(pending: Pending): void {
     this.#quiet(pending);
-    for (const [key, one] of this.#pending)
+    for (const [key, one] of this.#pending) {
       if (one === pending) this.#pending.delete(key);
+    }
   }
 
   logout(catalog: Catalog, serverId: string): void {
     const row = catalog.require(serverId);
     this.#bumpEpoch(serverId);
     const pending = this.#pending.get(serverId);
-    if (pending !== undefined) this.#settle(pending);
+    if (pending !== undefined) {
+      this.#settle(pending);
+    }
     this.#stoodSet(serverId, null);
-    if (row.transport === "stdio") return;
+    if (row.transport === "stdio") {
+      return;
+    }
     catalog.setAuth(serverId, null, row.auth !== null || row.authRequired);
   }
 
@@ -503,11 +549,16 @@ export class OAuth {
   async token(catalog: Catalog, row: McpRow): Promise<string | null> {
     const latest = catalog.get(row.id);
     const auth = latest === undefined ? row.auth : latest.auth;
-    if (auth === null) return null;
-    if (auth.expiresAt === undefined || auth.expiresAt > this.now() + 60_000)
+    if (auth === null) {
+      return null;
+    }
+    if (auth.expiresAt === undefined || auth.expiresAt > this.now() + 60_000) {
       return auth.accessToken;
+    }
     const inflight = this.#refreshing.get(row.id);
-    if (inflight !== undefined) return await inflight;
+    if (inflight !== undefined) {
+      return inflight;
+    }
     if (auth.refreshToken === undefined) {
       this.#bumpEpoch(row.id);
       catalog.setAuth(row.id, null, true);
@@ -576,8 +627,9 @@ export class OAuth {
       client_id: pending.clientId,
       resource: pending.resource,
     });
-    if (pending.clientSecret !== undefined)
+    if (pending.clientSecret !== undefined) {
       body.set("client_secret", pending.clientSecret);
+    }
     const res = await this.fetchImpl(pending.tokenEndpoint, {
       method: "POST",
       headers: {
@@ -589,8 +641,9 @@ export class OAuth {
     const parsed = await readJson(res);
     const accessToken =
       parsed === undefined ? undefined : stringField(parsed, "access_token");
-    if (!res.ok || accessToken === undefined)
+    if (!res.ok || accessToken === undefined) {
       throw new Error("the sign-in did not complete");
+    }
     const expiresIn = parsed === undefined ? undefined : parsed.expires_in;
     return {
       accessToken,
@@ -618,12 +671,15 @@ function codeOf(callback: string, state: string): string {
       : new URL(
           `http://127.0.0.1/callback${text.startsWith("?") ? text : `?${text}`}`,
         );
-  if (url.searchParams.get("error") !== null)
+  if (url.searchParams.get("error") !== null) {
     throw new Error("the sign-in was refused");
-  if (url.searchParams.get("state") !== state)
+  }
+  if (url.searchParams.get("state") !== state) {
     throw new Error("the sign-in answer was not the one this host started");
+  }
   const code = url.searchParams.get("code");
-  if (code === null || code === "")
+  if (code === null || code === "") {
     throw new Error("the sign-in answer has no code");
+  }
   return code;
 }

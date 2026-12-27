@@ -2,6 +2,7 @@
  * Native MCP configuration reading, fault tolerance, cross-runtime native syncing, and ownership
  * protection (`mcp_applied`).
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   mkdirSync,
   mkdtempSync,
@@ -21,7 +22,7 @@ import {
   removeServerNative,
   syncServerNative,
 } from "@yuki/machine-library/mcp/native-sync";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrations = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -29,8 +30,9 @@ const migrations = fileURLToPath(
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function makeStore(): Store {
@@ -74,7 +76,9 @@ it("a TOML file cut off inside a list ends the reading there, at once, keeping w
       'command = "npx"',
       'args = ["-y", "@scope/cut"',
     ].join("\n"),
-    (message) => problems.push(message),
+    (message) => {
+      problems.push(message);
+    },
   );
   expect(doc).toEqual({
     mcp_servers: {
@@ -83,7 +87,7 @@ it("a TOML file cut off inside a list ends the reading there, at once, keeping w
     },
   });
   expect(problems).toEqual(["the file ends where a value was expected"]);
-  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(Date.now() - started).toBeLessThan(5000);
 });
 
 it("a file that is there and cannot be read to the end is said, and what was read of it before that is listed", () => {
@@ -217,7 +221,7 @@ it("syncs MCP servers in each runtime's native format, preserves unrelated confi
   expect(first.errors).toEqual({});
 
   // Claude already owned `github`: untouched and NOT recorded in `mcp_applied`.
-  expect(applied.has("claude", "github")).toBe(false);
+  expect(applied.ownership("claude", "github")).toBeUndefined();
   expect(JSON.parse(readFileSync(claudeFile, "utf8"))).toEqual(claudeOriginal);
 
   // Codex got a TOML `[mcp_servers.github]` section while preserving comments & existing server.
@@ -226,7 +230,7 @@ it("syncs MCP servers in each runtime's native format, preserves unrelated confi
   expect(codexAfter).toContain("[mcp_servers.existing_codex]");
   expect(codexAfter).toContain("[mcp_servers.github]");
   expect(codexAfter).toContain('command = "npx"');
-  expect(applied.has("codex", "github")).toBe(true);
+  expect(applied.ownership("codex", "github")).toBeDefined();
 
   // OpenCode got `mcp.github` in OpenCode's native format while keeping `theme` and `mcp.own`.
   const opencodeAfter = JSON.parse(readFileSync(opencodeFile, "utf8"));
@@ -268,10 +272,10 @@ it("syncs MCP servers in each runtime's native format, preserves unrelated confi
     applied,
   });
   expect(second.errors).toEqual({});
-  expect(applied.has("codex", "github")).toBe(false);
-  expect(applied.has("opencode", "github")).toBe(false);
-  expect(applied.has("qwen", "github")).toBe(false);
-  expect(applied.has("antigravity", "github")).toBe(true);
+  expect(applied.ownership("codex", "github")).toBeUndefined();
+  expect(applied.ownership("opencode", "github")).toBeUndefined();
+  expect(applied.ownership("qwen", "github")).toBeUndefined();
+  expect(applied.ownership("antigravity", "github")).toBeDefined();
 
   const codexCleaned = readFileSync(codexFile, "utf8");
   expect(codexCleaned).toContain("# User's own Codex configuration");
@@ -302,6 +306,47 @@ it("syncs MCP servers in each runtime's native format, preserves unrelated confi
   ).toBeUndefined();
   expect(JSON.parse(readFileSync(claudeFile, "utf8"))).toEqual(claudeOriginal);
 });
+
+it.each(["update", "uncheck", "remove"])(
+  "protects same-named user MCP entries after a configuration directory change during %s",
+  (action) => {
+    const home = mkdtempSync(join(tmpdir(), "yuki-mcp-moved-"));
+    dirs.push(home);
+    const applied = new McpAppliedStore(makeStore());
+    const row = rowOf({});
+    const original = join(home, ".claude.json");
+    const next = join(home, "another-account");
+    const nextFile = join(next, ".claude.json");
+    const userConfig = JSON.stringify({
+      mcpServers: { github: { command: "user-owned" } },
+    });
+    const input = {
+      row,
+      applied,
+      home,
+      wantedRuntimes: new Set(["claude"]),
+      nativeOwnedRuntimes: new Set<string>(),
+    };
+    expect(syncServerNative({ ...input, env: {} }).errors).toEqual({});
+    const before = readFileSync(original, "utf8");
+    mkdirSync(next);
+    writeFileSync(nextFile, userConfig);
+    const env = { CLAUDE_CONFIG_DIR: next };
+    const result =
+      action === "remove"
+        ? removeServerNative({ serverId: row.id, applied, home, env })
+        : syncServerNative({
+            ...input,
+            env,
+            wantedRuntimes:
+              action === "uncheck" ? new Set() : input.wantedRuntimes,
+          });
+    expect.soft(result.errors.claude).toBeDefined();
+    expect(readFileSync(nextFile, "utf8")).toBe(userConfig);
+    expect(readFileSync(original, "utf8")).toBe(before);
+    expect(applied.forServer(row.id)).toMatchObject([{ filePath: original }]);
+  },
+);
 
 it("refuses to overwrite conflicting user entries or corrupted config files", () => {
   const home = mkdtempSync(join(tmpdir(), "yuki-mcp-guard-"));
@@ -350,8 +395,8 @@ it("refuses to overwrite conflicting user entries or corrupted config files", ()
   expect(outcome.errors.codex).toBeDefined();
   expect(readFileSync(cursorFile, "utf8")).toBe(cursorBefore);
   expect(readFileSync(codexFile, "utf8")).toBe(brokenToml);
-  expect(applied.has("cursor", "docs")).toBe(false);
-  expect(applied.has("codex", "docs")).toBe(false);
+  expect(applied.ownership("cursor", "docs")).toBeUndefined();
+  expect(applied.ownership("codex", "docs")).toBeUndefined();
 
   // Antigravity (`serverUrl`) and Qwen (`httpUrl`) still succeeded cleanly.
   expect(outcome.errors.antigravity).toBeUndefined();
@@ -438,7 +483,7 @@ it("merges same-name servers across runtimes, folds equivalent cmd wrappers, and
   // Exactly ONE row for `postgres-core` and ONE row for `shared`.
   expect(servers.map((one) => one.name)).toEqual(["postgres-core", "shared"]);
 
-  const pg = servers.find((one) => one.name === "postgres-core")!;
+  const pg = expectPresent(servers.find((one) => one.name === "postgres-core"));
   expect(pg.from.map((place) => place.runtime)).toEqual(["claude", "cursor"]);
   expect(pg.others).toHaveLength(1);
   expect(pg.others[0]).toMatchObject({
@@ -453,7 +498,7 @@ it("merges same-name servers across runtimes, folds equivalent cmd wrappers, and
   });
 
   // `shared` merged Claude (`npx`) and Codex (`npx.cmd`) with no diff.
-  const shared = servers.find((one) => one.name === "shared")!;
+  const shared = expectPresent(servers.find((one) => one.name === "shared"));
   expect(shared.from.map((place) => place.runtime)).toEqual([
     "claude",
     "codex",

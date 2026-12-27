@@ -24,17 +24,21 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import {
-  type Clock,
-  type McpChild,
-  type SpawnSpec,
-  type Spawner,
+import type {
+  Clock,
+  McpChild,
+  SpawnSpec,
+  Spawner,
+  RemoteTool,
 } from "@yuki/machine-library/mcp/backend";
 import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
 import { startMcp } from "@yuki/machine-library/mcp";
-import type { RemoteTool } from "@yuki/machine-library/mcp/backend";
-import { createWire, type Wire } from "../src/pipe/wire-service";
-import { Store } from "../src/store";
+
+import {
+  createWire,
+  type WireTransport,
+} from "@yuki/host-core/pipe/wire-service";
+import { Store } from "@yuki/host-core/store";
 
 const migrations = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -89,7 +93,9 @@ function scripted(): {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
         // One that could not be started says nothing at all.
-        if (rpc.id === undefined || script.problem !== undefined) continue;
+        if (rpc.id === undefined || script.problem !== undefined) {
+          continue;
+        }
         if (script.exit !== undefined) {
           stderr.write(script.stderr ?? "");
           stdout.end();
@@ -115,18 +121,28 @@ function scripted(): {
       stdin,
       stdout,
       stderr,
-      kill: () => stdout.end(),
+      kill: () => {
+        stdout.end();
+      },
       onExit: (cb) => {
-        if (script.problem !== undefined)
-          setImmediate(() => cb(null, script.problem));
-        else stdout.on("close", () => cb(script.exit ?? 0));
+        if (script.problem !== undefined) {
+          setImmediate(() => {
+            cb(null, script.problem);
+          });
+        } else {
+          stdout.on("close", () => {
+            cb(script.exit ?? 0);
+          });
+        }
       },
     };
   };
   return {
     spawn,
     spawns: () => spawns,
-    set: (command, script) => byCommand.set(command, script),
+    set: (command, script) => {
+      byCommand.set(command, script);
+    },
   };
 }
 
@@ -136,9 +152,13 @@ function database(): Store {
   return new Store(db);
 }
 
-async function call<T>(wire: Wire, action: string, args: unknown): Promise<T> {
+async function call<T>(
+  wire: WireTransport,
+  action: string,
+  args: unknown,
+): Promise<T> {
   const frame: CallFrame = { op: "call", target: "mcp", action, args };
-  const outcome = await wire.registry.dispatch(frame, {
+  const outcome = await wire.dispatch(frame, {
     reply: () => undefined,
   });
   return outcome.result as T;
@@ -160,7 +180,9 @@ async function rpc(
     result?: unknown;
     error?: { message?: string };
   };
-  if (body.error !== undefined) throw new Error(body.error.message ?? "rpc");
+  if (body.error !== undefined) {
+    throw new Error(body.error.message ?? "rpc");
+  }
   return (body.result ?? {}) as Record<string, unknown>;
 }
 
@@ -171,16 +193,20 @@ function httpOf(
     (server): server is Extract<McpServer, { type: "http" }> =>
       "url" in server && server.type === "http",
   );
-  if (found === undefined) throw new Error("no hub entry");
+  if (found === undefined) {
+    throw new Error("no hub entry");
+  }
   return found;
 }
 
 /** The catalog as a page sees it now. */
-const views = (wire: Wire): McpServerView[] =>
+const views = (wire: WireTransport): McpServerView[] =>
   (wire.snapshot("mcp")?.sections.list ?? []) as McpServerView[];
-const named = (wire: Wire, name: string): McpServerView => {
+const named = (wire: WireTransport, name: string): McpServerView => {
   const one = views(wire).find((server) => server.name === name);
-  if (one === undefined) throw new Error(`no server named ${name}`);
+  if (one === undefined) {
+    throw new Error(`no server named ${name}`);
+  }
   return one;
 };
 
@@ -194,7 +220,7 @@ function saidOf(server: McpServerView | undefined): string {
 
 /** Add a command server ticked for one agent; its view. */
 async function add(
-  wire: Wire,
+  wire: WireTransport,
   args: Record<string, unknown>,
 ): Promise<McpServerView> {
   return (
@@ -211,9 +237,12 @@ const folders: string[] = [];
 
 afterEach(async () => {
   const all = running.splice(0);
-  for (const one of all) await one.stop();
-  for (const folder of folders.splice(0))
+  for (const one of all) {
+    await one.stop();
+  }
+  for (const folder of folders.splice(0)) {
     rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 function emptyHome(): string {
@@ -424,6 +453,50 @@ describe("asking servers for their tools", () => {
 });
 
 describe("the servers the runtimes have of their own", () => {
+  it("keeps a moved configuration visible and lets the user retry removal from the original location", async () => {
+    const home = emptyHome();
+    const env: Record<string, string> = {};
+    const wire = createWire();
+    const mcp = await startMcp({ store: database(), home, env, wire });
+    running.push(mcp);
+    const added = await add(wire, {
+      name: "github",
+      command: "from-yuki",
+      agents: ["runtime:claude"],
+    });
+    expect(added.syncedRuntimes).toEqual(["claude"]);
+    const other = emptyHome();
+    const userFile = join(other, ".claude.json");
+    const user = JSON.stringify({
+      mcpServers: { github: { command: "from-user" } },
+    });
+    writeFileSync(userFile, user);
+    env.CLAUDE_CONFIG_DIR = other;
+    expect(mcp.list()).toMatchObject([
+      {
+        id: added.id,
+        syncedRuntimes: [],
+        diffRuntimes: [
+          { runtime: "claude", file: userFile, command: "from-user" },
+        ],
+      },
+    ]);
+    await expect(call(wire, "remove", { id: added.id })).rejects.toThrow();
+    expect(mcp.list()).toMatchObject([
+      {
+        id: added.id,
+        syncErrors: { claude: expect.any(String) },
+      },
+    ]);
+    expect(readFileSync(userFile, "utf8")).toBe(user);
+    delete env.CLAUDE_CONFIG_DIR;
+    await call(wire, "remove", { id: added.id });
+    expect(mcp.list()).toEqual([]);
+    expect(readFileSync(join(home, ".claude.json"), "utf8")).not.toContain(
+      "github",
+    );
+  });
+
   it("merges native runtime servers into the unified list and syncs cross-runtime directly via update without deleting user-owned configs", async () => {
     const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
     folders.push(home);
@@ -525,7 +598,9 @@ describe("the servers the runtimes have of their own", () => {
     ]);
 
     // Directly share `keyed` (from Claude) to Pi by calling `update` on its native id!
-    if (keyed === undefined) throw new Error("keyed was not listed");
+    if (keyed === undefined) {
+      throw new Error("keyed was not listed");
+    }
     const sharedOut = await call<{ server: McpServerView }>(wire, "update", {
       id: keyed.id,
       agents: ["runtime:claude", "runtime:pi"],
@@ -686,7 +761,9 @@ describe("the servers the runtimes have of their own", () => {
 
     const wire = createWire();
     const pushedFrames: unknown[] = [];
-    wire.attachSink(({ frame }) => pushedFrames.push(frame));
+    wire.attachSink(({ frame }) => {
+      pushedFrames.push(frame);
+    });
     const fake = scripted();
     fake.set("s1", { tools: tools(1, "s1") });
     fake.set("s2", { tools: tools(1, "s2") });
@@ -883,7 +960,7 @@ describe("the sign-in", () => {
     const token = "oauth-access-token-secret-value";
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
-      if (url.endsWith("/upstream"))
+      if (url.endsWith("/upstream")) {
         return new Response(null, {
           status: 401,
           headers: {
@@ -891,17 +968,21 @@ describe("the sign-in", () => {
               'Bearer resource_metadata="http://127.0.0.1/meta"',
           },
         });
-      if (url.endsWith("/meta"))
+      }
+      if (url.endsWith("/meta")) {
         return Response.json({
           authorization_servers: ["http://127.0.0.1/as"],
         });
-      if (url.includes("oauth-authorization-server"))
+      }
+      if (url.includes("oauth-authorization-server")) {
         return Response.json({
           authorization_endpoint: "http://127.0.0.1/authorize",
           token_endpoint: "http://127.0.0.1/token",
         });
-      if (url.endsWith("/token"))
+      }
+      if (url.endsWith("/token")) {
         return Response.json({ access_token: token, token_type: "Bearer" });
+      }
       return new Response("missing", { status: 404 });
     };
     const wire = createWire();
@@ -934,7 +1015,9 @@ describe("the sign-in", () => {
     );
     expect([200, 302]).toContain(came.status);
     // Said on the row, with nothing of the token.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
     expect(named(wire, "remote")).toMatchObject({
       auth: "signed_in",
       signIn: null,
@@ -951,7 +1034,9 @@ describe("Discover", () => {
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
       asked.push(url);
-      if (fail) return new Response("down", { status: 500 });
+      if (fail) {
+        return new Response("down", { status: 500 });
+      }
       return Response.json({
         servers: [
           {
