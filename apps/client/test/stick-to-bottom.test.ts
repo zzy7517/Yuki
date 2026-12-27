@@ -538,3 +538,72 @@ test("virtual-list scrollTop jitter on the send layout frame does not detach, wh
   expect(userScroll.detachedByUser).toBe(true);
   expect(scroller.snapshot().sticking).toBe(false);
 });
+
+test("V3: content growth reported before the first onScroll never falsely detaches", () => {
+  // Sequence 1: initial layout + content size, then growth via onContentSizeChange before any onScroll.
+  const scroller = createStickToBottom();
+  scroller.onLayout(100);
+  scroller.onContentSizeChange(200);
+  expect(scroller.onContentSizeChange(224)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  const first = scroller.onScroll({
+    scrollTop: 100,
+    contentHeight: 224,
+    viewportHeight: 100,
+  });
+  expect(first.detachedByUser).toBe(false);
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Sequence 2: onContentSizeChange arrives before any onLayout or onScroll (fresh start).
+  const fresh = createStickToBottom();
+  expect(fresh.onContentSizeChange(230)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  const freshFirst = fresh.onScroll({
+    scrollTop: 100,
+    contentHeight: 230,
+    viewportHeight: 100,
+  });
+  expect(freshFirst.detachedByUser).toBe(false);
+  expect(fresh.snapshot().sticking).toBe(true);
+
+  // Contrast: if the user actually scrolls up 40pt on top of 24pt pre-scroll growth, still detaches.
+  const scrolled = createStickToBottom();
+  scrolled.onLayout(100);
+  scrolled.onContentSizeChange(200);
+  scrolled.onContentSizeChange(224);
+  const up = scrolled.onScroll({
+    scrollTop: 60,
+    contentHeight: 224,
+    viewportHeight: 100,
+  });
+  expect(up.detachedByUser).toBe(true);
+  expect(scrolled.snapshot().sticking).toBe(false);
+});
+
+test("V20: scrolling up after viewport expansion without an intermediate onScroll still detaches", () => {
+  const scroller = createStickToBottom();
+  // First scroll establishes baseline at scrollTop = 60, content = 200, viewport = 100.
+  scroller.onScroll({
+    scrollTop: 60,
+    contentHeight: 200,
+    viewportHeight: 100,
+  });
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Viewport expands 100 -> 140 while scrollTop stays at 60 (distance becomes 0, no onScroll emitted).
+  scroller.onLayout(140);
+  expect(scroller.snapshot().distanceFromEnd).toBe(0);
+
+  // User scrolls up 40pt (60 -> 20, distance = 40 >= 24): must detach immediately.
+  const res = scroller.onScroll({
+    scrollTop: 20,
+    contentHeight: 200,
+    viewportHeight: 140,
+  });
+  expect(res.detachedByUser).toBe(true);
+  expect(scroller.snapshot().sticking).toBe(false);
+});
