@@ -114,9 +114,7 @@ export function UsagePriceDialog(props: {
           cacheWrite1h,
         },
       );
-      if (saved) {
-        props.onSaved(saved);
-      }
+      props.onSaved(saved);
       props.onClose();
     } catch (err) {
       error.set(

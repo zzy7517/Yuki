@@ -1,8 +1,4 @@
-import type {
-  SkillProbeView,
-  SkillView,
-  SkillCandidateView,
-} from "@yuki/client-contracts";
+import type { SkillProbeView, SkillView } from "@yuki/client-contracts";
 import { type TextStyle, signal, View, windowSize, type JSX } from "nsh";
 
 import { uiText } from "../../../i18n";
@@ -37,6 +33,9 @@ import { Failure, skillFailure, type SkillFailure } from "./failure";
 /** Up to this many new skills are all chosen when they are found. */
 const ALL_CHOSEN = 3;
 
+const formHeight = (): number =>
+  Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
+
 /**
  * Add skills to the library from wherever they are: one box takes a folder on this computer
  * (typed, or walked to with the folder browser), `owner/repo`, or any address a repository is
@@ -64,8 +63,6 @@ export function AddSkillDialog(props: {
   const failure = signal<SkillFailure | undefined>();
   /** The folder browser stands in for the form while a folder is walked to. */
   const browsing = signal(false);
-  const formHeight = (): number =>
-    Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
   /** A path or an address is machine text: the field takes the monospace face. */
   const field = (): TextStyle => ({
     fontFamily: monoFontFamily(fonts()),
@@ -74,9 +71,6 @@ export function AddSkillDialog(props: {
     paddingHorizontal: space[12],
     borderColor: c().strong,
   });
-  const candidates = (): SkillCandidateView[] => found()?.candidates ?? [];
-  const fresh = (): SkillCandidateView[] =>
-    candidates().filter((one) => !one.inLibrary);
   const busy = (): boolean => looking() || adding();
 
   async function look(): Promise<void> {

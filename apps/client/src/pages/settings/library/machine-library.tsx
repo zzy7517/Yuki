@@ -92,7 +92,7 @@ function Pages(props: Props & { machine?: MachineView }): JSX.Element {
   const targets = computed(() => {
     const machine = props.machine;
     if (!machine) {
-      return undefined;
+      return;
     }
     return (props.listing.runtimes(machine) ?? [])
       .filter(
@@ -164,10 +164,8 @@ function Connected(props: Props & { machine: MachineView }): JSX.Element {
   const target = props.target;
   const snapshot = signal<Record<string, unknown>>();
   const error = signal<string>();
-  const section = <T,>(name: string, key: string): T | undefined =>
-    name === target
-      ? (snapshot()?.[key] as T | undefined)
-      : host.section<T>(name, key);
+  const section: typeof host.section = (name: string, key: string): unknown =>
+    name === target ? snapshot()?.[key] : host.section(name, key);
   const list = <T,>(name: string, key = "list"): T[] =>
     section<T[]>(name, key) ?? [];
   let connection = 0;

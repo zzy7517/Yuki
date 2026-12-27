@@ -517,33 +517,49 @@ export function SkillSettings(props: {
   });
   const added = (one: MarketCard): boolean =>
     one.have !== null || skills().some((mine) => mine.name === one.name);
-  const take = (one: MarketCard): void => {
+  const take = async (one: MarketCard): Promise<void> => {
     if (one.by === null || taking().includes(one.id)) {
       return;
     }
     taking.set([...taking(), one.id]);
-    void host
-      .call("skills", "install", {
+    try {
+      const result = await host.call("skills", "install", {
         from: { kind: "git", url: one.by, ref: null },
         keys: [one.name],
-      })
-      .then(
-        (result) => {
-          for (const miss of result.failed) {
-            notify({ title: miss.why });
-          }
-          if (result.skills[0]) {
-            selectedId.set(result.skills[0].id);
-            detailMode.set("item");
-          }
-        },
-        (problem: unknown) => {
-          say(problem);
-        },
-      )
-      .finally(() => {
-        taking.set(taking().filter((id) => id !== one.id));
       });
+      for (const miss of result.failed) {
+        notify({ title: miss.why });
+      }
+      const first = result.skills.at(0);
+      if (first !== undefined) {
+        selectedId.set(first.id);
+        detailMode.set("item");
+      }
+    } catch (error) {
+      say(error);
+    } finally {
+      taking.set(taking().filter((id) => id !== one.id));
+    }
+  };
+
+  const detailActions = (): JSX.Element | undefined => {
+    if (split() || detailMode() !== "item") {
+      return undefined;
+    }
+    const skill = activeSkill();
+    if (skill === undefined || skill.origin === "native") {
+      return undefined;
+    }
+    return (
+      <Button
+        label={uiText("edit")}
+        size={control.md}
+        disabled={skill.missing}
+        onPress={() => {
+          editing.set(skill.id);
+        }}
+      />
+    );
   };
 
   const checked = (): boolean =>
@@ -612,7 +628,7 @@ export function SkillSettings(props: {
             busy={taking().includes(one.id)}
             disabled={!host.can("skills.install") || one.by === null}
             onPress={() => {
-              take(one);
+              void take(one);
             }}
           />
         </If>
@@ -644,21 +660,7 @@ export function SkillSettings(props: {
             ? uiText("mcpDiscover")
             : activeSkill()?.name
         }
-        detailHeaderActions={
-          !split() &&
-          detailMode() === "item" &&
-          activeSkill() &&
-          activeSkill()!.origin !== "native" ? (
-            <Button
-              label={uiText("edit")}
-              size={control.md}
-              disabled={activeSkill()!.missing}
-              onPress={() => {
-                editing.set(activeSkill()!.id);
-              }}
-            />
-          ) : undefined
-        }
+        detailHeaderActions={detailActions()}
         onCloseDetail={closeMobileDetail}
         listActions={
           <>
@@ -1017,8 +1019,9 @@ export function SkillSettings(props: {
           phone={phone()}
           onAdded={(addedSkills) => {
             adding.set(false);
-            if (addedSkills[0]) {
-              selectSkill(addedSkills[0].id);
+            const first = addedSkills.at(0);
+            if (first !== undefined) {
+              selectSkill(first.id);
             }
           }}
           onClose={() => {

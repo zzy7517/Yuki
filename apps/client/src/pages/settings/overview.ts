@@ -367,8 +367,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     target,
     machineState,
     online,
-    missingView: () => (viewId() ?? "") !== "" && !viewed(),
-    missingTarget: () => (editId() ?? "") !== "" && !target(),
+    missingView: (): boolean => (viewId() ?? "") !== "" && !viewed(),
+    missingTarget: (): boolean => (editId() ?? "") !== "" && !target(),
   };
   // The phone directory can show the only local library before an editor
   // opens. Do not pin an implicit edit target or substitute a removed one.

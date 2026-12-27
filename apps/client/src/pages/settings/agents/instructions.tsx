@@ -21,6 +21,13 @@ const createHeight = 240;
 const editHeight = 192;
 
 const agentInstructionsLimit = 10_000;
+
+const instructionsHelp = (): string =>
+  localizedText(
+    "Added to the agent's context. Changes take effect when idle, without interrupting active replies.",
+    "添加到智能体的上下文。修改会在它空闲时生效，正在进行的回复不受影响。",
+  );
+
 export function AgentInstructions(props: { form: AgentForm }): JSX.Element {
   const { creating, instructions, saved, phoneEditor } = props.form;
   const c = colors();
@@ -29,11 +36,6 @@ export function AgentInstructions(props: { form: AgentForm }): JSX.Element {
     Math.max(agentInstructionsLimit, saved?.instructions.length ?? 0);
   const count = (): string =>
     `${instructions().length.toLocaleString(formatLocale())} / ${agentInstructionsLimit.toLocaleString(formatLocale())}`;
-  const instructionsHelp = (): string =>
-    localizedText(
-      "Added to the agent's context. Changes take effect when idle, without interrupting active replies.",
-      "添加到智能体的上下文。修改会在它空闲时生效，正在进行的回复不受影响。",
-    );
   return (
     <If
       when={creating}

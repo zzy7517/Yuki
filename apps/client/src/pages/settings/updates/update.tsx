@@ -8,7 +8,7 @@ import { type JSX, effect, platform, signal, untracked, View } from "nsh";
 
 import { Spinner } from "../../../ui/spinner";
 
-import { uiText, useText } from "../../../i18n";
+import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { hostDisplayOrigin } from "../../../services/host-storage-key";
 import {

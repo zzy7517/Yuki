@@ -66,19 +66,19 @@ export function SkillFiles(props: {
       props.onRead(path);
     }
   };
+  async function listFiles(id: string): Promise<void> {
+    try {
+      const result = await host.call("skills", "files", { id });
+      files.set(result.files);
+    } catch {
+      files.set([]);
+    }
+  }
   effect(() => {
     const id = props.skillId;
-    untracked(
-      () =>
-        void host.call("skills", "files", { id }).then(
-          (result) => {
-            files.set(result.files);
-          },
-          () => {
-            files.set([]);
-          },
-        ),
-    );
+    untracked(() => {
+      void listFiles(id);
+    });
   });
   return (
     <SettingCell>

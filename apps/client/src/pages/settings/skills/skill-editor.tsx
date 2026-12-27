@@ -1,6 +1,5 @@
 import {
   type TextStyle,
-  cleanup,
   effect,
   keymap,
   signal,

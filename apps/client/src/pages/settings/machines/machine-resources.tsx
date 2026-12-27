@@ -349,7 +349,7 @@ function SessionResourceRow(props: {
     return parts.join(" · ");
   };
   const clickable = (): boolean =>
-    Boolean(props.session.taskId && props.onTask);
+    (props.session.taskId ?? "") !== "" && props.onTask !== undefined;
   const openTask = (): void => {
     if (
       props.session.taskId !== undefined &&
@@ -452,6 +452,17 @@ function SessionResourceRow(props: {
   );
 }
 
+const cpuValueText = (res: MachineResourcesView): string =>
+  res.cpu.percent !== null && res.cpu.usedCores !== null
+    ? uiText("machineResourceCpuDetail", {
+        percent: res.cpu.percent,
+        used: res.cpu.usedCores.toFixed(1).replace(/\.0$/u, ""),
+        cores: res.cpu.logicalCores,
+      })
+    : uiText("machineResourceCpuCores", {
+        cores: res.cpu.logicalCores,
+      });
+
 /**
  * Detail-dialog resource block shared by `MachineDetail` and `SshDetailsDialog`.
  *
@@ -527,17 +538,6 @@ export function MachineResourcePanel(props: {
     const current = machine();
     return current ? alertNotice(current) : null;
   });
-
-  const cpuValueText = (res: MachineResourcesView): string =>
-    res.cpu.percent !== null && res.cpu.usedCores !== null
-      ? uiText("machineResourceCpuDetail", {
-          percent: res.cpu.percent,
-          used: res.cpu.usedCores.toFixed(1).replace(/\.0$/u, ""),
-          cores: res.cpu.logicalCores,
-        })
-      : uiText("machineResourceCpuCores", {
-          cores: res.cpu.logicalCores,
-        });
 
   const memValueText = (res: MachineResourcesView): string =>
     uiText("machineResourceMemDetail", {

@@ -52,6 +52,13 @@ const footerHeight = 56;
 /** A row of one alias in the picker: a name, its address, and maybe its key. */
 const aliasRowHeight = 64;
 
+const addressOf = (one: SshConfigHostView): string =>
+  sshAddress({
+    host: one.hostname,
+    port: one.port,
+    username: one.username,
+  });
+
 /**
  * Add an SSH host, or edit one (after orca's Add SSH host): a name, the host or an ssh config
  * alias, the user, the port, an identity file (empty is the agent's), and under Advanced a
@@ -309,12 +316,6 @@ export function SshHostForm(props: {
         )
       : all;
   };
-  const addressOf = (one: SshConfigHostView): string =>
-    sshAddress({
-      host: one.hostname,
-      port: one.port,
-      username: one.username,
-    });
   const title = (): string =>
     page() === "config"
       ? uiText("sshConfigPickerTitle")

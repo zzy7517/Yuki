@@ -40,6 +40,9 @@ const footerHeight = 52;
 const editorTabs = ["general", "instructions"] as const;
 type AgentTab = (typeof editorTabs)[number];
 
+const tabLabel = (value: AgentTab): string =>
+  value === "general" ? localizedText("General", "常规") : uiText(value);
+
 export function AgentEditor(props: AgentEditorProps): JSX.Element {
   const c = colors();
   const form = createAgentForm(props);
@@ -96,9 +99,6 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
       </If>
     );
   }
-
-  const tabLabel = (value: AgentTab): string =>
-    value === "general" ? localizedText("General", "常规") : uiText(value);
   return (
     <Modal
       title={title()}

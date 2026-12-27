@@ -152,7 +152,7 @@ export function RustAccelerationPanel(props: {
           }
         },
         (problem) => {
-          if (current === generation && alive && online) {
+          if (current === generation && alive) {
             failure.set(problemText(problem, host.names));
           }
         },
@@ -207,8 +207,8 @@ export function RustAccelerationPanel(props: {
       localView.set(result.host);
       if (
         result.host.probe?.activeVersion !== undefined &&
-        result.host.probe?.activeVersion !== null &&
-        result.host.probe?.activeVersion !== ""
+        result.host.probe.activeVersion !== null &&
+        result.host.probe.activeVersion !== ""
       ) {
         showToast({
           title: uiText("rustAccelInstalledToast", {
@@ -285,8 +285,8 @@ export function RustAccelerationPanel(props: {
       localView.set(result.host);
       if (
         result.host.probe?.activeVersion !== undefined &&
-        result.host.probe?.activeVersion !== null &&
-        result.host.probe?.activeVersion !== ""
+        result.host.probe.activeVersion !== null &&
+        result.host.probe.activeVersion !== ""
       ) {
         showToast({
           title: uiText("rustAccelRolledBackToast", {
@@ -521,7 +521,9 @@ export function RustAccelerationPanel(props: {
               disabled={busy() !== ""}
               onPress={() => void refresh(true)}
             />
-            <If when={probe()?.supported && probe()?.installed !== true}>
+            <If
+              when={probe()?.supported === true && probe()?.installed !== true}
+            >
               <Button
                 label={
                   busy() === "install"

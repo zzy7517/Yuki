@@ -198,7 +198,7 @@ export function AgentFilter(props: {
   /** How many rows the page has for a target, or for every target (`undefined`). */
   count: (id: string | undefined) => number;
   value: () => string | undefined;
-  onChange: (id: string | undefined) => void;
+  onChange: (id?: string) => void;
 }): JSX.Element {
   const chosen = (): ChipAgent | undefined =>
     props.agents.find((one) => one.id === props.value());
@@ -233,7 +233,7 @@ export function AgentFilter(props: {
         detail={String(props.count(undefined))}
         checked={chosen() === undefined}
         onSelect={() => {
-          props.onChange(undefined);
+          props.onChange();
         }}
       />
       <Each of={props.agents} key={(one) => one.id}>

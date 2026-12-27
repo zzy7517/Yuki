@@ -17,7 +17,9 @@ export function holdHostWhile(busy: () => boolean): void {
       locks.update((count) => count + 1);
     });
     cleanup(() => {
-      untracked(() => locks.update((count) => count - 1));
+      untracked(() => {
+        locks.update((count) => count - 1);
+      });
     });
   });
 }

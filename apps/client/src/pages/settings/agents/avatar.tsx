@@ -60,7 +60,7 @@ export function createAvatarDraw(agentId: string) {
     }
   });
 
-  function wear(next: string): void {
+  async function wear(next: string): Promise<void> {
     if (next === worn()) {
       return;
     }
@@ -73,24 +73,20 @@ export function createAvatarDraw(agentId: string) {
         easing: motion.open,
       });
     }
-    host
-      .call<AgentResults["update"]>("agents", "update", {
+    try {
+      await host.call<AgentResults["update"]>("agents", "update", {
         agentId,
         avatarSeed: next,
-      })
-      .then(
-        () => {
-          confirmed.set(next);
-        },
-        (problem: unknown) => {
-          // A later avatar has taken its place: that one's answer settles it.
-          if (untracked(pending) !== next) {
-            return;
-          }
-          pending.set(null);
-          failure.set(problemText(problem));
-        },
-      );
+      });
+      confirmed.set(next);
+    } catch (error) {
+      // A later avatar has taken its place: that one's answer settles it.
+      if (untracked(pending) !== next) {
+        return;
+      }
+      pending.set(null);
+      failure.set(problemText(error));
+    }
   }
 
   return { agentId, worn, failure, opacity, wear };
@@ -124,7 +120,7 @@ export function AvatarRow(props: {
         maxDimension: pictureSide,
         quality: 0.85,
       });
-      const image = picked[0];
+      const image = picked.at(0);
       if (!image) {
         return;
       }
@@ -133,7 +129,7 @@ export function AvatarRow(props: {
         showToast({ title: unreadable, tone: "red" });
         return;
       }
-      draw.wear(imageSeed(await pictureDataUrl(image.file)));
+      void draw.wear(imageSeed(await pictureDataUrl(image.file)));
     } catch (problem) {
       showToast({
         title: unreadable,
@@ -185,7 +181,7 @@ export function AvatarRow(props: {
           size={buttonSize}
           disabled={kind() === "default" || kind() === "runtime"}
           onPress={() => {
-            draw.wear(runtimeSeed);
+            void draw.wear(runtimeSeed);
           }}
         />
       </View>

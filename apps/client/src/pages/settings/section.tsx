@@ -134,7 +134,7 @@ export function EntityRow(props: {
   accessibilityLabel?: string;
 }): JSX.Element {
   const c = colors();
-  const hasMenu = (): boolean => Boolean(props.menu && props.stacked !== true);
+  const hasMenu = (): boolean => Boolean(props.menu) && props.stacked !== true;
   const trailingHeight = (): 24 | 28 => (props.stacked === true ? 28 : 24);
   const title = (): JSX.Element => (
     <Label

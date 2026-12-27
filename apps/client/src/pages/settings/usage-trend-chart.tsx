@@ -228,7 +228,10 @@ export function UsageStackedAreaCard(props: {
   };
 
   const bucketHint = (bucketIdx: number): string[] => {
-    const bucket = props.trend.buckets[bucketIdx];
+    if (bucketIdx < 0) {
+      return [];
+    }
+    const bucket = props.trend.buckets.at(bucketIdx);
     if (!bucket) {
       return [];
     }

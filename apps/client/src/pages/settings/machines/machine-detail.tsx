@@ -79,8 +79,8 @@ export function MachineDetail(props: {
       `#${task.number}`,
       host.people().find((agent) => agent.id === agentId)?.name,
       run?.startedAt !== undefined &&
-      run?.startedAt !== null &&
-      Boolean(run?.startedAt)
+      run.startedAt !== null &&
+      Boolean(run.startedAt)
         ? relativeTime(run.startedAt)
         : undefined,
     ]

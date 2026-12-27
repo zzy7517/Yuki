@@ -3,7 +3,6 @@ import {
   type JSX,
   type TextStyle,
   computed,
-  openUrl,
   signal,
   View,
   windowSize,
@@ -341,13 +340,13 @@ export function ServerForm(props: {
             ticked={draft().agents}
             blocked={(id) => {
               if (
-                existing?.diffRuntimes?.length === undefined ||
-                !Boolean(existing?.diffRuntimes?.length)
+                existing?.diffRuntimes === undefined ||
+                existing.diffRuntimes.length === 0
               ) {
-                return undefined;
+                return;
               }
               if (draft().name.trim() !== existing.name) {
-                return undefined;
+                return;
               }
               const target = props.agents.find((agent) => agent.id === id);
               if (!id.startsWith("runtime:")) {
@@ -500,9 +499,9 @@ export function ServerForm(props: {
 function MissingValue(props: { row: KeyValue | undefined }): JSX.Element {
   return (
     <If when={props.row}>
-      {(row) => (
+      {(entry) => (
         <Label variant="small" tone="red">
-          {uiText("mcpValueRequired", { name: row().name })}
+          {uiText("mcpValueRequired", { name: entry().name })}
         </Label>
       )}
     </If>
@@ -525,7 +524,7 @@ export function KeyValueEditor(props: {
     const next = props.rows.map((one, index) =>
       index === at ? { ...one, ...patch } : { ...one },
     );
-    const last = next[next.length - 1];
+    const last = next.at(-1);
     if (last === undefined || last.name !== "" || last.value !== "") {
       next.push(noLine());
     }

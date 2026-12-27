@@ -99,7 +99,7 @@ export function serverWrites(
       : [{ action: "add", args }];
   }
 
-  if (!imports.length) {
+  if (imports.length === 0) {
     return "json";
   }
   const names = imports.map(launchName);

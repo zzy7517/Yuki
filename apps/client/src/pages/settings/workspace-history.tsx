@@ -22,6 +22,19 @@ import { formatDuration } from "../../usage/format";
 
 type Runs = WorkspaceSections["report"]["runs"];
 
+const summary = (run: Runs[number]): string =>
+  uiText("cleanupCounts", {
+    removed: run.counts.removed,
+    kept: run.counts.kept,
+    failed: run.counts.failed,
+  });
+
+const time = (run: Runs[number]): string =>
+  new Intl.DateTimeFormat(formatLocale(), {
+    dateStyle: "short",
+    timeStyle: "medium",
+  }).format(new Date(run.startedAt));
+
 /** A read-only view of completed cleanups, newest first. A new report can evict the oldest id. */
 export function WorkspaceHistory(props: {
   runs: Runs;
@@ -31,17 +44,6 @@ export function WorkspaceHistory(props: {
   const selected = signal("");
   const current = (): WorkspaceCleanupRun | undefined =>
     props.runs.find((run) => run.id === selected());
-  const summary = (run: Runs[number]): string =>
-    uiText("cleanupCounts", {
-      removed: run.counts.removed,
-      kept: run.counts.kept,
-      failed: run.counts.failed,
-    });
-  const time = (run: Runs[number]): string =>
-    new Intl.DateTimeFormat(formatLocale(), {
-      dateStyle: "short",
-      timeStyle: "medium",
-    }).format(new Date(run.startedAt));
   return (
     <Modal
       title={uiText("workspacesReport")}

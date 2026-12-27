@@ -582,7 +582,7 @@ function UsageCalendarHeatmap(props: {
                     key={(week) => week[dow()]!.day}
                   >
                     {(week, col) => {
-                      const cell = (): UsageCalendarCell => week()[dow()]!;
+                      const cell = (): UsageCalendarCell => week()[dow()];
                       const selected = (): boolean =>
                         props.selectedDay === cell().day;
                       const aria = (): string =>

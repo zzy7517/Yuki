@@ -247,7 +247,7 @@ function named(rows: readonly KeyValue[]): Record<string, string> {
     }
     if (row.value !== "") {
       out[name] = row.value;
-    } else if (row.saved && out[name] === undefined) {
+    } else if (row.saved && !Object.hasOwn(out, name)) {
       out[name] = "";
     }
   }
@@ -531,6 +531,11 @@ function objectOf(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function commandLaunch(text: string): { command: string; args: string[] } {
+  const [command, ...args] = splitArgs(text);
+  return { command, args };
+}
+
 /**
  * The servers in what was pasted: a `.mcp.json` or a map of names to servers, one server with
  * or without a name, a command line or an address on its own. Empty where there are none.
@@ -542,17 +547,14 @@ export function readServers(text: string): Launch[] {
   }
   if (!/^[[{]/u.test(trimmed)) {
     // A name and its server, as one line of a map is written; or a command line; or an address.
-    const named = /^"([^"]+)"\s*:\s*(\{[\s\S]*\})$/u.exec(trimmed);
-    if (named) {
+    const isNamed = /^"([^"]+)"\s*:\s*(\{[\s\S]*\})$/u.exec(trimmed);
+    if (isNamed) {
       trimmed = `{${trimmed}}`;
     } else {
       const one = launchOfJson(
         /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)
           ? { url: trimmed }
-          : (([first, ...rest]): { command: string; args: string[] } => ({
-              command: first,
-              args: rest,
-            }))(splitArgs(trimmed)),
+          : commandLaunch(trimmed),
       );
       return one ? [{ name: "", ...one }] : [];
     }

@@ -126,6 +126,23 @@ function MetricCell(props: {
   );
 }
 
+const counts = (d: UsageSummaryMetrics): string =>
+  [
+    uiText("usageRequests", { count: d.requests }),
+    uiText("usageFailedCount", { count: d.failed }),
+    uiText("usageCacheHitShort", { rate: formatHitRateValue(d.hitRate) }),
+  ].join(" · ");
+
+const caption = (e: Entry): string =>
+  [
+    e.model?.provider,
+    e.data.unpriced
+      ? uiText("usageUnpricedCount", { count: e.data.unpriced })
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
 export function UsageRanking(props: {
   dashboard: UsageDashboard;
   metric: UsageMetricKey;
@@ -190,28 +207,12 @@ export function UsageRanking(props: {
   const maxCost = computed(() =>
     Math.max(0, ...entries().map((e) => e.data.cost ?? 0)),
   );
-
-  const counts = (d: UsageSummaryMetrics): string =>
-    [
-      uiText("usageRequests", { count: d.requests }),
-      uiText("usageFailedCount", { count: d.failed }),
-      uiText("usageCacheHitShort", { rate: formatHitRateValue(d.hitRate) }),
-    ].join(" · ");
   const values = (e: Entry): string =>
     [
       tokens(e.data.displayTokens),
       formatCost(e.data.cost, e.data.unpriced, formatLocale()),
       counts(e.data),
     ].join(" · ");
-  const caption = (e: Entry): string =>
-    [
-      e.model?.provider,
-      e.data.unpriced
-        ? uiText("usageUnpricedCount", { count: e.data.unpriced })
-        : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
   const fields = () => ({ ...row, gap: compact() ? space[8] : space[16] });
   return (
     <View style={{ gap: space[8] }}>
@@ -280,14 +281,14 @@ export function UsageRanking(props: {
           <Each of={entries()} key={(e) => e.id}>
             {(entry) => {
               const data = (): UsageSummaryMetrics => entry().data;
-              const price = (): JSX.Element => (
+              const price = (model: UsageModelRow): JSX.Element => (
                 <View style={{ width: actionWidth, alignItems: "flex-end" }}>
                   <Button
                     tone="ghost"
                     size={control.lg}
-                    label={props.priceLabel(entry().model!)}
+                    label={props.priceLabel(model)}
                     onPress={() => {
-                      props.onPrice(entry().model!);
+                      props.onPrice(model);
                     }}
                   />
                 </View>
@@ -380,14 +381,16 @@ export function UsageRanking(props: {
                         />
                       </If>
                     </View>
-                    <If when={!compact() && entry().model}>{price()}</If>
+                    <If when={compact() ? undefined : entry().model}>
+                      {(model) => price(model())}
+                    </If>
                   </View>
                   <If when={compact()}>
                     <View style={{ ...row, paddingBottom: space[8] }}>
                       <Label variant="caption" tone="muted" style={grow}>
                         {counts(data())}
                       </Label>
-                      <If when={entry().model}>{price()}</If>
+                      <If when={entry().model}>{(model) => price(model())}</If>
                     </View>
                   </If>
                 </View>

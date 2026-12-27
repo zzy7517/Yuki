@@ -34,7 +34,6 @@ import {
   ActionMenu,
   Button,
   colors,
-  Field,
   focusRing,
   Icon,
   Label,
@@ -293,7 +292,11 @@ function SshHostRow(props: {
           size={control.sm}
           disabled={status().verb === "connecting"}
           onPress={() => {
-            status().verb === "details" ? props.openDetails() : void toggle();
+            if (status().verb === "details") {
+              props.openDetails();
+            } else {
+              void toggle();
+            }
           }}
         />
       </View>

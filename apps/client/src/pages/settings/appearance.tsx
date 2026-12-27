@@ -190,6 +190,8 @@ function say(message: string, values: Record<string, string>): string {
   );
 }
 
+const hasLocalThemes = (): boolean => localThemes().length > 0;
+
 export function Appearance(
   props: AppearanceProps & { phone: boolean; header?: JSX.Element },
 ): JSX.Element {
@@ -255,7 +257,6 @@ export function Appearance(
   }
   const mode = (): "light" | "dark" =>
     props.theme === "system" ? colorScheme() : props.theme;
-  const hasLocalThemes = (): boolean => localThemes().length > 0;
   const tiles = (): JSX.Element[] => {
     // With only the built-in pair, the previews directly choose a mode.
     if (!hasLocalThemes()) {
@@ -430,8 +431,12 @@ export function Appearance(
             hint={text("picturesInMessagesHint")}
             choices={pictureModes}
             value={pictures.mode()}
-            name={(mode) =>
-              text(mode === "compact" ? "picturesCompact" : "picturesExpanded")
+            name={(selectedMode) =>
+              text(
+                selectedMode === "compact"
+                  ? "picturesCompact"
+                  : "picturesExpanded",
+              )
             }
             set={pictures.set}
           />

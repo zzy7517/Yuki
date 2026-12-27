@@ -35,7 +35,7 @@ import { SettingsPageContainer } from "../layout";
 import { emptyStyle, EntityRow, leadingBoxWidth, LetterBox } from "../section";
 import { useMachineUsage } from "../machine-usage";
 import { addLocalDays, localDayKey } from "../../../usage";
-import { tokens } from "../setting-row";
+import { tokens } from "../agents/row-model";
 
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";

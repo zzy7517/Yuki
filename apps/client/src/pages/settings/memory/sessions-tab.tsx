@@ -123,6 +123,7 @@ export function MemorySessionsTab(props: {
   let searchEpoch = 0;
   let readerEpoch = 0;
   let closed = false;
+  const isClosed = (): boolean => closed;
   cleanup(() => {
     closed = true;
     clearTimeout(timer);
@@ -195,15 +196,15 @@ export function MemorySessionsTab(props: {
         fromSeq: 1,
         toSeq: PAGE_SIZE,
       });
-      if (!closed && epoch === readerEpoch) {
+      if (!isClosed() && epoch === readerEpoch) {
         transcript.set(doc);
       }
     } catch {
-      if (!closed && epoch === readerEpoch) {
+      if (!isClosed() && epoch === readerEpoch) {
         failed.set(true);
       }
     } finally {
-      if (!closed && epoch === readerEpoch) {
+      if (!isClosed() && epoch === readerEpoch) {
         loading.set(false);
       }
     }
@@ -228,7 +229,7 @@ export function MemorySessionsTab(props: {
         fromSeq: cur.nextFromSeq,
         toSeq: cur.nextFromSeq + PAGE_SIZE - 1,
       });
-      if (closed || epoch !== readerEpoch) {
+      if (isClosed() || epoch !== readerEpoch) {
         return;
       }
       const seen = new Set(cur.events.map((e) => e.seq));
@@ -239,7 +240,7 @@ export function MemorySessionsTab(props: {
     } catch {
       // Keep already-loaded messages visible.
     } finally {
-      if (!closed && epoch === readerEpoch) {
+      if (!isClosed() && epoch === readerEpoch) {
         loadingMore.set(false);
       }
     }
@@ -264,7 +265,7 @@ export function MemorySessionsTab(props: {
         fullTexts.set({ ...fullTexts(), [ev.id]: slice.text });
       }
     } finally {
-      if (!closed && epoch === readerEpoch) {
+      if (!isClosed() && epoch === readerEpoch) {
         expandingId.set(null);
       }
     }

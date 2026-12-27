@@ -129,6 +129,12 @@ function formatUnmountSummary(result: WorkspacesUnmountFinishedResult): string {
   return [head, ...details].filter((part) => part !== "").join(" · ");
 }
 
+const time = (at: number): string =>
+  new Intl.DateTimeFormat(formatLocale(), {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(at));
+
 export function WorkspaceSettings(props: {
   phone?: boolean;
   machineId?: string;
@@ -141,7 +147,9 @@ export function WorkspaceSettings(props: {
   const working = signal<"scan" | "runNow">();
   const unmounting = signal<string>();
   const unmountResults = signal<Record<string, string>>({});
-  holdHostWhile(() => saving() || !!working() || (unmounting() ?? "") !== "");
+  holdHostWhile(
+    () => saving() || working() !== undefined || (unmounting() ?? "") !== "",
+  );
   const showHistory = signal(false);
   const picked = signal<readonly string[]>([]);
   // Hello carries a snapshot; without a subscription the page keeps that copy and misses every
@@ -227,11 +235,6 @@ export function WorkspaceSettings(props: {
       ...(toastTone !== undefined ? { tone: toastTone } : {}),
     });
   }
-  const time = (at: number): string =>
-    new Intl.DateTimeFormat(formatLocale(), {
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(new Date(at));
   const unsigned = (): number => {
     const scanned = list().filter((one) => one.facts === null);
     return scanned.length;
@@ -526,10 +529,10 @@ export function WorkspaceSettings(props: {
                       when={report()?.runs[0]}
                       else={uiText("workspacesNoLookYet")}
                     >
-                      {(run) =>
+                      {(taskRun) =>
                         uiText("workspacesLastLook", {
-                          removed: run().counts.removed,
-                          kept: run().counts.kept,
+                          removed: taskRun().counts.removed,
+                          kept: taskRun().counts.kept,
                         })
                       }
                     </If>

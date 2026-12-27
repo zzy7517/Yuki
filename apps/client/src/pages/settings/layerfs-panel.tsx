@@ -151,12 +151,17 @@ export function LayerPanel(props: {
     status() === "automatic" ||
     status() === "installable";
   const machine = (): string => props.machineName ?? uiText("machinePrimary");
-  const hasCommand = (): string | false | undefined => {
+  const hasCommand = (): boolean => {
+    if (status() !== "needsFuse") {
+      return false;
+    }
     const info = checks();
-    return status() === "needsFuse" && info && command(info);
+    return info !== undefined && (command(info) ?? "") !== "";
   };
-  const retry = (): boolean =>
-    !!failure() && failure() !== "failed" && enable();
+  const retry = (): boolean => {
+    const reason = failure();
+    return reason !== undefined && reason !== "failed" && enable();
+  };
   async function inspect(machineId: string): Promise<LayerGuide> {
     const timeout = { timeoutMs: 20_000 };
     return guide()

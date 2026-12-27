@@ -453,9 +453,7 @@ export function McpSettings(props: {
         const idx = candidates.findIndex((c) => c.id === currentId);
         if (idx > 0) {
           const [picked] = candidates.splice(idx, 1);
-          if (picked !== undefined) {
-            candidates.unshift(picked);
-          }
+          candidates.unshift(picked);
         }
       }
       const batchItems = candidates.slice(0, budget);
@@ -473,7 +471,9 @@ export function McpSettings(props: {
     if (next.length > 0) {
       timer = setTimeout(
         () => {
-          untracked(() => clock.set(Date.now()));
+          untracked(() => {
+            clock.set(Date.now());
+          });
         },
         Math.min(...next) - Date.now() + 100,
       );
@@ -581,6 +581,16 @@ export function McpSettings(props: {
     });
   };
 
+  async function removeServer(id: string): Promise<void> {
+    removing.set(undefined);
+    editor.set(undefined);
+    handleRemoved(id);
+    try {
+      await host.call("mcp", "remove", { id });
+    } catch (error) {
+      notify({ title: problemDetail(error) });
+    }
+  }
   const writeServer = async (
     id: string,
     body: Change,
@@ -1203,15 +1213,7 @@ export function McpSettings(props: {
             tone="danger"
             phone={phone()}
             onConfirm={() => {
-              const id = one().id;
-              removing.set(undefined);
-              editor.set(undefined);
-              handleRemoved(id);
-              void host
-                .call("mcp", "remove", { id })
-                .catch((error: unknown) => {
-                  notify({ title: problemDetail(error) });
-                });
+              void removeServer(one().id);
             }}
             onClose={() => {
               removing.set(undefined);
@@ -1555,7 +1557,7 @@ function ServerDetail(props: {
       } else if (
         target === undefined &&
         rtInfo?.detail !== undefined &&
-        rtInfo?.detail !== ""
+        rtInfo.detail !== ""
       ) {
         detail = rtInfo.detail;
       } else {

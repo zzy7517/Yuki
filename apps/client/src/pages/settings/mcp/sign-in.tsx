@@ -161,7 +161,11 @@ export function SignInBox(props: { id: string }): JSX.Element {
                     busy={busy()}
                     disabled={!online()}
                     onPress={() => {
-                      pasting() ? void finish() : pasting.set(true);
+                      if (pasting()) {
+                        void finish();
+                      } else {
+                        pasting.set(true);
+                      }
                     }}
                   />
                   <Button

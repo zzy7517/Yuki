@@ -204,7 +204,7 @@ export function LogsSettings(props: {
     return now && now.hostId === activeId() ? now : undefined;
   };
   const hasLog = (): boolean => (currentLog()?.log ?? "").trim() !== "";
-  const refreshProblem = (): {} | null | undefined => {
+  const refreshProblem = (): unknown => {
     const now = currentLog();
     return now?.error !== undefined && now.log !== undefined
       ? now.error

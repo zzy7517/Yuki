@@ -94,7 +94,31 @@ export function ChannelsSettings(props: {
   const choose = (agentId: string | null) =>
     void host.call("agents", "setDefault", { agentId }).catch(failed);
   const selected = (): AgentView | undefined =>
-    host.people().find((agent) => agent.isDefault);
+    host.people().find((agent) => agent.isDefault === true);
+  const selectedName = (): string => {
+    const person = selected();
+    return person === undefined
+      ? uiText("channelsNone")
+      : `${person.name} · ${person.runtime}`;
+  };
+  async function setChannelEnabled(
+    channelId: string,
+    enabled: boolean,
+  ): Promise<void> {
+    try {
+      await host.call("channels", "setEnabled", { channelId, enabled });
+    } catch (error) {
+      failed(error);
+    }
+  }
+  async function removeChannel(channelId: string): Promise<void> {
+    removing.set(undefined);
+    try {
+      await host.call("channels", "remove", { channelId });
+    } catch (error) {
+      failed(error);
+    }
+  }
   const groups = (): ConversationSummary[] =>
     host
       .conversations()
@@ -139,11 +163,7 @@ export function ChannelsSettings(props: {
               >
                 <ActionMenu
                   label={uiText("channelsDefault")}
-                  value={
-                    selected()
-                      ? `${selected()!.name} · ${selected()!.runtime}`
-                      : uiText("channelsNone")
-                  }
+                  value={selectedName()}
                   triggerStyle={settingTriggerStyle()}
                 >
                   <ActionItem
@@ -206,16 +226,9 @@ export function ChannelsSettings(props: {
                         item={item()}
                         onConversation={props.onConversation}
                         onAgent={props.onAgent}
-                        onEnabled={(enabled) =>
-                          void host
-                            .call("channels", "setEnabled", {
-                              channelId: item().id,
-                              enabled,
-                            })
-                            .catch((error: unknown) => {
-                              showToast({ title: problemDetail(error) });
-                            })
-                        }
+                        onEnabled={(enabled) => {
+                          void setChannelEnabled(item().id, enabled);
+                        }}
                         onEdit={() => {
                           editing.set(item());
                         }}
@@ -268,13 +281,7 @@ export function ChannelsSettings(props: {
             tone="danger"
             phone={props.phone}
             onConfirm={() => {
-              const id = item().id;
-              removing.set(undefined);
-              void host
-                .call("channels", "remove", { channelId: id })
-                .catch((error: unknown) => {
-                  showToast({ title: problemDetail(error) });
-                });
+              void removeChannel(item().id);
             }}
             onClose={() => {
               removing.set(undefined);
@@ -285,6 +292,8 @@ export function ChannelsSettings(props: {
     </View>
   );
 }
+
+const time = (stamp: number): string => localizedDateTime(stamp);
 
 function ChannelRow(props: {
   item: ChannelView;
@@ -298,7 +307,7 @@ function ChannelRow(props: {
   const c = colors();
   const agent = (): AgentView | undefined => host.agent(props.item.agentId);
   const repair = (): AgentView | undefined =>
-    agent() ?? host.people().find((one) => one.isDefault);
+    agent() ?? host.people().find((one) => one.isDefault === true);
   const legacy = (): ConversationSummary | undefined =>
     host
       .conversations()
@@ -306,7 +315,6 @@ function ChannelRow(props: {
   const needsRepair = (): boolean | "" | undefined =>
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
-  const time = (stamp: number): string => localizedDateTime(stamp);
   const statusColor = (): string => {
     switch (props.item.status) {
       case "connected":
@@ -318,8 +326,18 @@ function ChannelRow(props: {
       case "target_unavailable":
         return c().warning;
       case "disabled":
+      default:
         return c().faint;
     }
+  };
+  const mirrorStatus = (): string => {
+    if (!props.item.mirror) {
+      return `${uiText("channelsMirror")} · ${uiText("channelsStatusDisabled")}`;
+    }
+    const lastReply = props.item.lastReplyAt ?? 0;
+    return lastReply !== 0
+      ? uiText("channelsReplied", { time: time(lastReply) })
+      : uiText("channelsNoReply");
   };
   return (
     <View style={{ padding: space[16], gap: space[12] }}>
@@ -389,17 +407,7 @@ function ChannelRow(props: {
                   time: time(props.item.lastMessageAt),
                 })
               : uiText("channelsWaiting"),
-            !props.item.mirror
-              ? `${uiText("channelsMirror")} · ${uiText(
-                  "channelsStatusDisabled",
-                )}`
-              : props.item.lastReplyAt !== undefined &&
-                  props.item.lastReplyAt !== null &&
-                  Boolean(props.item.lastReplyAt)
-                ? uiText("channelsReplied", {
-                    time: time(props.item.lastReplyAt),
-                  })
-                : uiText("channelsNoReply"),
+            mirrorStatus(),
           ].join(" · ")}
         </Label>
         <If when={props.item.replyError}>
@@ -569,6 +577,9 @@ function ChannelRow(props: {
   );
 }
 
+const formHeight = (): number =>
+  Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
+
 function ChannelForm(props: {
   phone: boolean;
   groups: ConversationSummary[];
@@ -581,7 +592,8 @@ function ChannelForm(props: {
   const existing = props.existing;
   const bound = existing?.agentId ?? props.agentId;
   const legacy =
-    !!existing && (existing.agentId === undefined || existing.agentId === "");
+    existing !== undefined &&
+    (existing.agentId === undefined || existing.agentId === "");
   const platform = signal<ChannelPlatform>(existing?.platform ?? "telegram");
   const name = signal(existing?.name ?? "");
   const token = signal("");
@@ -615,8 +627,6 @@ function ChannelForm(props: {
             : "channelsAppKeySlack",
         ),
   );
-  const formHeight = (): number =>
-    Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
 
   const senderIds = (): string[] =>
     senders()

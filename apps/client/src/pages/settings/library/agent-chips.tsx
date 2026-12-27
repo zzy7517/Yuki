@@ -373,6 +373,12 @@ export function AgentChip(props: {
     hoverBackground: () => (props.selected ? undefined : c().selected),
     onPress: props.onPress,
   });
+  const resolveBackgroundColor = (): string | undefined => {
+    if (props.selected) {
+      return c().selected;
+    }
+    return props.compact === true ? c().surface : undefined;
+  };
   return (
     <View
       testID={props.testID}
@@ -396,11 +402,7 @@ export function AgentChip(props: {
         borderWidth: 1,
         borderColor: props.selected ? c().ink : c().strong,
         borderRadius: radius.sm,
-        backgroundColor: props.selected
-          ? c().selected
-          : props.compact === true
-            ? c().surface
-            : undefined,
+        backgroundColor: resolveBackgroundColor(),
         opacity: blocked() ? opacity.disabled : 1,
         cursor: blocked() ? "default" : "pointer",
         flexShrink: 0,
@@ -458,6 +460,14 @@ export function AgentChips(props: {
     clearTimeout(timer);
   });
 
+  const chipMargin = (id: string): number => {
+    if (props.compact !== true) {
+      return 0;
+    }
+    return canHover && !expanded() && id !== props.agents.at(0)?.id
+      ? -space[8]
+      : space[4];
+  };
   const able = (): ChipAgent[] =>
     props.agents.filter((agent) => props.blocked?.(agent.id) === undefined);
   const everyone = (): boolean =>
@@ -511,15 +521,7 @@ export function AgentChips(props: {
         {(agent) => (
           <View
             style={{
-              marginLeft:
-                props.compact === true &&
-                canHover &&
-                !expanded() &&
-                agent().id !== props.agents[0]?.id
-                  ? -space[8]
-                  : props.compact === true
-                    ? space[4]
-                    : 0,
+              marginLeft: chipMargin(agent().id),
             }}
           >
             <AgentChip

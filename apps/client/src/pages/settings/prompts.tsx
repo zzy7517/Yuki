@@ -247,6 +247,11 @@ function ScopeSelect(props: {
   );
 }
 
+const fallbackLabel = (
+  id: string | null,
+  label: (id: string) => string,
+): string | undefined => (id === null || id === "" ? undefined : label(id));
+
 function PromptShortcutDialog(props: {
   initial?: PromptShortcutView | undefined;
   phone: boolean;
@@ -255,7 +260,8 @@ function PromptShortcutDialog(props: {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
-  const isNew = props.initial === undefined;
+  const initial = props.initial;
+  const isNew = initial === undefined;
 
   const name = signal(props.initial?.name ?? "");
   const slug = signal(props.initial?.slug ?? "");
@@ -326,14 +332,9 @@ function PromptShortcutDialog(props: {
         machineId: machineId(),
         runtime: runtime(),
       };
-      if (isNew) {
-        await host.call("prompts", "create", payload);
-      } else {
-        await host.call("prompts", "update", {
-          id: props.initial!.id,
-          ...payload,
-        });
-      }
+      await (isNew
+        ? host.call("prompts", "create", payload)
+        : host.call("prompts", "update", { id: initial.id, ...payload }));
       props.onClose();
     } catch (problem) {
       const code = promptRefusalCode(problem);
@@ -453,11 +454,9 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeProject")}
               anyLabel={uiText("promptsScopeAnyProject")}
               value={projectId()}
-              fallback={
-                (projectId() ?? "") !== ""
-                  ? projectLabel(host, projectId()!, true)
-                  : undefined
-              }
+              fallback={fallbackLabel(projectId(), (id) =>
+                projectLabel(host, id, true),
+              )}
               options={opts().projects}
               disabled={saving()}
               phone={props.phone}
@@ -472,11 +471,9 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeMachine")}
               anyLabel={uiText("promptsScopeAnyMachine")}
               value={machineId()}
-              fallback={
-                (machineId() ?? "") !== ""
-                  ? machineLabel(host, machineId()!, true)
-                  : undefined
-              }
+              fallback={fallbackLabel(machineId(), (id) =>
+                machineLabel(host, id, true),
+              )}
               options={opts().machines}
               disabled={saving()}
               phone={props.phone}
@@ -491,9 +488,7 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeRuntime")}
               anyLabel={uiText("promptsScopeAnyRuntime")}
               value={runtime()}
-              fallback={
-                (runtime() ?? "") !== "" ? runtimeName(runtime()!) : undefined
-              }
+              fallback={fallbackLabel(runtime(), runtimeName)}
               options={opts().runtimes}
               disabled={saving()}
               phone={props.phone}

@@ -33,6 +33,8 @@ type Confirmation = {
   details?: string[];
 };
 
+const signOut = (): string => tr("Sign out", "退出登录");
+
 /** One row owns one sign-in attempt. No answers go in the settings store. */
 export function RuntimeAdminPanel(props: {
   listing: RuntimeListing;
@@ -63,12 +65,15 @@ export function RuntimeAdminPanel(props: {
       `${p.id} ${p.name}`.toLowerCase().includes(filter().trim().toLowerCase()),
     ) ?? [];
   let disposed = false;
+  const isDisposed = (): boolean => disposed;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runtime = props.runtime;
   const machine = props.machine;
   const profileId = props.profileId;
-  const send = (request: RuntimeAdminRequest): Promise<RuntimeAdminResult> =>
-    host.call<RuntimeAdminResult>(
+  const send = async (
+    request: RuntimeAdminRequest,
+  ): Promise<RuntimeAdminResult> => {
+    const response = await host.call<RuntimeAdminResult>(
       "agents",
       "runtimeAdmin",
       {
@@ -84,6 +89,8 @@ export function RuntimeAdminPanel(props: {
             : 70_000,
       },
     );
+    return response;
+  };
   const service = host.address();
   const cancel = (ticket: string): void => {
     if (
@@ -195,7 +202,7 @@ export function RuntimeAdminPanel(props: {
           break;
       }
     } catch {
-      if (!disposed) {
+      if (!isDisposed()) {
         failed(tr("Could not reach the runtime", "无法连接运行时"));
       }
     } finally {
@@ -235,7 +242,6 @@ export function RuntimeAdminPanel(props: {
     props.account.auth?.kind === "logged_in"
       ? tr("Sign in again", "重新登录")
       : tr("Sign in", "登录");
-  const signOut = (): string => tr("Sign out", "退出登录");
   const subject = (): string =>
     [runtime, props.profileLabel, machine.name].filter(Boolean).join(" · ");
   return (

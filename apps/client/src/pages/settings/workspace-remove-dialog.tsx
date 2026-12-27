@@ -76,9 +76,10 @@ export function WorkspaceRemoveDialog(props: {
   const protectedIgnored = (): boolean =>
     host.section<WorkspaceCleanupSettings>("workspaces", "settings")
       ?.keepIgnoredFiles !== false;
-  const withWork = (): boolean => views().some(needsDiscard);
-  const dead = (): boolean => views().some(isDead);
-  const losing = (): WorkspaceView[] => views().filter(atRiskOf);
+  const withWork = (): boolean => views().some((view) => needsDiscard(view));
+  const dead = (): boolean => views().some((view) => isDead(view));
+  const losing = (): WorkspaceView[] =>
+    views().filter((view) => atRiskOf(view));
   const files = (): string[] =>
     [
       ...new Set(
@@ -105,8 +106,8 @@ export function WorkspaceRemoveDialog(props: {
     if (result === undefined) {
       return;
     }
-    const failed = result.rows.find((row) => row.outcome === "failed");
-    const kept = result.rows.find((row) => row.outcome === "kept");
+    const failed = result.rows.find((entry) => entry.outcome === "failed");
+    const kept = result.rows.find((entry) => entry.outcome === "kept");
     if (failed !== undefined) {
       problem.set(failed.error ?? uiText("workspacesRemoveFailed"));
       return;

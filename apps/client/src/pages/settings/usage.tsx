@@ -169,10 +169,10 @@ export function UsageSettings(
     if (state.status !== "open") {
       return uiText("problemOffline");
     }
-    if (state.missing.usage) {
+    if (Object.hasOwn(state.missing, "usage")) {
       return uiText("usageUnavailable");
     }
-    if (!state.targets.usage) {
+    if (!Object.hasOwn(state.targets, "usage")) {
       return uiText("usageLoading");
     }
     if (props.machineId !== undefined && props.machineId !== "" && !hourly()) {
@@ -364,8 +364,9 @@ export function UsageSettings(
   };
 
   const catalogCaption = (): string => {
-    if (statusNote() !== undefined) {
-      return statusNote()!;
+    const note = statusNote();
+    if (note !== undefined) {
+      return note;
     }
     const p = pricing();
     if (!p) {

@@ -95,6 +95,9 @@ export function Settings(props: SettingsProps): JSX.Element {
   );
 }
 
+const ownPhoneHeader = (name: SettingsSection): boolean =>
+  sectionDescriptor(name).ownPhoneHeader === true;
+
 function SettingsSession(props: SettingsProps): JSX.Element {
   const host = useHost();
   const c = colors();
@@ -185,8 +188,6 @@ function SettingsSession(props: SettingsProps): JSX.Element {
     const { hint } = sectionDescriptor(name);
     return hint ? uiText(hint) : undefined;
   };
-  const ownPhoneHeader = (name: SettingsSection): boolean =>
-    sectionDescriptor(name).ownPhoneHeader === true;
   /** The phone and the tablet page draw the header buttons 28px tall. */
   const tall = (): boolean => phone() || props.layout === "tablet";
   const actionSize = (): 28 | undefined => (tall() ? 28 : undefined);

@@ -35,6 +35,36 @@ export function AccountParts(props: {
 }): JSX.Element {
   const auth = () => props.account.auth;
   const usage = () => props.account.usage;
+  const usageNote = (
+    current: NonNullable<AgentRuntimeAccount["usage"]>,
+  ): string => {
+    if (current.kind === "error") {
+      return current.detail;
+    }
+    if (current.kind === "available") {
+      return "";
+    }
+    if (
+      props.isolatedProfile === true &&
+      current.kind === "unsupported" &&
+      current.reason === "capability_unavailable"
+    ) {
+      return tr(
+        "Isolated account quota is not supported by this runtime yet",
+        "该运行方式暂不支持读取隔离账号的独立额度",
+      );
+    }
+    return [
+      uiText(
+        current.kind === "reauth_required"
+          ? "runtimeReauthRequired"
+          : "runtimeUsageUnsupported",
+      ),
+      current.reason,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
   const command = (): string | undefined =>
     props.isolatedProfile === true
       ? undefined
@@ -94,26 +124,7 @@ export function AccountParts(props: {
               else={
                 <Selectable>
                   <Label variant="small" tone="muted">
-                    {value().kind === "error"
-                      ? (value() as { detail: string }).detail
-                      : props.isolatedProfile === true &&
-                          value().kind === "unsupported" &&
-                          (value() as { reason?: string }).reason ===
-                            "capability_unavailable"
-                        ? tr(
-                            "Isolated account quota is not supported by this runtime yet",
-                            "该运行方式暂不支持读取隔离账号的独立额度",
-                          )
-                        : [
-                            uiText(
-                              value().kind === "reauth_required"
-                                ? "runtimeReauthRequired"
-                                : "runtimeUsageUnsupported",
-                            ),
-                            (value() as { reason?: string }).reason,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
+                    {usageNote(value())}
                   </Label>
                 </Selectable>
               }

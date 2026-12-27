@@ -141,31 +141,24 @@ export function createRuntimeListing() {
       set<Account>(accounts, key, { state: "loading" });
     }
     const machineId = askedId(machine);
-    void host
-      .call<AgentResults["runtimeAccount"]>(
-        "agents",
-        "runtimeAccount",
-        {
-          runtime,
-          ...(machineId === undefined ? {} : { machineId }),
-          ...(profileId === undefined ? {} : { profileId }),
-        },
-        { timeoutMs: RUNTIMES_TIMEOUT_MS },
-      )
-      .then(
-        (result) => {
-          finish({
-            state: "ready",
-            account: result.account,
-          });
-        },
-        (error: unknown) => {
-          finish({
-            state: "error",
-            message: messageOf(host, error),
-          });
-        },
-      );
+    async function fetchAccount(): Promise<void> {
+      try {
+        const result = await host.call<AgentResults["runtimeAccount"]>(
+          "agents",
+          "runtimeAccount",
+          {
+            runtime,
+            ...(machineId === undefined ? {} : { machineId }),
+            ...(profileId === undefined ? {} : { profileId }),
+          },
+          { timeoutMs: RUNTIMES_TIMEOUT_MS },
+        );
+        finish({ state: "ready", account: result.account });
+      } catch (error) {
+        finish({ state: "error", message: messageOf(host, error) });
+      }
+    }
+    void fetchAccount();
   }
 
   const profiles = (

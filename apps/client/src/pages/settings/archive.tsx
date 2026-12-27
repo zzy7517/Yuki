@@ -46,6 +46,18 @@ import {
 import { SettingsPageContainer } from "./layout";
 import { EntityRow } from "./section";
 
+const chatRetentionLabel = (
+  value: ChatArchiveSettings["deleteAfterDays"],
+): string => {
+  if (value === null) {
+    return uiText("chatRetentionNever");
+  }
+  const label = uiText("chatRetentionDays", { days: value });
+  return value === DEFAULT_CHAT_RETENTION_DAYS
+    ? uiText("autoArchiveDefault", { label })
+    : label;
+};
+
 function ChatRetention(): JSX.Element {
   const host = useHost();
   const saving = signal(false);
@@ -56,15 +68,6 @@ function ChatRetention(): JSX.Element {
       "archiveSettings",
     );
     return settings ? settings.deleteAfterDays : DEFAULT_CHAT_RETENTION_DAYS;
-  };
-  const label = (value: ChatArchiveSettings["deleteAfterDays"]): string => {
-    if (value === null) {
-      return uiText("chatRetentionNever");
-    }
-    const label = uiText("chatRetentionDays", { days: value });
-    return value === DEFAULT_CHAT_RETENTION_DAYS
-      ? uiText("autoArchiveDefault", { label })
-      : label;
   };
   async function save(
     deleteAfterDays: ChatArchiveSettings["deleteAfterDays"],
@@ -87,7 +90,9 @@ function ChatRetention(): JSX.Element {
       <ActionMenu
         label={uiText("autoDeleteChats")}
         value={
-          saving() && waiting() ? uiText("autoArchiveSaving") : label(days())
+          saving() && waiting()
+            ? uiText("autoArchiveSaving")
+            : chatRetentionLabel(days())
         }
         disabled={saving()}
         triggerStyle={settingTriggerStyle()}
@@ -95,7 +100,7 @@ function ChatRetention(): JSX.Element {
         <Each of={[...CHAT_RETENTION_DAYS, null]}>
           {(choice) => (
             <ActionItem
-              label={label(choice())}
+              label={chatRetentionLabel(choice())}
               checked={choice() === days()}
               onSelect={() => void save(choice())}
             />
@@ -114,6 +119,16 @@ function archivedOn(chat: ConversationSummary): string | undefined {
       });
 }
 
+const dayLabel = (value: number | null): string => {
+  const label =
+    value === null
+      ? uiText("chatRetentionNever")
+      : uiText("autoArchiveDays", { days: value });
+  return value === DEFAULT_TASK_ARCHIVE_DAYS
+    ? uiText("autoArchiveDefault", { label })
+    : label;
+};
+
 export function ArchiveSettings(props: {
   phone?: boolean;
   header?: JSX.Element;
@@ -123,15 +138,6 @@ export function ArchiveSettings(props: {
   const days = (): 3 | 7 | 30 | null => {
     const stored = host.section<TaskBoardSettings>("tasks", "settings");
     return stored ? stored.archiveAfterDays : DEFAULT_TASK_ARCHIVE_DAYS;
-  };
-  const dayLabel = (value: number | null): string => {
-    const label =
-      value === null
-        ? uiText("chatRetentionNever")
-        : uiText("autoArchiveDays", { days: value });
-    return value === DEFAULT_TASK_ARCHIVE_DAYS
-      ? uiText("autoArchiveDefault", { label })
-      : label;
   };
   async function setDays(
     value: TaskBoardSettings["archiveAfterDays"],
@@ -149,6 +155,10 @@ export function ArchiveSettings(props: {
     host.conversations().filter((item) => item.archived),
   );
   const canDelete = (): boolean => host.can("conversations.deleteArchived");
+  const archiveIcon = (): JSX.Element | undefined =>
+    props.phone === true ? undefined : (
+      <Icon name="archive" size={icon.md} tone="muted" />
+    );
   const picked = signal(new Set<string>());
   const selected = computed(() =>
     conversations()
@@ -181,7 +191,7 @@ export function ArchiveSettings(props: {
   }
   async function deleteChats(): Promise<void> {
     const conversationIds = confirming();
-    if (!canDelete() || deleting() || !conversationIds.length) {
+    if (!canDelete() || deleting() || conversationIds.length === 0) {
       return;
     }
     deleting.set(true);
@@ -389,8 +399,8 @@ export function ArchiveSettings(props: {
                               pick(item().id, checked);
                             }}
                           />
-                        ) : props.phone === true ? undefined : (
-                          <Icon name="archive" size={icon.md} tone="muted" />
+                        ) : (
+                          archiveIcon()
                         )
                       }
                       meta={
@@ -527,7 +537,7 @@ function ArchivedTaskRow(props: {
     if (who === "auto") {
       return uiText("archivedByAuto");
     }
-    if (who === "user" || who == null) {
+    if (who === "user" || typeof who !== "string") {
       return uiText("archivedByUser");
     }
     return host.agentDisplay(who)?.name ?? uiText("taskDeletedAgent");

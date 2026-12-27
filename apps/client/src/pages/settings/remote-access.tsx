@@ -262,8 +262,8 @@ export function RemoteAccessSettings(props: {
     }
     if (
       current?.url !== undefined &&
-      current?.url !== null &&
-      current?.url !== ""
+      current.url !== null &&
+      current.url !== ""
     ) {
       return current.url;
     }

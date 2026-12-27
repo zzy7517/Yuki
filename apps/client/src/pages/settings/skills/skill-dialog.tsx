@@ -194,19 +194,30 @@ export function SkillDetail(props: {
     }
   };
 
-  const resolve = (where: string, choice: PlacementChoice): Promise<boolean> =>
-    attempt(failure, "resolve", () =>
-      host.call("skills", "resolve", {
+  async function resolve(
+    where: string,
+    choice: PlacementChoice,
+  ): Promise<boolean> {
+    const resolved = await attempt(failure, "resolve", async () => {
+      const result = await host.call("skills", "resolve", {
         id: skill().id,
         where,
         choice,
-      }),
-    );
+      });
+      return result;
+    });
+    return resolved;
+  }
 
-  const check = (): Promise<boolean> =>
-    attempt(failure, "check", () =>
-      host.call("skills", "checkUpdate", { id: skill().id }),
-    );
+  async function check(): Promise<boolean> {
+    const checked = await attempt(failure, "check", async () => {
+      const result = await host.call("skills", "checkUpdate", {
+        id: skill().id,
+      });
+      return result;
+    });
+    return checked;
+  }
 
   async function applyUpdate(replaceEdited: boolean): Promise<void> {
     const fromConfirm = confirming() === "update";

@@ -94,30 +94,28 @@ export function AgentGeneral(props: {
   const modelWarningLink = (
     variant: TextVariant,
     tone: "ink" | "mutedInk",
-  ): JSX.Element => {
-    return (
-      <If when={props.onRuntimes}>
-        <View
-          role="link"
-          accessibilityLabel={uiText("runtimeSeeInSettings")}
-          onPress={props.onRuntimes}
-          style={{ cursor: "pointer" }}
+  ): JSX.Element => (
+    <If when={props.onRuntimes}>
+      <View
+        role="link"
+        accessibilityLabel={uiText("runtimeSeeInSettings")}
+        onPress={props.onRuntimes}
+        style={{ cursor: "pointer" }}
+      >
+        <Label
+          variant={variant}
+          tone={tone}
+          style={
+            tone === "mutedInk"
+              ? { textDecorationLine: "underline" }
+              : undefined
+          }
         >
-          <Label
-            variant={variant}
-            tone={tone}
-            style={
-              tone === "mutedInk"
-                ? { textDecorationLine: "underline" }
-                : undefined
-            }
-          >
-            {uiText("runtimeSeeInSettings")}
-          </Label>
-        </View>
-      </If>
-    );
-  };
+          {uiText("runtimeSeeInSettings")}
+        </Label>
+      </View>
+    </If>
+  );
   function modelWarning(): JSX.Element {
     return (
       <If when={missingModel()}>

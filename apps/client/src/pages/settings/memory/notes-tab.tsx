@@ -59,6 +59,7 @@ export function MemoryNotesTab(props: {
   const sources = signal<Record<string, SourceView>>({});
   let epoch = 0;
   let closed = false;
+  const isClosed = (): boolean => closed;
   cleanup(() => {
     closed = true;
   });
@@ -98,7 +99,7 @@ export function MemoryNotesTab(props: {
     saveError.set(false);
     try {
       await host.call("memory", "setNote", { scope: props.scope, key, value });
-      if (closed) {
+      if (isClosed()) {
         return;
       }
       title.set("");
@@ -107,11 +108,11 @@ export function MemoryNotesTab(props: {
       showRemoved.set(false);
       await props.onMutated();
     } catch {
-      if (!closed) {
+      if (!isClosed()) {
         saveError.set(true);
       }
     } finally {
-      if (!closed) {
+      if (!isClosed()) {
         saving.set(false);
       }
     }
@@ -128,7 +129,7 @@ export function MemoryNotesTab(props: {
     try {
       const left = removedNotes().filter((e) => e.id !== id).length;
       await host.call("memory", action, { scope: props.scope, id });
-      if (closed) {
+      if (isClosed()) {
         return;
       }
       epoch += 1;
@@ -142,14 +143,14 @@ export function MemoryNotesTab(props: {
     } catch {
       // Keep current list on transient error.
     } finally {
-      if (!closed) {
+      if (!isClosed()) {
         pendingId.set(null);
       }
     }
   }
 
   async function toggleSource(entry: MemoryCacheEntry): Promise<void> {
-    if (closed || !entry.sourceEventIds.length) {
+    if (closed || entry.sourceEventIds.length === 0) {
       return;
     }
     const prev = sources()[entry.id];
@@ -278,13 +279,15 @@ export function MemoryNotesTab(props: {
         <View style={{ gap: space[8] }}>
           <Each of={visible()} key={(e) => e.id}>
             {(entry) => {
-              const src = (): SourceView => sources()[entry().id];
-              const busySrc = (): boolean =>
-                Boolean(
-                  src()?.open &&
-                    src()?.failed !== true &&
-                    src()?.items === undefined,
+              const src = (): SourceView | undefined => sources()[entry().id];
+              const busySrc = (): boolean => {
+                const source = src();
+                return (
+                  source?.open === true &&
+                  source.failed !== true &&
+                  source.items === undefined
                 );
+              };
               const date = (): string =>
                 entry().sourceDate ?? formatShortDate(entry().updatedAt);
               return (

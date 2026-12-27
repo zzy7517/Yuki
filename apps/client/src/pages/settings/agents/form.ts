@@ -52,13 +52,16 @@ export function changedAgentFields(
   saved: AgentFields,
 ): Partial<AgentFields> {
   const patch: Partial<AgentFields> = {};
-  const set = <K extends keyof AgentFields>(key: K): void => {
-    if (!AGENT_FIELD_EQUALS[key](fields[key], saved[key])) {
-      patch[key] = fields[key];
+  const set = <K extends keyof AgentFields>(
+    key: K,
+    next: AgentFields[K],
+  ): void => {
+    if (!AGENT_FIELD_EQUALS[key](next, saved[key])) {
+      patch[key] = next;
     }
   };
   for (const key of Object.keys(AGENT_FIELD_EQUALS) as (keyof AgentFields)[]) {
-    set(key);
+    set(key, fields[key]);
   }
   return patch;
 }
@@ -120,8 +123,8 @@ export function createAgentForm(props: AgentEditorProps) {
   const spec = props.initialRuntimeSpec;
   const specModel =
     spec?.model !== undefined &&
-    spec?.model !== null &&
-    spec?.model !== "" &&
+    spec.model !== null &&
+    spec.model !== "" &&
     spec.model.trim()
       ? spec.model.includes(":")
         ? spec.model
@@ -152,6 +155,7 @@ export function createAgentForm(props: AgentEditorProps) {
   /** Whether this machine has been asked. False until the first probe starts. */
   const asked = signal(false);
   const slots = signal<Record<string, RuntimeSlot>>({});
+  const slotFor = (id: string): RuntimeSlot | undefined => slots()[id];
   /** Why the last retry of the runtime on screen failed. */
   const probeError = signal<string | undefined>();
   const creating = props.id === undefined || props.id === "";
@@ -162,8 +166,12 @@ export function createAgentForm(props: AgentEditorProps) {
       : undefined;
   const phoneEditor = (): boolean => props.phone && !creating;
   const stacked = (): boolean => creating || props.phone;
-  const controlHeight = (): 24 | 32 | 28 =>
-    phoneEditor() ? 32 : creating ? 28 : 24;
+  const controlHeight = (): 24 | 32 | 28 => {
+    if (phoneEditor()) {
+      return 32;
+    }
+    return creating ? 28 : 24;
+  };
   const c = colors();
   const type = textFaces();
   /** The editor's selects and fields: 24px with a strong border in the dialog. */
@@ -303,7 +311,7 @@ export function createAgentForm(props: AgentEditorProps) {
     if (!asked()) {
       return false;
     }
-    const slot = slots()[runtime()];
+    const slot = slotFor(runtime());
     if (slot === undefined) {
       return true;
     }
@@ -322,7 +330,7 @@ export function createAgentForm(props: AgentEditorProps) {
   const runtimeReasonOf = (
     id: string,
   ): ("failed" | "unauthenticated" | "missing" | "timeout") | undefined => {
-    const slot = slots()[id];
+    const slot = slotFor(id);
     if (slot === undefined) {
       return undefined;
     }
@@ -340,7 +348,7 @@ export function createAgentForm(props: AgentEditorProps) {
    * that says nothing of it, are not read as a refusal.
    */
   const canLeadHere = (id: AgentRuntime): boolean =>
-    props.leader !== true || slots()[id]?.info?.canLead !== false;
+    props.leader !== true || slotFor(id)?.info?.canLead !== false;
   /**
    * Installed runtimes to offer, the ones that can run here first and the rest after them: a
    * runtime confirmed as not installed (`missing`) is hidden unless it is the currently selected
@@ -390,9 +398,9 @@ export function createAgentForm(props: AgentEditorProps) {
     return name === undefined ? "here" : { name };
   };
   const selectedRuntime = (): AgentRuntimeInfo | undefined =>
-    slots()[runtime()]?.info;
+    slotFor(runtime())?.info;
   const runtimeLabel = (id: AgentRuntime): string =>
-    slots()[id]?.info?.label ?? runtimeName(id);
+    slotFor(id)?.info?.label ?? runtimeName(id);
   const missingModel = (): boolean => {
     const selected = selectedRuntime();
     return (
@@ -465,7 +473,7 @@ export function createAgentForm(props: AgentEditorProps) {
     id: string,
     fresh: boolean,
   ): Promise<void> {
-    const previous = slots()[id];
+    const previous = slotFor(id);
     slots.set({
       ...slots(),
       [id]: {
@@ -487,7 +495,7 @@ export function createAgentForm(props: AgentEditorProps) {
       if (!still(gen, machine)) {
         return;
       }
-      const kept = slots()[id]?.info;
+      const kept = slotFor(id)?.info;
       slots.set({
         ...slots(),
         [id]: {
@@ -532,9 +540,9 @@ export function createAgentForm(props: AgentEditorProps) {
   }
   /** Ask again past the host's cache, keeping the last answer visible. */
   function reprobe(): Promise<void> | undefined {
-    if (!probing() && probeAvailable()) {
-      return probe(machineId(), true);
-    }
+    return !probing() && probeAvailable()
+      ? probe(machineId(), true)
+      : undefined;
   }
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
@@ -549,7 +557,7 @@ export function createAgentForm(props: AgentEditorProps) {
     }
     const list = runtimeList();
     const ready = list.find((id) => {
-      const info = slots()[id]?.info;
+      const info = slotFor(id)?.info;
       return info !== undefined && !runtimeReason(info) && canLeadHere(info.id);
     });
     if (ready !== undefined) {
@@ -558,7 +566,7 @@ export function createAgentForm(props: AgentEditorProps) {
     }
     if (runtimeReasonOf(runtime()) === "missing") {
       const fallback = list.find((id) => {
-        const info = slots()[id]?.info;
+        const info = slotFor(id)?.info;
         return (
           info !== undefined && isInstalledRuntime(info) && canLeadHere(info.id)
         );

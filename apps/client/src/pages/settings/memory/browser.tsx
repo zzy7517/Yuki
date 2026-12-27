@@ -74,6 +74,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
   let overviewEpoch = 0;
   let scopeEpoch = 0;
   let closed = false;
+  const isClosed = (): boolean => closed;
   cleanup(() => {
     closed = true;
   });
@@ -124,7 +125,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
         longTermPage: page,
         includeLongTerm: !needKey(),
       });
-      if (closed || epoch !== scopeEpoch) {
+      if (isClosed() || epoch !== scopeEpoch) {
         return;
       }
       scopeData.set(res);
@@ -135,7 +136,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
         scopeError.set(true);
       }
     } finally {
-      if (!closed && epoch === scopeEpoch) {
+      if (!isClosed() && epoch === scopeEpoch) {
         scopeLoading.set(false);
       }
     }
@@ -152,7 +153,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
     }
     try {
       const res = await host.call("memory", "overview", {});
-      if (closed || epoch !== overviewEpoch) {
+      if (isClosed() || epoch !== overviewEpoch) {
         return;
       }
       overview.set(res);
@@ -169,7 +170,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
         overviewError.set(true);
       }
     } finally {
-      if (!closed && epoch === overviewEpoch) {
+      if (!isClosed() && epoch === overviewEpoch) {
         overviewLoading.set(false);
       }
     }

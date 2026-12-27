@@ -36,6 +36,9 @@ import { AccountParts } from "./account-parts";
 import { RuntimeAdminPanel } from "./admin";
 import type { RuntimeListing } from "./listing";
 
+const label = (): string =>
+  tr("Share host skills & instructions (read-only)", "只读共享宿主技能与指令");
+
 function SharedAssetsRow(props: {
   checked: boolean;
   disabled: boolean;
@@ -43,11 +46,6 @@ function SharedAssetsRow(props: {
   onChange: (next: boolean) => void;
 }): JSX.Element {
   const c = colors();
-  const label = (): string =>
-    tr(
-      "Share host skills & instructions (read-only)",
-      "只读共享宿主技能与指令",
-    );
   return (
     <View
       style={{
@@ -502,9 +500,13 @@ export function RuntimeProfilesSection(props: {
     props.listing.profiles(props.machine, props.runtime.id);
 
   async function createProfile(): Promise<void> {
-    const label = newLabel().trim();
+    const profileLabel = newLabel().trim();
     const runtimeId = props.runtime.id;
-    if (!label || creating() || !isIsolatedProfileRuntime(runtimeId)) {
+    if (
+      profileLabel === "" ||
+      creating() ||
+      !isIsolatedProfileRuntime(runtimeId)
+    ) {
       return;
     }
     creating.set(true);
@@ -516,7 +518,7 @@ export function RuntimeProfilesSection(props: {
         {
           machineId: props.machine.id,
           runtime: runtimeId,
-          label,
+          label: profileLabel,
           sharedHostAssets: shareHostAssets(),
         },
         { timeoutMs: 40_000 },
