@@ -41,4 +41,21 @@ test("followSession re-sends sessions.resync across new Wire generations and in-
   await app.waitFor("text:task:Host B fresh title");
   expect(app.shows("text:task:Stale optimistic title")).toBe(false);
   await app.waitFor("text:used:4000");
+  // A failed resync is shared too. Only the next visit retries it.
+  await app.press("label:Switch session");
+  await app.waitFor("text:missing:true");
+  await app.press("label:Switch session");
+  await app.waitFor("text:used:4000");
+  await app.press("label:Switch session");
+  await app.waitFor("text:used:4000");
+  expect(app.shows("text:missing:true")).toBe(false);
+  const frames = app.texts().join("\n");
+  expect(frames.match(/call:g\d+:sessions\.resync:sess-\d/gu)).toEqual([
+    "call:g1:sessions.resync:sess-1",
+    "call:g2:sessions.resync:sess-1",
+    "call:g3:sessions.resync:sess-1",
+    "call:g4:sessions.resync:sess-1",
+    "call:g4:sessions.resync:sess-2",
+    "call:g4:sessions.resync:sess-2",
+  ]);
 });

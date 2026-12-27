@@ -21,12 +21,16 @@ import {
   discardOutgoing,
   drainOutbox,
   type openComposerDraft,
-  type Outgoing,
-  placeOutgoing,
   retryOutgoing,
 } from "./composer-draft";
 import type { AgentPicker } from "./members";
-import { deliveries, type Delivery } from "./outbox";
+import {
+  deliveries,
+  type Delivery,
+  type Outgoing,
+  placeOutgoing,
+  removeOutgoing,
+} from "./outbox";
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
   resolveQueuedEditSaveDecision,
@@ -438,10 +442,6 @@ export function createComposerOutboxController(options: {
     }).filter((entry) => entry.waitsFor.length),
   );
 
-  function removeOutgoing(id: string) {
-    return outgoing().filter((item) => item.id !== id);
-  }
-
   function prepend(value: string) {
     const editor = options.editor();
     const nodes = blocksOf(
@@ -478,7 +478,7 @@ export function createComposerOutboxController(options: {
           },
         })),
       });
-    store.edit({ outgoing: removeOutgoing(message.id) });
+    void store.edit({ outgoing: removeOutgoing(outgoing(), message.id) });
     if (isBlankDoc(editor.doc()))
       options.setDocProgrammatically({ type: DOC_NODES.doc, content: nodes });
     else options.runProgrammaticEdit(() => editor.insert(nodes, 0));

@@ -1,12 +1,9 @@
 import type {
   AttachmentView,
   ConversationResults,
-  MemberView,
   MessageView,
-  MessageArtifactCitation,
 } from "@yuki/client-contracts";
 import type { DocNode, UploadState } from "@yuki/client-contracts/composer-doc";
-import type { PasteRange } from "@yuki/client-contracts/composer-draft";
 import type { StickyTarget } from "@yuki/client-contracts/composer-target";
 import type { Uploads } from "../../components/editor";
 import type { useHost } from "../../services/host";
@@ -35,7 +32,12 @@ import {
   markConversationDraftAccepted,
   type ConversationDraftRef,
 } from "../../services/conversation-drafts";
-import { waitsForOf } from "./outbox";
+import {
+  restoreOutgoing,
+  removeOutgoing,
+  type Landed,
+  type Outgoing,
+} from "./outbox";
 import { forgetPicture } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
 import {
@@ -44,38 +46,6 @@ import {
 } from "../../services/upload-queue";
 import { readStored, storedKeys } from "../../services/stored";
 
-export interface Outgoing {
-  /** The `clientId` it is sent with, which the host makes the row's id. */
-  id: string;
-  text: string;
-  expectedAgentId?: string;
-  mentions?: string[];
-  attachments: AttachmentView[];
-  artifactRefs?: MessageArtifactCitation[];
-  blocks?: PasteRange[];
-  failure?: string;
-  /** When it was sent, for its row in the transcript. */
-  at?: number;
-  /**
-   * Where it shows until the host answers: the agents it will wait for (every agent it goes to was
-   * answering as it was sent: the queue above the composer), or none (the end of the transcript).
-   * Told once, as it is sent, so it does not move while it goes; a message saved from an earlier
-   * run of the app has none yet and is told again when its chat opens (`outboxPlaces`).
-   */
-  waitsFor?: string[];
-  /**
-   * How it meets a turn in flight. `steer` joins it; `queue` waits for that reply to end.
-   * Omitted is steer (ADR-0001).
-   */
-  mode?: "steer" | "queue";
-}
-
-/** A sent message the host took, until its row reaches this window. */
-export interface Landed {
-  message: Outgoing;
-  /** The agents the host held it for (it waits in the queue), or none (it is in the transcript). */
-  held: string[];
-}
 /** What a chat keeps between visits: the editor's document, its finished uploads, the outbox. */
 interface Draft {
   /** Local choice for a main chat that does not yet exist. */
@@ -284,7 +254,7 @@ function createDraft(
       doc.set(saved.doc);
       uploadsMap.set(saved.uploads);
       sticky.set(saved.sticky);
-      outgoing.set(saved.outgoing);
+      outgoing.set(saved.outgoing.map((message) => restoreOutgoing(message)));
       states.set(
         Object.fromEntries(
           Object.entries(saved.uploads).map(([id, attachment]) => [
@@ -302,7 +272,7 @@ function createDraft(
    */
   let handed: Promise<void> | undefined;
   if (initial) {
-    adopt({ ...initial, outgoing: initial.outgoing.map(unplaced) });
+    adopt(initial);
     ready.set(true);
   }
   async function hydrate() {
@@ -311,11 +281,7 @@ function createDraft(
     const raw = await readStored(key);
     if (raw !== null) {
       const saved = parseDraft(raw);
-      adopt({
-        ...empty(),
-        ...saved,
-        outgoing: (saved.outgoing ?? []).map(unplaced),
-      });
+      adopt({ ...empty(), ...saved });
       if (loading && loading === index && key.startsWith(loading.prefix))
         loading.entries.set(key, snapshotDraft());
       return;
@@ -332,7 +298,7 @@ function createDraft(
         ),
       ),
       sticky: saved.sticky,
-      outgoing: (saved.outgoing ?? []).map(unplaced),
+      outgoing: saved.outgoing ?? [],
     });
     migrating = true;
     dirty = true;
@@ -593,40 +559,6 @@ function createDraft(
 /** How long a sent message waits for its row before it stops being shown. */
 const LANDED_FOR_MS = 15_000;
 
-/** Messages sent in this run of the app: they keep the place they were given as they went. */
-const sentThisRun = new Set<string>();
-/** New and restored messages use the same queue placement. */
-export function placeOutgoing(
-  message: Outgoing,
-  chat: {
-    kind: string;
-    members: readonly MemberView[];
-    /** Everyone the message may name, where that is more than who took part. */
-    addressable?: readonly string[] | undefined;
-    steward: string | null | undefined;
-  },
-): Outgoing {
-  sentThisRun.add(message.id);
-  return {
-    ...message,
-    at: message.at ?? Date.now(),
-    waitsFor: waitsForOf({
-      ...chat,
-      mentions: message.mentions,
-      mode: message.mode ?? "steer",
-    }),
-  };
-}
-/**
- * A message read back from storage. One from an earlier run of the app is placed again (`waitsFor`)
- * by who is busy now; one from this run, read again because its chat was opened again, stays put.
- */
-function unplaced(message: Outgoing): Outgoing {
-  if (sentThisRun.has(message.id)) return message;
-  const { waitsFor: _waitsFor, ...rest } = message;
-  return rest;
-}
-
 const storagePrefix = "yuki.composer.v2.";
 const legacyPrefix = "yuki.composer.v1.";
 function getDraft(
@@ -740,7 +672,7 @@ export async function drainOutbox(
                 : [],
           },
         }));
-        edit({ outgoing: outgoing().filter((item) => item.id !== message.id) });
+        void edit({ outgoing: removeOutgoing(outgoing(), message.id) });
         // A row that never comes to this window (taken back from another one) goes all the same.
         setTimeout(() => store.settle([message.id]), LANDED_FOR_MS);
         return;
@@ -821,7 +753,7 @@ export function discardOutgoing(
   const currentUploads = untracked(store.uploaded);
   const message = currentOutgoing.find((item) => item.id === id);
   if (!message?.failure) return;
-  const remaining = currentOutgoing.filter((item) => item.id !== id);
+  const remaining = removeOutgoing(currentOutgoing, id);
   store.edit({ outgoing: remaining });
   const origin = hostIdentity(host.address());
   const uploads = conversationUploads(host, conversationId);

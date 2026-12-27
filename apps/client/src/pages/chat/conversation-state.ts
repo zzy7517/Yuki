@@ -22,14 +22,13 @@ import { rowFocus } from "../../services/inbox-trail";
 import { shouldMarkRead } from "../../services/unread";
 import {
   openComposerDraft,
-  placeOutgoing,
   retryOutgoing,
   discardOutgoing,
 } from "./composer-draft";
 import { chatViewScope, getChatScrollMemory } from "./chat-view-memory";
 import { indexInserts } from "./insert-message";
 import { keptMessages } from "./kept-messages";
-import { deliveries, outgoingRow } from "./outbox";
+import { deliveries, outgoingRow, placeOutgoing } from "./outbox";
 
 import { activeReply } from "./member-status";
 import {

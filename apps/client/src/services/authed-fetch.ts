@@ -1,4 +1,4 @@
-import type { HostAddress } from "./host";
+import type { HostAddress } from "./host-storage-key";
 
 /**
  * Named timeout budgets for authenticated host GETs, by payload class:

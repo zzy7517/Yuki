@@ -1,5 +1,10 @@
 import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {
+  PullWorkspaceArtifactChunkReply,
+  WorkspaceArtifactFileStat,
+  WriteWorkspaceArtifactReply,
+} from "@yuki/reposcan/workspace-artifact";
+import type {
   WorkspaceDiffBatchReply,
   WorkspaceDiffBatchRequest,
   WorkspaceDiffReply,
@@ -638,13 +643,9 @@ export interface Methods extends BrowserMethods {
   >;
 }
 
-/** Stat identity snapshot carried across `artifact.pullChunk` calls to detect mid-read changes. */
-export interface ArtifactFileStat {
-  readonly dev: string;
-  readonly ino: string;
-  readonly size: number;
-  readonly ctimeNs: string;
-}
+export type ArtifactFileStat = WorkspaceArtifactFileStat;
+export type ArtifactPullChunkReply = PullWorkspaceArtifactChunkReply;
+export type ArtifactWriteWorkspaceReply = WriteWorkspaceArtifactReply;
 
 export type ArtifactPullChunkRequest = {
   readonly root: string;
@@ -654,26 +655,12 @@ export type ArtifactPullChunkRequest = {
   readonly expectedStat?: ArtifactFileStat;
 };
 
-export interface ArtifactPullChunkReply {
-  readonly dataBase64: string;
-  readonly offset: number;
-  readonly nextOffset: number;
-  readonly size: number;
-  readonly done: boolean;
-  readonly stat: ArtifactFileStat;
-}
-
 export type ArtifactWriteWorkspaceRequest = {
   readonly root: string;
   readonly path: string;
   readonly dataBase64: string;
   readonly overwrite?: boolean;
 };
-
-export interface ArtifactWriteWorkspaceReply {
-  readonly path: string;
-  readonly size: number;
-}
 
 /**
  * Embedded browser RPC methods served by a remote daemon (`PROTOCOL = 1`, additive).
