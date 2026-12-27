@@ -106,12 +106,13 @@ function extractSearchOrTerms(query: string): string[] {
         ) {
           continue;
         }
-        if (!seen.has(lower)) {
-          seen.add(lower);
-          out.push(term);
-          if (out.length >= MAX_OR_QUERY_TERMS) {
-            return out;
-          }
+        if (seen.has(lower)) {
+          continue;
+        }
+        seen.add(lower);
+        out.push(term);
+        if (out.length >= MAX_OR_QUERY_TERMS) {
+          return out;
         }
       }
     }
@@ -174,15 +175,15 @@ export function search(
   const scopePlaceholders = scopes.map(() => "?").join(", ");
   const extraFilters: string[] = [];
   const extraParams: SQLInputValue[] = [];
-  if (options?.role !== undefined && options?.role !== "") {
+  if (options?.role !== undefined && options.role !== "") {
     extraFilters.push("e.role = ?");
     extraParams.push(options.role);
   }
-  if (options?.kind !== undefined && options?.kind !== "") {
+  if (options?.kind !== undefined && options.kind !== "") {
     extraFilters.push("e.kind = ?");
     extraParams.push(options.kind);
   }
-  if (options?.sessionId !== undefined && options?.sessionId !== "") {
+  if (options?.sessionId !== undefined && options.sessionId !== "") {
     extraFilters.push("e.session_id = ?");
     extraParams.push(options.sessionId);
   }
@@ -345,12 +346,10 @@ export function search(
       const scored: { row: RawEventSelect; score: number }[] = [];
       for (const { row, bestBm25 } of orCandidates.values()) {
         const haystack = `${row.content}\n${row.tool_name ?? ""}`.toLowerCase();
-        let matched = 0;
-        for (const term of lowerTerms) {
-          if (haystack.includes(term)) {
-            matched += 1;
-          }
-        }
+        const matched = lowerTerms.reduce(
+          (count, term) => count + Number(haystack.includes(term)),
+          0,
+        );
         const rawBm25 = Math.max(0, -bestBm25);
         const bm25Norm = rawBm25 / (rawBm25 + 5);
         const ageDays = Math.max(0, (maxTs - row.ts) / 86_400_000);

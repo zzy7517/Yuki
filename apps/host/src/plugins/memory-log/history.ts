@@ -6,7 +6,7 @@ import {
   rowOf,
   optionalRow,
 } from "@yuki/host-core/store";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type {
   SessionSummaryRow,
   ReadWindowResult,
@@ -182,13 +182,10 @@ export class MemoryLogHistory {
     return rows.map((row) => {
       const projectName =
         row.scope !== "personal" ? row.project_name?.trim() : undefined;
-      return {
+      const view: SessionSummaryRow = {
         id: row.id,
         scope: row.scope,
         projectId: row.project_id,
-        ...(projectName !== undefined && projectName !== ""
-          ? { projectName }
-          : {}),
         conversationId: row.conversation_id,
         taskId: row.task_id,
         title: row.title,
@@ -208,6 +205,10 @@ export class MemoryLogHistory {
         startSeq: row.start_seq,
         endSeq: row.end_seq,
       };
+      if (projectName !== undefined && projectName !== "") {
+        view.projectName = projectName;
+      }
+      return view;
     });
   }
 
@@ -288,7 +289,7 @@ export class MemoryLogHistory {
       usedChars += row.content.length;
     }
 
-    const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : end;
+    const lastSeq = events.at(-1)?.seq ?? end;
     const hasMore =
       truncated ||
       this.#db
@@ -482,7 +483,7 @@ export class MemoryLogHistory {
     const suffixPattern = `%/${escapedSuffix}`;
     const params: SQLInputValue[] = [normalized, suffixPattern, ...scopes];
     let sessionFilter = "";
-    if (options?.sessionId !== undefined && options?.sessionId !== "") {
+    if (options?.sessionId !== undefined && options.sessionId !== "") {
       sessionFilter = " AND e.session_id = ?";
       params.push(options.sessionId);
     }
@@ -553,11 +554,11 @@ export class MemoryLogHistory {
     const placeholders = scopes.map(() => "?").join(", ");
     const params: SQLInputValue[] = [...scopes];
     let extra = "";
-    if (options?.sessionId !== undefined && options?.sessionId !== "") {
+    if (options?.sessionId !== undefined && options.sessionId !== "") {
       extra += " AND e.session_id = ?";
       params.push(options.sessionId);
     }
-    if (options?.toolName !== undefined && options?.toolName !== "") {
+    if (options?.toolName !== undefined && options.toolName !== "") {
       extra += " AND e.tool_name = ?";
       params.push(options.toolName);
     }
@@ -642,12 +643,12 @@ export class MemoryLogHistory {
       if (!entry) {
         continue;
       }
-      entry.notesCount = Number(row.cnt);
+      entry.notesCount = row.cnt;
       if (row.latest !== null) {
         entry.updatedAt =
           entry.updatedAt === null
-            ? Number(row.latest)
-            : Math.max(entry.updatedAt, Number(row.latest));
+            ? row.latest
+            : Math.max(entry.updatedAt, row.latest);
       }
     }
 
@@ -668,12 +669,12 @@ export class MemoryLogHistory {
       if (!entry) {
         continue;
       }
-      entry.sessionsCount = Number(row.cnt);
+      entry.sessionsCount = row.cnt;
       if (row.latest !== null) {
         entry.updatedAt =
           entry.updatedAt === null
-            ? Number(row.latest)
-            : Math.max(entry.updatedAt, Number(row.latest));
+            ? row.latest
+            : Math.max(entry.updatedAt, row.latest);
       }
     }
 

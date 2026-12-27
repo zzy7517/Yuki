@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { rebuildSessionIndex } from "./session-index";
 import { readColumn, sqlText } from "@yuki/host-core/store";
 import { setMeta } from "./values";

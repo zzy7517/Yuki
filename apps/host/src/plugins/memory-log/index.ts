@@ -171,7 +171,7 @@ export class MemoryLogPlugin implements HostPlugin {
         return "";
       }
       this.sync();
-      return this.#ensureStore().formatPromptNote(
+      return this.#ensureStore().directory.formatPromptNote(
         scope.scopes,
         query.trim() && scope.role !== "task_worker"
           ? { precheck: { query } }
@@ -250,12 +250,13 @@ export class MemoryLogPlugin implements HostPlugin {
   /** Optional LLM-assisted L1 directory refinement that preserves exact L2 seq bounds. */
   async refineSession(sessionId: string): Promise<boolean> {
     const signal = this.#signal;
-    if (!signal || signal.aborted || !this.#deps.refine) {
+    const active = (): boolean => signal !== undefined && !signal.aborted;
+    if (!signal || !active() || !this.#deps.refine) {
       return false;
     }
     this.sync();
     const store = this.#ensureStore();
-    const scope = store.getSessionScope(sessionId);
+    const scope = store.journal.getSessionScope(sessionId);
     if (scope === null || scope === "") {
       return false;
     }
@@ -280,13 +281,13 @@ export class MemoryLogPlugin implements HostPlugin {
       )
       .join("\n");
     const refined = await this.#deps.refine(sessionId, transcript, signal);
-    if (signal.aborted || this.#signal !== signal || this.#store !== store) {
+    if (!active() || this.#signal !== signal || this.#store !== store) {
       return false;
     }
     if (refined === null || refined === "" || !refined.trim()) {
       return false;
     }
-    return store.refineSessionIndex(
+    return store.journal.refineSessionIndex(
       sessionId,
       refined,
       undefined,
@@ -318,7 +319,7 @@ export class MemoryLogPlugin implements HostPlugin {
     }
     return this.#withExistingReadableStore(
       { text: "", hasMore: false },
-      (store) => store.formatInspect(scopes, page),
+      (store) => store.directory.formatInspect(scopes, page),
     );
   }
 
@@ -344,7 +345,7 @@ export class MemoryLogPlugin implements HostPlugin {
       this.sync();
     }
     return this.#withExistingReadableStore([], (store) =>
-      store.listHotCache(scopes, { includeInactive }),
+      store.cache.listHotCache(scopes, { includeInactive }),
     );
   }
 
@@ -359,7 +360,7 @@ export class MemoryLogPlugin implements HostPlugin {
     return this.#withExistingReadableStore(
       { entries: [], sessions: [] },
       (store) => ({
-        entries: store.listHotCache([scope], {
+        entries: store.cache.listHotCache([scope], {
           includeInactive: options.includeInactive,
         }),
         sessions: store.history.listSessions([scope], {
@@ -378,18 +379,20 @@ export class MemoryLogPlugin implements HostPlugin {
       expiresAt?: number | null;
     },
   ): MemoryCacheEntry {
-    return this.#withReadableStore((store) => store.setHotCache(scope, input));
+    return this.#withReadableStore((store) =>
+      store.cache.setHotCache(scope, input),
+    );
   }
 
   invalidateCache(scopes: readonly string[], id: string): boolean {
     return this.#withExistingReadableStore(false, (store) =>
-      store.invalidateHotCache(scopes, id),
+      store.cache.invalidateHotCache(scopes, id),
     );
   }
 
   restoreCache(scopes: readonly string[], id: string): MemoryCacheEntry | null {
     return this.#withExistingReadableStore(null, (store) =>
-      store.restoreHotCache(scopes, id),
+      store.cache.restoreHotCache(scopes, id),
     );
   }
 
@@ -511,7 +514,10 @@ export class MemoryLogPlugin implements HostPlugin {
       return "";
     }
     this.sync();
-    return this.#ensureStore().formatPromptNote(scope.scopes, options);
+    return this.#ensureStore().directory.formatPromptNote(
+      scope.scopes,
+      options,
+    );
   }
 
   test(): boolean {

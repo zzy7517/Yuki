@@ -1,4 +1,5 @@
 import { isRecord, isList, parseJson } from "@yuki/json";
+
 const MAX_FILE_PATH_CHARS = 1024;
 const TOOL_FILE_PATH_KEYS = [
   "file_path",
@@ -44,7 +45,7 @@ function extractToolFilePath(args: unknown): string | null {
       }
     } catch {
       const patchMatch = PATCH_FILE_PATTERN.exec(args);
-      if (patchMatch?.[1] !== undefined && patchMatch?.[1] !== "") {
+      if (patchMatch?.[1] !== undefined && patchMatch[1] !== "") {
         return normalizeFilePath(patchMatch[1]);
       }
       return null;
@@ -65,7 +66,7 @@ function extractToolFilePath(args: unknown): string | null {
     const patchText = obj[patchKey];
     if (typeof patchText === "string") {
       const patchMatch = PATCH_FILE_PATTERN.exec(patchText);
-      if (patchMatch?.[1] !== undefined && patchMatch?.[1] !== "") {
+      if (patchMatch?.[1] !== undefined && patchMatch[1] !== "") {
         return normalizeFilePath(patchMatch[1]);
       }
     }
@@ -162,12 +163,12 @@ export function extractSessionEntryEvents(rawJson: string): {
         if (!isRecord(part)) {
           continue;
         }
-        const item = part;
-        if (item.type === "text" && typeof item.text === "string") {
-          const trimmed = item.text.trim();
-          if (trimmed) {
-            parts.push(trimmed);
-          }
+        if (part.type !== "text" || typeof part.text !== "string") {
+          continue;
+        }
+        const trimmed = part.text.trim();
+        if (trimmed !== "") {
+          parts.push(trimmed);
         }
       }
     }

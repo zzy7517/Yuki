@@ -691,7 +691,7 @@ export function runPrecheck(
           MAX_SNIPPET_CHARS,
           focus,
         );
-        return {
+        const clue: PrecheckClue = {
           eventId: row.id,
           sessionId: row.session_id,
           scope: row.scope,
@@ -704,9 +704,12 @@ export function runPrecheck(
           originalLength,
           truncated,
           matchedTerms,
-          ...(focus !== undefined && focus !== "" ? { focus } : {}),
           score,
         };
+        if (focus !== undefined && focus !== "") {
+          clue.focus = focus;
+        }
+        return clue;
       });
     const formatted = formatPrecheckClues(top, maxTokens);
     return {

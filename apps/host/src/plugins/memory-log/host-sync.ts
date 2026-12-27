@@ -1,9 +1,6 @@
+import type { LogEventRows } from "../../memory/log-event-rows";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  LogConversation,
-  LogEventRows,
-  MemoryLogSource,
-} from "../../memory/log-source";
+import type { LogConversation, MemoryLogSource } from "../../memory/log-source";
 import {
   rowOf,
   sqlNullableText,
@@ -608,7 +605,7 @@ export class HostLogSync {
       });
       const sessionId = `task:${t.id}`;
       hostTaskSessionIds.add(sessionId);
-      if (scope !== undefined && scope !== "" && !archived && !deleted) {
+      if (scope !== undefined && scope !== "" && !archived) {
         taskScopes.set(t.id, scope);
         const prev = localTasks.get(sessionId);
         if (

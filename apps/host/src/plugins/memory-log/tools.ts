@@ -82,7 +82,7 @@ function sessionTools(ready: Ready): HostTool[] {
     handler() {
       try {
         const { store, scope, currentSessionId } = ready();
-        const data = store.overview(scope.scopes);
+        const data = store.directory.overview(scope.scopes);
         return JSON.stringify(
           {
             ...data,
@@ -610,7 +610,7 @@ function cacheTools(ready: Ready): HostTool[] {
         const pinSessionId = stringArg(input, "pin_session_id");
         let pointer = null;
         if (pinSessionId !== undefined && pinSessionId !== "") {
-          pointer = store.upsertTopicPointer(
+          pointer = store.directory.upsertTopicPointer(
             scope.writeScope,
             {
               topic: key,
@@ -625,7 +625,7 @@ function cacheTools(ready: Ready): HostTool[] {
             scope.scopes,
           );
         }
-        const entry = store.setHotCache(scope.writeScope, {
+        const entry = store.cache.setHotCache(scope.writeScope, {
           key,
           value,
           sourceEventIds,
@@ -660,7 +660,10 @@ function cacheTools(ready: Ready): HostTool[] {
         if (!id.trim()) {
           throw new Error("id is required");
         }
-        const invalidated = store.invalidateHotCache([scope.writeScope], id);
+        const invalidated = store.cache.invalidateHotCache(
+          [scope.writeScope],
+          id,
+        );
         return JSON.stringify({ id, invalidated }, null, 2);
       } catch (error) {
         return failure(error);

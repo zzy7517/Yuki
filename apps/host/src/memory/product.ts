@@ -1,49 +1,17 @@
+import type { MemoryHost } from "./memory-host";
+import { LeaderMemory, projectScope, PERSONAL, preferenceText } from "./index";
+import { MemoryLogPlugin, MEMORY_LOG_PLUGIN_ID } from "../plugins/memory-log";
+import type { SessionConversationId, SessionMemoryScope } from "../plugins";
+import { activeBrowserProjects, memoryOverview } from "./overview";
+import { Refusal, op } from "@yuki/host-core/wire";
 import { MemoryLogSource } from "./log-source";
-import type { ScopeStatsRow } from "../plugins/memory-log/types";
-import { statSync } from "node:fs";
-import { join } from "node:path";
+import { describeConversation, directRecipient } from "../conversations/scope";
 import type {
-  GlobalLeaderView,
-  MemoryProvider,
-  MemoryScopeOverview,
   MemorySettings,
   MemorySource,
   MemoryEventEvidence,
+  MemoryProvider,
 } from "@yuki/client-contracts";
-import type { Agents } from "../agents";
-import type { Conversations, Timeline } from "../conversations/store";
-import { describeConversation, directRecipient } from "../conversations/scope";
-import type { Wire } from "@yuki/host-core/pipe/wire-service";
-import {
-  type HostPluginManager,
-  type SessionConversationId,
-  type SessionMemoryScope,
-} from "../plugins";
-import { MEMORY_LOG_PLUGIN_ID, MemoryLogPlugin } from "../plugins/memory-log";
-import type { Projects, ProjectRecord } from "../projects";
-import type { Sessions } from "../sessions";
-import type { Settings } from "../settings";
-import type { SshHosts } from "../ssh/hosts";
-import type { Store } from "@yuki/host-core/store";
-import { op, Refusal } from "@yuki/host-core/wire";
-import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./index";
-
-interface MemoryHost {
-  store: Store;
-  conversations: Pick<Conversations, "get">;
-  timeline: Pick<Timeline, "get">;
-  globalLeader: () => GlobalLeaderView | null;
-  settings: Settings;
-  projects: Pick<Projects, "get" | "list" | "requirePrimary">;
-  agents: Pick<Agents, "get" | "require" | "ensureHome">;
-  sessions: Pick<Sessions, "oneshot">;
-  wire: Wire;
-  ssh: Pick<SshHosts, "online">;
-  primaryId: string;
-  dataDir: string;
-  plugins: HostPluginManager;
-  warn: (line: string) => void;
-}
 
 /** Collection, prompt injection, plugin MCP tools and the panel each have their own access rules. */
 export function productMemory({
@@ -92,11 +60,8 @@ export function productMemory({
   registerMemory: () => (() => void)[];
   disposeMemory: () => void;
 } {
-  const activeBrowserProjects = (): ProjectRecord[] =>
-    projects.list().filter((p) => p.kind === "project" && !p.archived);
-
   const allActiveProjectScopes = (): string[] =>
-    activeBrowserProjects().map((p) => projectScope(p.id));
+    activeBrowserProjects(projects).map((p) => projectScope(p.id));
 
   // Settings › Memory document browser strictly restricts access to `personal`
   // or currently active (unarchived, non-deleted) projects.
@@ -105,7 +70,7 @@ export function productMemory({
     if (trimmed === PERSONAL) {
       return PERSONAL;
     }
-    for (const p of activeBrowserProjects()) {
+    for (const p of activeBrowserProjects(projects)) {
       if (projectScope(p.id) === trimmed) {
         return trimmed;
       }
@@ -134,7 +99,7 @@ export function productMemory({
       return {
         conversationScope: (row) => {
           if (row.deletedAt !== null) {
-            return undefined;
+            return;
           }
           const policy = describeConversation(
             {
@@ -801,49 +766,7 @@ export function productMemory({
       wire,
       "memory",
       "overview",
-      () => {
-        const activeProjects = activeBrowserProjects();
-        const stats = memoryLog.scopeStats([
-          PERSONAL,
-          ...activeProjects.map((p) => projectScope(p.id)),
-        ]);
-        const statOf = (s: string): ScopeStatsRow =>
-          stats.get(s) ?? { notesCount: 0, sessionsCount: 0, updatedAt: null };
-        const scopes: MemoryScopeOverview[] = [
-          { scope: PERSONAL, kind: "personal", name: "", ...statOf(PERSONAL) },
-          ...activeProjects
-            .map((p) => ({
-              scope: projectScope(p.id),
-              kind: "project" as const,
-              projectId: p.id,
-              name: p.name,
-              ...statOf(projectScope(p.id)),
-            }))
-            .sort(
-              (a, b) =>
-                (b.updatedAt ?? -1) - (a.updatedAt ?? -1) ||
-                a.name.localeCompare(b.name),
-            ),
-        ];
-        const longTermDbPath = join(dataDir, "leader-memory.db");
-        const ltStat = statSync(longTermDbPath, { throwIfNoEntry: false });
-        const ltWal = ltStat
-          ? statSync(`${longTermDbPath}-wal`, { throwIfNoEntry: false })
-          : undefined;
-        return {
-          dbPath: memoryLog.dbPath,
-          dbSizeBytes: memoryLog.storageSizeBytes(),
-          ...(ltStat
-            ? {
-                longTermDbPath,
-                longTermDbSizeBytes: ltStat.size + (ltWal?.size ?? 0),
-              }
-            : {}),
-          totalNotes: scopes.reduce((sum, s) => sum + s.notesCount, 0),
-          totalSessions: scopes.reduce((sum, s) => sum + s.sessionsCount, 0),
-          scopes,
-        };
-      },
+      () => memoryOverview(memoryLog, projects, dataDir),
       { unordered: true },
     ),
     op(
