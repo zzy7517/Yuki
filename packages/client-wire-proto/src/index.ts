@@ -253,6 +253,74 @@ export function encodeFrame(frame: ServerFrame): string {
   return JSON.stringify(frame);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function decodeClientFrame(raw: string): ClientFrame {
-  return JSON.parse(raw) as ClientFrame;
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed) || typeof parsed.op !== "string") {
+    throw new Error("bad frame");
+  }
+  switch (parsed.op) {
+    case "ping":
+      return { op: "ping" };
+    case "subscribe": {
+      if (
+        typeof parsed.target !== "string" ||
+        (parsed.filter !== undefined && typeof parsed.filter !== "string") ||
+        (parsed.compact !== undefined && typeof parsed.compact !== "boolean")
+      ) {
+        throw new Error("bad frame");
+      }
+      return {
+        op: "subscribe",
+        target: parsed.target,
+        ...(parsed.filter === undefined ? {} : { filter: parsed.filter }),
+        ...(parsed.compact === undefined ? {} : { compact: parsed.compact }),
+      };
+    }
+    case "unsubscribe": {
+      if (typeof parsed.target !== "string") {
+        throw new TypeError("bad frame");
+      }
+      return { op: "unsubscribe", target: parsed.target };
+    }
+    case "call": {
+      if (
+        typeof parsed.target !== "string" ||
+        typeof parsed.action !== "string" ||
+        (parsed.requestId !== undefined && typeof parsed.requestId !== "string")
+      ) {
+        throw new Error("bad frame");
+      }
+      return {
+        op: "call",
+        target: parsed.target,
+        action: parsed.action,
+        ...(parsed.args === undefined ? {} : { args: parsed.args }),
+        ...(parsed.requestId === undefined
+          ? {}
+          : { requestId: parsed.requestId }),
+      };
+    }
+    case "native": {
+      if (
+        (parsed.kind !== "menu" &&
+          parsed.kind !== "tray" &&
+          parsed.kind !== "update") ||
+        typeof parsed.action !== "string"
+      ) {
+        throw new Error("bad frame");
+      }
+      return {
+        op: "native",
+        kind: parsed.kind,
+        action: parsed.action,
+        ...(parsed.data === undefined ? {} : { data: parsed.data }),
+      };
+    }
+    default:
+      throw new Error("bad frame");
+  }
 }

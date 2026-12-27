@@ -110,3 +110,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 055  | 2026-12-27 | [推送时回到原值，窗口仍停在中间状态](055-reentrant-state-delivery.md)                                         | `d7101b53`    |
 | 056  | 2026-12-27 | [回复启动失败后会话仍显示忙碌](056-reply-start-retained-lane.md)                                              | `d7101b53`    |
 | 057  | 2026-12-27 | [任务里新建自由聊天后，草稿立即被丢弃](057-task-chat-draft-discarded.md)                                      | `cc3f45bd`    |
+| 058  | 2026-12-27 | [非字符串订阅过滤器导致同目标其他客户端漏收事件](058-non-string-subscribe-filter-broke-events.md)             | PR #410 (V1)  |

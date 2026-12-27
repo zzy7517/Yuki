@@ -165,7 +165,7 @@ describe("calls", () => {
     expect(made).toBe(1);
     expect(peer.fresh()).toEqual([]);
     // A frame that is not a frame is an error frame, not a disconnect.
-    for (const raw of ["{not json", "42", "null"]) {
+    for (const raw of ["{not json", "42", "null", "[]", '{"op":"unknown"}']) {
       await peer.connection.handle(raw);
       expect(peer.fresh(), raw).toEqual([
         { type: "error", message: "bad frame" },
@@ -546,5 +546,65 @@ describe("state", () => {
     expect(wire.descriptors().map((d) => `${d.target}|${d.action}`)).toEqual([
       "a.b|c",
     ]);
+  });
+
+  it("V1: rejects non-string subscribe filters before registering so other clients still receive events", async () => {
+    for (const [badId, goodId] of [
+      [1, 2],
+      [2, 1],
+    ] as const) {
+      for (const badFilter of [null, [], {}, 5, true]) {
+        const { wire, connect } = host((w) => {
+          publishRaw(w, "t", { count: () => 1 });
+        });
+        const bad = connect(badId);
+        const good = connect(goodId);
+
+        await good.connection.handle(
+          JSON.stringify({ op: "subscribe", target: "t" }),
+        );
+        expect(states(good.fresh())).toHaveLength(1);
+
+        await expect(
+          bad.connection.handle(
+            JSON.stringify({ op: "subscribe", target: "t", filter: badFilter }),
+          ),
+        ).resolves.toBeUndefined();
+        expect(bad.fresh()).toEqual([{ type: "error", message: "bad frame" }]);
+        expect(wire.state.watches(badId, "t")).toBe(false);
+
+        expect(() => {
+          wire.event("t", "tool:start", { step: 1 });
+        }).not.toThrow();
+        expect(good.fresh()).toEqual([
+          expect.objectContaining({
+            type: "event",
+            target: "t",
+            name: "tool:start",
+            data: { step: 1 },
+          }),
+        ]);
+        expect(bad.fresh()).toEqual([]);
+
+        // Valid string filters (and optional boolean compact) still work after a bad frame.
+        await bad.connection.handle(
+          JSON.stringify({
+            op: "subscribe",
+            target: "t",
+            filter: "tool",
+            compact: true,
+          }),
+        );
+        const initialFrames = bad.fresh();
+        expect(states(initialFrames)).toHaveLength(1);
+        expect(initialFrames).toContainEqual(
+          expect.objectContaining({
+            type: "event",
+            target: "t",
+            name: "tool:start",
+          }),
+        );
+      }
+    }
   });
 });
