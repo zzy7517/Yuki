@@ -321,11 +321,12 @@ export function ContextSourcesView(props: {
   );
 }
 
+const locale = formatLocale;
+
 function HostSourcesSection(props: {
   sources: SessionHostContextSources;
 }): JSX.Element {
   const c = colors();
-  const locale = () => formatLocale();
   const totalSummary = (): string => {
     const parts: string[] = [];
     if (props.sources.basis === "configured") {

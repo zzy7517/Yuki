@@ -57,7 +57,7 @@ export function sameFailureAsNext(rows: MessageView[]): Set<string> {
       message.status === "failed" &&
       typeof code === "string" &&
       environmentFailures.has(code) &&
-      next?.agentId === message.agentId &&
+      next.agentId === message.agentId &&
       next.status === "failed" &&
       next.data.code === code
     ) {

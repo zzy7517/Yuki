@@ -13,6 +13,10 @@ export interface FileReference {
 
 export type OpenReference = (file: FileReference) => void;
 
+export function showBadWorkspacePath(): void {
+  showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+}
+
 /** The dock can be closed or still reading its roots. Keep only the latest click. */
 export function createWorkspaceLinks(
   available: () => boolean,
@@ -40,6 +44,15 @@ const drive = /^[a-z]:\//iu;
 const location =
   /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+(?::\d+)?)?)$/iu;
 
+function hasAsciiControl(path: string): boolean {
+  for (const char of path) {
+    if ((char.codePointAt(0) ?? 0) < 32) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A Markdown destination, including file URLs and the line formats used by agents. */
 export function fileReference(url: string): FileReference | undefined {
   if (!url || url.startsWith("#") || url.includes("?")) {
@@ -63,7 +76,8 @@ export function fileReference(url: string): FileReference | undefined {
   const rest = drive.test(path) ? path.slice(3) : path.replace(/^\//u, "");
   if (
     !rest ||
-    /[\x00-\x1f:#?]/u.test(rest) ||
+    /[:#?]/u.test(rest) ||
+    hasAsciiControl(rest) ||
     rest
       .split("/")
       .some(
@@ -143,7 +157,7 @@ function linked(node: TextViewInline): TextViewInline[] | undefined {
     return [{ type: "link", url: node.code, content: [node] }];
   }
   if (node.type !== "text" || !node.text.includes(".")) {
-    return;
+    return undefined;
   }
   const result: TextViewInline[] = [];
   let from = 0;
@@ -165,7 +179,7 @@ function linked(node: TextViewInline): TextViewInline[] | undefined {
     from = end;
   }
   if (!from) {
-    return;
+    return undefined;
   }
   if (from < node.text.length) {
     result.push({ type: "text", text: node.text.slice(from) });
@@ -257,7 +271,7 @@ export function replyFiles(target: ReplyFilesTarget): TextPlugin {
             if (file) {
               visit(file);
             } else {
-              showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+              showBadWorkspacePath();
             }
           },
         };

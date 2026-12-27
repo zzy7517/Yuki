@@ -148,13 +148,13 @@ export function splitMarkdownBlocks(markdown: string): MarkdownBlock[] {
       i += 1;
       while (i < lines.length) {
         const cur = lines[i] ?? "";
-        if (!cur.trim()) {
-          // Allow single blank line between list items when next line continues the list
-          const next = lines[i + 1] ?? "";
-          if (LIST_RE.test(next) || /^\s{2,}\S/u.test(next)) {
-            i += 1;
-            continue;
-          }
+        // A single blank line belongs to the list only when the following line continues it.
+        const next = lines[i + 1] ?? "";
+        if (
+          cur.trim() === "" &&
+          !LIST_RE.test(next) &&
+          !/^\s{2,}\S/u.test(next)
+        ) {
           break;
         }
         if (HEADING_RE.test(cur) || FENCE_RE.test(cur)) {

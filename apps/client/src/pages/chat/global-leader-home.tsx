@@ -78,7 +78,7 @@ export function GlobalLeaderHome(props: {
   }
   let attempted = false;
   effect(() => {
-    if (runtime() || attempted || !ready() || !host.people().length) {
+    if (runtime() || attempted || !ready() || host.people().length === 0) {
       return;
     }
     attempted = true;

@@ -57,7 +57,7 @@ const htmlLruVersion = signal(0);
 
 function touchHtmlLru(instanceId: string, cap: number): void {
   const index = htmlLruOrder.indexOf(instanceId);
-  if (index >= 0) {
+  if (index !== -1) {
     htmlLruOrder.splice(index, 1);
   }
   htmlLruOrder.push(instanceId);
@@ -80,6 +80,11 @@ function isInHtmlLru(instanceId: string): boolean {
   return htmlLruOrder.includes(instanceId);
 }
 
+const newToken = (): string =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+
 export function ArtifactWebViewFrame(props: {
   artifactId: string;
   title: string;
@@ -99,10 +104,6 @@ export function ArtifactWebViewFrame(props: {
   const fonts = Fonts();
   const screen = useScreen();
   const instanceId = `${props.mode}:${props.artifactId}:${crypto.randomUUID()}`;
-  const newToken = (): string =>
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
   let token = newToken();
   const html = (): string =>
     props.mode === "svg"
@@ -387,7 +388,7 @@ export function ArtifactWebViewFrame(props: {
           : { artifactId: props.artifactId, expectedVersion };
       if (op === "get") {
         if (typeof key !== "string") {
-          throw new Error("Invalid key");
+          throw new TypeError("Invalid key");
         }
         const res = await host.call("artifacts", "kvGet", {
           artifactId: props.artifactId,
@@ -400,7 +401,7 @@ export function ArtifactWebViewFrame(props: {
         });
       } else if (op === "set") {
         if (typeof key !== "string") {
-          throw new Error("Invalid key");
+          throw new TypeError("Invalid key");
         }
         await host.call("artifacts", "kvSet", {
           ...writeTarget,
@@ -410,7 +411,7 @@ export function ArtifactWebViewFrame(props: {
         reply({ kind: "kv-result", reqId, value: true });
       } else if (op === "delete") {
         if (typeof key !== "string") {
-          throw new Error("Invalid key");
+          throw new TypeError("Invalid key");
         }
         if (!host.can("artifacts.kvDelete")) {
           throw new Error("KV delete is unavailable");

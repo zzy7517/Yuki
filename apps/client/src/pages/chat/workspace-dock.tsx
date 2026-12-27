@@ -195,9 +195,9 @@ function Projects(props: DockProps): JSX.Element {
     }
     if (
       props.ids.some(
-        (id) =>
-          id !== key &&
-          host.projects().find((p) => p.id === id)?.name === project.name,
+        (itemId) =>
+          itemId !== key &&
+          host.projects().find((p) => p.id === itemId)?.name === project.name,
       )
     ) {
       return project.path;

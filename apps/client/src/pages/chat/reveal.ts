@@ -35,16 +35,16 @@ export function createReveal(props: { narrow?: () => boolean }) {
   );
   return {
     shown,
-    onMouseEnter: () => {
+    onMouseEnter: (): void => {
       hovered.set(canHover);
     },
-    onMouseLeave: () => {
+    onMouseLeave: (): void => {
       hovered.set(false);
     },
-    onFocusIn: () => {
+    onFocusIn: (): void => {
       focused.set(true);
     },
-    onFocusOut: () => {
+    onFocusOut: (): void => {
       focused.set(false);
     },
   };

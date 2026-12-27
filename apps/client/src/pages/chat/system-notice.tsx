@@ -232,9 +232,8 @@ export function SystemNotice(props: {
         return uiText("systemInterruptedTurnContinued");
       case "workerUpdate":
         return "";
-      case "text":
-        return current.text;
     }
+    return current.text;
   };
   return (
     <If

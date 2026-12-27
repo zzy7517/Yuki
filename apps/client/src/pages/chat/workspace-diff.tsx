@@ -47,20 +47,6 @@ import {
   type DiffPair,
   type DiffRow,
 } from "./workspace-diff-model";
-export {
-  columnsOf,
-  diffDrawingOf,
-  hunkHeading,
-  inlineParts,
-  mapRow,
-  reviewRows,
-  rowsOfHunk,
-  splitAt,
-  type DiffDrawing,
-  type DiffDrawn,
-  type DiffPair,
-  type DiffRow,
-} from "./workspace-diff-model";
 import {
   type JSX,
   type TextStyle,
@@ -86,6 +72,23 @@ import {
   type DiffSideChoice,
 } from "./workspace-annotation";
 import { countsOf } from "./workspace-tree";
+
+import { reviewContext } from "./workspace-review-context";
+
+export {
+  columnsOf,
+  diffDrawingOf,
+  hunkHeading,
+  inlineParts,
+  mapRow,
+  reviewRows,
+  rowsOfHunk,
+  splitAt,
+  type DiffDrawing,
+  type DiffDrawn,
+  type DiffPair,
+  type DiffRow,
+} from "./workspace-diff-model";
 
 export type FileViewState = Pick<
   WorkspaceState,
@@ -505,9 +508,9 @@ export function WorkspaceDiff(props: {
   let lastOpening = place.start(at());
   const made = signal(0);
   function jumpTo(stop: number): void {
-    const row = at(stop);
-    lastOpening = row;
-    place.mark(row);
+    const entry = at(stop);
+    lastOpening = entry;
+    place.mark(entry);
     made.update((n) => n + 1);
   }
   function openingFor(): number {
@@ -674,17 +677,14 @@ export function WorkspaceDiff(props: {
               slot="diff.toolbar"
               compact
               tone="ghost"
-              context={() => {
-                const taskId = reviewTaskId();
-                const directoryId = reviewDirId();
-                const committed = state.opened?.()?.committed;
-                return {
-                  ...(taskId ? { taskId } : {}),
-                  ...(directoryId ? { directoryId } : {}),
-                  path: view().path,
-                  ...(committed ? { committed } : {}),
-                };
-              }}
+              context={() => ({
+                ...reviewContext(
+                  reviewTaskId(),
+                  reviewDirId(),
+                  state.opened?.()?.committed,
+                ),
+                path: view().path,
+              })}
               onResult={(result) => {
                 if (isCodeReviewReport(result.data)) {
                   rememberReviewReport(host, result.data);
@@ -704,7 +704,9 @@ export function WorkspaceDiff(props: {
                 void state.edit?.(
                   view().path,
                   unified().rows.find(
-                    (row) => row.pair?.anchor && row.pair.stop === current(),
+                    (entry) =>
+                      entry.pair?.anchor === true &&
+                      entry.pair.stop === current(),
                   )?.pair?.target ?? 1,
                 )
               }
@@ -847,9 +849,9 @@ function keeper(
       });
     },
     /** Record a programmatic jump so returning to this view lands at the jump. */
-    mark(row: number): void {
+    mark(entry: number): void {
       ++generation;
-      state?.rememberPlace(row, kind());
+      state?.rememberPlace(entry, kind());
     },
   };
 }
@@ -889,8 +891,8 @@ function Lines(props: {
   });
   const projection = computed(() => {
     const { rows, folds } = props.drawing();
-    if (!props.folded || !folds.size) {
-      return undefined;
+    if (!props.folded || folds.size === 0) {
+      return;
     }
     const shown: Drawn[] = [];
     const source: number[] = [];
@@ -924,7 +926,7 @@ function Lines(props: {
   const rows = (): JSX.Element => (
     <List
       each={projection()?.shown ?? props.drawing().rows}
-      keyExtractor={(row) => row.key}
+      keyExtractor={(entry) => entry.key}
       initialScrollIndex={start()}
       estimatedItemSize={estimated}
       testID="workspace-diff"

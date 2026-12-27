@@ -30,7 +30,7 @@ export function useSessionDetails(
   followSession(() => (showContext() ? undefined : session()));
   const context = computed(() => {
     if (!showContext()) {
-      return undefined;
+      return;
     }
     const current = reading();
     return current && current.shortLabel !== "N/A" ? current : undefined;
@@ -41,7 +41,7 @@ export function useSessionDetails(
       "usage",
     );
     if (!current) {
-      return undefined;
+      return;
     }
     const id = agentId();
     // Older hosts only report totals for the conversation.
@@ -49,7 +49,7 @@ export function useSessionDetails(
       id !== undefined &&
       id !== "" &&
       current.members?.length !== undefined &&
-      Boolean(current.members?.length)
+      current.members.length > 0
         ? current.members.find((member) => member.agentId === id)
         : current;
     return scoped && (scoped.total > 0 || scoped.requests > 0)
@@ -100,9 +100,8 @@ export function useSessionDetails(
               running: running(),
             })
           : uiText("composerSubagentsPill", { count: children().length });
-      case "goal":
-        return uiText("composerGoalPill");
     }
+    return uiText("composerGoalPill");
   };
   const available = (kind: SessionDetailKind): boolean => {
     switch (kind) {
@@ -112,9 +111,8 @@ export function useSessionDetails(
         return steps().length > 0;
       case "subagents":
         return children().length > 0;
-      case "goal":
-        return Boolean(goal());
     }
+    return Boolean(goal());
   };
   return {
     agentId,

@@ -57,7 +57,7 @@ export function HomeLeaderUnsupported(props: { phone: boolean }): JSX.Element {
   const busy = signal(false);
   async function change(agentId: string): Promise<void> {
     const current = leader();
-    if (busy() || current == null || agentId === current.agentId) {
+    if (busy() || !current || agentId === current.agentId) {
       return;
     }
     busy.set(true);

@@ -432,7 +432,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
       isDeleted() ||
       !supportsAnchors()
     ) {
-      return undefined;
+      return;
     }
     if (
       !annotation()?.anchor &&

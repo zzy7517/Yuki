@@ -49,7 +49,7 @@ const widgetLruVersion = signal(0);
 
 function touchWidgetLru(instanceId: string, cap: number): void {
   const index = widgetLruOrder.indexOf(instanceId);
-  if (index >= 0) {
+  if (index !== -1) {
     widgetLruOrder.splice(index, 1);
   }
   widgetLruOrder.push(instanceId);

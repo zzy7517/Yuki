@@ -46,6 +46,7 @@ export type EditorState = FileViewState &
     | "startEditing"
     | "text"
     | "update"
+    | "visit"
   >;
 
 function ImagePreview(props: {
@@ -172,23 +173,40 @@ function MoreOfFile(): JSX.Element {
   );
 }
 
-/*
- * A file opened on its words: its picture where it is one, else the text in one editor, that a
- * reader only reads until they press Edit and then writes in. It is the same editor before and
- * after, so where they were reading is where they start writing; the panel makes the whole view
- * anew for each file they open.
- */
-export function WorkspaceEditor(props: {
+interface EditorProps {
   state: EditorState;
   /** When false (a hidden center tab), keyboard save shortcuts yield to the visible tab. */
-  active?: () => boolean;
-}): JSX.Element {
-  const { state } = props;
+  active?: (() => boolean) | undefined;
+}
+
+/** A new jump can reuse the cached file. Starting to edit keeps the same visit and scroll position. */
+export function WorkspaceEditor(props: EditorProps): JSX.Element {
+  function openVisit(): { key: number; file: WorkspaceFileView }[] {
+    const file = props.state.file();
+    return file ? [{ key: props.state.visit(), file }] : [];
+  }
+  return (
+    <Each of={openVisit()} key={(entry) => entry.key}>
+      {(visit) => (
+        <FileEditor
+          state={props.state}
+          active={props.active}
+          file={() => visit().file}
+        />
+      )}
+    </Each>
+  );
+}
+
+/** Text, picture or read-only explanation for one mounted visit. */
+function FileEditor(
+  props: EditorProps & { file: () => WorkspaceFileView },
+): JSX.Element {
+  const { state, file } = props;
   const navigation = createCodeNavigation(state, props.active);
   const layout = Screen();
   const confirm = signal(false);
   const comparing = signal(false);
-  const file = (): WorkspaceFileView => state.file()!;
   const path = (): string => file().path;
   /** The panel's editor: the file can be written, and the reader is writing it. */
   const editing = (): boolean =>
@@ -197,7 +215,6 @@ export function WorkspaceEditor(props: {
    * has none to show. */
   const picture = (): WorkspaceImage | undefined =>
     !editing() && file().kind === "binary" ? file().image : undefined;
-  const disk = (): WorkspaceFileView => state.disk()!;
   const cited = (): number => state.opened()?.line ?? 0;
   keymap.bind(
     shortcuts.save,
@@ -261,7 +278,11 @@ export function WorkspaceEditor(props: {
               size={control.md}
               disabled={state.saving()}
               onPress={() => {
-                state.dirty() ? confirm.set(true) : void state.reload();
+                if (state.dirty()) {
+                  confirm.set(true);
+                } else {
+                  void state.reload();
+                }
               }}
             />
             <Button
@@ -283,38 +304,42 @@ export function WorkspaceEditor(props: {
               }`}
             />
             <If when={state.disk()}>
-              <Button
-                label={uiText(
-                  comparing() ? "workspaceHideDisk" : "workspaceCompare",
-                )}
-                tone="plain"
-                size={control.md}
-                onPress={() => {
-                  comparing.set(!comparing());
-                }}
-              />
-              <If when={comparing()}>
-                <View style={{ ...grow, minHeight: 0 }}>
-                  <Label variant="caption" tone="muted">
-                    {uiText("workspaceDisk")}
-                  </Label>
-                  <ReadOnlyNote file={disk()} />
-                  <If when={disk().kind === "text"}>
-                    <WorkspaceCode
-                      file={disk()}
-                      editable={false}
-                      value={() => content(disk())}
-                      testID="workspace-disk"
-                    />
-                    <If when={disk().truncated}>
-                      <MoreOfFile />
-                    </If>
+              {(disk) => (
+                <>
+                  <Button
+                    label={uiText(
+                      comparing() ? "workspaceHideDisk" : "workspaceCompare",
+                    )}
+                    tone="plain"
+                    size={control.md}
+                    onPress={() => {
+                      comparing.set(!comparing());
+                    }}
+                  />
+                  <If when={comparing()}>
+                    <View style={{ ...grow, minHeight: 0 }}>
+                      <Label variant="caption" tone="muted">
+                        {uiText("workspaceDisk")}
+                      </Label>
+                      <ReadOnlyNote file={disk()} />
+                      <If when={disk().kind === "text"}>
+                        <WorkspaceCode
+                          file={disk()}
+                          editable={false}
+                          value={() => content(disk())}
+                          testID="workspace-disk"
+                        />
+                        <If when={disk().truncated}>
+                          <MoreOfFile />
+                        </If>
+                      </If>
+                      <Label variant="caption" tone="warning">
+                        {uiText("workspaceDirty")}
+                      </Label>
+                    </View>
                   </If>
-                  <Label variant="caption" tone="warning">
-                    {uiText("workspaceDirty")}
-                  </Label>
-                </View>
-              </If>
+                </>
+              )}
             </If>
           </If>
         </If>

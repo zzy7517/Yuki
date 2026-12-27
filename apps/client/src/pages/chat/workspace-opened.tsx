@@ -45,7 +45,6 @@ export type OpenedState = DiffState &
     | "opened"
     | "openedFailure"
     | "review"
-    | "visit"
   >;
 
 export function OpenedFile(props: {
@@ -151,7 +150,13 @@ export function OpenedFile(props: {
           />
         </If>
       </View>
-      <If when={state.review() || (at()?.committed ?? "") || state.diff()}>
+      <If
+        when={
+          Boolean(state.review()) ||
+          (at()?.committed ?? "") !== "" ||
+          Boolean(state.diff())
+        }
+      >
         <View
           style={{
             ...row,
@@ -234,11 +239,7 @@ export function OpenedFile(props: {
       <If when={at()?.mode === "diff"}>
         <WorkspaceAnnotationBox state={state} />
       </If>
-      {/* A new jump can reuse the same cached file. Give it a fresh initial position; only
-          starting to edit keeps the view the reader is in. */}
-      <Each of={state.file() ? [state.visit()] : []}>
-        {() => <WorkspaceEditor state={state} />}
-      </Each>
+      <WorkspaceEditor state={state} />
     </View>
   );
 }

@@ -246,7 +246,7 @@ export function ArtifactCard(props: {
                 labelVariant="caption"
                 labelTone="muted"
                 onPress={() => {
-                  openPreview(undefined);
+                  openPreview();
                 }}
               />
             </If>

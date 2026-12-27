@@ -1,3 +1,4 @@
+import { isRecord, parseJson } from "@yuki/json";
 import type { MessageView } from "@yuki/client-contracts";
 
 import { signal, View, type JSX } from "nsh";
@@ -28,10 +29,11 @@ interface CaptainReviewItem {
 
 type Tone = "attention" | "danger" | "neutral";
 
-const kinds: Record<
-  string,
-  { label: Parameters<typeof uiText>[0]; tone: Tone }
-> = {
+interface ObservationKind {
+  label: Parameters<typeof uiText>[0];
+  tone: Tone;
+}
+const kinds: Partial<Record<string, ObservationKind>> = {
   assignment_settled: { label: "reviewSettled", tone: "neutral" },
   assignment_blocked: { label: "reviewBlocked", tone: "attention" },
   assignment_stalled: { label: "reviewStalled", tone: "attention" },
@@ -90,7 +92,7 @@ export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
   }
   const open = message.text.indexOf("<captain-review>");
   const close = message.text.lastIndexOf("</captain-review>");
-  if (open < 0 || close <= open) {
+  if (open === -1 || close <= open) {
     return [];
   }
   const source = message.text.slice(open + "<captain-review>".length, close);
@@ -103,9 +105,9 @@ export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
     const detail = detailAt < 0 ? "" : content.slice(detailAt + 1).trim();
     let data: Record<string, unknown> = {};
     try {
-      const parsed: unknown = detail ? JSON.parse(detail) : {};
-      if (parsed && typeof parsed === "object") {
-        data = parsed as Record<string, unknown>;
+      const parsed = detail !== "" ? parseJson(detail) : {};
+      if (isRecord(parsed)) {
+        data = parsed;
       }
     } catch {
       // A truncated detail still leaves the readable body.
@@ -165,8 +167,7 @@ function Observation(props: {
   const fonts = Fonts();
   const host = useHost();
   const raw = signal(false);
-  const kind = (): { label: Parameters<typeof uiText>[0]; tone: Tone } =>
-    kinds[props.item.kind];
+  const kind = (): ObservationKind | undefined => kinds[props.item.kind];
   const tone = (): Tone => kind()?.tone ?? "neutral";
   const ordinary = (): boolean => tone() === "neutral";
   const context = (): { label: string; open?: () => void }[] => {

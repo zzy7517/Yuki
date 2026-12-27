@@ -162,7 +162,7 @@ export function preserveActiveHitIndex(
       hit.messageId === previous.messageId &&
       hit.occurrenceInRow === previous.occurrenceInRow,
   );
-  if (exact >= 0) {
+  if (exact !== -1) {
     return exact;
   }
   const sameRow = hits.findIndex((hit) => hit.messageId === previous.messageId);
@@ -184,11 +184,11 @@ export function highlightTextViewDocument(
   }
   return swapInline(document, (node) => {
     if (node.type !== "text") {
-      return undefined;
+      return;
     }
     const ranges = findMatchRanges(node.text, query);
     if (ranges.length === 0) {
-      return undefined;
+      return;
     }
     const pieces: TextViewInline[] = [];
     let cursor = 0;

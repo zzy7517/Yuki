@@ -13,7 +13,7 @@ export type TerminalEnded =
  */
 const EMULATOR_ANSWER =
   // eslint-disable-next-line no-control-regex -- escape sequences are what it matches
-  /^(?:\x1B\[[?>=]?[\d;]*\$?[cnRty]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1BP[^\x1B]*\x1B\\)+$/u;
+  /^(?:\u001B\[[?>=]?[\d;]*\$?[cnRty]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001BP[^\u001B]*\u001B\\)+$/u;
 
 /** How long after drawing kept output an answer is taken for one to that output. */
 export const REPLAY_ANSWERS_MS = 500;

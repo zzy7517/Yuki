@@ -281,7 +281,7 @@ export function WorkspacePanel(props: {
     const offline = (): boolean => host.state().status !== "open";
     const commitRepo = (): string | undefined => {
       if (!state.many()) {
-        return;
+        return undefined;
       }
       const title = props.repoTitle;
       return title !== undefined &&
@@ -372,7 +372,7 @@ export function WorkspacePanel(props: {
               <FailureLine
                 text={workspaceProblem(state.failure())}
                 retry={() => {
-                  state.refresh();
+                  void state.refresh();
                 }}
               />
             </View>
@@ -393,9 +393,11 @@ export function WorkspacePanel(props: {
                       tone="plain"
                       size={control.md}
                       onPress={() => {
-                        canOpenCenter() === true
-                          ? openFile(path())
-                          : void state.edit(path(), 1);
+                        if (canOpenCenter() === true) {
+                          openFile(path());
+                        } else {
+                          void state.edit(path(), 1);
+                        }
                       }}
                     />
                   )}

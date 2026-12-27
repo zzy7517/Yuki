@@ -63,9 +63,10 @@ export function inlineParts(line: DiffRow) {
     { maxEditLength: 256 },
   );
   if (
-    changes?.some(
-      (part) => !part.added && !part.removed && part.value.trim(),
-    ) !== true
+    changes === undefined ||
+    !changes.some(
+      (part) => !part.added && !part.removed && part.value.trim() !== "",
+    )
   ) {
     return undefined;
   }
@@ -79,7 +80,7 @@ export function columnsOf(text: string): number {
     if (character === "\t") {
       columns += 8 - (columns % 8);
     } else {
-      columns += (character.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+      columns += character >= "\u2E80" ? 2 : 1;
     }
   }
   return columns;
@@ -125,7 +126,7 @@ export function reviewRows(
       }
       stop++;
       let end = i + 1;
-      while (end < rows.length && rows[end]!.sign) {
+      while (end < rows.length && rows[end].sign !== "") {
         end++;
       }
       const block = rows.slice(i, end);
@@ -259,7 +260,7 @@ export function mapRow(
     return 0;
   }
   const clamped = Math.max(0, Math.min(fromIndex, fromDrawing.rows.length - 1));
-  const at = fromDrawing.rows[clamped];
+  const at = fromDrawing.rows.at(clamped);
   if (!at) {
     return 0;
   }

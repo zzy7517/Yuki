@@ -108,6 +108,7 @@ function PullRequestBadge(props: {
     const meta = pullRequestState(pr.state);
     return {
       ...meta,
+      pr,
       label:
         pr.state === "open"
           ? uiText("workspacePrNumber", { number: pr.number })
@@ -121,18 +122,17 @@ function PullRequestBadge(props: {
   return (
     <If when={presentation()}>
       {(meta) => {
-        const pr = (): WorkspacePullRequestView => props.pr!;
-        const fullLabel = (): string =>
-          (pr().title ?? "") !== ""
+        const fullLabel = (): string => {
+          const { pr, stateText } = meta();
+          const { number, title } = pr;
+          return title !== undefined && title !== ""
             ? uiText("workspacePrBadgeTitle", {
-                number: pr().number,
-                state: meta().stateText,
-                title: pr().title!,
+                number,
+                state: stateText,
+                title,
               })
-            : uiText("workspacePrBadgeLabel", {
-                number: pr().number,
-                state: meta().stateText,
-              });
+            : uiText("workspacePrBadgeLabel", { number, state: stateText });
+        };
         return (
           <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
             <Button
@@ -148,7 +148,7 @@ function PullRequestBadge(props: {
               labelWeight={weight.medium}
               labelTone={meta().tone}
               onPress={() => {
-                const url = pr().url;
+                const { url } = meta().pr;
                 if (url.startsWith("https://") || url.startsWith("http://")) {
                   void openUrl(url);
                 }
@@ -213,7 +213,7 @@ function ChangeRow(props: {
         }
         tooltip={hint(
           `${categoryLabel(category())} · ${stage()} · ${
-            (change().from ?? "") !== "" ? change().from + " → " : ""
+            (change().from ?? "") !== "" ? `${change().from} → ` : ""
           }${full()}`,
           c,
         )}
@@ -863,11 +863,7 @@ export function ChangesPane(props: {
             tone="muted"
           />
           <View
-            tooltip={
-              (currentStatus()?.path ?? "") !== ""
-                ? hint(currentStatus()!.path, c)
-                : undefined
-            }
+            tooltip={hint(currentStatus()?.path, c)}
             style={{ flex: 1, minWidth: 0 }}
           >
             <Label variant="small" mono weight={weight.medium} lines={1}>

@@ -193,8 +193,8 @@ export function WorkspaceCode(props: {
     <Each of={[made()]}>
       {() => (
         <Editor
-          ref={(ref) => {
-            if (!ref || ref === editor) {
+          ref={(ref: EditorRef | null) => {
+            if (ref === null || ref === editor) {
               return;
             }
             editor = ref;

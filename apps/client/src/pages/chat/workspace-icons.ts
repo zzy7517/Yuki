@@ -101,7 +101,7 @@ function fileSymbol(name: string): SymbolName {
     return exact;
   }
   const dot = name.lastIndexOf(".");
-  if (dot < 0 || dot === name.length - 1) {
+  if (dot === -1 || dot === name.length - 1) {
     return "document";
   }
   const previous = name.lastIndexOf(".", dot - 1);
