@@ -111,6 +111,8 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 [浏览器引擎](../../packages/browser-engine/src/engine.ts)逐个核对回收对象的活动、控制和观看状态。命名上下文由已登记页签的关闭路径释放。支持加载生命周期事件的目标按文档加载器确认导航，缺少加载器信息时使用原有页面事件。验证见[引擎生命周期测试](../../packages/browser-engine/test/engine-lifecycle.test.ts)。
 
+[页签点击](../../packages/browser-engine/src/tab.ts)在最后一次释放鼠标后向渲染进程发送一次只读请求，再收集点击处理器同步输出的控制台错误。如果导航更换了渲染进程或请求超时，沿用已收到的事件，不重复点击。验证见[页签回归测试](../../packages/browser-engine/test/aria-and-tab.test.ts)。
+
 验证：`apps/remote/test/browsers.test.ts`、`apps/host/test/ssh-browsers.test.ts` 与 `apps/host/test/browser-w3-e2e.test.ts`。
 
 ## 机器与会话轻量资源监控

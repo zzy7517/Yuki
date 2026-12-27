@@ -1183,6 +1183,15 @@ export class BrowserTab {
           modifiers,
         });
       }
+      // Input acknowledgements and navigation history can arrive before the
+      // renderer's console events. Round-trip through Runtime once per click.
+      try {
+        await this.#session.send("Runtime.getIsolateId", undefined, {
+          timeoutMs: 1000,
+        });
+      } catch {
+        // Navigation can replace the renderer. Never replay a dispatched click.
+      }
       await this.#refreshPageMeta();
       return { ok: true as const };
     });
