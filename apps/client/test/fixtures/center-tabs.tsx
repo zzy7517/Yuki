@@ -31,6 +31,7 @@ import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen, type Layout } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
 import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
+import { createTaskLinks } from "../../src/app/task-links";
 import { FreeChatsControl } from "../../src/navigation/free-chats";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
@@ -1553,9 +1554,9 @@ function Fixture(props: {
                     onConversation={() => undefined}
                     onCreate={() => undefined}
                     onArchived={() => undefined}
-                    onOpenTask={(id) =>
-                      activeTask.set(id === "t2" ? "t2" : "t3")
-                    }
+                    taskLinks={createTaskLinks(host, (id) => {
+                      activeTask.set(id === "t2" ? "t2" : "t3");
+                    })}
                   />
                 </If>
                 <Button

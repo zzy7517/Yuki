@@ -399,7 +399,7 @@ export function DesktopSidebar(
             </Label>
             <View style={{ ...row, alignItems: "center", gap: space[4] }}>
               <FreeChatsControl
-                onOpenTask={props.onOpenTask}
+                taskLinks={props.taskLinks}
                 layout="desktop"
                 selected={selectedChat()}
                 onConversation={props.onConversation}
@@ -513,7 +513,7 @@ export function DesktopSidebar(
           onConversation={props.onConversation}
           onOpenContact={props.onOpenContact}
           onGlobalLeader={props.onGlobalLeader}
-          onOpenTask={props.onOpenTask}
+          taskLinks={props.taskLinks}
           onCreate={props.onCreate}
           onArchived={props.onArchived}
           onPalette={props.onPalette}

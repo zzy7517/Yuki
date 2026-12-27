@@ -6,6 +6,7 @@ import type {
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
 import { Button, palette, Palette, row, sizes } from "../../src/components";
+import { createTaskLinks } from "../../src/app/task-links";
 import { ChatList } from "../../src/navigation/chat-list";
 import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
 import { LeaderSettings } from "../../src/pages/settings/leader-settings";
@@ -211,7 +212,7 @@ function Fixture() {
                 onCreate={() => {}}
                 onArchived={() => {}}
                 onPalette={() => {}}
-                onOpenTask={() => {}}
+                taskLinks={createTaskLinks(host, () => {})}
               />
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>

@@ -109,7 +109,10 @@ import { InsertMessage } from "./insert-message";
 import { type AgentPicker, InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
 import { HomeLeaderUnsupported } from "./leader-unsupported";
-import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
+import {
+  ResetProjectDialog,
+  resetRefusalText,
+} from "../../components/reset-project-dialog";
 import {
   conversationQuestions,
   questionRowIndex,

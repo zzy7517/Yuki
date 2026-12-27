@@ -33,10 +33,7 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
-import {
-  sessionInputFromConversation,
-  taskTabs,
-} from "../pages/chat/center-tabs-state";
+import type { TaskLinks } from "./task-links";
 import { projectsOf } from "../services/bindings";
 import { useHost } from "../services/host";
 import { singleLeader } from "../services/project-chats";
@@ -75,7 +72,7 @@ export function FreeChatsControl(props: {
   align?: "start" | "center" | "end";
   style?: ViewStyle;
   onConversation: (id: string) => void;
-  onOpenTask?: ((id: string) => void) | undefined;
+  taskLinks?: TaskLinks | undefined;
   onCreate: CreateChat;
   onArchived: (id: string) => void;
 }) {
@@ -237,17 +234,8 @@ export function FreeChatsControl(props: {
   function openItem(chat: ConversationSummary) {
     show(false);
     const wt = chat.workspaceTask;
-    if (wt && props.onOpenTask) {
-      const task = host.tasks().find((one) => one.id === wt.taskId);
-      const project = task?.projectId
-        ? projects().get(task.projectId)
-        : undefined;
-      const input = sessionInputFromConversation(
-        chat,
-        task?.machineId ?? project?.machineId ?? undefined,
-      );
-      if (input) taskTabs(host, wt.taskId).openSession(input);
-      props.onOpenTask(wt.taskId);
+    if (wt && props.taskLinks) {
+      props.taskLinks.open(wt.taskId, { kind: "session", chat });
       return;
     }
     props.onConversation(chat.id);

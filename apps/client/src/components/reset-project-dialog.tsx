@@ -1,12 +1,12 @@
-import type { RefusalNames } from "../../services/machine-refusal";
+import type { RefusalNames } from "../services/machine-refusal";
 import { WireError } from "@yuki/client-contracts/wire";
-import { View } from "nsh";
-import { Button, Label, Modal, row, SmoothScroll } from "../../components";
-import { control, space } from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
-import { refusalCode } from "../../services/leader-refusal";
-import { problemText } from "../../services/problem-text";
-import { useHost } from "../../services/host";
+import { View, type JSX } from "nsh";
+import { Button, Label, Modal, row, SmoothScroll } from "./index";
+import { control, space } from "./tokens";
+import { formatLocale, uiText } from "../i18n";
+import { refusalCode } from "../services/leader-refusal";
+import { problemText } from "../services/problem-text";
+import { useHost } from "../services/host";
 
 /** How tall the list of topics a clearing would reach may be, before it scrolls. */
 const topicsHeight = 160;
@@ -17,10 +17,14 @@ const topicsHeight = 160;
  */
 export function namedList(names: readonly string[]): string {
   const list = [...new Set(names.filter(Boolean))];
-  if (!list.length) return uiText("agent");
-  if (list.length === 1) return list[0]!;
+  if (list.length === 0) {
+    return uiText("agent");
+  }
+  if (list.length === 1) {
+    return list[0];
+  }
   const chinese = formatLocale() === "zh-CN";
-  const last = list.pop()!;
+  const last = list.pop();
   return `${list.join(chinese ? "、" : ", ")}${chinese ? " 和 " : " and "}${last}`;
 }
 
@@ -33,14 +37,16 @@ export function resetRefusalText(
   problem: unknown,
   names: RefusalNames = {},
 ): string {
-  if (refusalCode(problem) !== "busy") return problemText(problem, names);
+  if (refusalCode(problem) !== "busy") {
+    return problemText(problem, names);
+  }
   const params =
     problem instanceof WireError ? problem.problem?.params : undefined;
   const chat =
     typeof params?.conversationId === "string"
       ? (names.conversation?.(params.conversationId) ?? params.conversationId)
       : undefined;
-  return chat
+  return chat !== undefined && chat !== ""
     ? uiText("resetContextBusyElsewhere", { chat })
     : uiText("resetContextBusyToast");
 }
@@ -64,25 +70,22 @@ export function ResetProjectDialog(props: {
   error?: string;
   onConfirm: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   /** The agents by the names the list has (an agent the list has not is named by its id). */
-  const agents = () => props.agents.map((id) => host.agent(id)?.name ?? id);
-  const names = () => namedList(agents());
-  const name = (id: string) =>
+  const agents = (): string[] =>
+    props.agents.map((id) => host.agent(id)?.name ?? id);
+  const names = (): string => namedList(agents());
+  const name = (id: string): string =>
     host.conversation(id)?.name ?? uiText("mainChat");
-  const body = () => (
+  const body = (): JSX.Element => (
     <>
       <Label variant="small" tone="muted">
-        {props.direct
+        {props.direct === true
           ? uiText("resetAgentBody")
           : uiText(
               agents().length > 1 ? "resetProjectBodyMany" : "resetProjectBody",
-              {
-                ...(agents().length > 1
-                  ? { names: names() }
-                  : { name: names() }),
-              },
+              agents().length > 1 ? { names: names() } : { name: names() },
             )}
       </Label>
       <SmoothScroll style={{ maxHeight: topicsHeight }} scrollbar={false}>
@@ -103,7 +106,7 @@ export function ResetProjectDialog(props: {
       </If>
     </>
   );
-  const actions = (size: number) => (
+  const actions = (size: number): JSX.Element => (
     <>
       <Button
         label={uiText("cancel")}
@@ -123,9 +126,12 @@ export function ResetProjectDialog(props: {
   );
   return (
     <Modal
-      title={uiText(props.direct ? "resetAgentTitle" : "resetProjectTitle", {
-        name: names(),
-      })}
+      title={uiText(
+        props.direct === true ? "resetAgentTitle" : "resetProjectTitle",
+        {
+          name: names(),
+        },
+      )}
       phone={props.phone}
       sheet={props.phone}
       plainSheetHeader={props.phone}

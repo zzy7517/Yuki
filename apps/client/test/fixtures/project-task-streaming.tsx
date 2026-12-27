@@ -9,6 +9,7 @@ import type {
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
 import { Button, palette, Palette, row } from "../../src/components";
+import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { createHost, Host } from "../../src/services/host";
 
@@ -309,10 +310,10 @@ function Fixture() {
             onToggle={() => {}}
             taskId={taskId()}
             onOpenInboxTask={() => {}}
-            onOpenTask={(id) => {
+            taskLinks={createTaskLinks(host, (id) => {
               taskId.set(id);
               page.set("tasks");
-            }}
+            })}
           />
           <View style={{ flex: 1, alignItems: "flex-start" }}>
             <Button
