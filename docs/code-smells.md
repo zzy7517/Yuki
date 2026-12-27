@@ -1,14 +1,14 @@
 # 代码坏味道清单
 
-本轮在主线 `a79114fa` 上复核定时任务，现存 **47 条**，其中重复 7、职责 21、缝隙 14、状态 3、出错 1、死码 1。另有 5 个架构候选。
+本轮合入主线 `cc3f45bd` 后复核会话、推送和导航，现存 **44 条**，其中重复 7、职责 19、缝隙 13、状态 3、出错 1、死码 1。另有 5 个架构候选。
 
 每行链接到当前源码入口，按函数或字段名定位。编号沿用 #156、#178、#250 历次走查的编号，已移出的编号保留在历史记录中。影响和成本是维护估计，单项表示只估了影响。尚待验证的运行时行为列在第 9 节。
 
 ## 1. 最值得先做的
 
 1. **明确远端运行的可见性。** 重连时主机跳过运行中的回执。需要核对断线期间删除项目和智能体的约束，涉及缝隙 48。
-2. **收窄回复执行的职责。** 回合排队已独立。结合停止、撤回与重启用例，核对回复执行期间谁负责释放运行状态，涉及职责 2。
-3. **缩小客户端接口。** 继续核对输入框的可选参数。导航分组只需要任务提醒判断，却从任务页面引入了组件依赖，涉及职责 11 和缝隙 28。
+2. **缩小客户端接口。** 按使用场景检查输入框选项与回调的互斥组合，涉及职责 11。
+3. **核对价格匹配。** 验证客户端与主机对供应商别名和模型名变体的处理，涉及缝隙 1。
 
 ### 可读性基线
 
@@ -16,7 +16,7 @@
 
 | 指标                       | `e66f0444` | `99c20f2f` | `359e4c6e` | 本轮 |
 | -------------------------- | ---------- | ---------- | ---------- | ---- |
-| 扫描的 TypeScript 文件     | 1058       | 1064       | 1077       | 1110 |
+| 扫描的 TypeScript 文件     | 1058       | 1064       | 1077       | 1119 |
 | 文件至少 1000 行           | 74         | 74         | 74         | 71   |
 | 函数跨度至少 300 行        | 154        | 154        | 154        | 148  |
 | 分支至少 40 个             | 22         | 22         | 22         | 21   |
@@ -40,14 +40,12 @@
 
 | 编号   | 源码入口                                                                                         | 现状与影响                                                                                                                        | 影响 / 成本 |
 | ------ | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| 职责2  | [host/conversations/engine.ts](../apps/host/src/conversations/engine.ts)                         | 会话视图、工具选择、原生提问和回合队列已分离。回复的执行、重启接续与停止仍共用多组状态，审查时要同时追踪多处写入。                | 中/大       |
 | 职责6  | [client-contracts/context-usage.ts](../packages/client-contracts/src/context-usage.ts)           | 契约包除数据类型外还提供 `displayContext`、`displaySpend`、`composer-draft.fileSize` 和 `tool-shape.summarizeArgs` 等展示规则。   | 中/中       |
 | 职责7  | [reposcan/layerfs/workspace.ts](../packages/reposcan/src/layerfs/workspace.ts)                   | 工作区直接启动子进程。安装、清理与依赖处理也各自调用系统工具，无法只替换一处进程入口来测试失败分支。                              | 中/中-大    |
 | 职责9  | [host-core/pipe/wire-service.ts](../packages/host-core/src/pipe/wire-service.ts)                 | `Wire` 同时提供操作注册和传输能力，还公开 `registry`、`state`。普通业务模块可以接触到连接内部状态。                               | 中          |
 | 职责10 | [client-contracts/wire.ts](../packages/client-contracts/src/wire.ts)                             | 客户端的连接状态机仍与共享数据形状在同一个包内发布，协议变更和客户端重连行为共用一个发布边界。                                    | 中          |
 | 职责11 | [client/pages/chat/conversation.tsx](../apps/client/src/pages/chat/conversation.tsx)             | 只读时间线与普通聊天已区分。`Composer` 和普通聊天仍接收大量可选值和回调。继续按实际调用场景检查互斥组合。                         | 中          |
 | 职责12 | [client/pages/chat/members.tsx](../apps/client/src/pages/chat/members.tsx)                       | `AgentPicker` 已区分互斥模式。`StewardMenu` 仍用 1500 毫秒计时器清除切换中的乐观显示，慢响应下要核对回显。                        | 低          |
-| 职责13 | [host-core/pipe/state-sender.ts](../packages/host-core/src/pipe/state-sender.ts)                 | `pending` 为单个订阅者重新取得快照，`wire.ts` 为每个区段计算版本。批量 `push` 可以共享快照，按连接调度的路径仍要单独评估成本。    | 中          |
 | 职责14 | [runtimes/cursor-cli.ts](../packages/runtimes/src/cursor-cli.ts)                                 | Cursor 的环境目录、MCP 写入、模型解析和会话启动同处一文件，修改命令行兼容规则需要翻阅多段无关逻辑。                               | 中/中       |
 | 职责16 | [client/app/workspace.tsx](../apps/client/src/app/workspace.tsx)                                 | 工作区入口同时组合窗口、返回键和 Escape、任务和设置路由、命令面板与通知。快捷键优先级依赖装配顺序。                               | 中/高       |
 | 职责18 | [client/services/attention.tsx](../apps/client/src/services/attention.tsx)                       | 标题、角标、已读基线和通知共用响应逻辑。手工生成的 `stamp` 决定哪些字段变动会触发提醒。                                           | 低中/中     |
@@ -72,7 +70,6 @@
 | 缝隙12 | [host/projects.ts](../apps/host/src/projects.ts)                                                         | 本机路径的 `compareKey`、SSH 的 `remoteKey` 与技能目录 `skills/place.ts` 对大小写有不同处理。需要按文件系统区分预期差异与错误。           | 中/中       |
 | 缝隙20 | [client/pages/chat/workspace-state.ts](../apps/client/src/pages/chat/workspace-state.ts)                 | `annotationAccess` 手动拼接任务、会话、成员和连接状态，授权读取仍依赖多个区段的到达次序。                                                 | 中          |
 | 缝隙22 | [client/components/editor/plugins/mention.tsx](../apps/client/src/components/editor/plugins/mention.tsx) | 编辑器提及菜单直接依赖 `keyCount`、`lastKey` 和 `coordsAtPos` 的结果形状。底层插件改变事件约定时需要同步更新。                            | 中/中高     |
-| 缝隙28 | [client/navigation/group-actions.tsx](../apps/client/src/navigation/group-actions.tsx)                   | 导航层直接引入页面模块，`chat-list.tsx`、`free-chats.tsx` 等也依赖页面细节，页面改名会同时影响导航。                                      | 中/中       |
 | 缝隙29 | [client/components/index.ts](../apps/client/src/components/index.ts)                                     | 基础控件已归入 ui。主题、设计值和动效仍通过 components 提供部分相同导出，调用者有多个导入入口。                                           | 中低/小-中  |
 | 缝隙36 | [host/conversations/store.ts](../apps/host/src/conversations/store.ts)                                   | `ConversationRecord` 同时用可选属性与可空字段表示缺省。读取时需要区分数据库空值、字段不存在和传输省略。                                   | 低/中       |
 | 缝隙37 | [host/tasks/workspace-git.ts](../apps/host/src/tasks/workspace-git.ts)                                   | 仍依赖 `Binary file ... matches`、`nothing to commit` 及 `NO_AUTHOR` 文本判断 Git 结果，行为与运行环境的输出格式耦合。                    | 中/中       |
@@ -255,3 +252,10 @@
 - 重复 78 的[调度规则](../packages/runtimes/src/schedule-progress.ts)、[会话关闭](../packages/runtimes/src/scheduled-prompt.ts)和[隔离工作树](../packages/reposcan/src/schedule-worktree.ts)已由两端共用。本机写 SQLite，守护进程保留自己的快照与回执。
 - 职责 29 的[主机入口](../apps/host/src/schedules/index.ts)从 2111 行降至 508 行。操作注册、本机执行、SSH 同步、结果入库的边界见[定时任务](subsystems/schedules.md)。本轮从可读性基线移除 7 项告警。
 - [复盘 041](../postmortem/041-schedule-notification-owner.md)处理了完成通知的归属。缝隙 48 继续跟踪离线期间的运行状态。
+
+### 2026-12-27 会话、推送和导航复核
+
+- 移出职责 2。[回复执行](../apps/host/src/conversations/reply-runs.ts)按实例交接和释放占用，[重启恢复](../apps/host/src/conversations/reply-recovery.ts)管理待接回的回复和一次性续跑。启动失败见[复盘 056](../postmortem/056-reply-start-retained-lane.md)。
+- 移出职责 13。四个就绪连接同步刷新同一视图时，区段读取和哈希各由四次降至一次。限速、帧大小和差异仍逐连接计算。重入推送见[复盘 055](../postmortem/055-reentrant-state-delivery.md)。
+- 移出缝隙 28。[工作区](../apps/client/src/app/task-links.ts)负责打开任务标签。导航直接导入页面的 13 处引用均已移除，由[边界测试](../apps/host/test/architecture-boundaries.test.ts)防止回流。
+- 将项目目录判定从 `prepareWorktree` 提取到 [projectPrefix](../packages/reposcan/src/worktree.ts)。使用原有可读性基线扫描，新增项为 0。
