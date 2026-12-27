@@ -78,6 +78,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
 
   let viewportHeight = 0;
   let contentHeight = 0;
+  let preScrollInitialContent: number | null = null;
   let distanceFromEnd = 0;
 
   let pendingFollow = false;
@@ -149,7 +150,6 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     );
     const previous = lastScroll;
     const previousDistance = prevDistance;
-    const previousKnownContent = contentHeight;
     lastScroll = geo;
     prevDistance = distance;
     contentHeight = geo.contentHeight;
@@ -161,17 +161,24 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     if (sticking && !suppressed && !detached) {
       if (previous !== undefined) {
         // Subtract non-user clamping caused by content shrinking (steer fold / virtual-list
-        // height correction) or viewport expanding (composer clearing on send).
+        // height correction) or viewport expanding while content grows in the same frame
+        // (composer clearing on send). When content did not grow, pure viewport-expansion
+        // clamping lands at distance === 0 (already excluded by movedAwayFromBottom), so a
+        // subsequent upward scroll after viewport expansion still detaches cleanly.
         const contentShrink = Math.max(
           0,
           previous.contentHeight - geo.contentHeight,
         );
-        const topUp = previous.scrollTop - geo.scrollTop - contentShrink;
-        const bottomUp =
-          previous.scrollTop +
-          previous.viewportHeight -
-          (geo.scrollTop + geo.viewportHeight);
-        const effectiveDeltaUp = Math.min(topUp, bottomUp);
+        const viewportClamp =
+          geo.contentHeight > previous.contentHeight
+            ? Math.max(
+                0,
+                previous.scrollTop -
+                  Math.max(0, previous.contentHeight - geo.viewportHeight),
+              )
+            : 0;
+        const effectiveDeltaUp =
+          previous.scrollTop - geo.scrollTop - contentShrink - viewportClamp;
         const movedAwayFromBottom =
           distance > BOTTOM_SLACK_PX &&
           (previousDistance === undefined || distance > previousDistance);
@@ -200,15 +207,23 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
         !chasingEnd &&
         !pendingFollow &&
         distance > BOTTOM_SLACK_PX &&
-        previousKnownContent > geo.viewportHeight &&
-        geo.contentHeight <= previousKnownContent
+        preScrollInitialContent !== null &&
+        preScrollInitialContent > geo.viewportHeight
       ) {
         // First scroll event after initialScrollAtEnd (before any baseline scrollTop was observed):
-        // only detach when the list was already overflowing and content did not grow in this frame.
-        upwardAccum += distance;
-        if (upwardAccum >= UPWARD_DETACH_PX) {
-          detach();
-          detachedByUser = true;
+        // subtract any content growth after initial layout so streaming growth before the first
+        // scroll callback is never mistaken for user upward scroll.
+        const preScrollGrowth = Math.max(
+          0,
+          geo.contentHeight - preScrollInitialContent,
+        );
+        const effectiveDistance = distance - preScrollGrowth;
+        if (effectiveDistance > BOTTOM_SLACK_PX) {
+          upwardAccum += effectiveDistance;
+          if (upwardAccum >= UPWARD_DETACH_PX) {
+            detach();
+            detachedByUser = true;
+          }
         }
       }
     } else if (previous === undefined || geo.scrollTop >= previous.scrollTop) {
@@ -254,6 +269,16 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
       lastScroll !== undefined && viewportHeight > 0
         ? Math.max(0, previousContent - viewportHeight - lastScroll.scrollTop)
         : distanceFromEnd;
+    if (lastScroll === undefined && nextContentHeight > 0) {
+      if (preScrollInitialContent === null && viewportHeight > 0) {
+        preScrollInitialContent = nextContentHeight;
+      } else if (
+        preScrollInitialContent !== null &&
+        nextContentHeight < preScrollInitialContent
+      ) {
+        preScrollInitialContent = nextContentHeight;
+      }
+    }
     contentHeight = nextContentHeight;
     if (lastScroll !== undefined && viewportHeight > 0) {
       distanceFromEnd = Math.max(
@@ -328,6 +353,13 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     }
     const shrank = viewportHeight > 0 && nextViewportHeight < viewportHeight;
     viewportHeight = nextViewportHeight;
+    if (
+      lastScroll === undefined &&
+      preScrollInitialContent === null &&
+      contentHeight > 0
+    ) {
+      preScrollInitialContent = contentHeight;
+    }
     if (lastScroll !== undefined && contentHeight > 0) {
       distanceFromEnd = Math.max(
         0,
@@ -404,6 +436,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     prevDistance = undefined;
     tapAt = -Infinity;
     contentHeight = 0;
+    preScrollInitialContent = null;
     distanceFromEnd = 0;
     pendingAnimated = false;
     emitEdges();

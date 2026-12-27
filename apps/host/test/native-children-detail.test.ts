@@ -991,6 +991,197 @@ describe("native subagent routing across runtimes", () => {
     expect(DEFAULT_STEP_LIMITS.maxTotalBytes).toBe(128 * 1024);
   });
 
+  it("V2: keeps serialized steps within maxTotalBytes when merging escaped text or updating tool output", () => {
+    // 1. Small budget with JSON-escaped control characters merged into the same message.
+    const small = new NativeChildren("codex", {
+      limits: {
+        maxChildren: 1,
+        maxSteps: 30,
+        maxStepTextChars: 24,
+        maxToolInputChars: 8,
+        maxToolOutputChars: 24,
+        maxTotalBytes: 150,
+      },
+    });
+    small.see(
+      {
+        kind: "task_started",
+        sessionId: "root",
+        agentPath: [],
+        taskId: "t-v2-small",
+        toolCallId: "c-v2-small",
+        childSessionId: "child-v2-small",
+        taskType: "agent",
+        seq: 0,
+        receivedAt: 1,
+      },
+      "root",
+    );
+    const smallId = small.view()[0]?.id;
+    expect(smallId).toBeDefined();
+    if (smallId === undefined) {
+      throw new Error("missing small child");
+    }
+    const ctrl10 = "\u0001".repeat(10);
+    small.see(
+      {
+        kind: "text_delta",
+        sessionId: "child-v2-small",
+        agentPath: [],
+        messageId: "m",
+        text: ctrl10,
+        seq: 1,
+        receivedAt: 1,
+      },
+      "root",
+    );
+    small.see(
+      {
+        kind: "text_delta",
+        sessionId: "child-v2-small",
+        agentPath: [],
+        messageId: "m",
+        text: ctrl10,
+        seq: 2,
+        receivedAt: 1,
+      },
+      "root",
+    );
+    const smallPersisted = small.persisted(smallId);
+    expect(smallPersisted).toBeDefined();
+    if (smallPersisted === undefined) {
+      throw new Error("missing small persisted record");
+    }
+    expect(
+      Buffer.byteLength(JSON.stringify(smallPersisted.steps), "utf8"),
+    ).toBeLessThanOrEqual(150);
+    expect(smallPersisted.truncated).toBe(true);
+    expect(smallPersisted.truncationReasons).toContain("size_limit");
+
+    // 2. Default 128 KiB budget under repeated merged control/quote chunks.
+    const large = new NativeChildren("codex", {
+      limits: { maxChildren: 1 },
+    });
+    large.see(
+      {
+        kind: "task_started",
+        sessionId: "root",
+        agentPath: [],
+        taskId: "t-v2-large",
+        toolCallId: "c-v2-large",
+        childSessionId: "child-v2-large",
+        taskType: "agent",
+        seq: 0,
+        receivedAt: 1,
+      },
+      "root",
+    );
+    const largeId = large.view()[0]?.id;
+    expect(largeId).toBeDefined();
+    if (largeId === undefined) {
+      throw new Error("missing large child");
+    }
+    const ctrl = "\u0001".repeat(7998);
+    const quote = '"'.repeat(7998);
+    const feed: readonly (readonly [string, string])[] = [
+      ["m1", "ab"],
+      ["m2", ctrl],
+      ["m3", "ab"],
+      ["m3", ctrl],
+      ["m4", "ab"],
+      ["m4", quote],
+      ["m5", "ab"],
+      ["m5", ctrl],
+    ];
+    feed.forEach(([messageId, text], index) => {
+      large.see(
+        {
+          kind: "text_delta",
+          sessionId: "child-v2-large",
+          agentPath: [],
+          messageId,
+          text,
+          seq: index + 1,
+          receivedAt: 1,
+        },
+        "root",
+      );
+    });
+    const largePersisted = large.persisted(largeId);
+    expect(largePersisted).toBeDefined();
+    if (largePersisted === undefined) {
+      throw new Error("missing large persisted record");
+    }
+    expect(
+      Buffer.byteLength(JSON.stringify(largePersisted.steps), "utf8"),
+    ).toBeLessThanOrEqual(DEFAULT_STEP_LIMITS.maxTotalBytes);
+    expect(largePersisted.truncated).toBe(true);
+    expect(largePersisted.truncationReasons).toContain("size_limit");
+
+    // 3. Tool output with escaped control characters updated in place also stays within budget.
+    const toolTracker = new NativeChildren("claude", {
+      limits: {
+        maxChildren: 1,
+        maxSteps: 10,
+        maxToolOutputChars: 200,
+        maxTotalBytes: 220,
+      },
+    });
+    toolTracker.see(
+      {
+        kind: "task_started",
+        sessionId: "root",
+        agentPath: [],
+        taskId: "t-v2-tool",
+        toolCallId: "c-v2-tool",
+        taskType: "agent",
+        seq: 0,
+        receivedAt: 1,
+      },
+      "root",
+    );
+    const toolId = toolTracker.view()[0]?.id;
+    expect(toolId).toBeDefined();
+    if (toolId === undefined) {
+      throw new Error("missing tool child");
+    }
+    toolTracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-1",
+        tool: "sh",
+        sessionId: "root",
+        agentPath: ["c-v2-tool"],
+        seq: 1,
+        receivedAt: 2,
+      },
+      "root",
+    );
+    toolTracker.see(
+      {
+        kind: "tool_call_ended",
+        callId: "tc-1",
+        content: [{ type: "text", text: "\u0001".repeat(40) }],
+        result: "ok",
+        sessionId: "root",
+        agentPath: ["c-v2-tool"],
+        seq: 2,
+        receivedAt: 3,
+      },
+      "root",
+    );
+    const toolPersisted = toolTracker.persisted(toolId);
+    expect(toolPersisted).toBeDefined();
+    if (toolPersisted === undefined) {
+      throw new Error("missing tool persisted record");
+    }
+    expect(
+      Buffer.byteLength(JSON.stringify(toolPersisted.steps), "utf8"),
+    ).toBeLessThanOrEqual(220);
+    expect(toolPersisted.truncated).toBe(true);
+    expect(toolPersisted.truncationReasons).toContain("size_limit");
+  });
+
   it("keeps child-wide truncationReasons empty for per-step clipping until total byte or step limits are hit", () => {
     const tracker = new NativeChildren("codex", {
       limits: {

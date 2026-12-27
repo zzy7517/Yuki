@@ -10,9 +10,12 @@
 //      per text step), which is the sequence the checker finds
 //
 // In memory only: no file, no database, no timer. The finding reproduces when a line says OVER BUDGET.
-import { NativeChildren } from "../../../apps/host/src/sessions/native-children.ts";
+import {
+  NativeChildren,
+  type PersistedNativeChild,
+} from "../../../apps/host/src/sessions/native-children.ts";
 
-type Record = ReturnType<NativeChildren["allPersisted"]>[number];
+type Record = PersistedNativeChild;
 type Feed = readonly (readonly [message: string, body: string])[];
 
 const payloadBytes = (record: Record): number =>
@@ -65,7 +68,9 @@ const run = (
       } as never,
       "root",
     );
-    const record = children.allPersisted()[0];
+    const first = children.view()[0];
+    const record =
+      first === undefined ? undefined : children.persisted(first.id);
     if (record === undefined) throw new Error("the child was not started");
     const bytes = payloadBytes(record);
     const raw = Buffer.byteLength(body, "utf8");
