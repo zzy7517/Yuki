@@ -234,7 +234,7 @@ export class ScreencastController {
     const remaining = [...this.#viewers.values()].at(-1);
     if (!remaining) {
       this.#resetQuality();
-      await this.#configureScreencast().catch(() => {});
+      await this.#tryConfigure();
     } else if (!sameViewport(remaining.viewport, this.#viewport)) {
       await this.setViewport(remaining.viewport);
     }
@@ -244,7 +244,7 @@ export class ScreencastController {
     // A dense previous page should not pin the next document to low resolution.
     this.#resetQuality();
     if (this.#hasActiveViewers()) {
-      void this.#configureScreencast();
+      void this.#tryConfigure();
     }
   }
 
@@ -290,7 +290,7 @@ export class ScreencastController {
     const motionQuality = Math.min(this.#lowQuality, this.#adaptiveMaxQuality);
     if (this.#currentQuality > motionQuality) {
       this.#currentQuality = motionQuality;
-      void this.#configureScreencast();
+      void this.#tryConfigure();
     }
     this.#armSettleTimer();
   }
@@ -308,7 +308,23 @@ export class ScreencastController {
     // BrowserTab disposes the CDP session synchronously after this call.
     if (this.#encoder && !this.#session.isClosed()) {
       this.#encoder = undefined;
-      void this.#session.sendBypass("Page.stopScreencast").catch(() => {});
+      void this.#stopOnDispose();
+    }
+  }
+
+  async #stopOnDispose(): Promise<void> {
+    try {
+      await this.#session.sendBypass("Page.stopScreencast");
+    } catch {
+      // Session teardown can complete before the CDP response.
+    }
+  }
+
+  async #tryConfigure(): Promise<void> {
+    try {
+      await this.#configureScreencast();
+    } catch {
+      // Background quality changes have no caller. A later frame can retry.
     }
   }
 
@@ -340,8 +356,12 @@ export class ScreencastController {
 
   // Chromium requires a stop before a new start. Read the latest desired
   // settings inside the queue so obsolete requests don't restart the encoder.
-  #configureScreencast(): Promise<void> {
-    const next = this.#streamTail.then(async () => {
+  async #configureScreencast(): Promise<void> {
+    const prior = this.#streamTail;
+    const slot = Promise.withResolvers<void>();
+    this.#streamTail = slot.promise;
+    try {
+      await prior;
       if (this.#disposed || this.#session.isClosed()) {
         return;
       }
@@ -366,10 +386,7 @@ export class ScreencastController {
         try {
           await this.#session.sendBypass("Page.stopScreencast");
         } catch (error) {
-          if (!this.#disposed) {
-            this.#encoder = previous;
-            this.#currentQuality = previous.quality;
-          }
+          this.#restoreEncoder(previous);
           throw error;
         }
       }
@@ -391,9 +408,16 @@ export class ScreencastController {
         await this.#startEncoder(previous);
         this.#currentQuality = previous.quality;
       }
-    });
-    this.#streamTail = next.catch(() => {});
-    return next;
+    } finally {
+      slot.resolve();
+    }
+  }
+
+  #restoreEncoder(previous: Encoder): void {
+    if (!this.#disposed) {
+      this.#encoder = previous;
+      this.#currentQuality = previous.quality;
+    }
   }
 
   async #startEncoder(encoder: Encoder): Promise<void> {
@@ -454,11 +478,11 @@ export class ScreencastController {
       );
       if (nextQuality < this.#currentQuality) {
         this.#currentQuality = nextQuality;
-        void this.#configureScreencast();
+        void this.#tryConfigure();
       } else if (this.#viewport.dpr > 1 && !this.#limitToCssPixels) {
         // Dense images can exceed the wire budget even at minimum quality.
         this.#limitToCssPixels = true;
-        void this.#configureScreencast();
+        void this.#tryConfigure();
       }
       return;
     }

@@ -9,7 +9,6 @@ import { mkdirSync } from "node:fs";
 import { open as openFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath, sep } from "node:path";
-import process from "node:process";
 import { BrowserEngineError } from "./errors";
 import { isRecord, readString } from "./json-guards";
 import {
@@ -22,6 +21,7 @@ import type {
   ManagedLaunchOptions,
   PlatformKind,
 } from "./types";
+
 export {
   detectPlatform,
   discoverChromeExecutable,

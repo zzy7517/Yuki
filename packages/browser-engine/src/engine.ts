@@ -11,11 +11,9 @@
 import { BrowserContexts } from "./contexts";
 import { BrowserDownloads } from "./downloads";
 import { TabLimits } from "./tab-limits";
-import { randomUUID } from "node:crypto";
 import { CdpConnection } from "./cdp";
-import { CdpSession } from "./cdp-session";
 import { BrowserEngineError } from "./errors";
-import { readRecord, readString } from "./json-guards";
+import { newTabId, targetIdOf, popupTarget, attachedSession } from "./targets";
 import {
   launchManagedChromium,
   type ManagedBrowserProcess,
@@ -184,7 +182,7 @@ export class BrowserEngine {
           "Target.createTarget",
           createParams,
         );
-        const createdId = readString(created, "targetId");
+        const createdId = targetIdOf(created);
         if (createdId === undefined) {
           throw new BrowserEngineError(
             "CDP_PROTOCOL_ERROR",
@@ -206,7 +204,7 @@ export class BrowserEngine {
         );
       }
 
-      const tabId = `tab_${randomUUID().slice(0, 12)}`;
+      const tabId = newTabId();
       tab = await this.#attachAndRegisterTab(connection, {
         tabId,
         targetId,
@@ -319,13 +317,14 @@ export class BrowserEngine {
     },
   ): Promise<DownloadChunk> {
     this.#assertNotClosed();
-    return this.#downloads.readDownloadChunk(
+    const chunk = await this.#downloads.readDownloadChunk(
       downloadId,
       offset,
       maxBytes,
       discardOnEof,
       options,
     );
+    return chunk;
   }
 
   /** Delete one staged download file and forget its metadata. */
@@ -333,14 +332,19 @@ export class BrowserEngine {
     downloadId: string,
     options?: { readonly expectedTabId?: string },
   ): Promise<boolean> {
-    return this.#downloads.discardDownload(downloadId, options);
+    const discarded = await this.#downloads.discardDownload(
+      downloadId,
+      options,
+    );
+    return discarded;
   }
 
   /**
    * Manually triggers one idle-tab sweep pass (also runs automatically on `tabSweepIntervalMs`).
    */
   public async sweepIdleTabs(): Promise<readonly string[]> {
-    return this.#limits.sweepIdleTabs();
+    const removed = await this.#limits.sweepIdleTabs();
+    return removed;
   }
 
   public async close(): Promise<void> {
@@ -516,22 +520,12 @@ export class BrowserEngine {
         if (this.#closed) {
           return;
         }
-        const info = readRecord(params, "targetInfo");
-        if (info === undefined) {
-          return;
-        }
-        const targetType = readString(info, "type");
-        const openerId = readString(info, "openerId");
-        const newTargetId = readString(info, "targetId");
-        if (
-          targetType === "page" &&
-          openerId !== undefined &&
-          newTargetId !== undefined &&
-          !this.#tabIdByTargetId.has(newTargetId)
-        ) {
+        const popup = popupTarget(params);
+        if (popup !== undefined && !this.#tabIdByTargetId.has(popup.targetId)) {
+          const { openerId, targetId: newTargetId } = popup;
           const parentTabId = this.#tabIdByTargetId.get(openerId);
           if (parentTabId !== undefined) {
-            const childTabId = `tab_${randomUUID().slice(0, 12)}`;
+            const childTabId = newTabId();
             this.#tabIdByTargetId.set(newTargetId, childTabId);
             void this.#trackPopupAdoption(
               connection,
@@ -547,7 +541,7 @@ export class BrowserEngine {
     this.#unsubTargetDestroyed = connection.onEvent(
       "Target.targetDestroyed",
       (params) => {
-        const targetId = readString(params, "targetId");
+        const targetId = targetIdOf(params);
         if (targetId === undefined) {
           return;
         }
@@ -609,21 +603,7 @@ export class BrowserEngine {
         targetId,
         flatten: true,
       });
-      const sessionId = readString(attached, "sessionId");
-      if (sessionId === undefined) {
-        throw new BrowserEngineError(
-          "CDP_PROTOCOL_ERROR",
-          "Target.attachToTarget did not return a sessionId.",
-        );
-      }
-      if (this.isClosed() || connection.isClosed()) {
-        throw new BrowserEngineError(
-          "ENGINE_CLOSED",
-          "BrowserEngine was closed while attaching to a tab target.",
-        );
-      }
-
-      const session = new CdpSession(connection, sessionId);
+      const session = attachedSession(connection, attached, this.isClosed());
       tab = new BrowserTab({
         tabId,
         targetId,
@@ -828,17 +808,18 @@ export class BrowserEngine {
 
     if (this.#connection !== null) {
       await this.#contexts.disposeAll(this.#connection);
-      if (!this.#connection.isClosed()) {
-        // Gracefully close managed Chromium via CDP Browser.close before OS termination
-        // so Windows & Linux flush profile DBs cleanly without corrupting SQLite files.
-        if (this.#mode === "managed" && reason !== "exited") {
-          try {
-            await this.#connection.send("Browser.close", undefined, {
-              timeoutMs: 1500,
-            });
-          } catch {
-            // Fallback to process termination below
-          }
+      // Request a clean profile flush only from a managed browser.
+      if (
+        !this.#connection.isClosed() &&
+        this.#mode === "managed" &&
+        reason !== "exited"
+      ) {
+        try {
+          await this.#connection.send("Browser.close", undefined, {
+            timeoutMs: 1500,
+          });
+        } catch {
+          // Fallback to process termination below
         }
       }
       this.#connection.close();

@@ -369,62 +369,74 @@ export class BrowserTab {
   }
 
   public async dispatchHumanInput(event: HumanInputEvent): Promise<void> {
-    return this.#input.dispatchHumanInput(event);
+    await this.#input.dispatchHumanInput(event);
   }
 
   public async respondToSelectPopup(
     popupId: string,
     selectedIndices: readonly number[] | null,
   ): Promise<boolean> {
-    return this.#input.respondToSelectPopup(popupId, selectedIndices);
+    const result = await this.#input.respondToSelectPopup(
+      popupId,
+      selectedIndices,
+    );
+    return result;
   }
 
   public async clipboardAction(
     action: ClipboardActionKind,
     text?: string,
   ): Promise<string | undefined> {
-    return this.#input.clipboardAction(action, text);
+    const result = await this.#input.clipboardAction(action, text);
+    return result;
   }
 
   public async navigate(
     rawUrl: string,
     options: NavigateOptions = {},
   ): Promise<NavigateResult> {
-    return this.#navigation.navigate(rawUrl, options);
+    const result = await this.#navigation.navigate(rawUrl, options);
+    return result;
   }
 
   public async back(
     options: { readonly actor?: ActionActor } = {},
   ): Promise<NavigateResult> {
-    return this.#navigation.back(options);
+    const result = await this.#navigation.back(options);
+    return result;
   }
 
   public async forward(
     options: { readonly actor?: ActionActor } = {},
   ): Promise<NavigateResult> {
-    return this.#navigation.forward(options);
+    const result = await this.#navigation.forward(options);
+    return result;
   }
 
   public async reload(options: ReloadOptions = {}): Promise<NavigateResult> {
-    return this.#navigation.reload(options);
+    const result = await this.#navigation.reload(options);
+    return result;
   }
 
   public async stop(
     options: { readonly actor?: ActionActor } = {},
   ): Promise<ActionResult> {
-    return this.#navigation.stop(options);
+    const result = await this.#navigation.stop(options);
+    return result;
   }
 
   public async snapshot(
     options: SnapshotOptions = {},
   ): Promise<SnapshotResult> {
-    return this.#actions.snapshot(options);
+    const result = await this.#actions.snapshot(options);
+    return result;
   }
 
   public async screenshot(
     options: ScreenshotOptions = {},
   ): Promise<ScreenshotResult> {
-    return this.#actions.screenshot(options);
+    const result = await this.#actions.screenshot(options);
+    return result;
   }
 
   public console(options: ConsoleOptions = {}): readonly ConsoleEntry[] {
@@ -434,20 +446,23 @@ export class BrowserTab {
   public async network(
     options: NetworkOptions = {},
   ): Promise<readonly NetworkEntry[]> {
-    return this.#diagnostics.network(options);
+    const result = await this.#diagnostics.network(options);
+    return result;
   }
 
   public async networkBody(
     requestId: string,
   ): Promise<{ readonly body: string; readonly base64Encoded: boolean }> {
-    return this.#diagnostics.networkBody(requestId);
+    const result = await this.#diagnostics.networkBody(requestId);
+    return result;
   }
 
   public async click(
     target: ElementTarget,
     options: ClickOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.click(target, options);
+    const result = await this.#actions.click(target, options);
+    return result;
   }
 
   public async fill(
@@ -455,7 +470,8 @@ export class BrowserTab {
     value: string,
     options: FillOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.fill(target, value, options);
+    const result = await this.#actions.fill(target, value, options);
+    return result;
   }
 
   public async type(
@@ -465,14 +481,16 @@ export class BrowserTab {
     text: string,
     options: TypeOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.type(target, text, options);
+    const result = await this.#actions.type(target, text, options);
+    return result;
   }
 
   public async press(
     key: string,
     options: PressOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.press(key, options);
+    const result = await this.#actions.press(key, options);
+    return result;
   }
 
   public async select(
@@ -480,11 +498,13 @@ export class BrowserTab {
     values: string | readonly string[],
     options: SelectOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.select(target, values, options);
+    const result = await this.#actions.select(target, values, options);
+    return result;
   }
 
   public async scroll(options: ScrollOptions = {}): Promise<ActionResult> {
-    return this.#actions.scroll(options);
+    const result = await this.#actions.scroll(options);
+    return result;
   }
 
   public async upload(
@@ -492,11 +512,13 @@ export class BrowserTab {
     paths: readonly string[],
     options: UploadOptions = {},
   ): Promise<ActionResult> {
-    return this.#actions.upload(target, paths, options);
+    const result = await this.#actions.upload(target, paths, options);
+    return result;
   }
 
   public async wait(options: WaitOptions): Promise<ActionResult> {
-    return this.#actions.wait(options);
+    const result = await this.#actions.wait(options);
+    return result;
   }
 
   public async evaluate(
