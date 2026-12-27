@@ -144,17 +144,7 @@ export class SessionLifecycle {
     }
     this.hooks.flush(live);
     this.#live.delete(live.record.id);
-    const letting = live
-      .release()
-      .catch((error: unknown) => {
-        this.hooks.warn(
-          `[sessions] letting a runtime go failed: ${messageOf(error)}`,
-        );
-      })
-      .finally(() => {
-        this.hooks.flush(live);
-        this.#lettingGo.delete(live.record.id);
-      });
+    const letting = this.#releaseRuntime(live);
     this.#lettingGo.set(live.record.id, letting);
     this.hooks.changed(live.record.id);
     this.hooks.pushChildren(live.record.id);
@@ -163,6 +153,19 @@ export class SessionLifecycle {
       this.hooks.drain();
     }
   }
+  async #releaseRuntime(live: Live): Promise<void> {
+    try {
+      await live.release();
+    } catch (error) {
+      this.hooks.warn(
+        `[sessions] letting a runtime go failed: ${messageOf(error)}`,
+      );
+    } finally {
+      this.hooks.flush(live);
+      this.#lettingGo.delete(live.record.id);
+    }
+  }
+
   detachRemote(options?: { deferToolClose?: boolean }): () => void {
     const closers: Array<() => void> = [];
     for (const live of [...this.#live.values()]) {

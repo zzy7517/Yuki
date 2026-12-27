@@ -105,19 +105,17 @@ export function declaredImages(
 /**
  * Whether an opened session accepts image input. A runtime that declares `images: false` stays
  * false; otherwise the opened session's handshake (`session.capabilities.images`) is
- * authoritative, falling back to `declared === true` when the session reports no boolean.
+ * authoritative. A reattached session can lack that handshake, so fall back to the declaration.
  */
 export function sessionImages(
-  session: Session,
+  session: { readonly capabilities?: Session["capabilities"] | undefined },
   declared: boolean | undefined,
 ): boolean {
   if (declared === false) {
     return false;
   }
-  if (typeof session.capabilities?.images === "boolean") {
-    return session.capabilities.images;
-  }
-  return declared === true;
+  const images = session.capabilities?.images;
+  return typeof images === "boolean" ? images : declared === true;
 }
 
 /** Claude's question tool requires an active host answer path. Groups,
@@ -457,26 +455,33 @@ export class SessionLauncher {
             },
           }
         : undefined;
-    const open =
-      runtime instanceof ThinRuntime
-        ? (built: SessionOptions): Promise<Session> =>
-            runtime.runtimes.open(runtime, installation, built, record.id, {
-              ...remoteRust,
-              ...(remoteProfile === undefined
-                ? {}
-                : { profile: remoteProfile }),
-              ...(remoteProfile === undefined && localProfileId != null
-                ? { profileId: localProfileId }
-                : {}),
-              rustSignature: rust.signature,
-              runtimeLibrary:
-                isSsh &&
-                record.purpose !== "naming" &&
-                !this.policy.isLeader(record) &&
-                !this.policy.bugReview(record),
-            })
-        : (built: SessionOptions): Promise<Session> =>
-            runtime.session(installation, built);
+    const open = async (built: SessionOptions): Promise<Session> => {
+      if (!(runtime instanceof ThinRuntime)) {
+        return runtime.session(installation, built);
+      }
+      const session = await runtime.runtimes.open(
+        runtime,
+        installation,
+        built,
+        record.id,
+        {
+          ...remoteRust,
+          ...(remoteProfile === undefined ? {} : { profile: remoteProfile }),
+          ...(remoteProfile === undefined &&
+          localProfileId !== null &&
+          localProfileId !== undefined
+            ? { profileId: localProfileId }
+            : {}),
+          rustSignature: rust.signature,
+          runtimeLibrary:
+            isSsh &&
+            record.purpose !== "naming" &&
+            !this.policy.isLeader(record) &&
+            !this.policy.bugReview(record),
+        },
+      );
+      return session;
+    };
     const kept: Kept = {
       effort: true,
       appendSystemPrompt: true,

@@ -99,7 +99,7 @@ it("records a late steer receipt without reopening the finished turn's transcrip
   const f = opening();
   const accepted = Promise.withResolvers<void>();
   const sending = Promise.withResolvers<void>();
-  const receipt = vi.fn();
+  const receipt = vi.fn<() => void>();
   try {
     Object.assign(f.session, {
       steer: async () => {

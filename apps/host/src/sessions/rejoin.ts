@@ -89,7 +89,7 @@ export async function resumeStream(
   for (const server of policy.isLeader() || policy.bugReview()
     ? []
     : (policy.mcp?.serversFor(record.agentId, record.runtime) ?? [])) {
-    if (!("type" in server) || server.type !== "http") {
+    if (!("type" in server)) {
       continue;
     }
     const served = remote.servedOf(server);

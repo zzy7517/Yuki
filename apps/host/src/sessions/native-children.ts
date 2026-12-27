@@ -797,7 +797,7 @@ export class NativeChildren {
       }
     }
 
-    if (!this.#entries.size) {
+    if (this.#entries.size === 0) {
       return [];
     }
 
@@ -1191,111 +1191,103 @@ export class NativeChildren {
       }
     }
     const manage = this.#pendingManage.get(call);
-    if (manage !== undefined) {
-      this.#pendingManage.delete(call);
-      if (event.result !== "ok") {
+    if (manage === undefined) {
+      return [];
+    }
+    this.#pendingManage.delete(call);
+    if (event.result !== "ok") {
+      return [];
+    }
+    if (manage.action === "kill_all") {
+      const changes: NativeChildChange[] = [];
+      for (const entry of this.#entries.values()) {
+        const change = this.#transitionEntry(entry, "stopped", event.seq, at);
+        if (change !== null) {
+          changes.push(change);
+        }
+      }
+      return changes;
+    }
+    if (
+      manage.action === "kill" &&
+      manage.conversationIds?.length !== undefined &&
+      manage.conversationIds.length > 0
+    ) {
+      const changes: NativeChildChange[] = [];
+      const touched = new Set<string>();
+      for (const id of manage.conversationIds) {
+        const entry = this.#findEntryByChildId(
+          event.sessionId,
+          event.agentPath,
+          id,
+        );
+        if (entry === undefined || touched.has(entry.task.id)) {
+          continue;
+        }
+        touched.add(entry.task.id);
+        const change = this.#transitionEntry(entry, "stopped", event.seq, at);
+        if (change !== null) {
+          changes.push(change);
+        }
+      }
+      return changes;
+    }
+    if (manage.action === "list") {
+      const parsed = parseAntigravitySubagentList(event.content);
+      if (parsed === null) {
         return [];
       }
-      if (manage.action === "kill_all") {
-        const changes: NativeChildChange[] = [];
-        for (const entry of this.#entries.values()) {
-          const change = this.#transitionEntry(entry, "stopped", event.seq, at);
-          if (change !== null) {
-            changes.push(change);
-          }
-        }
-        return changes;
-      }
-      if (
-        manage.action === "kill" &&
-        manage.conversationIds?.length !== undefined &&
-        Boolean(manage.conversationIds?.length)
-      ) {
-        const changes: NativeChildChange[] = [];
-        const touched = new Set<string>();
-        for (const id of manage.conversationIds) {
-          const entry = this.#findEntryByChildId(
-            event.sessionId,
-            event.agentPath,
-            id,
+      const changes: NativeChildChange[] = [];
+      const matchedKeys = new Set<string>();
+      for (const item of parsed.items) {
+        let entry =
+          item.id === undefined
+            ? undefined
+            : this.#findEntryByChildId(
+                event.sessionId,
+                event.agentPath,
+                item.id,
+              );
+        if (entry === undefined && item.role !== undefined) {
+          const opaqueMatches = [...this.#entries.values()].filter(
+            (candidate) =>
+              !matchedKeys.has(candidate.task.id) &&
+              candidate.task.name === item.role &&
+              candidate.call !== undefined &&
+              candidate.address === candidate.call,
           );
-          if (entry === undefined || touched.has(entry.task.id)) {
+          if (opaqueMatches.length !== 1) {
             continue;
           }
-          touched.add(entry.task.id);
+          entry = opaqueMatches[0];
+          if (entry !== undefined && item.id !== undefined) {
+            entry.address = address(item.id, []);
+          }
+        }
+        if (entry === undefined) {
+          continue;
+        }
+        matchedKeys.add(entry.task.id);
+        const terminal = mapAntigravityListState(item.state);
+        if (terminal !== undefined) {
+          const change = this.#transitionEntry(entry, terminal, event.seq, at);
+          if (change !== null) {
+            changes.push(change);
+          }
+        }
+      }
+      if (parsed.empty) {
+        for (const entry of this.#entries.values()) {
+          if ((entry.task.depth ?? 0) !== 0) {
+            continue;
+          }
           const change = this.#transitionEntry(entry, "stopped", event.seq, at);
           if (change !== null) {
             changes.push(change);
           }
         }
-        return changes;
       }
-      if (manage.action === "list") {
-        const parsed = parseAntigravitySubagentList(event.content);
-        if (parsed === null) {
-          return [];
-        }
-        const changes: NativeChildChange[] = [];
-        const matchedKeys = new Set<string>();
-        for (const item of parsed.items) {
-          let entry =
-            item.id === undefined
-              ? undefined
-              : this.#findEntryByChildId(
-                  event.sessionId,
-                  event.agentPath,
-                  item.id,
-                );
-          if (entry === undefined && item.role !== undefined) {
-            const opaqueMatches = [...this.#entries.values()].filter(
-              (candidate) =>
-                !matchedKeys.has(candidate.task.id) &&
-                candidate.task.name === item.role &&
-                candidate.call !== undefined &&
-                candidate.address === candidate.call,
-            );
-            if (opaqueMatches.length === 1) {
-              entry = opaqueMatches[0];
-              if (entry !== undefined && item.id !== undefined) {
-                entry.address = address(item.id, []);
-              }
-            }
-          }
-          if (entry === undefined) {
-            continue;
-          }
-          matchedKeys.add(entry.task.id);
-          const terminal = mapAntigravityListState(item.state);
-          if (terminal !== undefined) {
-            const change = this.#transitionEntry(
-              entry,
-              terminal,
-              event.seq,
-              at,
-            );
-            if (change !== null) {
-              changes.push(change);
-            }
-          }
-        }
-        if (parsed.empty) {
-          for (const entry of this.#entries.values()) {
-            if ((entry.task.depth ?? 0) !== 0) {
-              continue;
-            }
-            const change = this.#transitionEntry(
-              entry,
-              "stopped",
-              event.seq,
-              at,
-            );
-            if (change !== null) {
-              changes.push(change);
-            }
-          }
-        }
-        return changes;
-      }
+      return changes;
     }
     return [];
   }

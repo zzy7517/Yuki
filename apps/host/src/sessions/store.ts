@@ -482,8 +482,8 @@ export class SessionStore {
     taskRunId: string | null,
   ): void {
     const now = this.#now();
-    let usageWritten = false;
-    this.#store.transaction(() => {
+    const usageWritten = this.#store.transaction(() => {
+      let charged = false;
       let seq = record.lastSeq;
       for (const row of rows) {
         this.#store.run(
@@ -499,13 +499,13 @@ export class SessionStore {
         }
       }
       for (const [i, delta] of requests.entries()) {
-        usageWritten =
+        charged =
           charge(this.#store, this.#pricing, record, {
             ...delta,
             source: delta.aggregate === true ? "delta" : "live",
             key: [fold.id, delta.seq, i].join(":"),
             runId: taskRunId,
-          }) > 0 || usageWritten;
+          }) > 0 || charged;
       }
       if (requests.length) {
         record.usageSeq = requests.at(-1)!.seq;
@@ -536,6 +536,7 @@ export class SessionStore {
       if (nextBaseline !== null) {
         record.chargedUsage = nextBaseline;
       }
+      return charged;
     });
     if (usageWritten) {
       this.#onUsage?.(record);

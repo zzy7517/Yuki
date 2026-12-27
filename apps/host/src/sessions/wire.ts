@@ -215,6 +215,13 @@ export function registerSessionWire({
                       env: applyProfileEnvOverlay(options.env, localProfileEnv),
                     }),
                 });
+          const localProfile =
+            localProfileId !== undefined && localProfileId !== ""
+              ? { profileId: localProfileId }
+              : undefined;
+          const childProfile = remoteProfile
+            ? { profile: remoteProfile }
+            : localProfile;
           const id = await live.children.spawn(
             withLocalEnv(runtime),
             source.cwd,
@@ -226,12 +233,7 @@ export function registerSessionWire({
                     withLocalEnv(
                       runtime.forHostId(
                         `subagent:${source.id}:${childId}`,
-                        remoteProfile
-                          ? { profile: remoteProfile }
-                          : localProfileId !== undefined &&
-                              localProfileId !== ""
-                            ? { profileId: localProfileId }
-                            : undefined,
+                        childProfile,
                       ),
                     ),
                 }

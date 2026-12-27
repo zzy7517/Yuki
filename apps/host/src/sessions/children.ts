@@ -103,9 +103,7 @@ export class Children {
       readonly forHostId?: (childId: string) => Runtime;
     },
   ): Promise<`${string}-${string}-${string}-${string}-${string}`> {
-    if (this.#closed) {
-      throw new Refusal("session_closed", "Session closed");
-    }
+    this.#requireOpen();
     if (this.#slots.size >= MAX_SUBAGENTS) {
       throw new Refusal(
         "child_limit",
@@ -147,9 +145,7 @@ export class Children {
       if (result.kind === "refused") {
         throw new Refusal(result.code, result.reason);
       }
-      if (this.#closed) {
-        throw new Refusal("session_closed", "Session closed");
-      }
+      this.#requireOpen();
       slot.agent = result.agent;
       this.#notify();
       return id;
@@ -158,6 +154,11 @@ export class Children {
       await crew.close().catch(() => undefined);
       this.#notify();
       throw error;
+    }
+  }
+  #requireOpen(): void {
+    if (this.#closed) {
+      throw new Refusal("session_closed", "Session closed");
     }
   }
   async control(

@@ -137,9 +137,12 @@ async function said(
   text: string,
 ): Promise<string> {
   const { replies } = await world.send({ conversationId, text });
-  return (
-    await world.settled(conversationId, expectPresent(replies[0]).id, "done")
-  ).text;
+  const response = await world.settled(
+    conversationId,
+    expectPresent(replies[0]).id,
+    "done",
+  );
+  return response.text;
 }
 
 describe("what a session continuing another is told", () => {

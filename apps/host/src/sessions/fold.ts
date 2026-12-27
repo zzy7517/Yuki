@@ -1,44 +1,25 @@
-/*
- * What a runtime did, retold in the message shapes the clients read (`AgentMessage`).
- *
- * itself, because this host has no kernel.
- *
- * oar reports one fact per event: a piece of text, a tool call that started, its input, its end,
- * the turn's end, usage. A session hears runs as turns: a turn is one or more assistant messages
- * (its text, its thinking, its tool calls) and the results of those calls. So this folds the
- * runtime's facts into that shape as they arrive:
- *
- * - The first text, thought or tool call opens an assistant message; each fact after it grows the
- *   message it belongs to.
- * - The message ends when one of its tool calls comes back, when the runtime starts a message
- *   under another id, or when the turn ends. Ending it commits the row; a call's end also writes
- *   the tool-result row.
- * - Only the root agent's facts become the transcript. A runtime's own subagent works inside one
- *   of the root's tool calls, so its steps ride on that call's result as `details.children`.
- * - Usage is a running total from oar; a message costs what the total grew by since the last one.
- *   Child agent usage, session-wide `UsageReport.total` excess (subagents, sidechains, compaction),
- *   per-report `cacheWriteByTtl["1h"]`, and trailing usage arriving after the last open message has
- *   already closed are all accounted without double-counting.
- */
 import type {
-  CredentialProblem,
-  Event,
   FailureClass,
+  CredentialProblem,
   TokenTotals,
+  Event,
   ToolOutputPart,
 } from "@botiverse/oar";
 import type {
-  AgentMessage,
+  Usage,
   AssistantMessage,
-  JsonValue,
+  AgentMessage,
+  UserMessage,
   TextContent,
   ThinkingContent,
   ToolResultMessage,
-  Usage,
-  UserMessage,
 } from "@yuki/client-contracts";
-
-type ToolResultContent = ToolResultMessage["content"];
+import {
+  normalizeToolCall,
+  argumentsOf,
+  resultContent,
+  type ToolResultContent,
+} from "./tool-content";
 
 /** A step a runtime's subagent took inside a root call: a tool it ran, or what it said. */
 export type ChildStep =
@@ -263,120 +244,10 @@ export function usageBetween(
   };
 }
 
-/** A call's arguments as an object: JSON when the runtime gave JSON, its words otherwise. */
-export function argumentsOf(
-  input: string | undefined,
-): Record<string, JsonValue> {
-  if (input === undefined || input.trim() === "") {
-    return {};
-  }
-  try {
-    const parsed: unknown = JSON.parse(input);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed)
-    ) {
-      return parsed as Record<string, JsonValue>;
-    }
-  } catch {
-    // Not JSON: the runtime's words, kept as they are.
-  }
-  return { input };
-}
-
-/**
- * A tool result's parts as a tool-result message's content. A part oar does not recognize stays
- * in the content as its JSON too, so the model replaying the transcript still sees it.
- */
-function resultContent(
-  parts: readonly ToolOutputPart[] | undefined,
-): ToolResultContent {
-  const content: ToolResultContent = [];
-  for (const part of parts ?? []) {
-    if (part.type === "text") {
-      content.push({ type: "text", text: part.text });
-    } else if (part.type === "image") {
-      content.push({
-        type: "image",
-        data: part.data,
-        mimeType: part.mediaType,
-      });
-    } else {
-      content.push({ type: "text", text: JSON.stringify(part) });
-    }
-  }
-  return content;
-}
-
 interface OpenMessage {
   message: AssistantMessage;
   /** The runtime's id for the message, once it has named one. */
   nativeId: string | undefined;
-}
-
-function isJsonRecord(value: unknown): value is Record<string, JsonValue> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function mcpIdentifier(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  if (trimmed === "" || /\s/u.test(trimmed)) {
-    return undefined;
-  }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.codePointAt(i);
-    if (code !== undefined && (code < 0x20 || code === 0x7f)) {
-      return undefined;
-    }
-  }
-  return trimmed;
-}
-
-function unwrapMcpArguments(
-  value: JsonValue | undefined,
-): Record<string, JsonValue> {
-  if (value === undefined || value === null) {
-    return {};
-  }
-  if (isJsonRecord(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    return argumentsOf(value);
-  }
-  return { input: value };
-}
-
-/**
- * Antigravity (`agy acp`) invokes lazy-loaded MCP tools through its built-in
- * `call_mcp_tool({ ServerName, ToolName, Arguments })` wrapper rather than
- * emitting `mcp__<server>__<tool>` directly. Normalize that envelope once here
- * so streaming, `replyOf`, history replay, Artifact export, and tool labels see
- * the same canonical MCP tool shape across runtimes.
- */
-function normalizeToolCall(
-  runtime: string,
-  tool: string,
-  args: Record<string, JsonValue>,
-): { name: string; arguments: Record<string, JsonValue> } {
-  if (runtime !== "antigravity" || tool !== "call_mcp_tool") {
-    return { name: tool, arguments: args };
-  }
-  const server = mcpIdentifier(args.ServerName ?? args.serverName);
-  const target = mcpIdentifier(args.ToolName ?? args.toolName);
-  if (server === undefined || target === undefined) {
-    return { name: tool, arguments: args };
-  }
-  const rawArgs =
-    args.Arguments !== undefined ? args.Arguments : args.arguments;
-  return {
-    name: `mcp__${server}__${target}`,
-    arguments: unwrapMcpArguments(rawArgs),
-  };
 }
 
 interface PendingCall {
@@ -790,7 +661,7 @@ export class Fold {
   #takeUsage():
     | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
     | undefined {
-    if (!this.#messageUsage.length) {
+    if (this.#messageUsage.length === 0) {
       return;
     }
     const usage = emptyUsage();
@@ -1078,3 +949,4 @@ export class Fold {
     this.#rows.push(message);
   }
 }
+export { argumentsOf } from "./tool-content";

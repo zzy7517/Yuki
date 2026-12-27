@@ -84,7 +84,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sanitizeNames(values: readonly string[] | undefined): string[] {
-  if (values?.length === undefined || !Boolean(values?.length)) {
+  if (values === undefined || values.length === 0) {
     return [];
   }
   const unique: string[] = [];
@@ -113,7 +113,7 @@ function sanitizeNames(values: readonly string[] | undefined): string[] {
 export function sanitizeDetailItems(
   items: readonly HostContextSourceDetail[] | undefined,
 ): HostContextSourceDetail[] {
-  if (items?.length === undefined || !Boolean(items?.length)) {
+  if (items === undefined || items.length === 0) {
     return [];
   }
   const out: HostContextSourceDetail[] = [];
@@ -412,7 +412,7 @@ export function buildHostContextSources(input: {
     ["mcp_servers", mcp],
     ["additional_directories", dirs],
   ] as const) {
-    if (names.length) {
+    if (names.length > 0) {
       sources.push({
         kind,
         status: launchStatus,

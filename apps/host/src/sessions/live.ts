@@ -143,7 +143,7 @@ function estimateTokens(message: AssistantMessage): number {
       chars += block.text.length;
     } else if (block.type === "thinking") {
       chars += block.thinking.length;
-    } else if (block.type === "toolCall") {
+    } else {
       chars += block.name.length + JSON.stringify(block.arguments).length;
     }
   }
@@ -654,7 +654,7 @@ export class Live {
     });
     if (
       options.persistedNativeChildren?.length !== undefined &&
-      Boolean(options.persistedNativeChildren?.length)
+      options.persistedNativeChildren.length > 0
     ) {
       this.nativeChildren.hydrate(options.persistedNativeChildren);
     }
@@ -722,7 +722,7 @@ export class Live {
       runtime: record.runtime,
       model: () => `${record.runtime}:${this.#model ?? "default"}`,
       saved: record.context,
-      save: (saved) => {
+      save: (saved): void => {
         options.onContext(this, saved);
       },
     });
@@ -1021,8 +1021,8 @@ export class Live {
     } = {},
     images: readonly InputImage[] = [],
   ): Promise<HeldTurn | undefined> {
-    if (this.#gone || this.session.queue === undefined) {
-      return;
+    if (this.#gone || typeof this.session.queue !== "function") {
+      return undefined;
     }
     const existing = this.#holds.find((hold) => hold.id === holdId);
     if (existing) {
@@ -1048,11 +1048,11 @@ export class Live {
       });
     } catch {
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
-      return;
+      return undefined;
     }
     if (taken.kind === "rejected") {
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
-      return;
+      return undefined;
     }
     return { done };
   }
@@ -1270,7 +1270,7 @@ export class Live {
         inputOptions(this.#images ? images : [], origin),
       );
     } catch (error) {
-      if (this.#detached) {
+      if (this.detached) {
         return this.#outcome(turn);
       }
       fold.take();
@@ -1280,7 +1280,7 @@ export class Live {
       });
       return this.#outcome(turn);
     }
-    if (this.#detached) {
+    if (this.detached) {
       return this.#outcome(turn);
     }
     if (taken.kind === "rejected") {
@@ -1426,7 +1426,7 @@ export class Live {
     }
     // An acknowledgement is still authoritative after the turn ends. Never append to a
     // finished transcript or mark the old task active again when the session is reused.
-    if (this.#gone || this.#turn !== turn || this.#stopping === turn) {
+    if (this.gone || this.#turn !== turn || this.#stopping === turn) {
       return true;
     }
     turn.fold.user(text);
@@ -1569,7 +1569,8 @@ export class Live {
    */
   releasing(): void {
     this.#releasing = true;
-    for (const hold of [...this.#holds]) {
+    const holds = [...this.#holds];
+    for (const hold of holds) {
       if (hold.turn === undefined)
         this.#dropHold(hold.id, { end: { status: "aborted" }, rows: [] });
     }
@@ -1874,7 +1875,7 @@ export class Live {
 
   #dropHold(holdId: string, outcome: RunOutcome): void {
     const index = this.#holds.findIndex((hold) => hold.id === holdId);
-    if (index < 0) {
+    if (index === -1) {
       return;
     }
     const [hold] = this.#holds.splice(index, 1);
@@ -1994,6 +1995,16 @@ export class Live {
     this.#onTaskOutput?.({ taskId, runId, state });
   }
 
+  async #settleAfterAccounting(
+    turn: Turn,
+    end: RunEnd,
+    accounting: Promise<void>,
+  ): Promise<void> {
+    // The turn ends even when accounting fails. Its owner reports the failure.
+    await Promise.allSettled([accounting]);
+    turn.settle(end);
+  }
+
   #finish(turn: Turn, end: RunEnd): void {
     this.#emitTaskOutput(turn, "idle");
     this.#onAsk = undefined;
@@ -2023,14 +2034,7 @@ export class Live {
     this.#restart();
     const accounting = this.#onEnd?.(this, turn, end);
     if (accounting) {
-      void accounting.then(
-        () => {
-          turn.settle(end);
-        },
-        () => {
-          turn.settle(end);
-        },
-      );
+      void this.#settleAfterAccounting(turn, end, accounting);
     } else {
       turn.settle(end);
     }
