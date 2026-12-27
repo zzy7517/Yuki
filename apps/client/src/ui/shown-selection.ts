@@ -19,6 +19,14 @@ export const selectionMade = (): number => ++made;
  * Its copy handler compares selection order to choose which text to copy (#385). */
 export const shownSelection = (): ShownSelection | undefined => current();
 
+async function copyShown(shown: ShownSelection): Promise<void> {
+  try {
+    await Clipboard.writeText(shown.read());
+  } catch {
+    // The key also passes through to the platform's Copy action.
+  }
+}
+
 function syncCopyBinding(): void {
   if (current()) {
     if (!unbindCopy) {
@@ -27,7 +35,7 @@ function syncCopyBinding(): void {
         () => {
           const shown = current();
           if (shown) {
-            void Clipboard.writeText(shown.read()).catch(() => {});
+            void copyShown(shown);
           }
         },
         { passThrough: true },

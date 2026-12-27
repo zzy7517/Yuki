@@ -216,7 +216,7 @@ function DigitWheel(props: {
       }
       return;
     }
-    const turn = (): void => {
+    const currentTurn = (): void => {
       if (mine !== runs) {
         return;
       }
@@ -228,9 +228,9 @@ function DigitWheel(props: {
       });
     };
     if (data().delay > 0) {
-      delay = setTimeout(turn, data().delay);
+      delay = setTimeout(currentTurn, data().delay);
     } else {
-      turn();
+      currentTurn();
     }
     if (present !== shownPresence) {
       shownPresence = present;

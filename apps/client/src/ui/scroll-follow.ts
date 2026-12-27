@@ -4,8 +4,8 @@ import { type ScrollRef, type WheelEvent, platform, reduceMotion } from "nsh";
 export const onWindows = platform.os === "windows";
 
 /** New messages glide, unless the user asked for less motion. */
-export function animateFollow(reduceMotion: boolean): boolean {
-  return !reduceMotion;
+export function animateFollow(motionReduced: boolean): boolean {
+  return !motionReduced;
 }
 
 /** Points in one wheel "line", as the desktop backends convert notches. */

@@ -61,8 +61,8 @@ export function SafeArea(props: {
   testID?: string;
   children?: JSX.Element;
 }): JSX.Element {
-  const own = props.insets ? undefined : screenInsets();
-  const insets = (): Edges => (props.insets ?? own!)();
+  const own = screenInsets();
+  const insets = (): Edges => (props.insets ?? own)();
   return (
     <View
       style={{

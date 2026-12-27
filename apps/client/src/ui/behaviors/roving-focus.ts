@@ -65,7 +65,7 @@ export function createRovingFocus<T extends string = string>(
     const nextIndex = loop
       ? (raw + list.length) % list.length
       : Math.max(0, Math.min(list.length - 1, raw));
-    const target = list[nextIndex]?.id;
+    const target = list.at(nextIndex)?.id;
     if (target !== undefined) {
       focusId(target);
     }

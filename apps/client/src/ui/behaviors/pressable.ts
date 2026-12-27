@@ -29,6 +29,12 @@ interface PressableOptions {
 }
 
 /**
+ * The fade of its ground and lines as the pointer comes on it and leaves it, and as it is
+ * pressed, for its own `style`; a pressed state says its own, longer duration.
+ */
+const fade = (): ViewStyle => hoverFade();
+
+/**
  * Atomic pressable interaction behavior: unifies hover tracking (respecting pointer capability),
  * keyboard focus rings, ARIA accessibility state, and disabled/busy press suppression.
  */
@@ -80,12 +86,6 @@ export function createPressable(options: PressableOptions) {
   const onMouseLeave = (): void => {
     hovered.set(false);
   };
-
-  /**
-   * The fade of its ground and lines as the pointer comes on it and leaves it, and as it is
-   * pressed, for its own `style`; a pressed state says its own, longer duration.
-   */
-  const fade = (): ViewStyle => hoverFade();
   const pressedStyle = (): ViewStyle | undefined => {
     if (!interactive()) {
       return undefined;

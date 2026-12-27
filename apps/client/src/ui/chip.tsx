@@ -45,16 +45,18 @@ export function Chip(props: {
     props.selected === true ? c().selected : c().surface;
   const borderColor = (): string =>
     props.selected === true ? c().ink : c().border;
-  const textTone = (): "ink" | "red" | "blue" | "mutedInk" | "warningInk" =>
-    tone() === "blue"
-      ? "blue"
-      : tone() === "warning"
-        ? "warningInk"
-        : tone() === "red"
-          ? "red"
-          : props.selected === true
-            ? "ink"
-            : "mutedInk";
+  const textTone = (): "ink" | "red" | "blue" | "mutedInk" | "warningInk" => {
+    if (tone() === "blue") {
+      return "blue";
+    }
+    if (tone() === "warning") {
+      return "warningInk";
+    }
+    if (tone() === "red") {
+      return "red";
+    }
+    return props.selected === true ? "ink" : "mutedInk";
+  };
   return (
     <View
       style={{

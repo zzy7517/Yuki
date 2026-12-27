@@ -76,11 +76,11 @@ export function createFieldValidation(check: () => string | undefined) {
   const error = (): string | undefined => (touched() ? check() : undefined);
   return {
     error,
-    valid: () => (check() ?? "") === "",
-    reveal: () => {
+    valid: (): boolean => (check() ?? "") === "",
+    reveal: (): void => {
       touched.set(true);
     },
-    reset: () => {
+    reset: (): void => {
       touched.set(false);
     },
   };
@@ -115,6 +115,12 @@ export function Field(
   };
   const fonts = Fonts();
   const picker = pickerTarget("Field", "apps/client/src/ui/input.tsx", false);
+  const resolveSubmitBehavior = (): "submit" | "newline" | "blurAndSubmit" => {
+    if (props.onSubmit) {
+      return "submit";
+    }
+    return props.multiline === true ? "newline" : "blurAndSubmit";
+  };
   return (
     <Input
       ref={(ref) => {
@@ -145,13 +151,7 @@ export function Field(
       masked={props.masked}
       maxLength={props.maxLength}
       multiline={props.multiline}
-      submitBehavior={
-        props.onSubmit
-          ? "submit"
-          : props.multiline === true
-            ? "newline"
-            : "blurAndSubmit"
-      }
+      submitBehavior={resolveSubmitBehavior()}
       onChange={({ value }) => {
         props.onChange(value);
       }}

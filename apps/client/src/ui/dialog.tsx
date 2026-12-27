@@ -133,6 +133,7 @@ export function Modal(props: {
   void lift.play(fadeIn(from, motion.dialogIn[pace]));
   const leaving = signal(false);
   let gone = false;
+  const isGone = (): boolean => gone;
   cleanup(() => {
     gone = true;
   });
@@ -152,7 +153,7 @@ export function Modal(props: {
         return;
       }
       props.onClose();
-      if (!gone) {
+      if (!isGone()) {
         leaving.set(false);
       }
     });
@@ -162,7 +163,7 @@ export function Modal(props: {
     enabled: () => props.dismissible !== false && !leaving(),
   });
   const insets = screenInsets();
-  const focused = props.modalFocus && props.phone !== true;
+  const focused = props.modalFocus === true && props.phone !== true;
   const tablet = (): boolean =>
     props.phone !== true && windowSize().width < 1200;
   const sheetChrome = (): boolean =>
@@ -170,6 +171,14 @@ export function Modal(props: {
   const sideDrawer = (): boolean => Boolean(props.side) && props.phone !== true;
   const centred = (): boolean => props.phone !== true && props.side !== true;
   const stepHeader = (): boolean => Boolean(props.stepHeader) && centred();
+  const titleHeight = (): number | undefined => {
+    if (sheetChrome()) {
+      return props.plainSheetHeader === true
+        ? headerHeight.plainSheet
+        : headerHeight.sheet;
+    }
+    return stepHeader() ? headerHeight.step : undefined;
+  };
   const popupStyle = (): ViewStyle => ({
     width: props.phone === true ? "100%" : (props.width ?? dialogWidth.md),
     maxWidth: "100%",
@@ -188,12 +197,14 @@ export function Modal(props: {
     pointerEvents: leaving() ? "none" : "auto",
   });
   // A single scrim keeps the surrounding workspace still, including under a nested dialog.
-  const backdropColor = (): string =>
-    props.phonePage === true
-      ? color().canvas
-      : props.phone === true || props.side === true || tablet()
-        ? color().sheetScrim
-        : color().scrim;
+  const backdropColor = (): string => {
+    if (props.phonePage === true) {
+      return color().canvas;
+    }
+    return props.phone === true || props.side === true || tablet()
+      ? color().sheetScrim
+      : color().scrim;
+  };
   const panel = (): JSX.Element => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <Regular>
@@ -272,15 +283,7 @@ export function Modal(props: {
                     ? space[16]
                     : space[8]
               }
-              height={
-                sheetChrome()
-                  ? props.plainSheetHeader === true
-                    ? headerHeight.plainSheet
-                    : headerHeight.sheet
-                  : stepHeader()
-                    ? headerHeight.step
-                    : undefined
-              }
+              height={titleHeight()}
               divider={!(sheetChrome() && props.plainSheetHeader === true)}
               background={sideDrawer() ? "surface" : undefined}
               titleVariant={
@@ -314,7 +317,7 @@ export function Modal(props: {
       </Regular>
     </WindowChrome.Provider>
   );
-  if (focused === true) {
+  if (focused) {
     return (
       <NativeDialog
         accessibilityLabel={props.title}

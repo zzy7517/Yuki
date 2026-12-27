@@ -106,6 +106,7 @@ export function SpinningIcon(props: {
   const spin = createMotion();
   let turning = false;
   let gone = false;
+  const isGone = (): boolean => gone;
 
   async function runCycle(): Promise<void> {
     turning = true;
@@ -115,21 +116,21 @@ export function SpinningIcon(props: {
         return;
       }
       const first = await spin.play(spinSustainFirst);
-      if (!first.finished || gone || reduceMotion()) {
+      if (!first.finished || isGone() || reduceMotion()) {
         return;
       }
 
       while (untracked(() => props.running) && !reduceMotion()) {
-        if (gone) {
+        if (isGone()) {
           return;
         }
         const bridge = await spin.play(spinFinishLinear);
-        if (!bridge.finished || gone || reduceMotion()) {
+        if (!bridge.finished || isGone() || reduceMotion()) {
           return;
         }
         spin.reset();
         const next = await spin.play(spinSustainNext);
-        if (!next.finished || gone || reduceMotion()) {
+        if (!next.finished || isGone() || reduceMotion()) {
           return;
         }
       }
@@ -146,7 +147,7 @@ export function SpinningIcon(props: {
 
   effect(() => {
     if (props.running && !turning && !reduceMotion()) {
-      untracked(runCycle);
+      void untracked(runCycle);
     }
   });
   cleanup(() => {

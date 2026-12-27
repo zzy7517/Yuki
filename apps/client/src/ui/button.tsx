@@ -119,6 +119,18 @@ export function Button(props: {
         : press.hovered() && props.hoverTone
           ? props.hoverTone
           : (props.labelTone ?? "foreground");
+  const buttonShadow = (): ViewStyle["boxShadow"] => {
+    if (primary()) {
+      return shadow().primary;
+    }
+    return ghost() || props.selected === true ? undefined : shadow().control;
+  };
+  const resolveBorderColor = (): string => {
+    if (props.selected === true) {
+      return color().ink;
+    }
+    return primary() ? color().brand : color().border;
+  };
   return (
     <View
       {...picker}
@@ -150,12 +162,7 @@ export function Button(props: {
         minWidth: size(),
         paddingHorizontal: props.iconOnly === true ? space[4] : space[8],
         borderWidth: ghost() ? 0 : 1,
-        borderColor:
-          props.selected === true
-            ? color().ink
-            : primary()
-              ? color().brand
-              : color().border,
+        borderColor: resolveBorderColor(),
         // A primary button's ground is the brand: one of the three places it shows (DESIGN §3).
         // A ghost button is bare text on whatever it sits on.
         backgroundColor: primary()
@@ -170,11 +177,7 @@ export function Button(props: {
         // light on its face, a boxed one a contact shadow. A chosen one is pressed in, and a
         // ghost has no box to lift.
         backgroundImage: primary() ? sheen : undefined,
-        boxShadow: primary()
-          ? shadow().primary
-          : ghost() || props.selected === true
-            ? undefined
-            : shadow().control,
+        boxShadow: buttonShadow(),
         opacity:
           props.disabled === true && props.dimDisabled !== false
             ? opacity.disabled

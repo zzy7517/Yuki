@@ -1,7 +1,7 @@
+const channel = (hex: string, at: number): number =>
+  Number.parseInt(hex.slice(at, at + 2), 16);
 /** `color` over `base` at `amount` (0..1), as #rrggbb. */
 export function mix(color: string, base: string, amount: number): string {
-  const channel = (hex: string, at: number): number =>
-    Number.parseInt(hex.slice(at, at + 2), 16);
   return `#${[1, 3, 5]
     .map((at) =>
       Math.round(channel(color, at) * amount + channel(base, at) * (1 - amount))

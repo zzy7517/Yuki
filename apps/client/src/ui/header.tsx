@@ -72,15 +72,33 @@ export function Header(props: {
     const base = props.inset ?? fallbackInset();
     return extraLeft() > 0 ? Math.max(base, extraLeft()) : base;
   };
-  const titleVariant = (): TextVariant =>
-    props.titleVariant ??
-    (phone() && props.compact === true
-      ? "body"
-      : phoneBar()
-        ? "body"
-        : phone() || props.dialog === true
-          ? "subtitle"
-          : "body");
+  const titleVariant = (): TextVariant => {
+    if (props.titleVariant !== undefined) {
+      return props.titleVariant;
+    }
+    if ((phone() && props.compact === true) || phoneBar()) {
+      return "body";
+    }
+    return phone() || props.dialog === true ? "subtitle" : "body";
+  };
+  const resolveHeight = (): number => {
+    if (phone()) {
+      return props.compact === true ? control.touch : space[48];
+    }
+    return sizes.header;
+  };
+  const resolveBackgroundColor = (): string | undefined => {
+    if (props.background === "none") {
+      return undefined;
+    }
+    if (props.background === "canvas") {
+      return color().canvas;
+    }
+    if (props.background === "surface") {
+      return color().surface;
+    }
+    return phone() || props.dialog === true ? color().canvas : color().surface;
+  };
   return (
     <View
       {...picker}
@@ -89,27 +107,12 @@ export function Header(props: {
       style={{
         ...row,
         flexShrink: 0,
-        height:
-          props.height ??
-          (phone()
-            ? props.compact === true
-              ? control.touch
-              : space[48]
-            : sizes.header),
+        height: props.height ?? resolveHeight(),
         paddingLeft: paddingLeft(),
         paddingRight: props.end ?? props.inset ?? fallbackInset(),
         borderBottomWidth: props.divider === false ? 0 : 1,
         borderColor: color().border,
-        backgroundColor:
-          props.background === "none"
-            ? undefined
-            : props.background === "canvas"
-              ? color().canvas
-              : props.background === "surface"
-                ? color().surface
-                : phone() || props.dialog === true
-                  ? color().canvas
-                  : color().surface,
+        backgroundColor: resolveBackgroundColor(),
         gap: props.gap ?? (phoneBar() ? space[4] : space[8]),
         zIndex: 1,
       }}

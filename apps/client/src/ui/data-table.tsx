@@ -31,7 +31,7 @@ export function createDataTable<T>(options: {
       .split(/\s+/u)
       .filter(Boolean);
     const found = options.source().filter((item) => {
-      if (!words.length) {
+      if (words.length === 0) {
         return true;
       }
       const fields = options.fields(item).map((value) => value.toLowerCase());

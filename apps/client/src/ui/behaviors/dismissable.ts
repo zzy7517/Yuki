@@ -110,9 +110,9 @@ export function trackPopup(open: () => boolean): void {
       return;
     }
     popups.update((count) => count + 1);
-    return (): void => {
+    cleanup((): void => {
       popups.update((count) => Math.max(0, count - 1));
-    };
+    });
   });
 }
 

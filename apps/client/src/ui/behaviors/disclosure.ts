@@ -34,7 +34,7 @@ export function createDisclosure(options: DisclosureOptions = {}) {
   return {
     open,
     setOpen,
-    toggle: () => {
+    toggle: (): void => {
       setOpen(!open());
     },
     triggerState: () => ({ expanded: open() }),

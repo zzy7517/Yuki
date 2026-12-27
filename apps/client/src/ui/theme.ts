@@ -311,10 +311,10 @@ export function textFaces() {
 /** `{ fontSize, lineHeight }` of a role, for a style that is not a `Label`
  * (a text input, a TextView's styles). */
 export function textStyle(
-  face: TextFace,
+  typeface: TextFace,
   leading: "line" | "prose" = "line",
 ): { fontSize: number; lineHeight: number } {
-  return { fontSize: face.size, lineHeight: face[leading] };
+  return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
 /** Keep the platform's stroke weight in prose. Dark controls keep their lighter edges. */

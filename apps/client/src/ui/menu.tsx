@@ -168,7 +168,7 @@ export function ActionMenu(props: {
               tone={props.valueTone}
               lines={props.truncateValue === true ? 1 : undefined}
               style={
-                props.truncateValue === true || props.leading
+                props.truncateValue === true || Boolean(props.leading)
                   ? { flex: 1, minWidth: 0 }
                   : undefined
               }
@@ -301,14 +301,14 @@ export function ActionSub(props: {
             {props.label}
           </Label>
           <If when={value()}>
-            {(value) => (
+            {(inputValue) => (
               <Label
                 variant="small"
                 tone="muted"
                 lines={1}
                 style={{ flexShrink: 1 }}
               >
-                {value()}
+                {inputValue()}
               </Label>
             )}
           </If>

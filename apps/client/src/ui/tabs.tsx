@@ -74,6 +74,12 @@ export function Tabs<T extends string>(props: {
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
           const active = (): boolean => props.value === option().value;
+          const resolveTone = (): "ink" | "mutedInk" | "muted" => {
+            if (active()) {
+              return "ink";
+            }
+            return sidebar() || props.stretch === true ? "mutedInk" : "muted";
+          };
           return (
             <View
               ref={(node) => {
@@ -148,13 +154,7 @@ export function Tabs<T extends string>(props: {
                       ? weight.medium
                       : weight.regular
                 }
-                tone={
-                  active()
-                    ? "ink"
-                    : sidebar() || props.stretch === true
-                      ? "mutedInk"
-                      : "muted"
-                }
+                tone={resolveTone()}
                 style={chosenFade(active())}
               >
                 {option().label}
@@ -221,6 +221,27 @@ export function Segmented<T extends string>(props: {
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
           const active = (): boolean => props.value === option().value;
+          const resolveBorderColor = (): string => {
+            if (active()) {
+              if (props.subtle === true) {
+                return props.strong === true ? c().strong : c().border;
+              }
+              return c().ink;
+            }
+            return "transparent";
+          };
+          const resolveBackgroundColor = (): string | undefined => {
+            if (active()) {
+              return props.subtle === true ? c().canvas : c().ink;
+            }
+            return undefined;
+          };
+          const getTone = (): "ink" | "muted" | "buttonInk" => {
+            if (active()) {
+              return props.subtle === true ? "ink" : "buttonInk";
+            }
+            return "muted";
+          };
           return (
             <View
               ref={(node) => {
@@ -249,19 +270,9 @@ export function Segmented<T extends string>(props: {
                 paddingHorizontal: props.paddingHorizontal ?? space[8],
                 borderRadius: radius.pill,
                 borderWidth: border.hair,
-                borderColor: active()
-                  ? props.subtle === true
-                    ? props.strong === true
-                      ? c().strong
-                      : c().border
-                    : c().ink
-                  : "transparent",
+                borderColor: resolveBorderColor(),
                 // The chosen segment is the palette's ink or paper capsule, not its brand (DESIGN §3).
-                backgroundColor: active()
-                  ? props.subtle === true
-                    ? c().canvas
-                    : c().ink
-                  : undefined,
+                backgroundColor: resolveBackgroundColor(),
                 boxShadow: active() ? shadow().control : undefined,
                 cursor: option().disabled === true ? "default" : "pointer",
                 ...hoverFade(),
@@ -275,13 +286,7 @@ export function Segmented<T extends string>(props: {
                     ? weight.strong
                     : weight.regular
                 }
-                tone={
-                  active()
-                    ? props.subtle === true
-                      ? "ink"
-                      : "buttonInk"
-                    : "muted"
-                }
+                tone={getTone()}
                 style={chosenFade(active())}
               >
                 {option().label}

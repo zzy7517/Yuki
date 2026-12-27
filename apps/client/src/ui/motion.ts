@@ -152,7 +152,7 @@ export function menuMotion(align: "start" | "end", reduced: boolean) {
   if (reduced) {
     return { style: {}, starting: undefined, ending: undefined };
   }
-  const away: ViewStyle = {
+  const closedStyle: ViewStyle = {
     opacity: 0,
     transform: [{ translateY: -space[4] }, { scale: motion.menuScale }],
   };
@@ -163,9 +163,9 @@ export function menuMotion(align: "start" | "end", reduced: boolean) {
       transitionDuration: motion.menuIn,
       transitionTimingFunction: curve(motion.open),
     } satisfies ViewStyle,
-    starting: away,
+    starting: closedStyle,
     ending: {
-      ...away,
+      ...closedStyle,
       transitionDuration: motion.menuOut,
       transitionTimingFunction: curve(motion.close),
     } satisfies ViewStyle,
@@ -300,8 +300,8 @@ export async function reflowSteps(
     reflow();
     step(index);
     if (index < count - 1) {
-      await new Promise((done) => {
-        setTimeout(done, gap);
+      await new Promise((resolve) => {
+        setTimeout(resolve, gap);
       });
     }
   }
@@ -361,9 +361,23 @@ export function passing() {
     },
     /** How far in it is (its opacity): 1 at rest. */
     async shown(): Promise<number> {
-      return playing() ? moving.opacity.getValue() : 1;
+      if (!playing()) {
+        return 1;
+      }
+      const value = await moving.opacity.getValue();
+      return value;
     },
   };
+}
+
+interface PageTransition {
+  style(): ViewStyle;
+  under(): boolean;
+  leaving(): boolean;
+  enter(): Promise<void>;
+  leave(): Promise<void>;
+  swap(from: MotionFrom): void;
+  settle(): void;
 }
 
 /**
@@ -377,15 +391,15 @@ export function passing() {
  * changes at once). With less motion asked for NSH lands each move at once, so the page under is
  * there for no frame longer.
  */
-export function pushed() {
+export function pushed(): PageTransition {
   const moving = passing();
   const under = signal(false);
   const leaving = signal(false);
   let runs = 0;
   return {
     style: moving.style,
-    under: () => under(),
-    leaving: () => leaving(),
+    under: (): boolean => under(),
+    leaving: (): boolean => leaving(),
     /** It came in over the page under it. */
     async enter(): Promise<void> {
       const run = ++runs;

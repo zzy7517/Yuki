@@ -47,6 +47,12 @@ export function CheckControl(props: {
   children?: JSX.Element;
 }): JSX.Element {
   const c = colors();
+  const resolveBackgroundColor = (): string => {
+    if (props.outlineOnly === true) {
+      return "transparent";
+    }
+    return props.checked ? c().ink : c().canvas;
+  };
   return (
     <BaseCheckbox
       accessibilityLabel={props.label}
@@ -68,12 +74,7 @@ export function CheckControl(props: {
         borderWidth: 1,
         borderColor: c().strong,
         borderRadius: props.role === "radio" ? radius.pill : radius.sm,
-        backgroundColor:
-          props.outlineOnly === true
-            ? "transparent"
-            : props.checked
-              ? c().ink
-              : c().canvas,
+        backgroundColor: resolveBackgroundColor(),
         alignItems: "center",
         justifyContent: "center",
         ...checkFade("background-color, border-color"),
@@ -112,6 +113,12 @@ export function ToggleSwitch(props: {
 }): JSX.Element {
   const c = colors();
   const thumbSize = (): 10 | 14 => (props.compact === true ? 10 : 14);
+  const getBackgroundColor = (): string => {
+    if (props.checked) {
+      return c().buttonInk;
+    }
+    return props.compact === true ? c().muted : c().strong;
+  };
   return (
     <BaseSwitch
       testID={props.testID}
@@ -145,11 +152,7 @@ export function ToggleSwitch(props: {
         width: thumbSize(),
         height: thumbSize(),
         borderRadius: radius.pill,
-        backgroundColor: props.checked
-          ? c().buttonInk
-          : props.compact === true
-            ? c().muted
-            : c().strong,
+        backgroundColor: getBackgroundColor(),
         transform: [
           {
             translateX: props.checked
