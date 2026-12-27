@@ -219,10 +219,11 @@ describe("cursor's sign-in", () => {
         env: { HOME: home(), APPDATA: null, XDG_CONFIG_HOME: null },
       }),
     ).toEqual({ kind: "reauth_required", reason: "credentials_missing" });
+    const expiredHome = home({ accessToken: token(1000) });
     expect(
       await cursorAccountUsage(INSTALLATION, {
         env: {
-          HOME: home({ accessToken: token(1000) }),
+          HOME: expiredHome,
           APPDATA: null,
           XDG_CONFIG_HOME: null,
         },

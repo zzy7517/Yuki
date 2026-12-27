@@ -1,5 +1,6 @@
 // Run on the execution machine. Only this projection may leave it. A context
 // reading is never a charge. Codex input includes cache and output includes reasoning.
+import type { DatabaseSync as SqliteDatabase } from "node:sqlite";
 import type { Session, TokenTotals } from "@botiverse/oar";
 import { createReadStream, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -121,6 +122,9 @@ function same(a: TokenTotals, b: TokenTotals): boolean {
     )
   );
 }
+
+const signature = ({ turn, tokens }: NativeUsage): string =>
+  JSON.stringify([turn, tokens.input, tokens.output]);
 
 // The two counters have different domains. Compaction can advance
 // thread_token_usage without advancing token_count. Pair *observations* one
@@ -286,8 +290,6 @@ export async function codexRequests(
   }
   // Preserve file order among compatible observations. Optional usage details
   // can be absent on either side, so only index the two mandatory totals.
-  const signature = ({ turn, tokens }: NativeUsage): string =>
-    JSON.stringify([turn, tokens.input, tokens.output]);
   const exact = Map.groupBy(checkpoints.values(), signature);
   for (const [response, request] of responses) {
     if (compacted.has(response)) {
@@ -349,6 +351,27 @@ export async function codexRequests(
   );
 }
 
+function addIndexedChildren(
+  db: SqliteDatabase,
+  id: string,
+  parents: Map<string, string | null>,
+): void {
+  try {
+    for (const row of db
+      .prepare(
+        "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?",
+      )
+      .all(id)) {
+      const child = name(row.child_thread_id);
+      if (child !== null && child !== "" && !parents.has(child)) {
+        parents.set(child, id);
+      }
+    }
+  } catch {
+    /* older index without spawn edges */
+  }
+}
+
 type OpenSession = Pick<Session, "id" | "graph" | "nativeSessionFile">;
 
 /** A missing index, old CLI, retired session or unreadable child is normal.
@@ -370,7 +393,7 @@ export async function nativeUsage(
     paths.set(root, file);
   }
   const index = codexIndexPath(home);
-  let db: import("node:sqlite").DatabaseSync | undefined;
+  let db: SqliteDatabase | undefined = undefined;
   try {
     if (index !== undefined) {
       const { DatabaseSync } = await import("node:sqlite");
@@ -392,20 +415,7 @@ export async function nativeUsage(
           paths.set(id, path);
         }
       }
-      try {
-        for (const row of db
-          .prepare(
-            "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?",
-          )
-          .all(id)) {
-          const child = name(row.child_thread_id);
-          if (child !== null && child !== "" && !parents.has(child)) {
-            parents.set(child, id);
-          }
-        }
-      } catch {
-        /* older index without spawn edges */
-      }
+      addIndexedChildren(db, id, parents);
     }
   } catch {
     /* the runtime's own locator can still resolve the root */

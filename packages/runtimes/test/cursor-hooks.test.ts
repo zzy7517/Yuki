@@ -111,9 +111,9 @@ describe("cursor hooks", () => {
     await expect(
       Promise.race([
         done.then(() => "done"),
-        new Promise((r) => {
+        new Promise((resolve) => {
           setTimeout(() => {
-            r("wait");
+            resolve("wait");
           }, 50);
         }),
       ]),
@@ -202,7 +202,7 @@ describe("cursor hooks", () => {
           { env },
           (err, stdout) => {
             if (err) {
-              reject(err);
+              reject(new Error(err.message, { cause: err }));
             } else {
               resolve(stdout);
             }

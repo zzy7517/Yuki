@@ -13,7 +13,7 @@ import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cursorRuntime } from "../src/cursor-cli";
 
-let root: string;
+let root = "";
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "yuki-cursor-test-"));
@@ -232,7 +232,7 @@ describe("cursorRuntime", () => {
     const previous = process.env.PATH;
     process.env.PATH = "";
     try {
-      expect(await cursorRuntime.installation?.()).toEqual({
+      expect(await cursorRuntime.installation()).toEqual({
         kind: "not_found",
       });
     } finally {
@@ -243,16 +243,16 @@ describe("cursorRuntime", () => {
   it("reads the version and the model list from the CLI", async () => {
     const { bin } = fake(agent);
     await withPath(bin, async () => {
-      const found = await cursorRuntime.installation?.();
+      const found = await cursorRuntime.installation();
       expect(found).toMatchObject({
         kind: "available",
         via: "executable",
         version: "2026.11.30",
       });
-      if (found?.kind !== "available") {
+      if (found.kind !== "available") {
         return;
       }
-      expect(await cursorRuntime.listModels?.(found)).toEqual({
+      expect(await cursorRuntime.listModels(found)).toEqual({
         kind: "ok",
         models: [
           { id: "auto", displayName: "Auto", default: true },
@@ -267,17 +267,19 @@ describe("cursorRuntime", () => {
     async (older) => {
       const { bin, log } = fake(agent);
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const release = join(root, "release");
         vi.stubEnv("CURSOR_FAKE_MODELS", older);
         vi.stubEnv("CURSOR_FAKE_MODELS_BLOCK", release);
-        const pending = cursorRuntime.listModels?.(found);
+        const pending = cursorRuntime.listModels(found);
         try {
-          await until(() => existsSync(release + ".started"));
+          await until(() => existsSync(`${release}.started`));
           vi.stubEnv("CURSOR_FAKE_MODELS_BLOCK", undefined);
           vi.stubEnv("CURSOR_FAKE_MODELS", "family");
-          expect(await cursorRuntime.listModels?.(found)).toMatchObject({
+          expect(await cursorRuntime.listModels(found)).toMatchObject({
             kind: "ok",
           });
         } finally {
@@ -321,11 +323,12 @@ describe("cursorRuntime", () => {
     for (const name of names) {
       mkdirSync(join(root, name));
       writeFileSync(join(root, name, "keep"), "untouched");
-      if (!name.endsWith("ABCdef"))
+      if (!name.endsWith("ABCdef")) {
         writeFileSync(
           join(root, name, marker),
           name.endsWith("ABC123") ? "someone else" : name,
         );
+      }
     }
     const session = await cursorRuntime.session(
       { kind: "available", via: "executable", command: "unused" },
@@ -353,11 +356,11 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_MODELS = "family";
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
-        expect(await cursorRuntime.listModels?.(found)).toEqual({
+        expect(await cursorRuntime.listModels(found)).toEqual({
           kind: "ok",
           models: [
             { id: "auto", displayName: "Auto", default: true },
@@ -401,11 +404,11 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_MODELS = "out";
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
-        const listed = await cursorRuntime.listModels?.(found);
+        const listed = await cursorRuntime.listModels(found);
         expect(listed?.kind).toBe("unauthenticated");
       });
     } finally {
@@ -427,8 +430,8 @@ describe("cursorRuntime", () => {
     });
     writeFileSync(userCursor, before);
     await withPath(bin, async () => {
-      const found = await cursorRuntime.installation?.();
-      if (found?.kind !== "available") {
+      const found = await cursorRuntime.installation();
+      if (found.kind !== "available") {
         throw new Error("expected the CLI");
       }
       await expect(
@@ -494,8 +497,8 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
         const session = await cursorRuntime.session(found, { cwd });
@@ -526,8 +529,8 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
         const session = await cursorRuntime.session(found, { cwd });
@@ -571,8 +574,8 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_ECHO = "1";
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
         const session = await cursorRuntime.session(found, { cwd });
@@ -613,8 +616,8 @@ describe("cursorRuntime", () => {
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
-        const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") {
+        const found = await cursorRuntime.installation();
+        if (found.kind !== "available") {
           throw new Error("expected the CLI");
         }
         const session = await cursorRuntime.session(found, { cwd });
@@ -662,8 +665,8 @@ else if (process.argv[2] === "create-chat") {
 `);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
     await withPath(bin, async () => {
-      const found = await cursorRuntime.installation?.();
-      if (found?.kind !== "available") {
+      const found = await cursorRuntime.installation();
+      if (found.kind !== "available") {
         throw new Error("expected the CLI");
       }
       await expect(cursorRuntime.session(found, { cwd })).rejects.toThrow(

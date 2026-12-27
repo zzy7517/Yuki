@@ -123,9 +123,7 @@ function byEffort(family: CursorFamily): Record<string, string> {
   for (let i = 0; i < family.variants.length; i++) {
     const effort = family.efforts[i]!;
     const id = family.variants[i]!.id;
-    if (out[effort] === undefined) {
-      out[effort] = id;
-    }
+    out[effort] ??= id;
     if (def < 0 && effort !== "") {
       const [, said] = withoutWords(
         family.variants[i]!.name,

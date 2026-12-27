@@ -96,11 +96,10 @@ export class SessionWork {
       this.#ambient.delete(key);
     } else if (
       !this.#ambient.has(key) &&
-      (event.status !== undefined || event.background === true)
+      (event.status !== undefined || event.background === true) &&
+      !this.#active.has(key)
     ) {
-      if (!this.#active.has(key)) {
-        this.#active.set(key, start ?? event);
-      }
+      this.#active.set(key, start ?? event);
     }
     return event;
   }
@@ -110,7 +109,7 @@ export class SessionWork {
   }
 
   busy(session: Pick<Session, "status">): boolean {
-    if (this.#active.size) {
+    if (this.hasTasks) {
       return true;
     }
     try {

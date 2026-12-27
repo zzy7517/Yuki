@@ -2,7 +2,7 @@
  * No executable, environment, command, or installer flags come from the client.
  * Only the matching login ticket can read or answer a pending challenge. */
 import { isRecord, isOneOf } from "@yuki/json";
-import { randomUUID } from "node:crypto";
+import { SignIn } from "./sign-in";
 import {
   createOpencodeProviderAuth,
   createPiProviderAuth,
@@ -10,8 +10,6 @@ import {
   createQwenProviderAuth,
   type AvailableInstallation,
   type Runtime,
-  type ProviderLoginInteraction,
-  type ProviderLoginPrompt,
   type SessionOptions,
 } from "@botiverse/oar";
 import { supportsIsolatedAccountUsage } from "./account-usage";
@@ -56,14 +54,13 @@ function providerAuthKind(runtimeId: string): ProviderAuthKind {
     case "qoder":
       return "none";
     default: {
-      const _exhaustive: never = runtimeId;
-      return _exhaustive;
+      const exhaustive: never = runtimeId;
+      return exhaustive;
     }
   }
 }
 
 type Request = RuntimeAdminRequest;
-type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;
 const duration = 15 * 60_000;
 const failure = (reason: string): RuntimeAdminResult => ({
   kind: "failed",
@@ -293,100 +290,6 @@ async function accountWithActions(
   return { kind: "account", account: { ...view, actions } };
 }
 
-class SignIn {
-  readonly controller = new AbortController();
-  readonly ticket = randomUUID();
-  #view: Pending = { kind: "pending", ticket: this.ticket };
-  #finish: RuntimeAdminResult | undefined;
-  #answer: ((text: string) => void) | undefined = undefined;
-  get result(): RuntimeAdminResult {
-    return this.#finish ?? this.#view;
-  }
-  finish(value: RuntimeAdminResult): void {
-    this.#finish ??= value;
-    this.#view = { kind: "pending", ticket: this.ticket };
-    this.controller.abort();
-  }
-  answer(id: string, text: string): RuntimeAdminResult {
-    const ask = this.#view.prompt;
-    if (
-      !ask ||
-      ask.id !== id ||
-      !this.#answer ||
-      (ask.options && !ask.options.some((o) => o.id === text))
-    ) {
-      return failure("stale_prompt");
-    }
-    this.#answer(text);
-    return this.result;
-  }
-  readonly interaction: ProviderLoginInteraction = {
-    signal: this.controller.signal,
-    onEvent: (event) => {
-      if (this.#finish) {
-        return;
-      }
-      if (event.kind === "info") {
-        if (this.#view.code !== undefined && this.#view.code !== "") {
-          this.#view = { ...this.#view, instructions: event.message };
-        }
-        return;
-      }
-      const url = event.kind === "auth_url" ? event.url : event.verificationUri;
-      if (!/^https?:\/\//iu.test(url)) {
-        return;
-      }
-      const code = event.kind === "device_code" ? event.userCode : undefined;
-      const instructions =
-        event.kind === "auth_url" ? event.instructions : undefined;
-      const prompt = this.#view.prompt;
-      this.#view = {
-        kind: "pending",
-        ticket: this.ticket,
-        url,
-        ...(prompt !== undefined ? { prompt } : {}),
-        ...(code !== undefined ? { code } : {}),
-        ...(instructions !== undefined ? { instructions } : {}),
-      };
-    },
-    prompt: (ask: ProviderLoginPrompt) =>
-      new Promise<string>((resolve, reject) => {
-        const signal = ask.signal
-          ? AbortSignal.any([ask.signal, this.controller.signal])
-          : this.controller.signal;
-        if (signal.aborted || this.#answer) {
-          reject(new Error("Login cancelled"));
-          return;
-        }
-        this.#view = {
-          ...this.#view,
-          prompt: {
-            id: randomUUID(),
-            kind: ask.kind,
-            message: ask.message,
-            ...(ask.kind === "select"
-              ? { options: ask.options.map(({ id, label }) => ({ id, label })) }
-              : {}),
-          },
-        };
-        const clear = (): void => {
-          signal.removeEventListener("abort", abort);
-          this.#answer = undefined;
-          delete this.#view.prompt;
-        };
-        const abort = (): void => {
-          clear();
-          reject(new Error("Login cancelled"));
-        };
-        signal.addEventListener("abort", abort, { once: true });
-        this.#answer = (text): void => {
-          clear();
-          resolve(text);
-        };
-      }),
-  };
-}
-
 /** Project native providers onto public fields only. In particular Qwen's
  * existingConfig, which may carry account data, never crosses the wire. */
 async function providers(
@@ -478,7 +381,8 @@ async function providers(
       return unsupported();
     }
     if (action === "logout") {
-      if (!(await facade.status(provider)).configured) {
+      const status = await facade.status(provider);
+      if (!status.configured) {
         return failure("not_configured");
       }
       await facade.logout(provider);
@@ -560,7 +464,9 @@ export class RuntimeAdmin {
   }
 
   #handleTicket(lockKey: string, req: Request): RuntimeAdminResult {
-    if (req.ticket === undefined) return failure("expired");
+    if (req.ticket === undefined) {
+      return failure("expired");
+    }
     const record = this.#logins.get(req.ticket);
     if (!record || record.lockKey !== lockKey) {
       return failure("expired");
@@ -570,8 +476,9 @@ export class RuntimeAdmin {
       this.#remove(flow.ticket);
     }
     if (req.action === "answer") {
-      if (req.promptId === undefined || req.answer === undefined)
+      if (req.promptId === undefined || req.answer === undefined) {
         return failure("stale_prompt");
+      }
       return flow.answer(req.promptId, req.answer);
     }
     if (flow.result.kind !== "pending") {
@@ -721,7 +628,9 @@ export class RuntimeAdmin {
           if (req.provider !== undefined && req.provider !== "") {
             return providers(runtime, found, req, flow);
           }
-          if (runtime.login === undefined) return unsupported();
+          if (runtime.login === undefined) {
+            return unsupported();
+          }
           const result = await runtime.login(found, flow.interaction, {
             openBrowser: false,
             timeoutMs: duration,
@@ -734,12 +643,8 @@ export class RuntimeAdmin {
         };
         const running = task()
           .then(
-            (value) => {
-              flow.finish(value);
-            },
-            () => {
-              flow.finish(failure("login_failed"));
-            },
+            (value) => flow.finish(value),
+            () => flow.finish(failure("login_failed")),
           )
           .finally(() => {
             if (this.#activeLogins.get(lockKey) === running) {

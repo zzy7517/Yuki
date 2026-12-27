@@ -46,7 +46,7 @@ const adminRuntime = (id: string) =>
       command: "stub",
     }),
   }) as unknown as Runtime;
-const nextTurn = () =>
+const nextTurn = async () =>
   new Promise((resolve) => {
     setImmediate(resolve);
   });

@@ -1,10 +1,7 @@
 /** A Cursor turn gets a private MCP overlay. Only a matching marker proves ownership. */
 import { isRecord, parseJson } from "@yuki/json";
-import { lstatSync } from "node:fs";
-import { basename } from "node:path";
-import { type McpServer, type SessionOptions } from "@botiverse/oar";
-import { cursorEnvironment } from "./cursor-account-usage";
 import {
+  lstatSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,8 +11,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { basename, join } from "node:path";
+import { type McpServer, type SessionOptions } from "@botiverse/oar";
+import { cursorEnvironment } from "./cursor-account-usage";
+
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
 
 const MARKER = ".yuki-cursor-owner";
 const NAME = /^yuki-cursor-([1-9]\d*)-[A-Za-z0-9]{6}$/u;
@@ -26,9 +26,7 @@ export function createCursorHome(options: SessionOptions): {
 } {
   const base = tmpdir();
   sweepHomes(base);
-  const home = mkdtempSync(
-    join(base, "yuki-cursor-" + String(process.pid) + "-"),
-  );
+  const home = mkdtempSync(join(base, `yuki-cursor-${process.pid}-`));
   try {
     writeFileSync(join(home, MARKER), basename(home), {
       flag: "wx",
@@ -39,7 +37,9 @@ export function createCursorHome(options: SessionOptions): {
     env.HOME = home;
     env.XDG_CONFIG_HOME =
       process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
-    if (process.platform === "win32") env.USERPROFILE = home;
+    if (process.platform === "win32") {
+      env.USERPROFILE = home;
+    }
     return { home, env };
   } catch (error) {
     disposeCursorHome(home);
@@ -49,12 +49,15 @@ export function createCursorHome(options: SessionOptions): {
 
 function ownsHome(home: string): boolean {
   const name = basename(home);
-  if (!NAME.test(name)) return false;
+  if (!NAME.test(name)) {
+    return false;
+  }
   try {
     const dir = lstatSync(home);
     const uid = process.getuid?.();
-    if (!dir.isDirectory() || (uid !== undefined && dir.uid !== uid))
+    if (!dir.isDirectory() || (uid !== undefined && dir.uid !== uid)) {
       return false;
+    }
     const marker = join(home, MARKER);
     const file = lstatSync(marker);
     return (
@@ -69,12 +72,14 @@ function ownsHome(home: string): boolean {
 }
 
 export function disposeCursorHome(home: string): void {
-  if (ownsHome(home)) rmSync(home, { recursive: true, force: true });
+  if (ownsHome(home)) {
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 
 /** Unknown liveness, malformed names and unmarked legacy directories are left alone. */
 function sweepHomes(base: string): void {
-  let entries: string[];
+  let entries: string[] = [];
   try {
     entries = readdirSync(base);
   } catch {
@@ -82,7 +87,9 @@ function sweepHomes(base: string): void {
   }
   for (const name of entries) {
     const match = NAME.exec(name);
-    if (match === null || !gone(Number(match[1]))) continue;
+    if (match === null || !gone(Number(match[1]))) {
+      continue;
+    }
     try {
       disposeCursorHome(join(base, name));
     } catch {
@@ -92,8 +99,13 @@ function sweepHomes(base: string): void {
 }
 
 function gone(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid > 2_147_483_647 || pid === process.pid)
+  if (
+    !Number.isSafeInteger(pid) ||
+    pid > 2_147_483_647 ||
+    pid === process.pid
+  ) {
     return false;
+  }
   try {
     process.kill(pid, 0);
     return false;

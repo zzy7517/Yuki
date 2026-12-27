@@ -277,7 +277,7 @@ async function ensurePrivateRoot(
 ): Promise<string> {
   const existing = await lstat(rootDir).catch((error: unknown) => {
     if (errnoCode(error) === "ENOENT") {
-      return undefined;
+      return;
     }
     throw error;
   });
@@ -414,7 +414,7 @@ export class AgentProfileStore {
     const homePath = path.join(root, runtime, profileId, "home");
     const info = await lstat(homePath).catch((error: unknown) => {
       if (errnoCode(error) === "ENOENT") {
-        return undefined;
+        return;
       }
       throw error;
     });

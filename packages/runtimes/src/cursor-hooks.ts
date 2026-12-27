@@ -349,7 +349,7 @@ class LiveHooks implements CursorHookSession {
 
   async steer(text: string): Promise<void> {
     const wrapped = `${this.tag}\n${text}`;
-    if (jsStringLength(wrapped) > CONTEXT_LIMIT) {
+    if (wrapped.length > CONTEXT_LIMIT) {
       throw new Error(
         `cursor hook additional_context exceeds ${CONTEXT_LIMIT} units`,
       );
@@ -512,7 +512,7 @@ class LiveHooks implements CursorHookSession {
         input.done.resolve(new SteerIdleError());
         continue;
       }
-      let n = jsStringLength(input.text);
+      let n = input.text.length;
       if (texts.length > 0) {
         n += 2;
       }
@@ -593,15 +593,6 @@ function bearerOk(
   return timingSafeEqual(want, got);
 }
 
-function jsStringLength(text: string): number {
-  let n = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    n += code > 0xff_ff ? 2 : 1;
-  }
-  return n;
-}
-
 function buffersEqual(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && a.equals(b);
 }
@@ -618,9 +609,9 @@ function compareVersions(
   a: [number, number, number],
   b: [number, number, number],
 ): number {
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i]! !== b[i]!) {
-      return a[i]! < b[i]! ? -1 : 1;
+  for (const i of [0, 1, 2] as const) {
+    if (a[i] !== b[i]) {
+      return a[i] < b[i] ? -1 : 1;
     }
   }
   return 0;

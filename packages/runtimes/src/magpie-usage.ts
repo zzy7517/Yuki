@@ -47,6 +47,17 @@ function instant(value: unknown): number {
 // Keep the saved-file freshness check independent of the bar's polling interval.
 const cardMaxAgeMs = 5 * 60_000;
 const hour = 3_600_000;
+// Go time.Duration in saved spans is in nanoseconds. resetSecs is time left.
+function quotaDuration(span: Fields, name: string): number | undefined {
+  if (typeof span.span === "number" && span.span > 0) {
+    return span.span / 1e6;
+  }
+  if (/^5 (hours|hrs)$/iu.test(name)) {
+    return 5 * hour;
+  }
+  return /^7 days$/iu.test(name) ? 168 * hour : undefined;
+}
+
 function quotaWindow(
   source: SubscriptionSource,
   entry: Fields,
@@ -67,20 +78,16 @@ function quotaWindow(
     return;
   }
   const reset = instant(entry.resetsAt);
-  if (entry.resetsAt != null && !(reset > now)) {
+  if (
+    entry.resetsAt !== null &&
+    entry.resetsAt !== undefined &&
+    !(reset > now)
+  ) {
     return;
   }
   const resetsAt = utcInstantFromDate(new Date(reset));
   const name = typeof entry.name === "string" ? entry.name : "";
-  // Go time.Duration in saved spans is in nanoseconds. resetSecs is time left.
-  const durationMs =
-    typeof span.span === "number" && span.span > 0
-      ? span.span / 1e6
-      : /^5 (hours|hrs)$/iu.test(name)
-        ? 5 * hour
-        : /^7 days$/iu.test(name)
-          ? 168 * hour
-          : undefined;
+  const durationMs = quotaDuration(span, name);
   let scope: AccountUsageWindow["scope"] = { kind: "account" };
   if (source === "cursor") {
     if (name !== CURSOR_MODELS_POOL && name !== CURSOR_OTHER_MODELS_POOL) {
@@ -88,7 +95,7 @@ function quotaWindow(
     }
     scope = { kind: "models", name };
   } else if (source === "antigravity") {
-    if (span.model || durationMs === undefined || !Boolean(durationMs)) {
+    if (Boolean(span.model) || durationMs === undefined || durationMs === 0) {
       return;
     }
     const group = entry.pool;
@@ -105,10 +112,10 @@ function quotaWindow(
     }
   } else {
     if (
-      entry.aside ||
-      span.aside ||
+      Boolean(entry.aside) ||
+      Boolean(span.aside) ||
       durationMs === undefined ||
-      !Boolean(durationMs)
+      durationMs === 0
     ) {
       return;
     }
@@ -167,7 +174,7 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
         windows.push(window);
       }
     }
-    if (windows.length) {
+    if (windows.length > 0) {
       result[source] = { sampledAt, windows };
     }
   }

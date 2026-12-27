@@ -321,9 +321,9 @@ export function runBoundedProcess(
   options: RunBoundedOptions = {},
 ): Promise<BoundedProcessResult> {
   const startedAt = Date.now();
-  let handle: CapturedProcess;
+  let child: CapturedProcess | undefined = undefined;
   try {
-    handle = openBoundedProcess(program, args, options);
+    child = openBoundedProcess(program, args, options);
   } catch (error) {
     const code =
       error instanceof Error &&
@@ -348,6 +348,7 @@ export function runBoundedProcess(
     });
   }
 
+  const handle = child;
   return new Promise<BoundedProcessResult>((resolve) => {
     let timedOut = false;
     let settled = false;

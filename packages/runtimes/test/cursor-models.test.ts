@@ -50,7 +50,7 @@ function parse(output: string): CursorListedModel[] {
     ) {
       continue;
     }
-    const marker = line.match(/\s+\(([^)]+)\)$/u);
+    const marker = /\s+\(([^)]+)\)$/u.exec(line);
     const marks =
       marker?.[1]?.split(",").map((part) => part.trim().toLowerCase()) ?? [];
     let text = line;
@@ -60,7 +60,7 @@ function parse(output: string): CursorListedModel[] {
     ) {
       text = text.slice(0, marker?.index ?? text.length).trim();
     }
-    const match = text.match(/^(\S+)(?:\s+-\s+(.+))?$/u);
+    const match = /^(\S+)(?:\s+-\s+(.+))?$/u.exec(text);
     const id = match?.[1]?.trim();
     if (id === undefined) {
       continue;

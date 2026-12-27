@@ -112,7 +112,7 @@ describe("spawnBoundedProcess and runBoundedProcess", () => {
     const result = await runBoundedProcess(
       process.execPath,
       ["-e", "process.stderr.write('x'.repeat(2048) + 'tail')"],
-      { maxStderr: 80, killOnMaxStderr: true, limitMs: 5_000 },
+      { maxStderr: 80, killOnMaxStderr: true, limitMs: 5000 },
     );
     expect(result.tooMuch).toBe(true);
     expect(result.stderrBytes.length).toBeLessThanOrEqual(80);

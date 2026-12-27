@@ -19,20 +19,26 @@ const VERSION_MS = 10_000;
 const MODELS_MS = 30_000;
 const CREATE_CHAT_MS = 20_000;
 const OUTPUT_CAP = 1024 * 1024;
-export function installation(): Promise<InstallationSnapshot> {
+export async function installation(): Promise<InstallationSnapshot> {
   const command = findCommand(process.env);
   if (command === undefined) {
-    return Promise.resolve({ kind: "not_found" });
+    return { kind: "not_found" };
   }
-  return readVersion(command).then((version) => ({
+  const version = await readVersion(command);
+  return {
     kind: "available",
     via: "executable",
     command,
     ...(version === undefined ? {} : { version }),
-  }));
+  };
 }
 
-class CursorSignInRequired extends Error {}
+class CursorSignInRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CursorSignInRequiredError";
+  }
+}
 
 // Explicit listings start a fresh generation. Session opens join or reuse only that generation.
 const modelsCache = new TimedCache<string, CursorListedModel[]>();
@@ -46,14 +52,14 @@ export async function listModels(
       models: projectCursorModels(await rawModels(found, true)),
     };
   } catch (error) {
-    if (error instanceof CursorSignInRequired) {
+    if (error instanceof CursorSignInRequiredError) {
       return { kind: "unauthenticated", detail: error.message };
     }
     throw error;
   }
 }
 
-function rawModels(
+async function rawModels(
   found: AvailableInstallation,
   fresh = false,
 ): Promise<CursorListedModel[]> {
@@ -64,7 +70,7 @@ function rawModels(
     process.env.USERPROFILE,
     process.env.XDG_CONFIG_HOME,
   ]);
-  return modelsCache.get(
+  const models = await modelsCache.get(
     key,
     async () => {
       const result = await capture(command, ["models"], {
@@ -72,17 +78,18 @@ function rawModels(
       });
       const text = [result.stdout, result.stderr].join("\n").trim();
       if (/not logged in|login required|please log in|sign in/iu.test(text)) {
-        throw new CursorSignInRequired(text);
+        throw new CursorSignInRequiredError(text);
       }
       if (result.code !== 0) {
         throw new Error(
-          text || CURSOR_COMMAND + " models exited " + String(result.code),
+          text || `${CURSOR_COMMAND} models exited ${result.code}`,
         );
       }
       return parseModels(result.stdout);
     },
     fresh,
   );
+  return models;
 }
 
 /**
@@ -132,7 +139,9 @@ export async function createChat(
   const id = result.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
   if (result.code !== 0 || id === "") {
     throw new Error(
-      `${result.stderr.trim() || result.stdout.trim() || `${CURSOR_COMMAND} create-chat exited ${result.code}`}`,
+      result.stderr.trim() ||
+        result.stdout.trim() ||
+        `${CURSOR_COMMAND} create-chat exited ${result.code}`,
     );
   }
   return id;
@@ -193,24 +202,30 @@ async function capture(
     settleOnTimeout: true,
   });
   const label = [CURSOR_COMMAND, args[0]].join(" ");
-  if (result.timedOut) throw new Error(label + " timed out");
+  if (result.timedOut) {
+    throw new Error(`${label} timed out`);
+  }
   if (
     result.tooMuch ||
     result.stdout.length > OUTPUT_CAP ||
     result.stderr.length > OUTPUT_CAP
   ) {
-    throw new Error(label + " wrote too much");
+    throw new Error(`${label} wrote too much`);
   }
-  if (result.missing)
-    throw new Error(result.errorMessage ?? label + " unavailable");
+  if (result.missing) {
+    throw new Error(result.errorMessage ?? `${label} unavailable`);
+  }
   return result;
 }
 
+const COLOR_SEQUENCE = new RegExp(
+  String.raw`${String.fromCodePoint(27)}\[[0-9;]*m`,
+  "gu",
+);
+
 function parseModels(output: string): CursorListedModel[] {
   const models: CursorListedModel[] = [];
-  for (const raw of output
-    .replaceAll(/\u001b\[[0-9;]*m/gu, "")
-    .split(/\r?\n/u)) {
+  for (const raw of output.replaceAll(COLOR_SEQUENCE, "").split(/\r?\n/u)) {
     const line = raw.trim();
     if (
       line === "" ||
@@ -226,7 +241,7 @@ function parseModels(output: string): CursorListedModel[] {
       continue;
     }
     let text = line;
-    const marker = text.match(/\s+\(([^)]+)\)$/u);
+    const marker = /\s+\(([^)]+)\)$/u.exec(text);
     const marks =
       marker?.[1]?.split(",").map((part) => part.trim().toLowerCase()) ?? [];
     if (
@@ -235,7 +250,7 @@ function parseModels(output: string): CursorListedModel[] {
     ) {
       text = text.slice(0, marker?.index ?? text.length).trim();
     }
-    const match = text.match(/^(\S+)(?:\s+-\s+(.+))?$/u);
+    const match = /^(\S+)(?:\s+-\s+(.+))?$/u.exec(text);
     const id = match?.[1]?.trim();
     if (id === undefined || id === "" || id.startsWith("-")) {
       continue;
