@@ -14,6 +14,14 @@ export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
   const chrome = WindowChrome();
   const host = useHost();
   const incompatible = (): boolean => host.status() === "incompatible";
+  const resolveText = (): string => {
+    if (incompatible()) {
+      return uiText("connectUpdateBoth");
+    }
+    return props.phone
+      ? uiText("connectionLostReconnectingWhatYouSee")
+      : uiText("connectionLostReconnecting");
+  };
   return (
     <Banner
       tone="warning"
@@ -25,13 +33,7 @@ export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
           <Button label={uiText("retry")} onPress={host.reconnect} />
         ) : undefined
       }
-      text={
-        incompatible()
-          ? uiText("connectUpdateBoth")
-          : props.phone
-            ? uiText("connectionLostReconnectingWhatYouSee")
-            : uiText("connectionLostReconnecting")
-      }
+      text={resolveText()}
       style={{
         paddingLeft: space[16] + (props.phone ? 0 : chrome().trafficLights),
       }}

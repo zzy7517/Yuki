@@ -29,7 +29,7 @@ const bullets = (lines: string[]): string[] =>
 export function unwrap(text: string): string {
   const out: string[] = [];
   for (const line of text.split("\n")) {
-    const previous = out[out.length - 1];
+    const previous = out.at(-1);
     const starts = !line.trim() || /^\s*(?:[-*]|\d+[.)])\s/u.test(line);
     if (previous === undefined || !previous.trim() || starts) {
       out.push(line);

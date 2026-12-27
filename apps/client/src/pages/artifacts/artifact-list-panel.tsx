@@ -34,15 +34,17 @@ export function ArtifactListPanel(props: {
     }),
   });
 
-  const emptyMessage = (): string =>
-    uiText(
-      props.emptyKey ??
-        (props.taskId !== undefined && props.taskId !== ""
-          ? "artifactEmptyTask"
-          : props.conversationId !== undefined && props.conversationId !== ""
-            ? "artifactEmptyChat"
-            : "artifactEmptyTitle"),
-    );
+  const emptyMessage = (): string => {
+    if (props.emptyKey !== undefined) {
+      return uiText(props.emptyKey);
+    }
+    if (props.taskId !== undefined && props.taskId !== "") {
+      return uiText("artifactEmptyTask");
+    }
+    return props.conversationId !== undefined && props.conversationId !== ""
+      ? uiText("artifactEmptyChat")
+      : uiText("artifactEmptyTitle");
+  };
 
   return (
     <View testID="artifact-list-panel" style={{ ...grow, minHeight: 0 }}>

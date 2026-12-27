@@ -90,6 +90,19 @@ export function ArtifactShareDialog(props: {
   const busy = signal(false);
   const phone = (): boolean => layout() === "phone";
   const layout = Screen();
+  async function copyUrl(): Promise<void> {
+    const current = url();
+    if (current === undefined || current === null || current === "") {
+      return;
+    }
+    try {
+      await Clipboard.writeText(current);
+      showToast({ title: uiText("copied") });
+    } catch (error) {
+      failed(error);
+    }
+  }
+
   async function change(action: "status" | "start" | "stop"): Promise<void> {
     if (busy() || !host.can("artifacts.lan")) {
       return;
@@ -145,13 +158,7 @@ export function ArtifactShareDialog(props: {
               label={uiText("artifactLanCopy")}
               disabled={busy()}
               size={phone() ? control.touch : control.md}
-              onPress={() =>
-                void Clipboard.writeText(url() ?? "")
-                  .then(() => {
-                    showToast({ title: uiText("copied") });
-                  })
-                  .catch(failed)
-              }
+              onPress={() => void copyUrl()}
             />
             <Button
               label={uiText("artifactLanStop")}

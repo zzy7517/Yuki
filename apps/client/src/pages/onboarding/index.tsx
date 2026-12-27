@@ -17,7 +17,6 @@ import {
   space,
   weight,
 } from "../../ui";
-import type { ProvidersView, ProviderSummary } from "@yuki/client-contracts";
 import { type Persona, PersonaStep } from "./persona-step";
 import { cleanup, effect, signal, View, type JSX } from "nsh";
 
@@ -105,19 +104,15 @@ export function Onboard(props: {
     }
     return formatRemaining((elapsed * (target - completed)) / completed);
   };
-  const cardsMissing = (): true =>
-    host.state().missing.personas || host.state().status === "reconnecting";
+  const cardsMissing = (): boolean =>
+    host.missing("personas") || host.state().status === "reconnecting";
   const loadingCards = (): boolean =>
-    !host.state().targets.personas && !cardsMissing();
+    !host.hasTarget("personas") && !cardsMissing();
   follow(() => {
     retryTick();
     return "personas";
   });
-  const providers = (): ProvidersView | undefined =>
-    host.section<ProvidersView>("providers", "config");
   const models = useModels();
-  const sources = (): ProviderSummary[] =>
-    (providers()?.providers ?? []).filter((source) => source.id !== "llm");
   const cards = (): Persona[] => host.list<Persona>("personas", "cards");
   const installed = (id: string): boolean =>
     installedHere().includes(id) ||
@@ -129,10 +124,7 @@ export function Onboard(props: {
   // The agents get the first usable model, as on the web.
   const chosenModel = (): string => models()[0]?.id;
   const installBlocked = (): boolean =>
-    working() ||
-    !chosenModel() ||
-    !selected().length ||
-    Boolean(cardsMissing());
+    working() || !chosenModel() || selected().length === 0 || cardsMissing();
   const already = (): number =>
     cards().filter((card) => installed(card.id)).length;
   const showCount = (): boolean =>
@@ -267,7 +259,7 @@ export function Onboard(props: {
               phone={props.phone}
               cards={cards()}
               loading={loadingCards()}
-              missing={Boolean(cardsMissing())}
+              missing={cardsMissing()}
               missingReason={host.state().error ?? ""}
               working={working()}
               activeCard={activeCard()}

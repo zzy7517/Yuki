@@ -57,6 +57,19 @@ interface TemplateGalleryProps {
 const categoryName = (category: string): string =>
   localizedText(category, templateCategories[category] ?? category);
 
+function points(title: string, items: string[]): JSX.Element {
+  return (
+    <If when={items.length}>
+      <View style={{ gap: space[4] }}>
+        <Label variant="small" weight={600}>
+          {title}
+        </Label>
+        <Markdown dense value={items.map((item) => `- ${item}`).join("\n")} />
+      </View>
+    </If>
+  );
+}
+
 /**
  * Agents to start from: the role cards of the bundled catalog, searched and filtered by category.
  * One opens to what it owns, what it leaves alone, what it asks first and the instructions it
@@ -82,11 +95,11 @@ export function TemplateGallery(props: TemplateGalleryProps): JSX.Element {
   const shown = computed(() => findTemplates(templates, query(), category()));
   const chosen = computed(() => {
     const id = chosenId();
-    const list = shown();
+    const items = shown();
     // Off phones one is always open: the chosen one, else the first that matches.
     return (
       templates.find((template) => template.id === id) ??
-      (props.phone ? undefined : list[0])
+      (props.phone ? undefined : items[0])
     );
   });
   const chosenModel = (): string => model() || models()[0]?.id || "";
@@ -255,19 +268,6 @@ export function TemplateGallery(props: TemplateGalleryProps): JSX.Element {
           </Each>
         </If>
       </SmoothScroll>
-    );
-  }
-
-  function points(title: string, items: string[]): JSX.Element {
-    return (
-      <If when={items.length}>
-        <View style={{ gap: space[4] }}>
-          <Label variant="small" weight={600}>
-            {title}
-          </Label>
-          <Markdown dense value={items.map((item) => `- ${item}`).join("\n")} />
-        </View>
-      </If>
     );
   }
 
@@ -463,7 +463,11 @@ export function TemplateGallery(props: TemplateGalleryProps): JSX.Element {
               iconSize={icon.md}
               disabled={busy()}
               onPress={() => {
-                chosen() ? chosenId.set(undefined) : props.onClose();
+                if (chosen() !== undefined) {
+                  chosenId.set(undefined);
+                } else {
+                  props.onClose();
+                }
               }}
             />
             <Label weight={600} lines={1} style={{ flex: 1 }}>

@@ -124,6 +124,8 @@ function createPairingInput(begin: (address: HostAddress) => void): {
   };
 }
 
+const scanLabel = (): string => uiText("connectScanComputerCode");
+
 export function Connection(props: {
   layout: Layout;
   resuming: boolean;
@@ -167,14 +169,17 @@ export function Connection(props: {
     ["token", "address", "not-yuki", "protocol"].includes(
       activeProblem() ?? "",
     );
-  const remoteReason = (): string =>
-    activeProblem() === "protocol"
-      ? uiText("connectUpdateBoth")
-      : activeProblem() === "token"
-        ? uiText("connectTokenWrongSentence")
-        : activeProblem() === "not-yuki"
-          ? uiText("connectAddressNotYuki")
-          : uiText("connectNetworkFailed");
+  const remoteReason = (): string => {
+    if (activeProblem() === "protocol") {
+      return uiText("connectUpdateBoth");
+    }
+    if (activeProblem() === "token") {
+      return uiText("connectTokenWrongSentence");
+    }
+    return activeProblem() === "not-yuki"
+      ? uiText("connectAddressNotYuki")
+      : uiText("connectNetworkFailed");
+  };
   const scanNotice = (): string =>
     scanFailure() === "invalid"
       ? uiText("connectInvalidCode")
@@ -323,8 +328,6 @@ export function Connection(props: {
     pairingLink.set("");
     pasteOpen.set(false);
   }
-
-  const scanLabel = (): string => uiText("connectScanComputerCode");
 
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>

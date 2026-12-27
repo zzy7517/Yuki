@@ -81,7 +81,7 @@ async function runningLocalHost(): Promise<HostAddress | undefined> {
       return undefined;
     }
     const body = (await version.json()) as { name?: string };
-    if (body?.name !== "yuki") {
+    if (body.name !== "yuki") {
       return undefined;
     }
     return { origin: addressFrom(localOrigin) };
@@ -150,7 +150,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
     setDeadline(launchDeadlineMs);
     owned.on("stderr", (line) => {
       if (line.trim()) {
-        detail = (detail + line.trimEnd() + "\n").slice(0, 4096);
+        detail = `${detail}${line.trimEnd()}\n`.slice(0, 4096);
       }
     });
     owned.on("stdout", (line) => {
@@ -164,7 +164,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
         setDeadline(100_000);
       } else if (frame?.phase === "start") {
         setDeadline(launchDeadlineMs);
-      } else if (frame?.failure !== undefined && frame?.failure !== "") {
+      } else if (frame.failure !== undefined && frame.failure !== "") {
         clearTimeout(timer);
         reject(
           new LocalHostError(
@@ -174,7 +174,7 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
               uiText("localHostCouldNotStart"),
           ),
         );
-      } else if (frame?.address !== undefined && frame?.address !== "") {
+      } else if (frame.address !== undefined && frame.address !== "") {
         ready({ origin: addressFrom(frame.address), token: frame.token });
       } else if (
         frame?.host === "127.0.0.1" &&

@@ -147,7 +147,7 @@ export function ArtifactsPage(props: {
     projectFilter.set("");
   };
 
-  const kindItems = computed(() => [
+  const kindItems = computed((): { value: KindFilter; title: string }[] => [
     { value: "all", title: uiText("artifactKindAll") },
     { value: "markdown", title: uiText("artifactKindMarkdown") },
     { value: "html", title: uiText("artifactKindHtml") },
@@ -168,7 +168,7 @@ export function ArtifactsPage(props: {
   const selectedArtifact = computed(() => {
     const id = selectedId();
     if (id === undefined || id === "") {
-      return undefined;
+      return;
     }
     return allArtifacts().find((item) => item.id === id);
   });
@@ -345,7 +345,8 @@ export function ArtifactsPage(props: {
                     value={kindFilter()}
                     onChange={({ value }) => {
                       kindFilter.set(
-                        (value as KindFilter | undefined) ?? "all",
+                        kindItems().find((item) => item.value === value)
+                          ?.value ?? "all",
                       );
                     }}
                   />
