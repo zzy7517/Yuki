@@ -18,6 +18,7 @@ import {
   COMPUTER_USE_EXECUTABLE,
   COMPUTER_USE_MIN_MACOS,
   assertComputerUseApp,
+  awaitHelperSocket,
   buildComputerUseHelper,
   computerUseApp,
   computerUseBinary,
@@ -137,7 +138,7 @@ test("compiles core then app for both architectures in Swift 5 mode and joins th
   const compiled = calls.filter(([command]) => command === "swiftc");
   assert.deepEqual(
     compiled.map((call) => call[call.indexOf("-target") + 1]),
-    ["arm64-apple-macos14.0", "x64-apple-macos14.0"],
+    ["arm64-apple-macos14.0", "x86_64-apple-macos14.0"],
   );
   for (const call of compiled) {
     assert.equal(call[call.indexOf("-swift-version") + 1], "5");
@@ -284,4 +285,48 @@ test("the smoke test needs a Mac too", async () => {
     }),
     /only runs on a Mac/u,
   );
+});
+
+test("the smoke test waits for the helper's socket, and stops at once when the helper ended", async () => {
+  const clock = { now: 0, pauses: 0 };
+  const pause = (ms) => {
+    clock.now += ms;
+    clock.pauses += 1;
+  };
+  const socket = "/run/helper.sock";
+  // Still starting: its socket is there on the third look.
+  let looks = 0;
+  await awaitHelperSocket(socket, {
+    timeoutMs: 5000,
+    exitCode: () => null,
+    exists: () => ++looks >= 3,
+    now: () => clock.now,
+    pause,
+  });
+  assert.equal(clock.pauses, 2);
+  // It never listens: refused when the time to wait is up.
+  clock.now = 0;
+  await assert.rejects(
+    awaitHelperSocket(socket, {
+      timeoutMs: 120,
+      exitCode: () => null,
+      exists: () => false,
+      now: () => clock.now,
+      pause,
+    }),
+    /did not listen on its socket/u,
+  );
+  // It ended as it started: said with its code, without waiting any further.
+  const before = clock.pauses;
+  await assert.rejects(
+    awaitHelperSocket(socket, {
+      timeoutMs: 5000,
+      exitCode: () => 75,
+      exists: () => false,
+      now: () => clock.now,
+      pause,
+    }),
+    /ended with code 75 before it listened/u,
+  );
+  assert.equal(clock.pauses, before);
 });

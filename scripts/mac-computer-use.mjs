@@ -32,6 +32,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
@@ -43,6 +44,15 @@ export const COMPUTER_USE_EXECUTABLE = "yuki-computer-use";
 export const COMPUTER_USE_BUNDLE_NAME = "Yuki Computer Use.app";
 /** The app layer uses nothing newer than ScreenCaptureKit's single-window still capture. */
 export const COMPUTER_USE_MIN_MACOS = "14.0";
+/**
+ * The two slices of the universal binary. `arch` is how the rest of the packaging names the
+ * architecture; `triple` is what the Swift compiler is told to build for, and it spells Intel
+ * `x86_64`: told `x64` it answers "unsupported target architecture".
+ */
+export const COMPUTER_USE_ARCHS = [
+  { arch: "arm64", triple: "arm64" },
+  { arch: "x64", triple: "x86_64" },
+];
 
 const USAGE = {
   accessibility:
@@ -168,12 +178,12 @@ export function buildComputerUseHelper({
   rmSync(work, { recursive: true, force: true });
   mkdirSync(work, { recursive: true });
   const thin = {};
-  for (const arch of ["arm64", "x64"]) {
+  for (const { arch, triple } of COMPUTER_USE_ARCHS) {
     thin[arch] = join(work, `${COMPUTER_USE_EXECUTABLE}-${arch}`);
     exec(
       "swiftc",
       ...swiftcArgs({
-        target: arch,
+        target: triple,
         sdk,
         output: thin[arch],
         sources,
@@ -264,6 +274,29 @@ async function within(promise, ms, message) {
 }
 
 /**
+ * Wait for a helper that is still starting to put its socket where it was told to. One that
+ * ended first is said at once, with what it wrote on its way out: there is nothing to wait for.
+ */
+export async function awaitHelperSocket(
+  socketPath,
+  { timeoutMs, exitCode, exists = existsSync, now = Date.now, pause = sleep },
+) {
+  const deadline = now() + timeoutMs;
+  while (!exists(socketPath)) {
+    const ended = exitCode();
+    if (ended !== null) {
+      throw new Error(
+        `The Computer Use helper ended with code ${String(ended)} before it listened on its socket`,
+      );
+    }
+    if (now() >= deadline) {
+      throw new Error("The Computer Use helper did not listen on its socket");
+    }
+    await pause(50);
+  }
+}
+
+/**
  * Start the built helper the way the host does, authenticate, read its handshake and shut it
  * down. On a build machine without the two permissions the handshake still answers, with both
  * permissions reported false: that is what proves the app layer starts and speaks.
@@ -308,7 +341,17 @@ export async function smokeComputerUseHelper(
     throw new Error(`${message}${stderr ? `\nhelper stderr:\n${stderr}` : ""}`);
   };
   try {
-    const socket = createConnection(join(dir, "s.sock"));
+    const socketPath = join(dir, "s.sock");
+    try {
+      // The helper binds its socket a moment after it starts; connecting before that fails.
+      await awaitHelperSocket(socketPath, {
+        timeoutMs,
+        exitCode: () => helper.exitCode,
+      });
+    } catch (error) {
+      fail(error.message);
+    }
+    const socket = createConnection(socketPath);
     const connected = new Promise((_resolve, reject) => {
       socket.once("connect", _resolve);
       socket.once("error", reject);
