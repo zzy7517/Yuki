@@ -132,7 +132,7 @@ export class PathRules {
     const underHome = this.#inHome(path) !== undefined;
     for (let at = path; ; ) {
       if (underHome && this.#inHome(at) === "") {
-        crumbs.push({ name: "~", path: at });
+        crumbs.unshift({ name: "~", path: at });
         break;
       }
       const up = this.parent(at);
@@ -143,13 +143,13 @@ export class PathRules {
           root.length > 1 && root.endsWith(this.#p.sep)
             ? root.slice(0, -1)
             : root;
-        crumbs.push({ name, path: at });
+        crumbs.unshift({ name, path: at });
         break;
       }
-      crumbs.push({ name: this.name(at), path: at });
+      crumbs.unshift({ name: this.name(at), path: at });
       at = up;
     }
-    return crumbs.reverse();
+    return crumbs;
   }
 
   /**
@@ -160,9 +160,7 @@ export class PathRules {
    */
   validName(name: string): boolean {
     return (
-      isValidFilename(name) &&
-      !/[\u0000-\u001f\u007f-\u009f]/u.test(name) &&
-      !/^\.git$/iu.test(name)
+      isValidFilename(name) && !/\p{Cc}/u.test(name) && !/^\.git$/iu.test(name)
     );
   }
 }

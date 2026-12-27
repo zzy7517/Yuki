@@ -575,6 +575,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan

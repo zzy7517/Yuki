@@ -39,7 +39,7 @@ export function fakeFs(
   for (const path of paths) {
     add(path);
   }
-  const denied = new Set((options.denied ?? []).map(norm));
+  const denied = new Set((options.denied ?? []).map((path) => norm(path)));
   const links = options.links ?? {};
   const removed: string[] = [];
   const childrenOf = (path: string): FsEntry[] => {
@@ -110,7 +110,7 @@ export function fakeFs(
  * follow.
  */
 function walkerOver(list: PlaceFs["list"]): FSLike {
-  const readdir = callbackify(async (path: string, _options: unknown) => {
+  const readEntries = callbackify(async (path: string, _options: unknown) => {
     const at =
       path.length > 1 && /[\\/]$/u.test(path) && !/^[a-z]:[\\/]$/iu.test(path)
         ? path.slice(0, -1)
@@ -123,15 +123,34 @@ function walkerOver(list: PlaceFs["list"]): FSLike {
       isSymbolicLink: () => entry.kind.startsWith("link"),
     }));
   });
-  const unsupported = () => {
-    throw new Error("not walked");
-  };
+  const readdir = Object.assign(
+    (path: unknown, options: unknown, done?: unknown): void => {
+      if (typeof path !== "string" || !isDirectoryCallback(done)) {
+        throw new Error("Expected fdir's asynchronous directory read");
+      }
+      readEntries(path, options, done);
+    },
+    { __promisify__: unsupported },
+  );
+  const realpath = Object.assign(unsupported, {
+    native: unsupported,
+    __promisify__: unsupported,
+  });
   return {
     readdir,
     readdirSync: unsupported,
-    realpath: unsupported,
-    realpathSync: unsupported,
-    stat: unsupported,
+    realpath,
+    realpathSync: realpath,
+    stat: realpath,
     statSync: unsupported,
-  } as unknown as FSLike;
+  };
+}
+
+function isDirectoryCallback(
+  value: unknown,
+): value is (error: NodeJS.ErrnoException | null, entries?: unknown[]) => void {
+  return typeof value === "function";
+}
+function unsupported(): never {
+  throw new Error("Unexpected filesystem operation during directory walk");
 }

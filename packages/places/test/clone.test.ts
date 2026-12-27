@@ -4,7 +4,7 @@
  * and a real git against a local repository for the clone itself.
  */
 import { type PlaceRunner, type RunResult, nodeFs, Places } from "../src";
-import { execFile } from "node:child_process";
+import { execa } from "execa";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -18,13 +18,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { classifyCloneFailure } from "../src/clone";
 
 import { fakeFs } from "./fake-fs";
-
-const exec = promisify(execFile);
 
 const made: string[] = [];
 afterEach(async () => {
@@ -35,7 +32,8 @@ afterEach(async () => {
 });
 
 async function home(): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "eta-clone-")));
+  const temporary = await mkdtemp(join(tmpdir(), "eta-clone-"));
+  const dir = await realpath(temporary);
   made.push(dir);
   return dir;
 }
@@ -397,10 +395,10 @@ describe("a real git", () => {
     const at = await home();
     const origin = join(at, "origin");
     await mkdir(origin);
-    await exec("git", ["init", "-q", "-b", "main", origin]);
+    await execa("git", ["init", "-q", "-b", "main", origin]);
     await writeFile(join(origin, "README.md"), "hello");
-    await exec("git", ["-C", origin, "add", "."]);
-    await exec("git", [
+    await execa("git", ["-C", origin, "add", "."]);
+    await execa("git", [
       "-C",
       origin,
       "-c",
@@ -421,9 +419,8 @@ describe("a real git", () => {
     });
     expect(done.display).toBe("~/Developer/copy");
     expect(existsSync(join(at, "Developer/copy/README.md"))).toBe(true);
-    expect((await places.list("~/Developer")).entries).toMatchObject([
-      { name: "copy", git: true },
-    ]);
+    const listing = await places.list("~/Developer");
+    expect(listing.entries).toMatchObject([{ name: "copy", git: true }]);
     const failed = await places.serve({
       op: "clone",
       url: `file://${join(at, "nope")}`,
@@ -440,7 +437,7 @@ describe("a real git", () => {
 it("leaves a concurrent writer’s clone destination alone", async () => {
   const root = await home();
   const origin = join(root, "source");
-  await exec("git", ["init", "-q", "-b", "main", origin]);
+  await execa("git", ["init", "-q", "-b", "main", origin]);
   const target = join(root, "checkout");
   const marker = join(target, "work.txt");
   const places = new Places({

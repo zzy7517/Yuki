@@ -47,8 +47,9 @@ const QUIET_ENV = {
 function cloneEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !isGuardedEnvKey(key.toLowerCase()))
+    if (value !== undefined && !isGuardedEnvKey(key.toLowerCase())) {
       env[key] = value;
+    }
   }
   return { ...env, ...QUIET_ENV };
 }
@@ -153,7 +154,7 @@ export async function clone(input: {
     await git.clone(url, input.target, cloneArgs);
   } catch (error) {
     // Git cleans its own checkout. Keep anything another writer put here.
-    await input.fs.remove(input.target).catch(() => undefined);
+    await input.fs.remove(input.target).catch(() => {});
     throw failureOf(error, input.signal);
   }
 }

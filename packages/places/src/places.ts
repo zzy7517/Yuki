@@ -39,6 +39,8 @@ import {
   PlaceError,
 } from "./system";
 
+import { isList, isRecord, parseJson } from "@yuki/json";
+import { decodePlaceOp } from "./operation";
 import { fdir as Fdir } from "fdir";
 import { LRUCache } from "lru-cache";
 import { byName } from "@yuki/reposcan/scan";
@@ -125,13 +127,13 @@ export class Places {
     this.#listings = new LRUCache<string, FsEntry[]>({
       max: SEARCH_LIMITS.cacheEntries,
       ttl: SEARCH_LIMITS.cacheMs,
-      perf: { now: () => this.#now() },
+      perf: { now: (): number => this.#now() },
       ttlResolution: 0,
     });
     this.#walks = new LRUCache({
       max: 4,
       ttl: SEARCH_LIMITS.cacheMs,
-      perf: { now: () => this.#now() },
+      perf: { now: (): number => this.#now() },
       ttlResolution: 0,
     });
     this.#capabilitiesMs = options.capabilitiesMs ?? 30_000;
@@ -166,12 +168,20 @@ export class Places {
     }
     const value = this.#askCapabilities();
     this.#capabilities = { at: this.#now(), value };
-    value.catch(() => {
-      if (this.#capabilities?.value === value) {
-        this.#capabilities = undefined;
-      }
-    });
-    return value;
+    try {
+      return await value;
+    } catch (error) {
+      this.#forgetCapabilities(value);
+      throw error;
+    }
+  }
+
+  #forgetCapabilities(
+    value: Promise<MachinePlaceResults["capabilities"]>,
+  ): void {
+    if (this.#capabilities?.value === value) {
+      this.#capabilities = undefined;
+    }
   }
 
   async #askCapabilities(): Promise<MachinePlaceResults["capabilities"]> {
@@ -233,22 +243,22 @@ export class Places {
   }
 
   async #isRepo(path: string): Promise<boolean> {
-    return (
-      (await this.#fs
-        .stat(this.rules.join(path, ".git"))
-        .catch(() => undefined)) !== undefined
-    );
+    try {
+      const marker = await this.#fs.stat(this.rules.join(path, ".git"));
+      return marker !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   async #drives(): Promise<string[]> {
     if (this.flavor !== "win32") {
       return [];
     }
-    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
     const found = await Promise.all(
-      letters.map(async (letter) => {
+      Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", async (letter) => {
         const root = `${letter}:\\`;
-        const at = await this.#fs.stat(root).catch(() => undefined);
+        const at = await this.#fs.stat(root).catch(() => null);
         return at?.directory === true ? root : undefined;
       }),
     );
@@ -288,10 +298,10 @@ export class Places {
     if (typed === "") {
       return { query, matches: [], truncated: false };
     }
-    if (isOpenablePath(typed, this.flavor)) {
-      return this.#searchTyped(query, typed, max);
-    }
-    return this.#searchHome(query, typed, max);
+    const result = isOpenablePath(typed, this.flavor)
+      ? await this.#searchTyped(query, typed, max)
+      : await this.#searchHome(query, typed, max);
+    return result;
   }
 
   /**
@@ -303,14 +313,14 @@ export class Places {
     typed: string,
     max: number,
   ): Promise<PlaceSearchResult> {
-    let resolved: string;
+    let resolved = "";
     try {
       resolved = this.#resolve(typed);
     } catch {
       return { query, matches: [], truncated: false };
     }
     const endsInSeparator = /[\\/]$/u.test(typed) || typed === "~";
-    const exact = await this.#fs.stat(resolved).catch(() => undefined);
+    const exact = await this.#fs.stat(resolved).catch(() => null);
     const matches: PlaceMatch[] = [];
     if (exact?.directory === true) {
       matches.push(await this.#match(resolved));
@@ -323,7 +333,7 @@ export class Places {
     if (parent === null) {
       return { query, matches, truncated: false };
     }
-    const entries = await this.#entries(parent).catch(() => [] as FsEntry[]);
+    const entries = await this.#entries(parent).catch((): FsEntry[] => []);
     const ranked = entries
       .filter(
         (entry) =>
@@ -340,12 +350,12 @@ export class Places {
           found.score !== null &&
           (term.startsWith(".") || !found.entry.name.startsWith(".")) &&
           this.rules.join(parent, found.entry.name) !== resolved,
-      )
-      .sort(
-        (a, b) =>
-          compareMatchScores(a.score, b.score) ||
-          byName(a.entry.name, b.entry.name),
       );
+    ranked.sort(
+      (a, b) =>
+        compareMatchScores(a.score, b.score) ||
+        byName(a.entry.name, b.entry.name),
+    );
     const total = matches.length + ranked.length;
     for (const { entry } of ranked) {
       if (matches.length >= max) {
@@ -380,7 +390,7 @@ export class Places {
     }
     const budget = AbortSignal.timeout(SEARCH_LIMITS.budgetMs);
     const dirs = await new Fdir({ fs: this.#fs.walker })
-      .withPathSeparator(pathModule(this.flavor).sep as "/" | "\\")
+      .withPathSeparator(pathModule(this.flavor).sep)
       .withBasePath()
       .onlyDirs()
       .withMaxDepth(SEARCH_LIMITS.maxDepth)
@@ -425,7 +435,7 @@ export class Places {
         continue;
       }
       const segments = relative.split(p.sep);
-      const name = scoreMatch(q, segments.at(-1)!);
+      const name = scoreMatch(q, segments.at(-1) ?? "");
       const whole =
         name === null || name.tier > 4
           ? scorePathMatch(q, segments.join("/"))
@@ -526,38 +536,37 @@ export class Places {
         result.stderr.trim().slice(0, 500),
       );
     }
-    let raw: unknown;
+    let raw: unknown = undefined;
     try {
-      raw = JSON.parse(result.stdout);
+      raw = parseJson(result.stdout);
     } catch {
       throw new PlaceError(
         "other",
         "gh answered with something that is not JSON",
       );
     }
-    const repos: RepoChoice[] = (Array.isArray(raw) ? raw : []).flatMap(
-      (item: unknown) => {
-        const repo = item as Record<string, unknown>;
-        const name = repo.nameWithOwner ?? repo.fullName;
-        if (typeof name !== "string") {
-          return [];
-        }
-        return [
-          {
-            id: `gh:${name}`,
-            nameWithOwner: name,
-            // `gh repo clone` reaches it the way the user set gh up, with gh's login.
-            cloneUrl: name,
-            description:
-              typeof repo.description === "string" && repo.description !== ""
-                ? repo.description
-                : null,
-            updatedAt:
-              typeof repo.updatedAt === "string" ? repo.updatedAt : null,
-          },
-        ];
-      },
-    );
+    const repos: RepoChoice[] = (isList(raw) ? raw : []).flatMap((repo) => {
+      if (!isRecord(repo)) {
+        return [];
+      }
+      const name = repo.nameWithOwner ?? repo.fullName;
+      if (typeof name !== "string") {
+        return [];
+      }
+      return [
+        {
+          id: `gh:${name}`,
+          nameWithOwner: name,
+          // `gh repo clone` reaches it the way the user set gh up, with gh's login.
+          cloneUrl: name,
+          description:
+            typeof repo.description === "string" && repo.description !== ""
+              ? repo.description
+              : null,
+          updatedAt: typeof repo.updatedAt === "string" ? repo.updatedAt : null,
+        },
+      ];
+    });
     return { available: true, repos };
   }
 
@@ -611,11 +620,11 @@ export class Places {
    * `PlaceError` is the machine's own trouble, kept in its words.
    */
   async serve(
-    op: MachinePlaceOp,
+    input: unknown,
     options: { signal?: AbortSignal; emit?: (event: unknown) => void } = {},
   ): Promise<MachinePlaceReply> {
     try {
-      return { ok: true, value: await this.#do(op, options) };
+      return { ok: true, value: await this.#do(decodePlaceOp(input), options) };
     } catch (error) {
       return { ok: false, failure: fsFailure(error).failure };
     }
@@ -638,16 +647,17 @@ export class Places {
         return this.mkdir(op.parent, op.name);
       case "repos":
         return this.repos(op.query);
-      case "clone":
-        return this.clone(op, {
+      case "clone": {
+        const cloned = await this.clone(op, {
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.emit === undefined ? {} : { onProgress: options.emit }),
         });
-      default:
-        throw new PlaceError(
-          "unsupported",
-          `no such place op: ${(op as { op: string }).op}`,
-        );
+        return cloned;
+      }
+      default: {
+        const exhaustive: never = op;
+        return exhaustive;
+      }
     }
   }
 }
