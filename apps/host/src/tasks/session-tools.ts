@@ -46,7 +46,7 @@ function instructionsFor(
   }
   if (
     session.extra?.instructions !== undefined &&
-    session.extra?.instructions !== ""
+    session.extra.instructions !== ""
   ) {
     parts.push(session.extra.instructions);
   }

@@ -49,8 +49,8 @@ export function resolveAssignee(
     const folded = wanted.toLowerCase();
     named = all.filter((a) => a.name.trim().toLowerCase() === folded);
   }
-  if (named.length === 1) {
-    return named[0]!.id;
+  if (named.length === 1 && named[0]) {
+    return named[0].id;
   }
   if (named.length > 1) {
     throw new Error(

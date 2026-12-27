@@ -371,8 +371,7 @@ export function saveBoardSettings(
     }
     if (
       "tier" in reviewer &&
-      (nextGlobalTiers[reviewer.tier]?.length === undefined ||
-        !Boolean(nextGlobalTiers[reviewer.tier]?.length))
+      (nextGlobalTiers[reviewer.tier]?.length ?? 0) === 0
     ) {
       throw new Error("Choose a configured review tier");
     }
@@ -404,10 +403,7 @@ export function saveBoardSettings(
           },
           machineId,
         );
-        if (
-          effective[hostReviewer.tier]?.length === undefined ||
-          !Boolean(effective[hostReviewer.tier]?.length)
-        ) {
+        if ((effective[hostReviewer.tier]?.length ?? 0) === 0) {
           throw new Error("Choose a configured review tier");
         }
       }
@@ -459,8 +455,7 @@ export function saveBoardSettings(
       if (
         previous &&
         "tier" in previous &&
-        (tiers[previous.tier]?.length === undefined ||
-          !Boolean(tiers[previous.tier]?.length))
+        (tiers[previous.tier]?.length ?? 0) === 0
       ) {
         settings.set(DEFAULT_REVIEWER_SETTING, null);
       }
@@ -471,8 +466,7 @@ export function saveBoardSettings(
           !Object.hasOwn(nextByHostTiers, machineId) &&
           hostReviewer &&
           "tier" in hostReviewer &&
-          (tiers[hostReviewer.tier]?.length === undefined ||
-            !Boolean(tiers[hostReviewer.tier]?.length))
+          (tiers[hostReviewer.tier]?.length ?? 0) === 0
         ) {
           nextReviewerByHost[machineId] = null;
           writeReviewerByHost = true;
@@ -498,8 +492,7 @@ export function saveBoardSettings(
         if (
           previous &&
           "tier" in previous &&
-          (hostTiers[previous.tier]?.length === undefined ||
-            !Boolean(hostTiers[previous.tier]?.length))
+          (hostTiers[previous.tier]?.length ?? 0) === 0
         ) {
           nextReviewerByHost[machineId] = null;
           writeReviewerByHost = true;

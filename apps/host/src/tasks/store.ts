@@ -723,7 +723,7 @@ export class TaskStore {
   /** One indexed read for the client list. Edits and background runs never move a status boundary. */
   waitPeriods(ids: string[]): Map<string, TaskWaitPeriod[]> {
     const periods = new Map<string, TaskWaitPeriod[]>();
-    if (!ids.length) {
+    if (ids.length === 0) {
       return periods;
     }
     const rows = this.#store.readAll(
@@ -1387,12 +1387,14 @@ export class TaskStore {
       Date.now(),
       detail.messageId ?? null,
     );
-    return activityOf(
-      this.#store.readOne(
-        readActivityRow,
-        "SELECT * FROM task_activity WHERE id = ?",
-        id,
-      )!,
+    const row = this.#store.readOne(
+      readActivityRow,
+      "SELECT * FROM task_activity WHERE id = ?",
+      id,
     );
+    if (!row) {
+      throw new Error("Missing activity after insert");
+    }
+    return activityOf(row);
   }
 }

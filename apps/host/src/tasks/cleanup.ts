@@ -415,6 +415,16 @@ function readSettings(saved: unknown): WorkspaceCleanupSettings {
         : DEFAULT_WORKSPACE_CLEANUP_SETTINGS.deleteMergedBranch,
   };
 }
+async function waitForPass(pending: () => boolean): Promise<void> {
+  for (let waited = 0; waited < 60_000 && pending(); waited += 100) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 100);
+    });
+  }
+}
+
+const isFinished = (one: Claimed): boolean =>
+  finished(one.task.status) || one.task.archivedAt !== null;
 
 /**
  * The worktrees of every machine, the rules that take them away, and the runs that did.
@@ -866,11 +876,7 @@ export class WorkspaceCleanup {
     if (this.#scanGoing) {
       // Already going: what it finds is what the caller wanted, and a second pass costs the
       // machines the same again.
-      for (let waited = 0; waited < 60_000 && this.#scanGoing; waited += 100) {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 100);
-        });
-      }
+      await waitForPass(() => this.#scanGoing);
       return { scanned: this.#facts.size };
     }
     this.#scanGoing = true;
@@ -973,11 +979,7 @@ export class WorkspaceCleanup {
       // One at a time: a second pass would read the same worktrees and decide the same. It waits
       // for the one going instead of answering with its result, since what this call is about —
       // one task's finished run, a user's press — is not what that one looked at.
-      for (let waited = 0; waited < 60_000 && this.#runGoing; waited += 100) {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 100);
-        });
-      }
+      await waitForPass(() => this.#runGoing);
       if (this.#runGoing) {
         const last = this.#runs()[0];
         if (last !== undefined) {
@@ -1289,8 +1291,6 @@ export class WorkspaceCleanup {
   ): Promise<WorkspacesUnmountFinishedResult> {
     const rows: WorkspacesUnmountFinishedRow[] = [];
     const byMachine = this.#claimedByMachine();
-    const isFinished = (one: Claimed): boolean =>
-      finished(one.task.status) || one.task.archivedAt != null;
 
     for (const machine of this.#deps.machines()) {
       if (machineId !== undefined && machine.id !== machineId) {

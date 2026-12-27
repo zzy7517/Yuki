@@ -1,59 +1,25 @@
-import type { RunOutcome } from "../sessions/live";
-import type { InputImage } from "@botiverse/oar";
 import {
-  reviewerCommentData,
   type AgentMessage,
   type MessageView,
+  reviewerCommentData,
 } from "@yuki/client-contracts";
-import type { AgentSnapshot } from "../agents";
-import type { Engine } from "../conversations/engine";
+import type { Where, TaskBriefing, Said } from "./briefing";
 import type { Execution, TurnStop } from "../conversations/execution";
 import {
-  type Live,
-  type Sessions,
-  type StoredTurnContextSources,
-  Unavailable,
-} from "../sessions";
-import {
-  INTERRUPTED_TURN_CONTINUATION_TEXT,
-  isInterruptedTurnContinuationId,
-} from "../sessions/interrupted-turn-continuation";
-import type { TaskChats } from "./chats";
-
-import { messageOf } from "@yuki/host-core/store";
-import { Refusal } from "@yuki/host-core/wire";
-import type { TaskBoard } from "./board";
-import type { TaskBriefing, Said, Where } from "./briefing";
-import type { RunFailure, RunRecord, TaskRunStore } from "./runs";
+  type TaskTurnDeps,
+  type Ended,
+  failedTaskTurn,
+  THE_RUN_FAILED,
+} from "./task-turn";
+import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
-
-export const THE_RUN_FAILED =
-  "The run could not be carried out. Its own words are in the host's log.";
-export interface Ended {
-  status: "completed" | "failed" | "interrupted";
-  /** Settled executor answer, only for a turn without a report or pending question. */
-  reviewReplyId?: string | undefined;
-  error?: string | undefined;
-  failureSource?: "worktree";
-  failure?: RunFailure | undefined;
-}
-
-function failureFromThrown(error: unknown): RunFailure | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  const code = error.code;
-  if (typeof code !== "string") {
-    return undefined;
-  }
-  if (code === "ENOENT") {
-    return { code: "configuration_missing", retryable: false };
-  }
-  if (code === "EACCES" || code === "EPERM") {
-    return { code: "permission", retryable: false };
-  }
-  return undefined;
-}
+import type { AgentSnapshot } from "../agents";
+import type { Live, RunOutcome, StoredTurnContextSources } from "../sessions";
+import {
+  isInterruptedTurnContinuationId,
+  INTERRUPTED_TURN_CONTINUATION_TEXT,
+} from "../sessions/interrupted-turn-continuation";
+import type { InputImage } from "@botiverse/oar";
 
 /** What the session said last, for a run that did not say it on the task: the words of its last message. */
 function lastSaid(rows: readonly AgentMessage[]): string {
@@ -67,28 +33,6 @@ function lastSaid(rows: readonly AgentMessage[]): string {
       .join("");
   }
   return "";
-}
-
-export type RunSessions = Pick<
-  Sessions,
-  | "ensure"
-  | "open"
-  | "get"
-  | "resumeTask"
-  | "recoverUsage"
-  | "runOver"
-  | "detachRemote"
->;
-
-interface Dependencies {
-  reviews: import("./bug-review").BugReviews;
-  chats: Pick<TaskChats, "reserveReply">;
-  sessions: RunSessions;
-  engine: Engine;
-  board: TaskBoard;
-  runs: TaskRunStore;
-  runtimeLabel(id: string, machineId?: string | null): string;
-  warn(message: string): void;
 }
 
 type Start =
@@ -125,7 +69,7 @@ export class TaskConversation {
   clearThroughSeq?: number | undefined;
 
   constructor(
-    private readonly deps: Dependencies,
+    private readonly deps: TaskTurnDeps,
     private readonly run: RunRecord,
     private readonly briefing: TaskBriefing,
     private readonly closing: () => boolean,
@@ -213,7 +157,8 @@ export class TaskConversation {
       execution = taken;
     } catch (error) {
       return {
-        ended: this.#couldNotRun(
+        ended: failedTaskTurn(
+          this.deps.warn,
           error,
           run,
           this.deps.runtimeLabel(agent.runtime, agent.machineId),
@@ -515,7 +460,7 @@ export class TaskConversation {
                   }
                 : {}),
             },
-            go: () =>
+            go: (): boolean =>
               this.stopped === undefined &&
               (!this.closing() || execution.resumed !== undefined),
           };
@@ -537,7 +482,7 @@ export class TaskConversation {
             execution,
             {
               ...input,
-              finalAnswerPrompt: (rows) => {
+              finalAnswerPrompt: (rows): string | undefined => {
                 if (
                   agent.runtime !== "pi" ||
                   nudged ||
@@ -567,7 +512,8 @@ export class TaskConversation {
       );
     } catch (error) {
       return {
-        ended: this.#couldNotRun(
+        ended: failedTaskTurn(
+          this.deps.warn,
           error,
           run,
           this.deps.runtimeLabel(agent.runtime, agent.machineId),
@@ -638,34 +584,6 @@ export class TaskConversation {
         status: "failed",
         error: "The run ended without a reply or a task report.",
       },
-    };
-  }
-
-  /**
-   * A run whose session could not be opened, or whose turn could not be given, as the timeline
-   * reads it. What the sessions say of a runtime that is not there is a sentence of the host's
-   * own already; what they say of one that would not open a session carries the runtime's words,
-   * which are for the host's log (`Unavailable`).
-   */
-  #couldNotRun(error: unknown, run: RunRecord, label: string): Ended {
-    // A refusal of the host's own (`machine_offline`) is a sentence already.
-    const said =
-      (error instanceof Unavailable && error.cause === undefined) ||
-      error instanceof Refusal;
-    if (!said) {
-      this.deps.warn(
-        `[tasks] run ${run.id} of task ${run.taskId} could not run: ${error instanceof Error ? error.message : messageOf(error)}`,
-      );
-    }
-    return {
-      status: "failed",
-      error: said
-        ? messageOf(error)
-        : `${label} could not open the session this run works in. Its own words are in the host's log.`,
-      // Sorted as the runtime's failure is (not installed, not allowed), where it can be.
-      failure: failureFromThrown(
-        error instanceof Unavailable ? (error.cause ?? error) : error,
-      ),
     };
   }
 }

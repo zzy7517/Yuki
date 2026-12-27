@@ -563,8 +563,8 @@ describe("the task board", () => {
       ).tasks;
       await until(
         () =>
-          ids(listed(world)).slice(2).join() ===
-          ids([expectPresent(third), expectPresent(first)]).join(),
+          ids(listed(world)).slice(2).join(",") ===
+          ids([expectPresent(third), expectPresent(first)]).join(","),
         `the second and its step to come first (the board reads ${ids(listed(world)).join()})`,
       );
       // …and an edge, which touches the one that waits and not the one waited for.
@@ -596,8 +596,8 @@ describe("the task board", () => {
       await archive(world, expectPresent(first).id);
       await until(
         () =>
-          ids(archived(world)).join() ===
-          ids([expectPresent(first), expectPresent(third)]).join(),
+          ids(archived(world)).join(",") ===
+          ids([expectPresent(first), expectPresent(third)]).join(","),
         "what is put away to read the first, then the third",
       );
       await inOrder(expectPresent(second), expectPresent(step));
@@ -890,10 +890,10 @@ describe("the task board", () => {
       await page(world, expectPresent(task).id);
 
       // Out of the backlog, a task that may be worked would start its first run: none starts here.
-      expect(
-        (await update(world, expectPresent(task).id, { status: "todo" })).task
-          .status,
-      ).toBe("todo");
+      const updatedTask = await update(world, expectPresent(task).id, {
+        status: "todo",
+      });
+      expect(updatedTask.task.status).toBe("todo");
       expect(
         await statusOf(world, expectPresent(task).id, "todo"),
       ).toMatchObject({
@@ -909,9 +909,10 @@ describe("the task board", () => {
         "cancelled",
         "backlog",
       ]) {
-        expect(
-          (await update(world, expectPresent(task).id, { status })).task.status,
-        ).toBe(status);
+        const updatedTask2 = await update(world, expectPresent(task).id, {
+          status,
+        });
+        expect(updatedTask2.task.status).toBe(status);
       }
       await expect(
         update(world, expectPresent(task).id, { status: "finished" }),
@@ -1012,11 +1013,9 @@ describe("the task board", () => {
         ancestors: [],
         parentId: null,
       });
+      const activityRows = await timeline(world, expectPresent(stage).id, 3);
       expect(
-        (await timeline(world, expectPresent(stage).id, 3)).map((entry) => [
-          entry.kind,
-          entry.data.action,
-        ]),
+        activityRows.map((entry) => [entry.kind, entry.data.action]),
       ).toEqual([
         ["created", undefined],
         ["subtask", "added"],
@@ -1033,11 +1032,11 @@ describe("the task board", () => {
           },
         ],
       });
-      expect(
-        (await timeline(world, expectPresent(one).id, 2)).map(
-          (entry) => entry.kind,
-        ),
-      ).toEqual(["created", "parent"]);
+      const activityRows2 = await timeline(world, expectPresent(one).id, 2);
+      expect(activityRows2.map((entry) => entry.kind)).toEqual([
+        "created",
+        "parent",
+      ]);
 
       // One step done, one to do: the stage is under way.
       await update(world, expectPresent(one).id, { status: "done" });
@@ -1145,16 +1144,17 @@ describe("the task board", () => {
       }
       expect(held(world, expectPresent(stage).id)?.status).toBe("todo");
       // Its other fields are still the user's to change, and a step's status is its own.
-      expect(
-        (await update(world, expectPresent(stage).id, { title: "Stage" })).task,
-      ).toMatchObject({
+      const updatedTask = await update(world, expectPresent(stage).id, {
+        title: "Stage",
+      });
+      expect(updatedTask.task).toMatchObject({
         title: "Stage",
         status: "todo",
       });
-      expect(
-        (await update(world, expectPresent(two).id, { status: "in_review" }))
-          .task.status,
-      ).toBe("in_review");
+      const updatedTask2 = await update(world, expectPresent(two).id, {
+        status: "in_review",
+      });
+      expect(updatedTask2.task.status).toBe("in_review");
       await update(world, expectPresent(two).id, { status: "todo" });
 
       // Cancelled, a stage takes every step under it that is not finished. One that is done, and
@@ -1233,7 +1233,7 @@ describe("the task board", () => {
       ).toMatchObject({ status: "cancelled", subtasks: { total: 1, done: 1 } });
       await Promise.all(
         [expectPresent(review), expectPresent(read), expectPresent(ship)].map(
-          (step) => statusOf(world, step.id, "cancelled"),
+          async (step) => statusOf(world, step.id, "cancelled"),
         ),
       );
       // Written on: the review, the reading under it, and the shipping still to do.
@@ -1378,8 +1378,9 @@ describe("the task board", () => {
           },
         },
       });
+      const activityRows = await timeline(world, expectPresent(review).id, 7);
       expect(
-        (await timeline(world, expectPresent(review).id, 7))
+        activityRows
           .slice(-2)
           .map((entry) => [entry.kind, entry.data.action ?? entry.data.reason]),
       ).toEqual([
@@ -1412,10 +1413,11 @@ describe("the task board", () => {
 
       // Under the parent it is under already is no change: nothing is written.
       const heldEntries = activity(world, expectPresent(check).id).length;
-      expect(
-        (await under(expectPresent(check).id, expectPresent(review).id)).task
-          .parentId,
-      ).toBe(expectPresent(review).id);
+      const childTask = await under(
+        expectPresent(check).id,
+        expectPresent(review).id,
+      );
+      expect(childTask.task.parentId).toBe(expectPresent(review).id);
       expect(activity(world, expectPresent(check).id).length).toBe(heldEntries);
 
       // A number names the parent as an id does. The stage, with a done step under it, is done.
@@ -1654,10 +1656,10 @@ describe("the task board", () => {
       expect(put).toMatchObject({ status: "todo", archivedBy: "user" });
       expect(put.archivedAt).toBeGreaterThan(0);
       expect(ids(await putAway(world, 2)).sort()).toEqual(
-        [expectPresent(stage).id, expectPresent(step).id].sort(),
+        [expectPresent(stage).id, expectPresent(step).id].toSorted(),
       );
       expect(ids(await board(world, 2)).sort()).toEqual(
-        [expectPresent(quiet).id, expectPresent(open).id].sort(),
+        [expectPresent(quiet).id, expectPresent(open).id].toSorted(),
       );
       // Who did it is on each timeline; the step says which parent it went with.
       expect(activity(world, expectPresent(stage).id).at(-1)).toMatchObject({
@@ -1692,7 +1694,7 @@ describe("the task board", () => {
             })
           ).tasks,
         ).sort(),
-      ).toEqual([expectPresent(stage).id, expectPresent(step).id].sort());
+      ).toEqual([expectPresent(stage).id, expectPresent(step).id].toSorted());
       expect(
         (
           await world.call<TaskResults["list"]>("tasks", "list", {
@@ -1704,9 +1706,8 @@ describe("the task board", () => {
         world.call("tasks", "list", { archived: "all" }),
       ).rejects.toThrow(/archived is only or include/u);
       // Putting it away again changes nothing.
-      expect(
-        (await archive(world, expectPresent(stage).id)).task.archivedAt,
-      ).toBe(put.archivedAt);
+      const archivedTask = await archive(world, expectPresent(stage).id);
+      expect(archivedTask.task.archivedAt).toBe(put.archivedAt);
       expect(
         activity(world, expectPresent(stage).id).filter(
           (entry) => entry.kind === "archived",
@@ -1755,9 +1756,8 @@ describe("the task board", () => {
         agentId: agent.id,
       });
       expect(byAgent).toMatchObject({ archivedBy: agent.id });
-      expect(
-        (await timeline(world, expectPresent(quiet).id, 3)).at(-1),
-      ).toMatchObject({
+      const activityRows = await timeline(world, expectPresent(quiet).id, 3);
+      expect(activityRows.at(-1)).toMatchObject({
         kind: "archived",
         actor: { kind: "agent", agentId: agent.id },
         data: { by: agent.id, reason: "manual", stoppedRuns: [] },
@@ -1810,10 +1810,9 @@ describe("the task board", () => {
         body: "One more thing.",
       });
       // It counts on the board again, and its row counts the comment.
+      const boardTasks = await board(world, 4);
       expect(
-        (await board(world, 4)).find(
-          (task) => task.id === expectPresent(quiet).id,
-        ),
+        boardTasks.find((task) => task.id === expectPresent(quiet).id),
       ).toMatchObject({
         comments: 1,
         archivedAt: null,
@@ -2026,7 +2025,8 @@ describe("the task board", () => {
         projectIds: [web.id],
         directoryIds: [firstDirectory],
       });
-      expect((await page(world, expectPresent(single).id)).workspaces).toEqual([
+      const taskPage = await page(world, expectPresent(single).id);
+      expect(taskPage.workspaces).toEqual([
         expect.objectContaining({
           projectId: web.id,
           directoryId: firstDirectory,
@@ -2155,23 +2155,21 @@ describe("the task board", () => {
         directoryIds: [expectPresent(api).primaryDirectoryId],
       });
       // A directory the chat does not work in is not one it may name.
+      const linkedProject = expectPresent(other);
       await expect(
         make(world, {
           conversationId: conversation.id,
-          directoryIds: [
-            expectPresent(expectPresent(other).primaryDirectoryId),
-          ],
+          directoryIds: [expectPresent(linkedProject.primaryDirectoryId)],
           tasks: [{ title: "Nowhere", assignee: agent.id }],
         }),
       ).rejects.toThrow(/does not work in/u);
       // A project's page task names a directory of its own project: another project's is refused
       // before anything is written.
+      const linkedProject2 = expectPresent(other);
       await refused(
         make(world, {
           projectId: expectPresent(web).id,
-          directoryIds: [
-            expectPresent(expectPresent(other).primaryDirectoryId),
-          ],
+          directoryIds: [expectPresent(linkedProject2.primaryDirectoryId)],
           tasks: [{ title: "Elsewhere", assignee: agent.id }],
         }),
         "directory_not_in_project",
@@ -2521,9 +2519,8 @@ describe("the task board", () => {
       );
       const input = { text: "Look here.", clientId: "retry-1" };
       const { message } = await world.sendTask(expectPresent(first).id, input);
-      expect(
-        (await world.sendTask(expectPresent(first).id, input)).message.id,
-      ).toBe(message.id);
+      const sentTask = await world.sendTask(expectPresent(first).id, input);
+      expect(sentTask.message.id).toBe(message.id);
       expect(
         world.host.store.get(
           "SELECT body, data, message_id FROM task_activity WHERE task_id=? AND kind='comment'",
@@ -2534,8 +2531,9 @@ describe("the task board", () => {
         world.host.product.tasks.board.activity(expectPresent(first).id).at(-1),
       ).toMatchObject({ body: input.text, data: { clientId: input.clientId } });
       await world.sendTask(expectPresent(first).id, { text: "And this." });
+      const boardTasks = await board(world, 4);
       expect(
-        (await board(world, 4)).find((t) => t.id === expectPresent(first).id),
+        boardTasks.find((t) => t.id === expectPresent(first).id),
       ).toMatchObject({ comments: 2 });
 
       // Worktree maintenance touches the task row without adding to its timeline.
@@ -2658,7 +2656,7 @@ describe("the task board", () => {
         },
       });
       expect(ids(await board(world, 2)).sort()).toEqual(
-        [expectPresent(second).id, expectPresent(step).id].sort(),
+        [expectPresent(second).id, expectPresent(step).id].toSorted(),
       );
       // A number is never given out twice.
       const [next] = (
@@ -2743,14 +2741,14 @@ describe("the task board", () => {
       await set(7);
       expect(putAwayRows(world)).toBe(2);
       expect(ids(await putAway(world, 2)).sort()).toEqual(
-        [expectPresent(done).id, expectPresent(dropped).id].sort(),
+        [expectPresent(done).id, expectPresent(dropped).id].toSorted(),
       );
       expect(ids(await board(world, 3)).sort()).toEqual(
         [
           expectPresent(open).id,
           expectPresent(stage).id,
           expectPresent(step).id,
-        ].sort(),
+        ].toSorted(),
       );
       // Its timeline says the host did it, and after how long.
       expect(held(world, expectPresent(done).id)).toMatchObject({
@@ -3155,19 +3153,16 @@ describe("the task board", () => {
         status: "done",
       });
       // A number is never given out twice, not even across a restart.
-      const next = expectPresent(
-        (
-          await make(after, {
-            conversationId: expectPresent(stage.conversationId),
-            tasks: [
-              {
-                title: "After the restart",
-                assignee: expectPresent(stage.assigneeAgentId),
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const taskList = await make(after, {
+        conversationId: expectPresent(stage.conversationId),
+        tasks: [
+          {
+            title: "After the restart",
+            assignee: expectPresent(stage.assigneeAgentId),
+          },
+        ],
+      });
+      const next = expectPresent(taskList.tasks[0]);
       expect(next.number).toBe(3);
     } finally {
       await after.stop();
@@ -3402,7 +3397,10 @@ describe("later status", () => {
         now + 4 * DAY,
       );
       expect(archivedIds.sort()).toEqual(
-        [expectPresent(cancelledTask).id, expectPresent(doneTask).id].sort(),
+        [
+          expectPresent(cancelledTask).id,
+          expectPresent(doneTask).id,
+        ].toSorted(),
       );
 
       // 5. Leaving later (manual status change or user comment) DOES refresh updatedAt & lastActivityAt.

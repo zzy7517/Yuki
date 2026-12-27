@@ -357,7 +357,7 @@ function selectRun(
   if (requested !== undefined) {
     const byId = runs.findIndex((run) => run.id === requested);
     const byNumber = /^#?([1-9]\d*)$/u.exec(requested);
-    if (byId < 0 && !byNumber) {
+    if (byId === -1 && !byNumber) {
       return "run_not_found";
     }
     const index = byId >= 0 ? byId + 1 : Number(byNumber?.[1]);

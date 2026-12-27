@@ -354,12 +354,10 @@ export class TaskRunStore {
   /** Whether a run has already recorded its formal task report (`task_run.reported = 1`). */
   isReported(id: string): boolean {
     return (
-      Number(
-        this.#store.readValue(
-          sqlNumber,
-          "SELECT reported FROM task_run WHERE id = ?",
-          id,
-        ) ?? 0,
+      this.#store.readValue(
+        sqlNumber,
+        "SELECT reported FROM task_run WHERE id = ?",
+        id,
       ) === 1
     );
   }

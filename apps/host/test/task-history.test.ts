@@ -208,13 +208,11 @@ it.each([28, 29])(
           data: '{"attachments":[{"id":"original"}]}',
         },
       ]);
-      expect(
-        JSON.parse(
-          expectPresent(
-            store.readValue(sqlText, "SELECT data FROM message WHERE id='m1'"),
-          ),
-        ),
-      ).toEqual({
+      const messageData = store.readValue(
+        sqlText,
+        "SELECT data FROM message WHERE id='m1'",
+      );
+      expect(JSON.parse(expectPresent(messageData))).toEqual({
         attachments: [],
         joined: [],
         blocks: [[0, 1]],

@@ -32,14 +32,22 @@ function remoteBaseFor(
 ): RemoteBase | undefined {
   // Reopening a worktree or a known branch needs no fetch. The machine itself
   // resolves an unspecified base, including its one fetch and offline fallback.
-  if (previous?.path != null || previous?.branch != null || base === null) {
+  if (
+    (previous?.path !== null && previous?.path !== undefined) ||
+    (previous?.branch !== null && previous?.branch !== undefined) ||
+    base === null
+  ) {
     return undefined;
   }
 
   const taskNumber = baseTaskNumber ?? taskNumberFromBranch(base) ?? 0;
   if (taskNumber > 0) {
     const upstream = upstreamMachine(String(taskNumber));
-    if (upstream != null && upstream !== directory.machineId) {
+    if (
+      upstream !== null &&
+      upstream !== undefined &&
+      upstream !== directory.machineId
+    ) {
       return { kind: "upstream", branch: base };
     }
     if (baseTaskNumber !== undefined) {

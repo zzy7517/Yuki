@@ -42,7 +42,7 @@ export class TaskSchedule {
         task.archivedAt !== null &&
         Boolean(task.archivedAt)) ||
       (task.children?.length !== undefined &&
-        Boolean(task.children?.length) &&
+        task.children.length > 0 &&
         task.runsWithChildren !== true) ||
       task.executionConversationId === undefined ||
       task.executionConversationId === "" ||

@@ -480,7 +480,9 @@ export class TaskGraph {
       if (!this.derivesStatus(target)) {
         out.add(target);
       } else {
-        for (const child of this.childrenOf(target)) include(child.id);
+        for (const child of this.childrenOf(target)) {
+          include(child.id);
+        }
       }
     };
     for (const edge of this.heldBy(id)) {

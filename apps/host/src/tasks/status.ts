@@ -27,7 +27,7 @@ export function startingStatus(
   value: string | undefined,
   source: "board" | "tool",
 ): TaskDraftStatus {
-  if (value == null) {
+  if (value === undefined) {
     return DEFAULT_TASK_STATUS;
   }
   const status = STARTING_STATUSES.find((one) => one === value);

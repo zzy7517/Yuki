@@ -66,6 +66,8 @@ const workingInAll = (where: readonly Where[]): string => {
   const lines = where.map((one) => `- ${one.name} — ${workingIn(one)}`);
   return `This task works in ${where.length} directories, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
 };
+const line = (one: Where): string =>
+  `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
 
 /**
  * Where the work is, as a reviewer is told: the one directory and its branch, or the
@@ -76,8 +78,6 @@ const workIsAt = (where: readonly Where[]): string => {
   if (first === undefined) {
     return "";
   }
-  const line = (one: Where): string =>
-    `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
   if (where.length === 1) {
     return line(first);
   }
@@ -145,7 +145,7 @@ export class TaskBriefing {
       prompt = this.#reviewBrief(task, agent.name, where, carriesOn);
     } else if (!carriesOn) {
       prompt = this.#promptOf(task, where, native);
-    } else if (!words.length) {
+    } else if (words.length === 0) {
       prompt =
         "Open get_task and answer the latest request on the task timeline.";
     }

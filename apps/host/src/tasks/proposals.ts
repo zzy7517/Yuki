@@ -189,7 +189,7 @@ export function proposalExecution(
   return {
     ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
     ...(review ? { bugReview: review } : {}),
-    ...(selected?.modelOverride !== undefined && selected?.modelOverride !== ""
+    ...(selected?.modelOverride !== undefined && selected.modelOverride !== ""
       ? { modelOverride: selected.modelOverride }
       : {}),
   };

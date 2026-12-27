@@ -80,7 +80,7 @@ export function archivedNote(
     before(taskId) {
       const task = board.find(taskId);
       if (task === undefined || !isArchived(task)) {
-        return undefined;
+        return;
       }
       const said = archivedSaid(task, board.activity(task.id), nameOf)!;
       return {

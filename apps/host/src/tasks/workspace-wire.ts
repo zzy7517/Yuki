@@ -1,32 +1,30 @@
-import type {
-  TaskResults,
-  TaskWorkspaceResults,
-  WorkspaceCleanupSettings,
-  WorkspaceSessionInfo,
-  WorkspaceSections,
-  WorkspacesRemoveResult,
-  WorkspacesRunNowResult,
-  WorkspacesScanResult,
-  WorkspacesSetSettingsResult,
-  WorkspacesUnmountFinishedResult,
-} from "@yuki/client-contracts";
+import { type Args, op, publish, Refusal } from "@yuki/host-core/wire";
 import {
+  type WorkspaceCleanupSettings,
+  MERGED_DAYS,
+  IDLE_DAYS,
+  type TaskResults,
+  type WorkspaceSections,
+  type WorkspacesScanResult,
+  type WorkspacesSetSettingsResult,
+  type WorkspacesRunNowResult,
+  type WorkspacesRemoveResult,
+  type WorkspacesUnmountFinishedResult,
+  type TaskWorkspaceResults,
+} from "@yuki/client-contracts";
+import { isOneOf } from "@yuki/json";
+import type { TasksDeps } from "./dependencies";
+import type { WorkspaceServices } from "./workspace-services";
+import { directoryFor, workspaceOwner } from "./workspace-owner";
+import { registerTerminalOps } from "./terminal-wire";
+import { registerBrowserOps } from "../pipe/browser-ops";
+import {
+  rowOf,
   sqlLiteral,
   sqlText,
   sqlNullableText,
   sqlNumber,
-  rowOf,
 } from "@yuki/host-core/store";
-import { type Args, op, publish, Refusal } from "@yuki/host-core/wire";
-import type { TaskBoard } from "./board";
-import type { WorkspaceCleanup } from "./cleanup";
-import type { TaskBrowsers } from "./browser";
-import type { TaskWorkspace } from "./task-workspace";
-import type { TaskTerminals } from "./terminal";
-import { registerBrowserOps } from "../pipe/browser-ops";
-import type { TasksDeps, WorkspaceFor } from "./dependencies";
-import { workspaceOwner, directoryFor } from "./workspace-owner";
-import { registerTerminalOps } from "./terminal-wire";
 
 /**
  * What a `workspaces.setSettings` call changes, as sent: a field left out is one left as it is.
@@ -41,11 +39,21 @@ const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   }
   const merged = args.nullableInteger("merged");
   if (merged !== undefined) {
-    patch.merged = merged as WorkspaceCleanupSettings["merged"];
+    if (merged !== null && !isOneOf(merged, MERGED_DAYS)) {
+      throw new TypeError(
+        `workspaces.setSettings: merged is one of ${MERGED_DAYS.join(", ")} or null`,
+      );
+    }
+    patch.merged = merged;
   }
   const idle = args.nullableInteger("idle");
   if (idle !== undefined) {
-    patch.idle = idle as WorkspaceCleanupSettings["idle"];
+    if (idle !== null && !isOneOf(idle, IDLE_DAYS)) {
+      throw new TypeError(
+        `workspaces.setSettings: idle is one of ${IDLE_DAYS.join(", ")} or null`,
+      );
+    }
+    patch.idle = idle;
   }
   const keepIgnoredFiles = args.optionalBoolean("keepIgnoredFiles");
   if (keepIgnoredFiles !== undefined) {
@@ -57,26 +65,6 @@ const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   }
   return patch;
 };
-
-interface WorkspaceServices {
-  board: Pick<TaskBoard, "find" | "workspaceOf">;
-  cleanup: WorkspaceCleanup;
-  workspacePanel: TaskWorkspace;
-  workspaceFor: WorkspaceFor;
-  browsers: TaskBrowsers;
-  terminals: TaskTerminals;
-  createWorkspaceSession(
-    taskId: string,
-    directoryId: string | undefined,
-    requestedAgentId: string | undefined,
-    requestedName: string | undefined,
-    resumeId: string | undefined,
-  ): Promise<WorkspaceSessionInfo>;
-  listWorkspaceSessions(
-    taskId: string,
-    directoryId: string | undefined,
-  ): WorkspaceSessionInfo[];
-}
 
 export function registerWorkspaceOps(
   offs: (() => void)[],
@@ -100,8 +88,8 @@ export function registerWorkspaceOps(
           const task = board.find(parent);
           if (
             task?.projectId !== undefined &&
-            task?.projectId !== null &&
-            task?.projectId !== "" &&
+            task.projectId !== null &&
+            task.projectId !== "" &&
             task.workspaces.length > 0
           ) {
             return {

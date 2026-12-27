@@ -67,8 +67,8 @@ export function resolveCodeProject(
       ? (one.checkouts ?? []).some((c) => c.directory.path === wanted)
       : one.primary?.path === wanted,
   );
-  if (byPath.length === 1) {
-    return byPath[0]!;
+  if (byPath.length === 1 && byPath[0] !== undefined) {
+    return byPath[0];
   }
 
   const atIndex = wanted.lastIndexOf("@");
@@ -90,8 +90,8 @@ export function resolveCodeProject(
           ? (one.checkouts ?? []).some((c) => matchesHost(c.machineId))
           : matchesHost(one.machineId)),
     );
-    if (byNameAndHost.length === 1) {
-      return byNameAndHost[0]!;
+    if (byNameAndHost.length === 1 && byNameAndHost[0] !== undefined) {
+      return byNameAndHost[0];
     }
     if (byNameAndHost.length > 1) {
       const candidates = byNameAndHost
@@ -105,8 +105,8 @@ export function resolveCodeProject(
 
   const lower = wanted.toLowerCase();
   const matches = active.filter((one) => one.name.toLowerCase() === lower);
-  if (matches.length === 1) {
-    return matches[0]!;
+  if (matches.length === 1 && matches[0] !== undefined) {
+    return matches[0];
   }
   if (matches.length > 1) {
     const candidates = matches
@@ -184,8 +184,8 @@ export function resolveHost(
   }
   const lower = wanted.toLowerCase();
   const matches = hosts.filter((host) => host.name.toLowerCase() === lower);
-  if (matches.length === 1) {
-    return matches[0]!;
+  if (matches.length === 1 && matches[0] !== undefined) {
+    return matches[0];
   }
   if (matches.length > 1) {
     const candidates = matches
@@ -251,14 +251,21 @@ export function formatHostRuntimes(
     return `No available runtimes on ${host.name} (online).${footer}`;
   }
   return `Available runtimes on ${host.name} (online):\n${available
-    .map(formatRuntimeLine)
+    .map((item) => formatRuntimeLine(item))
     .join("\n")}${footer}`;
 }
 
 /** Derive known hosts from primary, projects and agents when an explicit host list is absent. */
 export function collectKnownHosts(options: {
   primary?: { id: string; name: string } | undefined;
-  projects?: Pick<DiscoveryProjects, "list"> | undefined;
+  projects?:
+    | {
+        list(): readonly {
+          machineId: string | null;
+          checkouts?: readonly { machineId: string }[];
+        }[];
+      }
+    | undefined;
   agents?: Pick<Agents, "list"> | undefined;
   machineName: (machineId: string | null | undefined) => string;
   isMachineOnline: (machineId: string) => boolean;
@@ -286,8 +293,9 @@ export function collectKnownHosts(options: {
     }
   }
   for (const agent of options.agents?.list() ?? []) {
-    if (agent.machineId !== null && agent.machineId !== "")
+    if (agent.machineId !== null && agent.machineId !== "") {
       add(agent.machineId);
+    }
   }
   return [...byId.values()];
 }
@@ -326,8 +334,8 @@ export function listHostRuntimesTool(options: {
         const asked = typeof raw === "string" ? raw.trim() : "";
         let target: HostInfo;
         if (asked === "") {
-          if (known.length === 1) {
-            target = known[0]!;
+          if (known.length === 1 && known[0] !== undefined) {
+            target = known[0];
           } else {
             return `Hosts:\n${known
               .map(
@@ -416,9 +424,7 @@ export function whyAgentIneligibleForProject(options: {
   const { project, agentMachineId, machineName, isMachineOnline } = options;
   if (project !== undefined && project.kind !== "agent_home") {
     if (project.mode === "git") {
-      if (
-        !(project.checkouts ?? []).some((c) => c.machineId === agentMachineId)
-      ) {
+      if (!project.checkouts.some((c) => c.machineId === agentMachineId)) {
         return options.chatContext === true
           ? `${machineName(agentMachineId)} has no bound checkout for Git project ${project.name}`
           : `has no bound checkout on ${machineName(agentMachineId)}`;
@@ -447,9 +453,7 @@ export function effectiveTaskMachineId(
     return null;
   }
   if (project.mode === "git") {
-    const machines = [
-      ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
-    ];
+    const machines = [...new Set(project.checkouts.map((c) => c.machineId))];
     return machines.length === 1 ? machines[0]! : null;
   }
   return project.machineId;
@@ -465,9 +469,7 @@ export function formatProjectMachineWhere(
     return `on ${machineName(taskMachineId)}`;
   }
   if (project.mode === "git") {
-    const machines = [
-      ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
-    ];
+    const machines = [...new Set(project.checkouts.map((c) => c.machineId))];
     if (machines.length === 0) {
       return "with no machine bound yet";
     }

@@ -440,8 +440,28 @@ export class LeaderFactsDelta {
         next.seenMessageSeq,
       );
 
-      for (let i = 0; i < msgs.length; i++) {
-        const msg = msgs[i]!;
+      const workerResponse = (start: number): string | undefined => {
+        let worker: string | undefined = undefined;
+        for (let j = start; j < msgs.length; j++) {
+          const after = msgs[j];
+          if (!after || after.author === "user") {
+            break;
+          }
+          if (
+            after.author !== "agent" ||
+            after.status !== "done" ||
+            isRoutineExecutorMessage(parseJson(after.data))
+          ) {
+            continue;
+          }
+          const clipped = clipWords(after.text, MAX_EXCERPT_CHARS);
+          if (clipped !== "") {
+            worker = clipped;
+          }
+        }
+        return worker;
+      };
+      for (const [i, msg] of msgs.entries()) {
         if (msg.kind !== "message") {
           continue;
         }
@@ -450,24 +470,7 @@ export class LeaderFactsDelta {
           if (user === "") {
             continue;
           }
-          let worker: string | undefined;
-          for (let j = i + 1; j < msgs.length; j++) {
-            const after = msgs[j]!;
-            if (after.author === "user") {
-              break;
-            }
-            if (
-              after.author === "agent" &&
-              after.status === "done" &&
-              !isRoutineExecutorMessage(parseJson(after.data))
-            ) {
-              const clipped = clipWords(after.text, MAX_EXCERPT_CHARS);
-              if (clipped !== "") {
-                worker = clipped;
-              }
-            }
-          }
-          exchanges.push({ user, worker });
+          exchanges.push({ user, worker: workerResponse(i + 1) });
         } else if (msg.author === "agent" && msg.status === "done") {
           const data = parseJson(msg.data);
           const meta = taskMessageMeta(data);

@@ -184,14 +184,17 @@ export function eventFromTask(task: InboxTaskFacts): InboxDecision {
   }
   const activeRun = executorRunActiveAt(task.activities);
   for (let index = task.activities.length - 1; index >= 0; index--) {
-    const activity = task.activities[index]!;
+    const activity = task.activities[index];
+    if (!activity) {
+      continue;
+    }
     if (activity.actor !== "user") {
       const note = noteOf(task, activity);
       if (note) {
         return { type: "note", note };
       }
     }
-    if (clearsEarlierEvents(task, activity, activeRun[index]!)) {
+    if (clearsEarlierEvents(task, activity, activeRun[index] ?? false)) {
       return { type: "archive" };
     }
   }

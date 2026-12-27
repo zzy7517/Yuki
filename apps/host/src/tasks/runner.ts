@@ -50,12 +50,8 @@ import type { TaskChats } from "./chats";
 import { joinedReplyOf } from "../conversations/joined-replies";
 import type { TaskLane as Lane } from "../conversations/queue";
 
-import {
-  type RunSessions,
-  TaskConversation,
-  type Ended,
-  THE_RUN_FAILED,
-} from "./conversation";
+import { type RunSessions, type Ended, THE_RUN_FAILED } from "./task-turn";
+import { TaskConversation } from "./conversation";
 import { deliverReport, type ReportDelivery, type Submission } from "./report";
 import { TaskBriefing, type Where } from "./briefing";
 import type { RefusedSessionOptions } from "@botiverse/oar";
@@ -149,6 +145,22 @@ const nameOfDirectory = (directory: { path: string }): string =>
 
 /** What a task is, to the runner: every field it reads. */
 type Task = TaskRecord;
+
+function worktreeFailure(
+  error: unknown,
+  machineId: string | null,
+): WorktreeFailure | undefined {
+  if (machineId === null) {
+    return error instanceof WorktreeFailure ? error : undefined;
+  }
+  if (error instanceof Refusal && error.problem.code === "worktree_failed") {
+    return new WorktreeFailure(
+      error.message,
+      String(error.problem.params?.detail ?? ""),
+    );
+  }
+  return undefined;
+}
 
 interface TaskRunnerDeps extends ReportDelivery {
   store: Pick<Store, "transaction">;
@@ -370,16 +382,10 @@ export class TaskRunner implements TaskRuns {
       if (run.role === "bug_review") {
         this.#watchReview(run);
       }
-      const work = this.#execute(run, true)
-        .catch((error: unknown) => {
-          this.#deps.warn(
-            `[tasks] run ${run.id} of task ${run.taskId} could not be taken up again: ${messageOf(error)}`,
-          );
-        })
-        .finally(() => {
-          this.#work.delete(work);
-        });
-      this.#work.add(work);
+      void this.#track(
+        this.#execute(run, true),
+        `[tasks] run ${run.id} of task ${run.taskId} could not be taken up again: `,
+      );
     }
     this.#recoverGuards();
     this.pump();
@@ -1111,7 +1117,7 @@ export class TaskRunner implements TaskRuns {
 
   /** An unfinished guard is a durable lock, including while an SSH machine is away. */
   #recoverGuards(): void {
-    const { reviews, runs, board } = this.#deps;
+    const { reviews, runs } = this.#deps;
     for (const id of reviews.pending()) {
       if (
         this.#restoring.has(id) ||
@@ -1120,20 +1126,32 @@ export class TaskRunner implements TaskRuns {
         continue;
       }
       this.#restoring.add(id);
-      const work = this.#verify(id)
-        .then((error) => {
-          this.#resolveReview(id, error ?? RUN_RESTART_TEXT);
-          board.runEvent(id);
-        })
-        .catch((e: unknown) => {
-          this.#deps.warn(messageOf(e));
-        })
-        .finally(() => {
-          this.#restoring.delete(id);
-          this.#work.delete(work);
-          this.pump();
-        });
-      this.#work.add(work);
+      void this.#track(this.#restoreGuard(id), "", () => {
+        this.#restoring.delete(id);
+        this.pump();
+      });
+    }
+  }
+
+  async #restoreGuard(id: string): Promise<void> {
+    const error = await this.#verify(id);
+    this.#resolveReview(id, error ?? RUN_RESTART_TEXT);
+    this.#deps.board.runEvent(id);
+  }
+
+  async #track(
+    work: Promise<void>,
+    label: string,
+    after?: () => void,
+  ): Promise<void> {
+    this.#work.add(work);
+    try {
+      await work;
+    } catch (error) {
+      this.#deps.warn(label + messageOf(error));
+    } finally {
+      this.#work.delete(work);
+      after?.();
     }
   }
 
@@ -1203,8 +1221,8 @@ export class TaskRunner implements TaskRuns {
    * Words for the executor's next run, on no timeline: what the user said when they did not answer
    * a question goes to the agent alone, since the task's timeline has nothing new to show for it.
    */
-  tell(taskId: string, text: string): Promise<void> {
-    return this.#hand({ taskId, agentId: null }, { text }, true);
+  async tell(taskId: string, text: string): Promise<void> {
+    await this.#hand({ taskId, agentId: null }, { text }, true);
   }
 
   /**
@@ -1515,16 +1533,14 @@ export class TaskRunner implements TaskRuns {
         continue;
       }
       board.runEvent(run.taskId);
-      const work = this.#execute(runs.get(run.id)!)
-        .catch((error: unknown) => {
-          this.#deps.warn(
-            `[tasks] run ${run.id} could not be settled: ${messageOf(error)}`,
-          );
-        })
-        .finally(() => {
-          this.#work.delete(work);
-        });
-      this.#work.add(work);
+      const started = runs.get(run.id);
+      if (!started) {
+        throw new Error("Started task run is missing");
+      }
+      void this.#track(
+        this.#execute(started),
+        `[tasks] run ${run.id} could not be settled: `,
+      );
     }
   }
 
@@ -1867,8 +1883,8 @@ export class TaskRunner implements TaskRuns {
       const executor = runs.lastSessionOf(task.id);
       if (
         executor?.workspace === undefined ||
-        executor?.workspace === null ||
-        executor?.workspace === "" ||
+        executor.workspace === null ||
+        executor.workspace === "" ||
         executor.machineId !== machineId ||
         !task.workspaces.length
       ) {
@@ -2256,17 +2272,7 @@ export class TaskRunner implements TaskRuns {
     const inProject = project === undefined ? "" : `${project}: `;
     // Only an explicitly classified refusal carries a user-facing sentence.
     // Older daemons also send runtime errors with arbitrary diagnostic text.
-    const failure =
-      machineId === null && error instanceof WorktreeFailure
-        ? error
-        : machineId !== null &&
-            error instanceof Refusal &&
-            error.problem.code === "worktree_failed"
-          ? new WorktreeFailure(
-              error.message,
-              String(error.problem.params?.detail ?? ""),
-            )
-          : undefined;
+    const failure = worktreeFailure(error, machineId);
     const said = `[tasks] run ${run.id} of task ${run.taskId}: the worktree${project === undefined ? "" : ` of ${project}`} could not be made${why === undefined ? "" : ` (${why})`}: ${failure?.said ?? messageOf(error)}`;
     this.#deps.warn(said);
     // A page shows a sentence only; what git said is in the host's log, and on an SSH machine in

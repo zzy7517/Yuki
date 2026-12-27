@@ -107,7 +107,7 @@ import {
 export const MAX_CROSS_PROJECT_DELEGATION_DEPTH = 4;
 
 function requireDelegationDepth(
-  board: Pick<TaskBoard, "find">,
+  lookup: TaskBoard["find"],
   source: TaskRecord,
 ): void {
   let current = source;
@@ -117,7 +117,7 @@ function requireDelegationDepth(
         `Cross-project delegation depth limit (${MAX_CROSS_PROJECT_DELEGATION_DEPTH}) reached; finish this task or coordinate with an existing Worker instead.`,
       );
     }
-    current = requireTask(current.parentId, board.find(current.parentId));
+    current = requireTask(current.parentId, lookup(current.parentId));
   }
 }
 
@@ -235,6 +235,59 @@ const edgeLine = (edge: TaskDependencyView): string =>
 
 const refLine = (task: TaskRefView): string =>
   `#${task.number} [${task.status}] ${task.title}`;
+/** A `parent` or `subtask` entry in words, from its data, like `dependencySaid`. */
+const named = (ref: { number: number; title: string }): string =>
+  `#${ref.number} "${ref.title}"`;
+const moved = (from: string | null, to: string): string =>
+  `${from ?? "nothing"} -> ${to}`;
+const treeSaid = (activity: TaskActivityView): string | null => {
+  if (activity.kind === "parent") {
+    const read = parentEntry(activity.data);
+    if (read === undefined) {
+      return null;
+    }
+    if (read.to !== null) {
+      return `A subtask of ${named(read.to)}.`;
+    }
+    if (read.from === null) {
+      return null;
+    }
+    return read.deleted
+      ? `${named(read.from)} was deleted, so this task is no longer a subtask of it.`
+      : `No longer a subtask of ${named(read.from)}.`;
+  }
+  if (activity.kind !== "subtask") {
+    return null;
+  }
+  const read = subtaskEntry(activity.data);
+  if (read === undefined) {
+    return null;
+  }
+  switch (read.action) {
+    case "added":
+      return `${named(read.task)} is a subtask of this task.`;
+    case "removed":
+      return `${named(read.task)} is no longer a subtask of this task.`;
+    case "deleted":
+      return `Subtask ${named(read.task)} was deleted.`;
+    case "all_cancelled":
+      return "Every subtask of this task is cancelled, so there is nothing left to work on. Add a subtask, or decide what becomes of this task.";
+  }
+  return null;
+};
+
+/** A move kept as a value, in words: the status or the title it went from and to. */
+const moveSaid = (activity: TaskActivityView): string | null => {
+  if (activity.kind === "status") {
+    const move = statusEntry(activity.data);
+    return move === undefined ? null : moved(move.from ?? null, move.to);
+  }
+  if (activity.kind === "title") {
+    const retitled = titleEntry(activity.data);
+    return retitled === undefined ? null : moved(retitled.from, retitled.to);
+  }
+  return null;
+};
 
 /** The tools that read the board, and the words they share. */
 function reading(deps: TaskReadingDeps) {
@@ -308,41 +361,6 @@ function reading(deps: TaskReadingDeps) {
     }
   };
 
-  /** A `parent` or `subtask` entry in words, from its data, like `dependencySaid`. */
-  const treeSaid = (activity: TaskActivityView): string | null => {
-    const named = (ref: { number: number; title: string }): string =>
-      `#${ref.number} "${ref.title}"`;
-    if (activity.kind === "parent") {
-      const read = parentEntry(activity.data);
-      if (read === undefined) {
-        return null;
-      }
-      if (read.to !== null) {
-        return `A subtask of ${named(read.to)}.`;
-      }
-      return read.deleted
-        ? `${named(read.from!)} was deleted, so this task is no longer a subtask of it.`
-        : `No longer a subtask of ${named(read.from!)}.`;
-    }
-    if (activity.kind !== "subtask") {
-      return null;
-    }
-    const read = subtaskEntry(activity.data);
-    if (read === undefined) {
-      return null;
-    }
-    switch (read.action) {
-      case "added":
-        return `${named(read.task)} is a subtask of this task.`;
-      case "removed":
-        return `${named(read.task)} is no longer a subtask of this task.`;
-      case "deleted":
-        return `Subtask ${named(read.task)} was deleted.`;
-      case "all_cancelled":
-        return "Every subtask of this task is cancelled, so there is nothing left to work on. Add a subtask, or decide what becomes of this task.";
-    }
-  };
-
   /** An `archived` or `unarchived` entry in words, from its data, like `dependencySaid`. */
   const archiveSaid = (activity: TaskActivityView): string | null => {
     if (activity.kind === "archived") {
@@ -360,21 +378,6 @@ function reading(deps: TaskReadingDeps) {
     return read.cause === "manual"
       ? `Back on the board${read.with === null ? "" : ` with #${read.with.number}`}.`
       : `Back on the board: something new happened on it (${read.cause}).`;
-  };
-
-  /** A move kept as a value, in words: the status or the title it went from and to. */
-  const moveSaid = (activity: TaskActivityView): string | null => {
-    const moved = (from: string | null, to: string): string =>
-      `${from ?? "nothing"} -> ${to}`;
-    if (activity.kind === "status") {
-      const move = statusEntry(activity.data);
-      return move === undefined ? null : moved(move.from ?? null, move.to);
-    }
-    if (activity.kind === "title") {
-      const retitled = titleEntry(activity.data);
-      return retitled === undefined ? null : moved(retitled.from, retitled.to);
-    }
-    return null;
   };
 
   const entry = (activity: TaskActivityView): string => {
@@ -421,7 +424,11 @@ function visibleToWorker(
     const project = projects.get(source.projectId);
     return project === undefined || !project.archived;
   }
-  if (target.projectId == null || target.archivedAt != null) {
+  if (
+    target.projectId === null ||
+    target.projectId === undefined ||
+    (target.archivedAt !== null && target.archivedAt !== undefined)
+  ) {
     return false;
   }
   if (projects === undefined) {
@@ -545,18 +552,18 @@ export function readingTool(
                 .join("\n");
         const graph = [
           detail.dispatch ? dispatchText(detail.dispatch) : undefined,
-          (detail.ancestors ?? []).length === 0
+          !detail.ancestors || detail.ancestors.length === 0
             ? undefined
-            : `Part of: ${detail.ancestors!.map(refLine).join(" › ")}`,
-          (detail.children ?? []).length === 0
+            : `Part of: ${detail.ancestors.map((item) => refLine(item)).join(" › ")}`,
+          !detail.children || detail.children.length === 0
             ? undefined
-            : `Subtasks${detail.runsWithChildren === true ? " (independent Workers)" : " (its status comes from them)"}:\n${detail.children!.map(refLine).join("\n")}`,
-          (detail.dependsOn ?? []).length === 0
+            : `Subtasks${detail.runsWithChildren === true ? " (independent Workers)" : " (its status comes from them)"}:\n${detail.children.map((item2) => refLine(item2)).join("\n")}`,
+          !detail.dependsOn || detail.dependsOn.length === 0
             ? undefined
-            : `Waits for:\n${detail.dependsOn!.map(edgeLine).join("\n")}`,
-          (detail.dependents ?? []).length === 0
+            : `Waits for:\n${detail.dependsOn.map((item) => edgeLine(item)).join("\n")}`,
+          !detail.dependents || detail.dependents.length === 0
             ? undefined
-            : `Waited for by:\n${detail.dependents!.map(edgeLine).join("\n")}`,
+            : `Waited for by:\n${detail.dependents.map((item) => edgeLine(item)).join("\n")}`,
         ].filter((part) => part !== undefined);
         const away = archived(detail);
         const archivedPart =
@@ -894,7 +901,11 @@ function runTools(
           taskId: string,
           projectId: string | null | undefined,
         ): string => {
-          if (projectId == null || deps.projects === undefined) {
+          if (
+            projectId === null ||
+            projectId === undefined ||
+            deps.projects === undefined
+          ) {
             return "";
           }
           const project = deps.projects.get(projectId);
@@ -1353,7 +1364,7 @@ function runTools(
             throw new Error("Task changed. Retry the task.");
           }
           if (crossProject) {
-            requireDelegationDepth(board, current);
+            requireDelegationDepth(board.find.bind(board), current);
           }
           if (
             deps.projects &&

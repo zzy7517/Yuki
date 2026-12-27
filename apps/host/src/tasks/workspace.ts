@@ -125,7 +125,7 @@ export async function removeWorktree(
     return await takeAway(gitHere(git), input);
   } catch (error) {
     if (error instanceof WorktreeFailure) {
-      throw new Error(error.said);
+      throw new TypeError(error.said, { cause: error });
     }
     throw error;
   }

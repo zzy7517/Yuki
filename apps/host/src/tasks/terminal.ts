@@ -78,10 +78,10 @@ export class TaskTerminals {
   constructor(deps: TaskTerminalsDeps) {
     this.#deps = deps;
     this.#set = new TerminalSet({
-      onData: (id, text, end) => {
+      onData: (id, text, end): void => {
         this.#data(id, text, end);
       },
-      onExit: (id, code) => {
+      onExit: (id, code): void => {
         this.#exited(id, code);
       },
       ...(deps.open === undefined ? {} : { open: deps.open }),
@@ -191,7 +191,8 @@ export class TaskTerminals {
   dispose(): void {
     this.#disposed = true;
     this.#set.dispose();
-    for (const id of [...this.#known.keys()]) {
+    const knownIds = [...this.#known.keys()];
+    for (const id of knownIds) {
       this.#forget(id);
     }
   }

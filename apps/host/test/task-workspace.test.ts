@@ -377,7 +377,7 @@ describe("one file's diff", () => {
     "-line2",
     "+line2 changed",
     "+line3",
-    "\\ No newline at end of file",
+    String.raw`\ No newline at end of file`,
   ].join("\n")}\n`;
 
   it("reads the hunks of a modified file, with their heading and their counts", async () => {

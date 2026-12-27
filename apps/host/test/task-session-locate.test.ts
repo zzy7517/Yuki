@@ -226,21 +226,22 @@ describe("on-demand task session location and progressive disclosure", () => {
     );
     const codexTask = expectPresent(created[0]);
     const claudeTask = expectPresent(created[1]);
-    const backlogTask = expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          status: "backlog",
-          tasks: [
-            {
-              title: "Never started",
-              assignee: codexWorkerId,
-              description: "Still in backlog",
-            },
-          ],
-        })
-      ).tasks[0],
+    const createdTasks = await world.call<TaskResults["create"]>(
+      "tasks",
+      "create",
+      {
+        projectId: project.id,
+        status: "backlog",
+        tasks: [
+          {
+            title: "Never started",
+            assignee: codexWorkerId,
+            description: "Still in backlog",
+          },
+        ],
+      },
     );
+    const backlogTask = expectPresent(createdTasks.tasks[0]);
 
     await until(
       () => board.find(codexTask.id)?.status === "in_review",

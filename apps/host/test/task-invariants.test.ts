@@ -474,14 +474,15 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       initGitRepo(repoDir);
       const { project } = await world.project(repoDir);
       const worker = await world.agent("Worker", "claude");
-      const created = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Ask race", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Ask race", assignee: worker.id }],
+        },
       );
+      const created = expectPresent(createdTasks.tasks[0]);
       const board = world.host.product.tasks.board;
       board.update(
         created.id,
@@ -579,14 +580,15 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
 
       // 1. Moving out of blocked to todo / backlog / in_review cancels the pending question.
       for (const nextStatus of ["todo", "backlog", "in_review"] as const) {
-        const t = expectPresent(
-          (
-            await world.call<TaskResults["create"]>("tasks", "create", {
-              projectId: project.id,
-              tasks: [{ title: `Move to ${nextStatus}`, assignee: worker.id }],
-            })
-          ).tasks[0],
+        const createdTasks = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            tasks: [{ title: `Move to ${nextStatus}`, assignee: worker.id }],
+          },
         );
+        const t = expectPresent(createdTasks.tasks[0]);
         board.update(t.id, { status: "in_progress" }, USER);
         const run = runs.create(t.id, null, null, null, true);
         const view = await questions.ask({
@@ -609,22 +611,24 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       }
 
       // 2. Becoming a plan (even with a blocked child so derived status stays blocked) cancels the question.
-      const parent = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Becomes plan", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Becomes plan", assignee: worker.id }],
+        },
       );
-      const child = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Blocked child", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const parent = expectPresent(createdTasks2.tasks[0]);
+      const createdTasks3 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Blocked child", assignee: worker.id }],
+        },
       );
+      const child = expectPresent(createdTasks3.tasks[0]);
       board.update(parent.id, { status: "in_progress" }, USER);
       board.update(child.id, { status: "blocked" }, USER);
 
@@ -666,54 +670,58 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       const USER = { kind: "user" as const, agentId: null };
 
       // Shared cancelled dependency
-      const dep = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Cancelled dep", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Cancelled dep", assignee: worker.id }],
+        },
       );
+      const dep = expectPresent(createdTasks.tasks[0]);
 
       // V-55: task blocked by dependency_cancelled, then adopted as plan with a blocked child
-      const planTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Plan blocked by dep",
-                assignee: worker.id,
-                dependsOn: [{ task: dep.id }],
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Plan blocked by dep",
+              assignee: worker.id,
+              dependsOn: [{ task: dep.id }],
+            },
+          ],
+        },
       );
-      const blockedChild = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Blocked subtask", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const planTask = expectPresent(createdTasks2.tasks[0]);
+      const createdTasks3 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Blocked subtask", assignee: worker.id }],
+        },
       );
+      const blockedChild = expectPresent(createdTasks3.tasks[0]);
 
       // V-56: task blocked by dependency_cancelled, then archived
-      const archivedTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Archived blocked task",
-                assignee: worker.id,
-                dependsOn: [{ task: dep.id }],
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks4 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Archived blocked task",
+              assignee: worker.id,
+              dependsOn: [{ task: dep.id }],
+            },
+          ],
+        },
       );
+      const archivedTask = expectPresent(createdTasks4.tasks[0]);
 
       board.update(dep.id, { status: "cancelled" }, USER);
       board.blockOnCancelled(planTask.id);
@@ -749,28 +757,30 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
 
       // V-56: archivedTask stays archived and blocked (not resurrected to todo)
       // Note: removeDependency itself records a dependency entry on archivedTask, so test un-cancelling dep instead on a second archived task!
-      const dep2 = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Cancelled dep 2", assignee: worker.id }],
-          })
-        ).tasks[0],
+      const createdTasks5 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Cancelled dep 2", assignee: worker.id }],
+        },
       );
-      const archivedTask2 = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Archived blocked task 2",
-                assignee: worker.id,
-                dependsOn: [{ task: dep2.id }],
-              },
-            ],
-          })
-        ).tasks[0],
+      const dep2 = expectPresent(createdTasks5.tasks[0]);
+      const createdTasks6 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Archived blocked task 2",
+              assignee: worker.id,
+              dependsOn: [{ task: dep2.id }],
+            },
+          ],
+        },
       );
+      const archivedTask2 = expectPresent(createdTasks6.tasks[0]);
       board.update(dep2.id, { status: "cancelled" }, USER);
       board.blockOnCancelled(archivedTask2.id);
       board.archive(archivedTask2.id, USER);
@@ -994,34 +1004,36 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
       const workerA = await world.agent("WorkerA", "claude");
       const workerB = await world.agent("WorkerB", "claude");
 
-      const parentTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Parent task",
-                description: "PARENT_TASK_V53",
-                assignee: workerA.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Parent task",
+              description: "PARENT_TASK_V53",
+              assignee: workerA.id,
+            },
+          ],
+        },
       );
-      const peerTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Peer task",
-                description: "PEER_TASK_V53",
-                assignee: workerB.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const parentTask = expectPresent(createdTasks.tasks[0]);
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Peer task",
+              description: "PEER_TASK_V53",
+              assignee: workerB.id,
+            },
+          ],
+        },
       );
+      const peerTask = expectPresent(createdTasks2.tasks[0]);
 
       await world.follow(`tasks.${parentTask.id}`);
       await world.follow(`tasks.${peerTask.id}`);

@@ -540,7 +540,9 @@ export function conversationTools(
         ? undefined
         : conversations.get(task.conversationId);
     const run =
-      task.subtasks != null && task.runsWithChildren !== true
+      task.subtasks !== null &&
+      task.subtasks !== undefined &&
+      task.runsWithChildren !== true
         ? "does not run itself: its status is its subtasks'"
         : task.runStatus === null
           ? "never run"
@@ -755,7 +757,10 @@ export function conversationTools(
           }
           if (view === "open") {
             // Not finished, and not put away: neither is work under way.
-            if (task.archivedAt != null || standingOf(task) === undefined) {
+            if (
+              (task.archivedAt !== null && task.archivedAt !== undefined) ||
+              standingOf(task) === undefined
+            ) {
               return false;
             }
           } else {

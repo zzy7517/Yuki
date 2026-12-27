@@ -121,12 +121,12 @@ export function legacyHistory(
   let rows: AgentMessage[] = [];
   let at = 0;
   const flush = (): void => {
-    if (!rows.length) {
+    if (rows.length === 0) {
       return;
     }
     const { text, thinking, activity, process } = replyOf(rows);
     rows = [];
-    if (!text && !thinking && !process.length && !activity.length) {
+    if (!text && !thinking && process.length === 0 && activity.length === 0) {
       return;
     }
     add({
@@ -149,7 +149,7 @@ export function legacyHistory(
     if (session !== entry.session_id || message.role === "user") {
       flush();
     }
-    if (!rows.length) {
+    if (rows.length === 0) {
       at = entry.created_at;
     }
     session = entry.session_id;

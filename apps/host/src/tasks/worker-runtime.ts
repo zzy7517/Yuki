@@ -453,10 +453,15 @@ export function workerRuntime(
         targetMachineId,
         tier,
       );
-      const agentId =
-        dispatch.agentId !== undefined && dispatch.agentId !== ""
-          ? dispatch.agentId
-          : (await bindDispatch(bindings, dispatch, targetMachineId)).id;
+      let agentId = dispatch.agentId;
+      if (agentId === undefined || agentId === "") {
+        const selected = await bindDispatch(
+          bindings,
+          dispatch,
+          targetMachineId,
+        );
+        agentId = selected.id;
+      }
       const latest = projects.get(project.id);
       if (!latest || latest.archived) {
         throw new Error("Project changed. Retry the task.");
@@ -618,18 +623,18 @@ export function heterogeneousCandidates<
   main: { id?: string; runtime: string; model?: string | null },
 ): readonly T[] {
   const runtimes = usable.filter((c) => c.runtime !== main.runtime);
-  if (runtimes.length) {
+  if (runtimes.length > 0) {
     return runtimes;
   }
   const models = usable.filter(
     (c) => modelId(c.runtime, c.model) !== modelId(main.runtime, main.model),
   );
-  if (models.length) {
+  if (models.length > 0) {
     return models;
   }
   if (main.id !== undefined && main.id !== "") {
     const others = usable.filter((c) => c.agentId !== main.id);
-    if (others.length) {
+    if (others.length > 0) {
       return others;
     }
   }

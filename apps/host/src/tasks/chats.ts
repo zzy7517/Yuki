@@ -45,7 +45,7 @@ export function workspaceTaskLabels(
     string,
     { number: number; title: string; archived: boolean }
   >();
-  if (!taskIds.length) {
+  if (taskIds.length === 0) {
     return labels;
   }
   const rows = store.readAll(
@@ -94,7 +94,7 @@ export class TaskChats {
     }
     const task = this.tasks.get(taskId);
     if (!task) {
-      return;
+      return undefined;
     }
     const executor = executorOf(task);
 
@@ -103,7 +103,7 @@ export class TaskChats {
     const project =
       task.projectId === null ? undefined : this.projects.get(task.projectId);
     if (project === undefined) {
-      return;
+      return undefined;
     }
     const allDirs = effectiveDirectoriesOf(project);
     const directories = task.workspaces
@@ -118,7 +118,7 @@ export class TaskChats {
       directories.push(fallbackPrimary);
     }
     if (directories.length === 0) {
-      return;
+      return undefined;
     }
     const member =
       executor !== null &&
@@ -283,14 +283,15 @@ export class TaskChats {
     const chat = this.id(taskId);
     const timeline = this.engine.timeline;
     const reply =
-      chat &&
-      timeline
-        .active(chat)
-        .find(
-          (row) =>
-            taskMessageMeta(row.data).taskRunId === runId &&
-            row.agentId === actor.agentId,
-        );
+      chat !== undefined && chat !== ""
+        ? timeline
+            .active(chat)
+            .find(
+              (row) =>
+                taskMessageMeta(row.data).taskRunId === runId &&
+                row.agentId === actor.agentId,
+            )
+        : undefined;
     if (!reply) {
       return this.append(taskId, summary, actor, "steer", taskReportData(runId))
         .id;
@@ -380,8 +381,8 @@ export class TaskChats {
     }
     if (
       previous?.replyToId !== undefined &&
-      previous?.replyToId !== null &&
-      previous?.replyToId !== ""
+      previous.replyToId !== null &&
+      previous.replyToId !== ""
     ) {
       const original = timeline.get(previous.replyToId);
       if (original?.conversationId === conversationId) {

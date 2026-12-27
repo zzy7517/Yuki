@@ -326,7 +326,7 @@ export class WorkerMessageGuard {
     const cutoff =
       now -
       Math.max(WORKER_MESSAGE_BURST_WINDOW_MS, WORKER_MESSAGE_PAIR_WINDOW_MS);
-    while (this.#records.length > 0 && this.#records[0]!.at < cutoff) {
+    while ((this.#records[0]?.at ?? Infinity) < cutoff) {
       this.#records.shift();
     }
   }

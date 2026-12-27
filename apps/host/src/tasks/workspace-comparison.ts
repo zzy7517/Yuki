@@ -85,14 +85,12 @@ async function fetchRemote(
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
     /^[\w.][\w.-]*$/u.test(name),
   );
-  const remote =
-    target !== null && target !== ""
-      ? remotes.find((name) => target.startsWith(`${name}/`))
-      : where.remoteName !== undefined && where.remoteName !== ""
-        ? remotes.find((name) => name === where.remoteName)
-        : remotes.includes("origin")
-          ? "origin"
-          : remotes[0];
+  let remote = remotes.includes("origin") ? "origin" : remotes[0];
+  if (target !== null && target !== "") {
+    remote = remotes.find((name) => target.startsWith(`${name}/`));
+  } else if (where.remoteName !== undefined && where.remoteName !== "") {
+    remote = remotes.find((name) => name === where.remoteName);
+  }
   if (remote === undefined || remote === "") {
     return false;
   }
@@ -365,6 +363,8 @@ export async function compareCheckout(
   }
   return view;
 }
+const gone = (): Refusal =>
+  new Refusal("no_such_change", "No committed change for this path");
 
 export async function committedDiff(
   where: Repository,
@@ -376,8 +376,6 @@ export async function committedDiff(
   try {
     // The client token only detects stale rows. Never pass it to Git as a revision.
     const range = await resolve(where, saved, false, initial(saved));
-    const gone = (): Refusal =>
-      new Refusal("no_such_change", "No committed change for this path");
     if (!range || range.snapshot !== snapshot) {
       throw new Refusal("stale_comparison", "Refresh the comparison");
     }

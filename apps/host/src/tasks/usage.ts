@@ -6,14 +6,23 @@
  * custom price overrides immediately. Attributes rows directly by `task_run_id` / `task_id` when
  * recorded, falling back to `session_id` + run time window for legacy rows.
  */
-import type {
-  TaskModelUsage,
-  TaskRunStatus,
-  TaskRunUsage,
-  TaskUsageBrief,
-  TaskUsageView,
+import {
+  ACTIVE_RUN_STATUSES,
+  type TaskModelUsage,
+  type TaskRunUsage,
+  type TaskUsageBrief,
+  type TaskUsageView,
 } from "@yuki/client-contracts";
-import type { Row, Store } from "@yuki/host-core/store";
+import {
+  type Row,
+  type Store,
+  rowOf,
+  sqlText,
+  sqlNullableText,
+  sqlNumber,
+  sqlNullableNumber,
+  sqlLiteral,
+} from "@yuki/host-core/store";
 import {
   evaluateUsageRow,
   parseRawUsageRow,
@@ -23,24 +32,27 @@ import {
 } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
 
-interface RunRow {
-  id: string;
-  task_id: string;
-  agent_id: string | null;
-  executor_id: string | null;
-  status: TaskRunStatus;
-  session_id: string | null;
-  started_at: number | null;
-  finished_at: number | null;
-  created_at: number;
-}
+const readRun = rowOf({
+  id: sqlText,
+  task_id: sqlText,
+  agent_id: sqlNullableText,
+  executor_id: sqlNullableText,
+  status: sqlLiteral(
+    ...ACTIVE_RUN_STATUSES,
+    "completed",
+    "failed",
+    "interrupted",
+  ),
+  session_id: sqlNullableText,
+  started_at: sqlNullableNumber,
+  finished_at: sqlNullableNumber,
+  created_at: sqlNumber,
+});
+type RunRow = ReturnType<typeof readRun>;
 
 let defaultCatalog: PriceCatalog | undefined;
 function fallbackCatalog(): PriceCatalog {
-  if (defaultCatalog === undefined) {
-    defaultCatalog = new PriceCatalog();
-  }
-  return defaultCatalog;
+  return (defaultCatalog ??= new PriceCatalog());
 }
 
 /** Return `[taskId, ...allDescendantIds]` when `includeSubtasks` is true, else `[taskId]`. */
@@ -86,7 +98,8 @@ function loadRunsAndUsage(
     return { runs: [], usageRows: [] };
   }
   const placeholders = taskIds.map(() => "?").join(", ");
-  const runs = store.all(
+  const runs = store.readAll(
+    readRun,
     `SELECT r.id, r.task_id, r.agent_id, t.assignee_agent AS executor_id,
             r.status, r.session_id, r.started_at, r.finished_at, r.created_at
      FROM task_run r
@@ -94,7 +107,7 @@ function loadRunsAndUsage(
      WHERE r.task_id IN (${placeholders}) AND r.session_id IS NOT NULL
      ORDER BY r.created_at ASC, r.id ASC`,
     ...taskIds,
-  ) as unknown as RunRow[];
+  );
 
   const sessionIds = [
     ...new Set(

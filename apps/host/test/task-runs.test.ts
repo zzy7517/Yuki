@@ -224,7 +224,13 @@ const finishes =
 const holds: Act = async (turn) => {
   turn.say("Working.");
   await new Promise<void>((resolve) => {
-    turn.signal.addEventListener("abort", () => resolve(), { once: true });
+    turn.signal.addEventListener(
+      "abort",
+      () => {
+        resolve();
+      },
+      { once: true },
+    );
   });
 };
 
@@ -238,7 +244,13 @@ function waitFor(turn: ScriptedTurn, what: Promise<void>): Promise<void> {
   return Promise.race([
     what,
     new Promise<void>((resolve) => {
-      turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      turn.signal.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
     }),
   ]);
 }
@@ -543,15 +555,17 @@ async function yard(options: {
   }
   const { project } = await world.project(repo);
   const conversation = await world.conversation(project.id, [agent.id]);
-  const task = async (fields: Record<string, unknown>) =>
-    expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: conversation.id,
-          tasks: [{ assignee: agent.id, ...fields }],
-        })
-      ).tasks[0],
+  const task = async (fields: Record<string, unknown>) => {
+    const createdTasks = await world.call<TaskResults["create"]>(
+      "tasks",
+      "create",
+      {
+        conversationId: conversation.id,
+        tasks: [{ assignee: agent.id, ...fields }],
+      },
     );
+    return expectPresent(createdTasks.tasks[0]);
+  };
   return { world, repo, agent, others, project, conversation, task };
 }
 
@@ -694,7 +708,7 @@ const GIT_REFUSED =
 /** A git stopped for its time running out: told apart from any other refusal. */
 const GIT_TIMED_OUT = "Git did not answer in time.";
 /** What the worktree starts at is not in the repository: said so, naming it. */
-const NO_BASE = (base: string) =>
+const noBase = (base: string) =>
   `The worktree could not be made: what it starts at, ${base}, is not in the repository. Git's own words are in the host's log.`;
 /** Why a run could not start on its runtime, as the timeline reads it. */
 const NOT_INSTALLED = "Claude Code is not installed on this machine";
@@ -733,8 +747,9 @@ describe("one execution flow for single-agent conversations", () => {
       try {
         const made =
           kind === "task" ? await task({ title: "Start" }) : undefined;
-        const conversationId = made
-          ? expectPresent((await page(world, made.id)).executionConversationId)
+        const created = made ? await page(world, made.id) : undefined;
+        const conversationId = created
+          ? expectPresent(created.executionConversationId)
           : conversation.id;
         await world.follow(`conversations.${conversationId}`);
         const timeline = () => world.timeline(conversationId);
@@ -843,7 +858,7 @@ describe("a task's execution chat", () => {
       const observed: string[] = [];
       const off = board.onChange(({ taskId }) => {
         if (taskId === made.id) {
-          observed.push(board.find(taskId)?.status ?? "");
+          observed.push(board.detail(taskId)?.status ?? "");
         }
       });
       world.host.store.run(`CREATE TEMP TRIGGER refuse_report BEFORE UPDATE OF reported ON task_run
@@ -853,7 +868,7 @@ describe("a task's execution chat", () => {
       });
       expect(rejected.refused).toBe(true);
       expect(rejected.text).toContain("report refused");
-      expect(board.find(made.id)?.status).toBe("in_progress");
+      expect(board.detail(made.id)?.status).toBe("in_progress");
       expect(observed).toEqual([]);
       expect(heldTask(world, made.id)?.status).toBe("in_progress");
 
@@ -905,9 +920,8 @@ describe("a task's execution chat", () => {
       });
       try {
         const made = await task({ title: "Prepare prompts" });
-        const chat = expectPresent(
-          (await page(world, made.id)).executionConversationId,
-        );
+        const taskPage = await page(world, made.id);
+        const chat = expectPresent(taskPage.executionConversationId);
         await world.follow(`conversations.${chat}`);
         const run = await runIs(world, made.id, "completed");
         await taskIs(world, made.id, "in_review");
@@ -969,9 +983,8 @@ describe("a task's execution chat", () => {
     });
     try {
       const made = await task({ title: "Check the configuration" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await taskIs(world, made.id, "in_review");
       await world.follow(`conversations.${chat}`);
       const active = world
@@ -1164,9 +1177,8 @@ describe("a task's execution chat", () => {
       });
       try {
         const made = await task({ title: "First request" });
-        const chat = expectPresent(
-          (await page(world, made.id)).executionConversationId,
-        );
+        const taskPage = await page(world, made.id);
+        const chat = expectPresent(taskPage.executionConversationId);
         await world.follow(`conversations.${chat}`);
         const first = await runIs(world, made.id, "running");
         await turnUnderWay(world, expectPresent(first.sessionId));
@@ -1220,9 +1232,8 @@ describe("a task's execution chat", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const first = await runIs(world, made.id, "running");
       await turnUnderWay(world, expectPresent(first.sessionId));
@@ -1278,9 +1289,8 @@ describe("a task's execution chat", () => {
         dataDir: world.dataDir,
         runtimes: registryOf(claude(ada.turn)),
       });
-      const id = expectPresent(
-        (await page(next, task.id)).executionConversationId,
-      );
+      const taskPage = await page(next, task.id);
+      const id = expectPresent(taskPage.executionConversationId);
       await next.follow(`conversations.${id}`);
       expect(next.members(id)).toEqual([]);
       expect(next.timeline(id).map((m) => m.text)).toEqual([
@@ -1359,9 +1369,8 @@ describe("a task's execution chat", () => {
       );
       await world.halt();
       next = await World.start({ dataDir: world.dataDir, runtimes });
-      const chat = expectPresent(
-        (await page(next, made.id)).executionConversationId,
-      );
+      const taskPage = await page(next, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await next.follow(`conversations.${chat}`);
       await next.follow(`conversations.${conversation.id}`);
       expect(next.timeline(conversation.id)).toEqual(reports);
@@ -1401,18 +1410,18 @@ describe("a task's execution chat", () => {
       plain: true,
     });
     try {
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            status: "backlog",
-            tasks: [{ title: "Files", assignee: agent.id }],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          status: "backlog",
+          tasks: [{ title: "Files", assignee: agent.id }],
+        },
       );
-      const id = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const made = expectPresent(createdTasks.tasks[0]);
+      const taskPage = await page(world, made.id);
+      const id = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${id}`);
       const draft = await uploadTaskFile(world, id, "draft.txt");
       const remove = (conversationId: string) =>
@@ -2018,9 +2027,8 @@ describe("a task's run", () => {
       .mockResolvedValue(false);
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, expectPresent(run.sessionId));
@@ -2077,8 +2085,9 @@ describe("a task's run", () => {
         await peer.greeted;
         const made =
           kind === "task" ? await task({ title: "Start" }) : undefined;
-        const conversationId = made
-          ? expectPresent((await page(world, made.id)).executionConversationId)
+        const created = made ? await page(world, made.id) : undefined;
+        const conversationId = created
+          ? expectPresent(created.executionConversationId)
           : conversation.id;
         if (!made) {
           await world.send({ conversationId, text: "Start" });
@@ -2140,9 +2149,8 @@ describe("a task's run", () => {
     const stop = vi.spyOn(world.host.product.sessions, "stop");
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, expectPresent(run.sessionId));
       await world.sendTask(made.id, { text: "Later", mode: "queue" });
@@ -2282,9 +2290,8 @@ describe("a task's run", () => {
         title: "Sidebar cleanup",
         description: "Start.",
       });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, expectPresent(run.sessionId));
@@ -2385,9 +2392,8 @@ describe("a task's run", () => {
         title: "Investigate slow queries",
         description: "Check Prometheus metrics.",
       });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, expectPresent(run.sessionId));
@@ -2590,9 +2596,8 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "completed");
       expect(run).toMatchObject({ nudged: false, error: null });
@@ -2783,13 +2788,12 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await taskIs(world, made.id, "in_review");
       const active = expectPresent(
-        world.timeline(chat).find((row) => row.data.taskReport),
+        world.timeline(chat).find((row) => row.data.taskReport === true),
       );
       expect(active.text).toBe("Ready.");
       closing.open();
@@ -2813,7 +2817,8 @@ describe("a task's run", () => {
         });
       const details = () =>
         history({ aroundMessageId: report.id, limit: 1, includeProcess: true });
-      const full = expectPresent((await details()).messages[0]);
+      const historyPage = await details();
+      const full = expectPresent(historyPage.messages[0]);
       expect(full).toEqual(world.host.product.engine.timeline.get(report.id));
       expect(full.data.process).toEqual(
         expect.arrayContaining([{ type: "text", text: "Closing." }]),
@@ -2837,11 +2842,10 @@ describe("a task's run", () => {
         "Yes.",
       ]);
       expect(live[1]).toEqual(report);
-      expect(
-        (await history({ beforeSeq: expectPresent(live[2]).seq })).messages.at(
-          -1,
-        ),
-      ).toEqual(report);
+      const historyPage2 = await history({
+        beforeSeq: expectPresent(live[2]).seq,
+      });
+      expect(historyPage2.messages.at(-1)).toEqual(report);
       expect((await details()).messages).toEqual([full]);
       await world.sendTask(made.id, { text: "What changed?" });
       await runIs(world, made.id, "completed", 2);
@@ -2898,9 +2902,8 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await world.follow("inbox");
       const review = () =>
@@ -2964,9 +2967,8 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Review the migration" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "completed");
       expect(run.nudged).toBe(true);
@@ -3009,9 +3011,8 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Review" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "failed");
       expect(world.timeline(chat).at(-1)?.data.code).toBe("pi_no_answer");
@@ -3049,7 +3050,13 @@ describe("a task's run", () => {
     const pi = model(async (turn) => {
       turn.think("Considering.");
       await new Promise<void>((resolve) => {
-        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+        turn.signal.addEventListener(
+          "abort",
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
       });
     });
     const { world, task } = await yard({
@@ -3247,9 +3254,8 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "completed");
       const sent = await world.sendTask(made.id, { text: "Also in French" });
@@ -3291,9 +3297,8 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const conversationId = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const conversationId = expectPresent(taskPage.executionConversationId);
       await runIs(world, made.id, "failed");
       await world.call("tasks", "update", {
         taskId: made.id,
@@ -3326,9 +3331,8 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "completed");
       await world.sendTask(made.id, { text: "Also in French" });
@@ -3391,9 +3395,8 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Continue" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       const before = await runIs(world, made.id, "completed");
       const { agent: binding } = await world.call<
@@ -3427,9 +3430,8 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "failed");
       const failed = expectPresent(world.timeline(chat).at(-1));
@@ -3664,11 +3666,10 @@ describe("runs by hand", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       await runIs(world, made.id, "running");
+      const currentTask = expectPresent(heldTask(world, made.id));
       await refused(
         world.call("conversations", "switchTaskAgent", {
-          conversationId: expectPresent(
-            expectPresent(heldTask(world, made.id)).executionConversationId,
-          ),
+          conversationId: expectPresent(currentTask.executionConversationId),
           previousAgentId: expectPresent(made.assigneeAgentId),
           agentId: expectPresent(made.assigneeAgentId),
         }),
@@ -3916,7 +3917,8 @@ describe("the queue", () => {
         title: "Downstream",
         dependsOn: [{ task: "#1" }],
       });
-      const first = expectPresent((await page(world, downstream.id)).runs[0]);
+      const taskPage = await page(world, downstream.id);
+      const first = expectPresent(taskPage.runs[0]);
       await world.call("tasks", "interrupt", {
         taskId: downstream.id,
         runId: first.id,
@@ -4143,9 +4145,8 @@ describe("the queue", () => {
         dependsOn: [{ task: "#1" }],
       });
       await page(before.world, held.id);
-      const waitingChat = expectPresent(
-        (await page(before.world, waiting.id)).executionConversationId,
-      );
+      const taskPage = await page(before.world, waiting.id);
+      const waitingChat = expectPresent(taskPage.executionConversationId);
       await runIs(before.world, held.id, "running");
       await until(
         () => runOf(before.world, waiting.id)?.queueReason === "waiting_deps",
@@ -4478,9 +4479,8 @@ describe("the queue", () => {
         dependsOn: [{ task: "#1" }],
       });
       await page(world, dep.id);
-      const stoppedChat = expectPresent(
-        (await page(world, stoppedTask.id)).executionConversationId,
-      );
+      const taskPage = await page(world, stoppedTask.id);
+      const stoppedChat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${stoppedChat}`);
       await runIs(world, dep.id, "running");
       await until(
@@ -4522,9 +4522,8 @@ describe("the queue", () => {
           return { mcpServers: "refused" };
         });
       const failTask = await task({ title: "Fail on start" });
-      const failChat = expectPresent(
-        (await page(world, failTask.id)).executionConversationId,
-      );
+      const taskPage2 = await page(world, failTask.id);
+      const failChat = expectPresent(taskPage2.executionConversationId);
       await world.follow(`conversations.${failChat}`);
       await runIs(world, failTask.id, "starting");
       await world.host.product.tasks.board.postMessage(
@@ -4618,9 +4617,8 @@ describe("the queue", () => {
           return "";
         });
       const target = await task({ title: "Late pre-start input" });
-      const chat = expectPresent(
-        (await page(world, target.id)).executionConversationId,
-      );
+      const taskPage = await page(world, target.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await memoryEntered.wait;
       await world.host.product.tasks.board.postMessage(
@@ -4651,9 +4649,8 @@ describe("the queue", () => {
         dependsOn: [{ task: `#${depTask.number}` }],
       });
       await page(world, depTask.id);
-      const legacyChat = expectPresent(
-        (await page(world, legacyTask.id)).executionConversationId,
-      );
+      const taskPage2 = await page(world, legacyTask.id);
+      const legacyChat = expectPresent(taskPage2.executionConversationId);
       await world.follow(`conversations.${legacyChat}`);
       await until(
         () => runOf(world, legacyTask.id)?.queueReason === "waiting_deps",
@@ -4925,12 +4922,9 @@ describe("the worktree", () => {
       expect(heldTask(world, second.id)?.workspace.branch).toBe(
         "yuki/test-login",
       );
+      const currentRun = expectPresent(runOf(world, second.id));
       expect(
-        git(
-          expectPresent(expectPresent(runOf(world, second.id)).workspace),
-          "rev-parse",
-          "HEAD",
-        ),
+        git(expectPresent(currentRun.workspace), "rev-parse", "HEAD"),
       ).toBe(git(repo, "rev-parse", marked));
       expect(
         worktrees(repo)
@@ -6067,7 +6061,7 @@ describe("the host's tools", () => {
       const finish = latch();
       const probing = latch();
       const resume = latch();
-      let worker: Tools | undefined;
+      let worker: Tools | undefined = undefined;
       const ada = model(async (turn, tools) => {
         worker = served(tools);
         await holdsUntil(turn, finish);
@@ -6636,15 +6630,16 @@ describe("the host's tools", () => {
       await page(world, childFromWorker.id);
       await runIs(world, childFromWorker.id, "completed");
 
-      const childFromRpc = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            parent: expectPresent(legacyLocal).id,
-            status: "backlog",
-            tasks: [{ title: "RPC Subtask", assignee: agent.id }],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          parent: expectPresent(legacyLocal).id,
+          status: "backlog",
+          tasks: [{ title: "RPC Subtask", assignee: agent.id }],
+        },
       );
+      const childFromRpc = expectPresent(createdTasks.tasks[0]);
       expect(childFromRpc.workspace.mode).toBe("worktree");
 
       // Legacy local task can continue conversing (follow-up turn in the same local workspace),
@@ -7066,21 +7061,22 @@ describe("the host's tools", () => {
 
       // Free chat delivery and its explicitly enabled review still work.
       const { conversation } = await world.freeChat("Free");
-      const again = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: conversation.id,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Wave",
-                description: "Wave goodbye.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: conversation.id,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Wave",
+              description: "Wave goodbye.",
+              assignee: agent.id,
+            },
+          ],
+        },
       );
+      const again = expectPresent(createdTasks.tasks[0]);
       madeBy(world, again, maker);
       await page(world, again.id);
       const run = await runIs(world, again.id, "completed", 0);
@@ -7131,21 +7127,22 @@ describe("the host's tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Fix chat timeline",
-                description: "Fix both bugs.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Fix chat timeline",
+              description: "Fix both bugs.",
+              assignee: agent.id,
+            },
+          ],
+        },
       );
+      const made = expectPresent(createdTasks.tasks[0]);
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
@@ -7263,21 +7260,22 @@ describe("the host's tools", () => {
         "leader first turn to settle",
       );
 
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Investigate prod switch",
-                description: "Check whether the boost switch is enabled.",
-                assignee: executor.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Investigate prod switch",
+              description: "Check whether the boost switch is enabled.",
+              assignee: executor.id,
+            },
+          ],
+        },
       );
+      const made = expectPresent(createdTasks.tasks[0]);
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
@@ -7374,21 +7372,22 @@ describe("the host's tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Enable switch cleanly",
-                description: "Turn on prod switch.",
-                assignee: executor.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Enable switch cleanly",
+              description: "Turn on prod switch.",
+              assignee: executor.id,
+            },
+          ],
+        },
       );
+      const made = expectPresent(createdTasks.tasks[0]);
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
 
@@ -7458,21 +7457,22 @@ describe("the host's tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Roll out boost switch",
-                description: "Open PR and roll out.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Roll out boost switch",
+              description: "Open PR and roll out.",
+              assignee: agent.id,
+            },
+          ],
+        },
       );
+      const made = expectPresent(createdTasks.tasks[0]);
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
 
@@ -8232,13 +8232,13 @@ describe("a worktree that could not be made", () => {
       const done = await runIs(world, first.id, "completed");
       expect(await runIs(world, named.id, "failed")).toMatchObject({
         sessionId: null,
-        error: NO_BASE("no-such-branch"),
+        error: noBase("no-such-branch"),
       });
       const activity = world.host.product.tasks.board
         .activity(named.id)
         .find((row) => row.kind === "run_failed");
       expect(activity).toMatchObject({
-        body: NO_BASE("no-such-branch"),
+        body: noBase("no-such-branch"),
         data: { failureSource: "worktree" },
       });
       const chat = expectPresent(
@@ -8247,7 +8247,7 @@ describe("a worktree that could not be made", () => {
       await world.follow(`conversations.${chat}`);
       const reply = world.timeline(chat).find((row) => row.status === "failed");
       expect(reply).toMatchObject({
-        text: NO_BASE("no-such-branch"),
+        text: noBase("no-such-branch"),
         data: { failureSource: "worktree" },
       });
       expect(JSON.stringify([activity, reply])).not.toContain(
@@ -8316,9 +8316,8 @@ describe("a parent's worktree", () => {
       // A task that ran before it was given a subtask has a worktree of its own.
       const parent = await task({ title: "Parent", description: "Oversee." });
       await page(world, parent.id);
-      const worktree = expectPresent(
-        (await runIs(world, parent.id, "completed")).workspace,
-      );
+      const taskRun = await runIs(world, parent.id, "completed");
+      const worktree = expectPresent(taskRun.workspace);
       const { tasks: children } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -8673,16 +8672,18 @@ async function pair(options: {
   const task = async (
     fields: Record<string, unknown>,
     args: Record<string, unknown> = {},
-  ) =>
-    expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: conversation.id,
-          tasks: [{ assignee: agent.id, ...fields }],
-          ...args,
-        })
-      ).tasks[0],
+  ) => {
+    const createdTasks = await world.call<TaskResults["create"]>(
+      "tasks",
+      "create",
+      {
+        conversationId: conversation.id,
+        tasks: [{ assignee: agent.id, ...fields }],
+        ...args,
+      },
     );
+    return expectPresent(createdTasks.tasks[0]);
+  };
   return {
     world,
     web,
@@ -8827,10 +8828,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       );
       expect(existsSync(webAt)).toBe(false);
       expect(existsSync(apiAt)).toBe(false);
+      const currentTask = expectPresent(heldTask(world, made.id));
       expect(
-        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
-          (one) => one.branch,
-        ),
+        expectPresent(currentTask.workspaces).map((one) => one.branch),
       ).toEqual([branch, branch]);
     } finally {
       await world.stop();
@@ -8857,10 +8857,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
           { name: api.name, cwd: api.path, branch: null },
         ]),
       );
+      const currentTask = expectPresent(heldTask(world, made.id));
       expect(
-        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
-          (one) => one.path,
-        ),
+        expectPresent(currentTask.workspaces).map((one) => one.path),
       ).toEqual([null, null]);
     } finally {
       await world.stop();
@@ -8957,21 +8956,23 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
     try {
       // The API repository alone has the requested name already.
       git(api.path, "branch", "yuki/update-schema");
-      const made = async (args: Record<string, unknown>) =>
-        expectPresent(
-          (
-            await world.call<TaskResults["create"]>("tasks", "create", {
-              tasks: [
-                {
-                  title: "Builds on it",
-                  branchSlug: "update-schema",
-                  assignee: agent.id,
-                },
-              ],
-              ...args,
-            })
-          ).tasks[0],
+      const made = async (args: Record<string, unknown>) => {
+        const createdTasks = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            tasks: [
+              {
+                title: "Builds on it",
+                branchSlug: "update-schema",
+                assignee: agent.id,
+              },
+            ],
+            ...args,
+          },
         );
+        return expectPresent(createdTasks.tasks[0]);
+      };
       const first = await made({ conversationId: conversation.id });
       await page(world, first.id);
       await runIs(world, first.id, "completed");
@@ -8995,10 +8996,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       });
       await page(world, second.id);
       await runIs(world, second.id, "completed");
+      const currentTask = expectPresent(heldTask(world, second.id));
       expect(
-        expectPresent(expectPresent(heldTask(world, second.id)).workspaces).map(
-          (one) => one.base,
-        ),
+        expectPresent(currentTask.workspaces).map((one) => one.base),
       ).toEqual(["yuki/update-schema", marked]);
 
       // One whose dependency works in the first directory alone starts there from its branch, and
@@ -9028,10 +9028,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       });
       await page(world, fourth.id);
       await runIs(world, fourth.id, "completed");
+      const currentTask2 = expectPresent(heldTask(world, fourth.id));
       expect(
-        expectPresent(expectPresent(heldTask(world, fourth.id)).workspaces).map(
-          (one) => one.base,
-        ),
+        expectPresent(currentTask2.workspaces).map((one) => one.base),
       ).toEqual([fallbackBranch(third), null]);
     } finally {
       await world.stop();
@@ -9096,28 +9095,28 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
           agentIds: [agent.id],
         },
       );
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: conversation.id,
-            tasks: [
-              {
-                title: "One repository",
-                branchSlug: "update-schema",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: conversation.id,
+          tasks: [
+            {
+              title: "One repository",
+              branchSlug: "update-schema",
+              assignee: agent.id,
+            },
+          ],
+        },
       );
+      const made = expectPresent(createdTasks.tasks[0]);
       await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
       expect(run.error).toBeNull();
       const marked = "yuki/update-schema-2";
+      const currentTask = expectPresent(heldTask(world, made.id));
       expect(
-        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
-          (one) => one.branch,
-        ),
+        expectPresent(currentTask.workspaces).map((one) => one.branch),
       ).toEqual(["yuki/update-schema", marked]);
       expect(
         worktrees(webDir)
@@ -9360,9 +9359,8 @@ describe("a task's question to the user", () => {
     try {
       await world.follow("inbox");
       const made = await task({ title: "Greet" });
-      const chat = expectPresent(
-        (await page(world, made.id)).executionConversationId,
-      );
+      const taskPage = await page(world, made.id);
+      const chat = expectPresent(taskPage.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await until(
         () =>
@@ -10248,7 +10246,7 @@ describe("a task's question to the user", () => {
       await world.sendTask(made.id, { text: "Use greeting.txt." });
       await until(
         () =>
-          (expectPresent(under).steered ?? []).some((words) =>
+          expectPresent(under).steered.some((words) =>
             words.includes("Use greeting.txt."),
           ),
         "the comment to reach the run",
@@ -10401,9 +10399,8 @@ it("keeps a replacement branch when the checkout has changed since the last run"
   try {
     const made = await task({ title: "Rename" });
     await page(world, made.id);
-    const cwd = expectPresent(
-      (await runIs(world, made.id, "completed")).workspace,
-    );
+    const taskRun = await runIs(world, made.id, "completed");
+    const cwd = expectPresent(taskRun.workspace);
     const original = git(cwd, "branch", "--show-current");
     git(cwd, "branch", "-m", "my-work");
     git(repo, "branch", original);
@@ -10461,9 +10458,8 @@ it.each(["renamed", "switched"])(
         branchSlug: "add-login",
       });
       await page(world, first.id);
-      const cwd = expectPresent(
-        (await runIs(world, first.id, "completed")).workspace,
-      );
+      const taskRun = await runIs(world, first.id, "completed");
+      const cwd = expectPresent(taskRun.workspace);
       const {
         tasks: [follow],
       } = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -10679,8 +10675,8 @@ describe("attached Bug Review", () => {
         expect(done.bugReview?.phase).toBe(inside ? "passed" : "escalated");
         expect(
           done.bugReview?.conversationId !== undefined &&
-            done.bugReview?.conversationId !== null &&
-            done.bugReview?.conversationId !== "",
+            done.bugReview.conversationId !== null &&
+            done.bugReview.conversationId !== "",
         ).toBe(inside);
       } finally {
         await world.stop();

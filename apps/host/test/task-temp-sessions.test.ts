@@ -651,17 +651,14 @@ describe("task temporary sessions", () => {
       const s2PostSwitchTurn = expectPresent(turns.at(-1));
       expect(s2PostSwitchTurn.cwd).toBe(wt1);
       expect(s2PostSwitchTurn.mcpCount).toBe(0);
-      expect(
-        expectPresent(
-          expectPresent(
-            section<MemberView[]>(
-              world.client,
-              `conversations.${s2.conversationId}`,
-              "members",
-            ),
-          )[0],
-        ).sessionId,
-      ).not.toBe(s2SessionId);
+      const members = section<MemberView[]>(
+        world.client,
+        `conversations.${s2.conversationId}`,
+        "members",
+      );
+      expect(expectPresent(expectPresent(members)[0]).sessionId).not.toBe(
+        s2SessionId,
+      );
 
       // Verify Task 1's main execution chat, executor, and task status were NEVER modified!
       const mainDetailAfter = expectPresent(

@@ -14,69 +14,63 @@
  *   its subtasks moved, and so would the page of a task whose dependency was retitled. An
  *   announcement that changes nothing sends no frame.
  */
-import type { MessageRecord, Conversations } from "../conversations/store";
-import type { TaskChats } from "./chats";
 import {
-  type AttachmentView,
-  type BoardTaskDetail,
-  type BoardTaskStatus,
-  type BoardTaskView,
-  type CommentDelivery,
-  type TaskActivityKind,
-  type TaskActivityView,
   type TaskActor,
-  type TaskArchivedFilter,
-  type TaskArtifactEntry,
-  type TaskArtifactRef,
-  type TaskBaseBranch,
-  type TaskBaseSyncView,
-  type TaskDependencyView,
+  type BoardTaskStatus,
+  type AttachmentView,
   type TaskRefView,
-  type TaskUsageBrief,
   type TaskWaitView,
-  type TaskWorkspaceMode,
-  artifactData,
-  commentEntry,
-  commentForExecutor,
-  executorOf,
+  type TaskDependencyView,
+  type BoardTaskView,
   deriveTaskNextAction,
-  statusData,
+  type TaskArchivedFilter,
+  type BoardTaskDetail,
+  type TaskActivityView,
+  type TaskWorkspaceMode,
+  type CommentDelivery,
+  commentForExecutor,
+  commentEntry,
+  executorOf,
   statusEntry,
+  type TaskActivityKind,
+  type TaskBaseSyncView,
+  statusData,
+  type TaskArtifactEntry,
+  artifactData,
+  type TaskBaseBranch,
 } from "@yuki/client-contracts";
-import { type Agents, scopedModel } from "../agents";
-import type { Attachments } from "../attachments";
-
-import type { ProjectRecord, Projects } from "../projects";
-import type { Store } from "@yuki/host-core/store";
-import { Refusal } from "@yuki/host-core/wire";
-
-import { taskNumberIn } from "@yuki/reposcan";
-import { resolveAssignee } from "./assignee";
+import type { MessageRecord } from "../conversations/store";
+import type { TaskRecord, TaskInboxActivity } from "./store";
 import {
-  baseTaskNumber,
-  requireProbedPlacement,
-  taskTitle,
-  type DependencyInput,
-  type NewTaskInput,
-  type TaskPlacement,
-} from "./creation";
-import {
-  branchKnown,
-  checkNewDependency,
-  nameOf,
-  requireTask,
+  type GraphTask,
   TaskGraph,
   type GraphEdge,
-  type GraphTask,
+  branchKnown,
+  nameOf,
+  requireTask,
+  checkNewDependency,
 } from "./graph";
-import { viewOf as runViewOf, type TaskRunStore } from "./runs";
 import {
-  checkedTaskStatus,
   finished,
   startingStatus,
   workable,
+  checkedTaskStatus,
 } from "./status";
-import type { TaskInboxActivity, TaskRecord, TaskStore } from "./store";
+import type { TaskBoardDeps } from "./board-dependencies";
+import {
+  legacyBase,
+  planAssignment,
+  firstAssigneeMachine,
+  projectPlacement,
+  type TaskPlacement,
+  type NewTaskInput,
+  requireProbedPlacement,
+  baseTaskNumber,
+  type DependencyInput,
+  taskTitle,
+} from "./creation";
+import { Refusal } from "@yuki/host-core/wire";
+import { viewOf as runViewOf } from "./runs";
 
 /** What the system writes on a parent's status it found stale and made again (`reconcile`). */
 const RECOMPUTED = "recomputed";
@@ -153,50 +147,6 @@ interface Fields {
   descriptionAttachments?: AttachmentView[];
   status?: BoardTaskStatus;
   pinned?: boolean;
-}
-
-interface TaskBoardDeps {
-  chats: Pick<
-    TaskChats,
-    "report" | "append" | "runEvent" | "id" | "updateRequest"
-  >;
-  /** The transaction the rows are written in: a task and the activity it leaves are one write. */
-  store: Pick<Store, "transaction" | "afterCommit">;
-  usageBrief?:
-    | ((taskId: string, includeSubtasks: boolean) => TaskUsageBrief | null)
-    | undefined;
-  tasks: TaskStore;
-  reviews?: import("./bug-review").BugReviews;
-  /** The files a comment carries: the ones it claims, and the ones it has already. */
-  attachments: Attachments;
-  /** Persistent artifacts published for tasks, projected into `BoardTaskDetail.artifacts`. */
-  artifacts?: { ofTask: (taskId: string) => TaskArtifactRef[] } | undefined;
-  /** The runs of tasks (`runs.ts`): what a page lists, and whether one is still going. */
-  runs: Pick<TaskRunStore, "ofTask" | "openOf" | "get">;
-  conversations: Pick<Conversations, "get" | "participants">;
-  /** The project a task belongs to, and the directories it may work in. */
-  projects: Pick<
-    Projects,
-    | "get"
-    | "require"
-    | "directory"
-    | "resolveGitWorkspaces"
-    | "touchMachineUsed"
-  >;
-  /** Primary machine id (for resolving agents without explicit machineId). */
-  primaryMachineId?: string | undefined;
-  /** Who an assignee is: the caller names it, the task keeps the agent's id. */
-  agents: Pick<Agents, "get" | "list">;
-  /**
-   * Whether an agent may execute a task in a project: throws (a `Refusal`) where it runs on
-   * another machine than the project does, or the project's SSH host is not linked. Asked of every
-   * executor as the user makes tasks, before anything is written.
-   */
-  executorFits?: ((agentId: string, projectId: string) => void) | undefined;
-  /** Called once a task transitions to `done`. */
-  onCompleted?: ((task: TaskRecord) => void) | undefined;
-  /** Whether the task currently has an unanswered user question. */
-  hasOpenQuestion?: ((taskId: string) => boolean) | undefined;
 }
 
 /** A task as the graph needs it. */
@@ -481,15 +431,10 @@ export class TaskBoard {
         return { base: task.baseBranch, baseTaskNumber: task.baseTaskNumber };
       }
       if (task.baseBranch !== null) {
-        // Legacy records stored a task reference as its old default branch.
-        const number = taskNumberIn(task.baseBranch);
-        if (number === undefined) {
-          return { base: task.baseBranch };
-        }
-        const upstream = this.find(`#${number}`);
-        const branch =
-          upstream && branchKnown(graphTaskOf(upstream), directoryId);
-        return { base: branch ?? task.baseBranch, baseTaskNumber: number };
+        return legacyBase(task.baseBranch, (number) => {
+          const upstream = this.find(`#${number}`);
+          return upstream && branchKnown(graphTaskOf(upstream), directoryId);
+        });
       }
     }
     const derived = this.graph().derivedBase(task.id, directoryId);
@@ -566,83 +511,12 @@ export class TaskBoard {
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
-    const resolveForProject = (project: ProjectRecord): TaskPlacement => {
-      const asked = [...new Set(input.directoryIds ?? [])];
-      if (project.mode === "git") {
-        const machineId =
-          input.machineId ??
-          project.machineConfigs[0]?.machineId ??
-          project.checkouts[0]?.machineId;
-        if (machineId === undefined) {
-          throw new Refusal(
-            "machine_required",
-            `Choose a machine to run tasks in ${project.name}.`,
-            { projectId: project.id },
-          );
-        }
-        if (asked.length > 0) {
-          const boundIds = new Set(
-            project.checkouts
-              .filter((one) => one.machineId === machineId)
-              .map((one) => one.directoryId),
-          );
-          for (const id of asked) {
-            if (!boundIds.has(id)) {
-              throw new Refusal(
-                "directory_not_in_project",
-                `${id} is not a bound checkout of ${project.name} on that machine.`,
-                { projectId: project.id, directoryId: id },
-              );
-            }
-          }
-          return { projectId: project.id, directoryIds: asked, machineId };
-        }
-        const dirs = this.#deps.projects.resolveGitWorkspaces(
-          project,
-          machineId,
-          input.repoIds,
-        );
-        return {
-          projectId: project.id,
-          directoryIds: dirs.map((one) => one.id),
-          machineId,
-        };
-      }
-      if (asked.length === 0) {
-        const first = project.directories[0];
-        if (first === undefined) {
-          throw new Refusal(
-            "project_has_no_directory",
-            `${project.name} works in no directory: add one to the project before working in it.`,
-            { projectId: project.id },
-          );
-        }
-        return {
-          projectId: project.id,
-          directoryIds: [first.id],
-          ...(project.machineId !== null && project.machineId !== ""
-            ? { machineId: project.machineId }
-            : {}),
-        };
-      }
-      for (const id of asked) {
-        if (!project.directories.some((one) => one.id === id))
-          throw new Refusal(
-            "directory_not_in_project",
-            `${id} is not one of ${project.name}'s directories: a task works in the directories of its project.`,
-            { projectId: project.id, directoryId: id },
-          );
-      }
-      return {
-        projectId: project.id,
-        directoryIds: asked,
-        ...(project.machineId !== null && project.machineId !== ""
-          ? { machineId: project.machineId }
-          : {}),
-      };
-    };
     if (input.projectId !== undefined) {
-      return resolveForProject(this.#deps.projects.require(input.projectId));
+      return projectPlacement(
+        this.#deps.projects.require(input.projectId),
+        input,
+        this.#deps.projects,
+      );
     }
     if (
       parent !== undefined &&
@@ -671,7 +545,7 @@ export class TaskBoard {
     if (conversation !== undefined) {
       const convProject = this.#deps.projects.get(conversation.projectId);
       if (convProject?.mode === "git") {
-        return resolveForProject(convProject);
+        return projectPlacement(convProject, input, this.#deps.projects);
       }
       const bound = conversation.directoryIds;
       const asked = [...new Set(input.directoryIds ?? [])];
@@ -768,21 +642,13 @@ export class TaskBoard {
       parent?.conversationId ??
       parent?.originConversationId ??
       undefined;
-    const firstAssigneeId = resolveAssignee(
-      input.tasks[0]?.assignee,
-      this.#deps.agents,
-    );
-    const firstAssigneeMachine =
-      firstAssigneeId === undefined
-        ? undefined
-        : (this.#deps.agents.get(firstAssigneeId)?.machineId ??
-          this.#deps.primaryMachineId);
+    const targetMachine = firstAssigneeMachine(input.tasks, this.#deps);
     const placement = this.whereTheyWork({
       parent: input.parent,
       conversationId: input.conversationId,
       projectId: input.projectId,
       directoryIds: input.directoryIds,
-      machineId: input.machineId ?? firstAssigneeMachine,
+      machineId: input.machineId ?? targetMachine,
       repoIds: input.repoIds,
     });
     const { projectId, directoryIds, machineId } = placement;
@@ -800,42 +666,13 @@ export class TaskBoard {
       if (title === undefined) {
         throw new Error(`task ${index + 1} needs a title`);
       }
-      const assigneeAgent = resolveAssignee(entry.assignee, this.#deps.agents);
-      if (assigneeAgent === undefined) {
-        throw new Error(`task ${index + 1} needs an executor`);
-      }
-      // Whoever works in a project is to run on its machine: asked of the project it works in.
-      this.#deps.executorFits?.(assigneeAgent, projectId);
-      const agent = this.#deps.agents.get(assigneeAgent);
-      if (!agent || agent.systemRole) {
-        throw new Error("Choose an ordinary agent.");
-      }
-      if (
-        machineId !== undefined &&
-        (agent.machineId ?? this.#deps.primaryMachineId) !== undefined &&
-        (agent.machineId ?? this.#deps.primaryMachineId) !== machineId
-      ) {
-        throw new Refusal(
-          "agent_other_machine",
-          `${agent.name} runs on another machine than this task targets.`,
-          { agentId: agent.id, machineId },
-        );
-      }
-      if (entry.review) {
-        const reviewer = this.#deps.agents.get(entry.review.agentId);
-        if (
-          !reviewer ||
-          reviewer.systemRole ||
-          (reviewer.machineId ?? this.#deps.primaryMachineId) !==
-            (agent.machineId ?? this.#deps.primaryMachineId)
-        ) {
-          throw new Error("Choose a reviewer on the task machine");
-        }
-        if (workspace !== "worktree") {
-          throw new Error("Bug Review requires a Git workspace");
-        }
-      }
-      const modelOverride = scopedModel(agent, entry.modelOverride);
+      const { assigneeAgent, modelOverride } = planAssignment(
+        entry,
+        index,
+        placement,
+        workspace,
+        this.#deps,
+      );
       for (const at of [
         ...(entry.after ?? []),
         ...(entry.under === undefined ? [] : [entry.under]),
@@ -929,7 +766,11 @@ export class TaskBoard {
       // A task of the batch with subtasks of its own takes their status, in this same write, and
       // so does the parent the batch went under.
       for (const index of parents) {
-        this.#deriveIn(rows[index]!.id);
+        const row = rows[index];
+        if (!row) {
+          throw new RangeError("Missing parent in task batch");
+        }
+        this.#deriveIn(row.id);
       }
       if (parent !== undefined) {
         this.#deriveIn(parent.id);
@@ -950,8 +791,9 @@ export class TaskBoard {
       }
       // Leaves start; a parent does not.
       for (const [index, task] of made.entries()) {
-        if (!parents.has(index) && workable(task.status))
+        if (!parents.has(index) && workable(task.status)) {
           this.#runs?.start(task.id);
+        }
       }
       this.#graphChanged();
     });
@@ -1123,14 +965,14 @@ export class TaskBoard {
   ): BoardTaskDetail {
     const task = this.#existing(taskId);
     const target = this.#named(dependsOn);
-    let removed = false;
-    this.#commit(task.id, "changed", () => {
-      removed = this.#deps.tasks.removeDependency(task.id, target.id);
-      if (removed) {
+    const removed = this.#commit(task.id, "changed", () => {
+      const changed = this.#deps.tasks.removeDependency(task.id, target.id);
+      if (changed) {
         this.#deps.tasks.record(task.id, "dependency", actor, {
           data: { action: "removed", ...this.#refOf(target) },
         });
       }
+      return changed;
     });
     if (!removed) {
       throw new Error(`#${task.number} does not wait for #${target.number}`);
@@ -1245,8 +1087,7 @@ export class TaskBoard {
     write: () => MessageRecord,
   ): MessageRecord {
     const before = this.#existing(id);
-    let resumed = false;
-    const message = this.#deps.store.transaction(() => {
+    const { message, resumed } = this.#deps.store.transaction(() => {
       const written = write();
       this.#deps.tasks.record(id, "comment", actor, {
         messageId: written.id,
@@ -1262,9 +1103,9 @@ export class TaskBoard {
         !this.isPlan(id)
       ) {
         this.#deps.tasks.update(id, { status: "in_progress" }, actor);
-        resumed = true;
+        return { message: written, resumed: true };
       }
-      return written;
+      return { message: written, resumed: false };
     });
     this.#tellOf(
       id,
@@ -1904,7 +1745,9 @@ export class TaskBoard {
         if (status === "done") {
           this.#runs?.stop(id, "The task is done: all of its subtasks are.");
           const doneTask = this.#deps.tasks.get(id);
-          if (doneTask !== undefined) this.#deps.onCompleted?.(doneTask);
+          if (doneTask !== undefined) {
+            this.#deps.onCompleted?.(doneTask);
+          }
         }
       }
       this.#graphChanged();
@@ -1999,19 +1842,22 @@ export class TaskBoard {
    * changed, so the news of it reaches them (`#tellOf`), and what else their moving owes is
    * theirs after it (`#derived`).
    */
-  #commit(
+  #commit<T>(
     id: string,
     kind: BoardChange["kind"],
-    work: () => void,
+    work: () => T,
     derive: readonly (string | null)[] = [],
-  ): void {
-    let moved: Moved[] = [];
-    this.#deps.store.transaction(() => {
-      work();
-      moved = derive.flatMap((parent) => this.#deriveIn(parent));
+  ): T {
+    const { result, moved } = this.#deps.store.transaction(() => {
+      const value = work();
+      return {
+        result: value,
+        moved: derive.flatMap((parent) => this.#deriveIn(parent)),
+      };
     });
     this.#tellOf(id, kind);
     this.#derived(moved);
+    return result;
   }
 
   /**

@@ -35,7 +35,13 @@ function waitOrAbort(turn: ScriptedTurn, gate: { wait: Promise<void> }) {
   return Promise.race([
     gate.wait,
     new Promise<void>((resolve) => {
-      turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      turn.signal.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
     }),
   ]);
 }

@@ -84,7 +84,9 @@ export function registerInboxOps(
           const taskViews = new Map(
             board.list({ usage: false }).map((t) => [t.id, t]),
           );
-          return items.map((item) => {
+          const viewFor = (
+            item: (typeof items)[number],
+          ): InboxSections["items"][number] => {
             if (
               item.kind === "draft" &&
               !item.archived &&
@@ -138,7 +140,8 @@ export function registerInboxOps(
               downstreamBlockCount: task.downstreamBlockCount ?? 0,
               ...(nextAction === undefined ? {} : { nextAction }),
             };
-          });
+          };
+          return items.map((item) => viewFor(item));
         },
       },
       { eager: true },
