@@ -76,7 +76,7 @@ export class ConversationQueue {
   }
 
   maxSeq(lane: TaskLane): number {
-    return Number(
+    return (
       this.store.readValue(
         sqlNumber,
         `SELECT COALESCE(MAX(seq), 0) FROM conversation_input
@@ -84,7 +84,7 @@ export class ConversationQueue {
            AND reviewer_id IS ? AND reply_id IS NULL`,
         lane.taskId,
         lane.agentId,
-      ) ?? 0,
+      ) ?? 0
     );
   }
 

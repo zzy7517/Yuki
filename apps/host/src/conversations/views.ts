@@ -226,7 +226,7 @@ export class Views {
         sessionId: member.sessionId,
         lastSeq: member.lastSeq,
         status,
-        ...(live?.activeReplyId !== undefined && live?.activeReplyId !== ""
+        ...(live?.activeReplyId !== undefined && live.activeReplyId !== ""
           ? { activeReplyId: live.activeReplyId }
           : {}),
       };
@@ -425,7 +425,7 @@ export class Views {
       for (const message of page.messages) {
         // A DingTalk reply address is a signed webhook. Only the host needs it.
         const mark = message.data.channel;
-        if (mark && typeof mark === "object" && "replyTo" in mark) {
+        if (mark !== null && typeof mark === "object" && "replyTo" in mark) {
           message.data.channel = { ...mark, replyTo: undefined };
         }
         messages.push(message);

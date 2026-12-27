@@ -348,8 +348,8 @@ export function registerConversationWire({
     if (policy?.workspace.kind === "task_workspace") {
       const steward =
         conv?.stewardId !== undefined &&
-        conv?.stewardId !== null &&
-        conv?.stewardId !== ""
+        conv.stewardId !== null &&
+        conv.stewardId !== ""
           ? agents.get(conv.stewardId)
           : undefined;
       if (!steward) {
@@ -498,7 +498,7 @@ export function registerConversationWire({
               "conversations.create: projectId is to be the first of projectIds",
             );
           }
-          if (namedDirectories.length && legacy.length > 1) {
+          if (namedDirectories.length > 0 && legacy.length > 1) {
             throw new TypeError(
               "Specify directoryIds or legacy projectIds, not both",
             );
@@ -1178,16 +1178,17 @@ export function registerConversationWire({
         const conversation = draft?.chat ?? engine.conversations.require(id);
         const agentId = args.string("agentId");
         const project = projects.get(conversation.projectId);
+        const draftMember =
+          conversation.stewardId ?? conversation.directAgentId;
+        const members = draft
+          ? []
+          : engine.conversations.participants(conversation.id);
         const memberCount = draft
-          ? (conversation.stewardId ?? conversation.directAgentId ?? "") !== ""
-            ? 1
-            : 0
-          : engine.conversations.participants(conversation.id).length;
+          ? Number((draftMember ?? "") !== "")
+          : members.length;
         const isMember = draft
-          ? (conversation.stewardId ?? conversation.directAgentId) === agentId
-          : engine.conversations
-              .participants(conversation.id)
-              .some((one) => one.agentId === agentId);
+          ? draftMember === agentId
+          : members.some((one) => one.agentId === agentId);
         // A dictation is sent in a chat one agent answers.
         if (
           conversation.archived ||

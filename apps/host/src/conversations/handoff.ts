@@ -1,3 +1,4 @@
+import { isList, isRecord } from "@yuki/json";
 /*
  * Free chats pass on every message. Project handoffs use a bounded excerpt.
  *
@@ -35,19 +36,25 @@ export function projectHandoff(
       continue;
     }
     const parts: string[] = [];
-    if (Array.isArray(row.data.process)) {
+    if (isList(row.data.process)) {
       for (const step of row.data.process) {
-        if (step?.type === "text" && typeof step.text === "string") {
+        if (
+          isRecord(step) &&
+          step.type === "text" &&
+          typeof step.text === "string"
+        ) {
           parts.push(step.text);
         }
       }
     }
-    if (Array.isArray(row.data.activity)) {
+    if (isList(row.data.activity)) {
       for (const call of row.data.activity) {
-        if (typeof call?.name !== "string") {
+        if (!isRecord(call) || typeof call.name !== "string") {
           continue;
         }
-        const path = call.input?.file_path ?? call.input?.path;
+        const path = isRecord(call.input)
+          ? (call.input.file_path ?? call.input.path)
+          : undefined;
         const file = typeof path === "string" ? ` ${cut(path, 200)}` : "";
         parts.push(
           `[${call.name}${call.status === "failed" ? " failed" : ""}]${file}`,
@@ -75,7 +82,7 @@ export function projectHandoff(
     lines.push(line);
     left -= line.length + 1;
   }
-  if (!lines.length) {
+  if (lines.length === 0) {
     return "";
   }
   return (
@@ -251,7 +258,9 @@ function bodyOf(row: MessageView, files: readonly string[]): string {
   }
   parts.push(...files);
   for (const [id, call] of calls) {
-    if (!used.has(id)) parts.push(call);
+    if (!used.has(id)) {
+      parts.push(call);
+    }
   }
   return parts.join("\n\n");
 }

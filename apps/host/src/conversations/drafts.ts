@@ -122,10 +122,11 @@ export class ConversationDrafts {
   discardForTask(taskId: string): number {
     let removed = 0;
     for (const draft of [...this.#drafts.values()]) {
-      if (draft.chat.workspaceTaskId === taskId) {
-        if (this.discard(draft.chat.id)) {
-          removed += 1;
-        }
+      if (
+        draft.chat.workspaceTaskId === taskId &&
+        this.discard(draft.chat.id)
+      ) {
+        removed += 1;
       }
     }
     return removed;
@@ -138,10 +139,12 @@ export class ConversationDrafts {
   ): number {
     let removed = 0;
     for (const draft of [...this.#drafts.values()]) {
-      if (draft.chat.createdAt < cutoff && !isWatched(draft.chat.id)) {
-        if (this.discard(draft.chat.id)) {
-          removed += 1;
-        }
+      if (
+        draft.chat.createdAt < cutoff &&
+        !isWatched(draft.chat.id) &&
+        this.discard(draft.chat.id)
+      ) {
+        removed += 1;
       }
     }
     return removed;

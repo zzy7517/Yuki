@@ -46,7 +46,7 @@ export function registerChatArchive(deps: {
   function sweep(): void {
     try {
       const deleted = due(chatArchiveSettings(settings).deleteAfterDays);
-      if (deleted.length) {
+      if (deleted.length > 0) {
         deps.removed(deleted);
       }
     } catch (error) {
@@ -62,7 +62,7 @@ export function registerChatArchive(deps: {
       settings.set(KEY, days);
       return due(days);
     });
-    if (deleted.length) {
+    if (deleted.length > 0) {
       deps.removed(deleted);
     } else {
       wire.pushNow("conversations");
@@ -71,11 +71,11 @@ export function registerChatArchive(deps: {
   });
   const remove = op(wire, "conversations", "deleteArchived", (args) => {
     const ids = args.strings("conversationIds");
-    if (!ids.length) {
+    if (ids.length === 0) {
       throw new Refusal("bad_args", "Choose archived chats.");
     }
     const deleted = conversations.deleteArchived({ ids });
-    if (deleted.length) {
+    if (deleted.length > 0) {
       deps.removed(deleted);
     }
     return { deleted };

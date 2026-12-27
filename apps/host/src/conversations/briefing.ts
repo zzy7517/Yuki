@@ -320,7 +320,7 @@ function addressee(
   );
   const notes = [`to ${to.join(", ")}`];
   if (replied.length > 0) {
-    notes.push(`${replied.map(name).join(", ")} replied`);
+    notes.push(`${replied.map((item) => name(item)).join(", ")} replied`);
   }
   if (answering.length > 0) {
     notes.push(`${answering.map(name).join(", ")} still answering`);

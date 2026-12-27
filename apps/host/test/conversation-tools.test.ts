@@ -784,8 +784,8 @@ describe("the tools of a chat session", () => {
     // Schema no longer exposes `workspace`, and passing `"local"` or any value is refused.
     const draftSchema = expectPresent(
       tools.find((tool) => tool.name === "draft_task"),
-    ).inputSchema as { properties?: Record<string, unknown> };
-    expect(draftSchema.properties?.workspace).toBeUndefined();
+    ).inputSchema;
+    expect(draftSchema).not.toHaveProperty("properties.workspace");
     const localAttempt = await call(tools, "draft_task", {
       title: "Bypass",
       goal: "Say hello.",

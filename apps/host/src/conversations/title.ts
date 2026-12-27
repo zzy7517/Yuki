@@ -400,12 +400,18 @@ export class ChatTitles {
     this.#changed([conversationId]);
     // Not waited for. A model takes its time, and the call that asked must not: what a client
     // sends after `regenerateName` stands behind it until it is answered.
-    void this.#refine(conversationId).catch((error) => {
+    void this.#refineAgain(conversationId);
+    return this.#conversations.require(conversationId);
+  }
+
+  async #refineAgain(conversationId: string): Promise<void> {
+    try {
+      await this.#refine(conversationId);
+    } catch (error) {
       this.#warn(
         `[naming] tidying the title of a chat again failed: ${messageOf(error)}`,
       );
-    });
-    return this.#conversations.require(conversationId);
+    }
   }
 
   /**

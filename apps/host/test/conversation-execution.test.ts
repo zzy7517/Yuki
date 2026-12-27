@@ -10,7 +10,7 @@ describe("controls for one conversation turn", () => {
     };
     const running = new Running(sessions, "reply", "session");
     const started = Promise.withResolvers<void>();
-    const first = running.steerPrepared(() => {
+    const first = running.steerPrepared(async () => {
       started.resolve();
       return upload.promise;
     });

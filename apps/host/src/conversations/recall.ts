@@ -33,7 +33,7 @@ export class HeldRecalls {
     removeTail: () => boolean,
   ): Promise<boolean> {
     if (
-      !recipients.length ||
+      recipients.length === 0 ||
       recipients.some(({ lane }) => this.pending(lane))
     ) {
       return false;

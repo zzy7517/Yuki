@@ -4,6 +4,8 @@
 
 ## 职责与边界
 
+[聊天状态](../../apps/host/src/conversations/conversation-state.ts)持有聊天数据，[回复运行时](../../apps/host/src/conversations/reply-runtime.ts)组织[每轮回复](../../apps/host/src/conversations/reply-turns.ts)。底层会话的[启动](../../apps/host/src/sessions/opening.ts)、[运行时连接](../../apps/host/src/sessions/connections.ts)、[恢复](../../apps/host/src/sessions/recovery.ts)与[退出](../../apps/host/src/sessions/retirement.ts)共享会话的实例标识。
+
 会话引擎把一条聊天或一次任务运行变成 oar 上的一段 CLI 会话：开、喂、收回事件、停、主机重启后接着读。主机不写自己的 agent loop。模型看到的工具由主机挂上，运行时自己的工具由 oar 的适配器交给 CLI。
 
 不在这一页里的：任务什么时候排队（[任务](tasks.md)）、SSH 机器上进程是谁起的（[SSH 主机](ssh-hosts.md)）、oar 哪些能力有界面（[oar 接入](../oar-coverage.md)）。

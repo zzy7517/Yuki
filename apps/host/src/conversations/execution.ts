@@ -35,7 +35,7 @@ export type TurnStop = "interrupt" | "closing" | "failed";
 export const withdrawsSteers = (stop: TurnStop | undefined): boolean =>
   stop !== undefined && stop !== "closing";
 
-interface PreparedSteer {
+export interface PreparedSteer {
   text: string;
   images?: readonly InputImage[] | undefined;
   current?: () => boolean;
@@ -50,7 +50,7 @@ export class Running {
   #stopped = false;
   #started: PromiseWithResolvers<boolean> | undefined;
   #steering = Promise.resolve();
-  #preparing: PromiseWithResolvers<undefined> | undefined;
+  #preparing: PromiseWithResolvers<void> | undefined;
 
   constructor(
     private readonly sessions: Pick<Sessions, "steer" | "stop">,
@@ -78,10 +78,10 @@ export class Running {
     }
     this.options?.withdraw?.(this.replyId);
     this.#stopped = true;
-    this.#preparing?.resolve(undefined);
+    this.#preparing?.resolve();
   }
 
-  get #accepting(): boolean {
+  #accepting(): boolean {
     return !this.#closed && !this.#stopped;
   }
 
@@ -95,43 +95,40 @@ export class Running {
       return;
     }
     this.#started = undefined;
-    gate.resolve(this.#accepting);
+    gate.resolve(this.#accepting());
   }
 
   /** Wait until this turn is live on the runtime, or return false if it closed before starting. */
-  waitStarted(): Promise<boolean> {
-    if (!this.#accepting) {
-      return Promise.resolve(false);
+  async waitStarted(): Promise<boolean> {
+    if (!this.#accepting()) {
+      return false;
     }
     if (this.#started === undefined) {
-      return Promise.resolve(true);
+      return true;
     }
-    return this.#started.promise.then((ok) => ok && this.#accepting);
+    const started = await this.#started.promise;
+    return started && this.#accepting();
   }
 
-  steer(
+  async steer(
     text: string,
     images?: readonly InputImage[],
     beforeSend?: () => SteerAttempt | undefined,
   ): Promise<boolean> {
-    return this.#enqueue(() => this.#send({ text, images, beforeSend }));
+    const accepted = await this.#enqueue(
+      this.#send.bind(this, { text, images, beforeSend }),
+    );
+    return accepted;
   }
 
   /** Reserve the position before opening files. Cancelling preparation cannot
    * withdraw an RPC that already reached the runtime, whose receipt we drain. */
-  steerPrepared(
+  async steerPrepared(
     prepare: () => Promise<PreparedSteer | undefined>,
   ): Promise<boolean> {
-    return this.#enqueue(async () => {
-      const cancelled = Promise.withResolvers<undefined>();
-      this.#preparing = cancelled;
-      let input: PreparedSteer | undefined;
-      try {
-        input = await Promise.race([prepare(), cancelled.promise]);
-      } finally {
-        this.#preparing = undefined;
-      }
-      if (!input || !this.#accepting || input.current?.() === false) {
+    const accepted = await this.#enqueue(async () => {
+      const input = await this.#prepare(prepare);
+      if (!input || !this.#accepting() || input.current?.() === false) {
         return false;
       }
       if (!(await this.#send(input))) {
@@ -139,6 +136,19 @@ export class Running {
       }
       return input.accepted?.() ?? true;
     });
+    return accepted;
+  }
+
+  async #prepare(
+    prepare: () => Promise<PreparedSteer | undefined>,
+  ): Promise<PreparedSteer | undefined | void> {
+    const cancelled = Promise.withResolvers<void>();
+    this.#preparing = cancelled;
+    try {
+      return await Promise.race([prepare(), cancelled.promise]);
+    } finally {
+      this.#preparing = undefined;
+    }
   }
 
   #send({
@@ -162,26 +172,26 @@ export class Running {
     );
   }
 
-  #enqueue(send: () => Promise<boolean> | boolean): Promise<boolean> {
-    if (!this.#accepting) {
-      return Promise.resolve(false);
+  async #enqueue(send: () => Promise<boolean> | boolean): Promise<boolean> {
+    if (!this.#accepting()) {
+      return false;
     }
-    const sent = this.#steering.then(() => {
-      if (!this.#accepting) {
+    const prior = this.#steering;
+    const drained = Promise.withResolvers<void>();
+    this.#steering = drained.promise;
+    try {
+      await prior;
+      if (!this.#accepting()) {
         return false;
       }
-      if (this.#started === undefined) {
-        return send();
+      if (this.#started !== undefined && !(await this.waitStarted())) {
+        return false;
       }
-      return this.waitStarted().then((ok) =>
-        ok && this.#accepting ? send() : false,
-      );
-    });
-    this.#steering = sent.then(
-      () => {},
-      () => {},
-    );
-    return sent;
+      return this.#accepting() && (await send());
+    } finally {
+      // Failures belong to their own caller. Later steers and finish still drain.
+      drained.resolve();
+    }
   }
 
   stop(reason: TurnStop = "interrupt"): void {
@@ -196,14 +206,14 @@ export class Running {
   }
 
   /** Drain pending steers before the scheduler collects anything that did not land. */
-  finish(): Promise<void> {
+  async finish(): Promise<void> {
     this.#close();
-    return this.#steering;
+    await this.#steering;
   }
 
   #close(): void {
     this.#closed = true;
-    this.#preparing?.resolve(undefined);
+    this.#preparing?.resolve();
     const gate = this.#started;
     if (gate === undefined) {
       return;

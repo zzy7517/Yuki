@@ -43,7 +43,8 @@ export function runtimeSlash(
     return undefined;
   }
   const match = /^\/(\S+)(?:\s+\S.*)?$/u.exec(line);
-  if (match === null || !usableSlashName(match[1]!, reserved)) {
+  const name = match?.[1];
+  if (name === undefined || !usableSlashName(name, reserved)) {
     return undefined;
   }
   return line;

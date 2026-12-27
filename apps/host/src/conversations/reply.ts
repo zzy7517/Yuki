@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /*
  * What a reply keeps once its run is over: its answer, what it thought, the steps it took and the
  * tool calls it made, read from the rows the run committed. The rules are the clients'
@@ -64,16 +65,11 @@ function exitCodeOf(details: JsonValue | undefined): number | undefined {
 /** Preserve `show_widget` HTML or `render_ui` OpenUI Lang code and title for replay & Artifact export. */
 function widgetDetailsOf(
   name: string,
-  details: JsonValue | undefined,
+  rec: unknown,
 ): Record<string, JsonValue> | undefined {
-  if (
-    typeof details !== "object" ||
-    details === null ||
-    Array.isArray(details)
-  ) {
+  if (!isRecord(rec)) {
     return undefined;
   }
-  const rec = details as Record<string, JsonValue | undefined>;
   const out: Record<string, JsonValue> = {};
   if (isShowWidgetTool(name) && typeof rec.widget_code === "string") {
     out.widget_code = rec.widget_code;
@@ -98,6 +94,47 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
   const widgetInputs = new Map<string, Record<string, JsonValue>>();
   let briefing = true;
   let at = 0;
+  const appendAssistant = (
+    row: Extract<AgentMessage, { role: "assistant" }>,
+  ): void => {
+    for (const part of row.content) {
+      if (part.type === "thinking") {
+        blocks.push({
+          type: "thinking",
+          id: `step${at++}`,
+          text: part.thinking,
+        });
+        continue;
+      }
+      if (part.type === "text") {
+        if (part.text !== "") {
+          blocks.push({ type: "text", id: `step${at++}`, text: part.text });
+        }
+        continue;
+      }
+      // A call the run ended before the result of stays failed (see `fold.ts`).
+      if (isGenerativeUiTool(part.name)) {
+        const rawWidget = widgetDetailsOf(part.name, part.arguments);
+        if (rawWidget !== undefined) {
+          widgetInputs.set(part.id, rawWidget);
+        }
+      }
+      const call: ToolActivity = {
+        id: part.id,
+        name: part.name,
+        input: shown(part.arguments),
+        status: "failed",
+      };
+      activity.push(call);
+      calls.set(part.id, call);
+      blocks.push({
+        type: "tool",
+        ...call,
+        input: call.input ?? {},
+        output: call.output,
+      });
+    }
+  };
   for (const row of rows) {
     if (row.role === "user") {
       if (briefing) {
@@ -109,44 +146,7 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     }
     briefing = false;
     if (row.role === "assistant") {
-      for (const part of row.content) {
-        if (part.type === "thinking") {
-          blocks.push({
-            type: "thinking",
-            id: `step${at++}`,
-            text: part.thinking,
-          });
-        } else if (part.type === "text") {
-          if (part.text !== "") {
-            blocks.push({ type: "text", id: `step${at++}`, text: part.text });
-          }
-        } else {
-          // A call the run ended before the result of stays failed (see `fold.ts`).
-          if (isGenerativeUiTool(part.name)) {
-            const rawWidget = widgetDetailsOf(
-              part.name,
-              part.arguments as JsonValue,
-            );
-            if (rawWidget !== undefined) {
-              widgetInputs.set(part.id, rawWidget);
-            }
-          }
-          const call: ToolActivity = {
-            id: part.id,
-            name: part.name,
-            input: shown(part.arguments),
-            status: "failed",
-          };
-          activity.push(call);
-          calls.set(part.id, call);
-          blocks.push({
-            type: "tool",
-            ...call,
-            input: call.input ?? {},
-            output: call.output,
-          });
-        }
-      }
+      appendAssistant(row);
       continue;
     }
     if (row.role !== "toolResult") {
@@ -175,7 +175,7 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     const index = blocks.findIndex(
       (block) => block.type === "tool" && block.id === call.id,
     );
-    if (index >= 0) {
+    if (index !== -1) {
       blocks[index] = {
         type: "tool",
         ...call,

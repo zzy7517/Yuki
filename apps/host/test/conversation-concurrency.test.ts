@@ -83,7 +83,8 @@ describe("conversation engine concurrency invariants", () => {
       });
       expect(later.joined).toEqual([b.id]);
       resume.resolve();
-      expect((await earlier).joined).toHaveLength(2);
+      const steered2 = await earlier;
+      expect(steered2.joined).toHaveLength(2);
       finish.resolve();
       for (const reply of initial.replies) {
         await world.settled(conversationId, reply.id, "done");

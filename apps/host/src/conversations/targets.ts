@@ -1,7 +1,6 @@
 import { type MemberView } from "@yuki/client-contracts";
 import { registerChatArchive } from "../conversations/archive";
-import { type Engine } from "../conversations/engine";
-import { type ConversationRecord } from "../conversations/store";
+import type { Conversations, ConversationRecord } from "./store";
 import { type Views } from "../conversations/views";
 import { type Sessions } from "../sessions";
 import { type ConversationDrafts } from "../conversations/drafts";
@@ -14,7 +13,7 @@ interface ConversationTargetsDeps {
   views: Views;
   wire: Wire;
   drafts: ConversationDrafts;
-  engine: Engine;
+  conversations: Conversations;
   usage: UsageLedger;
   offs: (() => void)[];
   settings: Settings;
@@ -32,7 +31,7 @@ export function registerConversationTargets({
   views,
   wire,
   drafts,
-  engine,
+  conversations,
   usage,
   offs,
   settings,
@@ -73,7 +72,7 @@ export function registerConversationTargets({
           if (draft) {
             return views.info(draft.chat);
           }
-          const conversation = engine.conversations.get(id);
+          const conversation = conversations.get(id);
           return conversation === undefined ? null : views.info(conversation);
         },
         members: () => {
@@ -97,14 +96,14 @@ export function registerConversationTargets({
       hideConversation(id);
     }
   });
-  for (const conversation of engine.conversations.list()) {
+  for (const conversation of conversations.list()) {
     showConversation(conversation.id);
   }
   offs.push(
     registerChatArchive({
       wire,
       settings,
-      conversations: engine.conversations,
+      conversations,
       timer: deps.timer,
       now: deps.now ?? Date.now,
       warn: deps.warn,

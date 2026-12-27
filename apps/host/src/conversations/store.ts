@@ -487,14 +487,12 @@ export class Conversations {
 
   /** Persist an in-memory conversation draft (free, project, task-workspace, or fork) atomically. */
   insertDraft(chat: ConversationRecord, agents?: readonly string[]): void {
-    const members =
-      agents !== undefined
-        ? [...new Set(agents)]
-        : chat.stewardId !== null && chat.stewardId !== ""
-          ? [chat.stewardId]
-          : chat.directAgentId !== undefined && chat.directAgentId !== ""
-            ? [chat.directAgentId]
-            : [];
+    const member =
+      chat.stewardId !== null && chat.stewardId !== ""
+        ? chat.stewardId
+        : chat.directAgentId;
+    const defaults = member !== undefined && member !== "" ? [member] : [];
+    const members = agents === undefined ? defaults : [...new Set(agents)];
     if (
       chat.workspaceTaskId !== undefined &&
       chat.workspaceTaskId !== "" &&
@@ -1350,11 +1348,15 @@ export class Timeline {
           `no conversation is ${input.conversationId}`,
         );
       }
-      record.seq = this.#store.readValue(
+      const seq = this.#store.readValue(
         sqlNumber,
         "SELECT last_seq FROM conversation WHERE id = ?",
         input.conversationId,
-      )!;
+      );
+      if (seq === undefined) {
+        throw new Error("Missing conversation after advancing its sequence");
+      }
+      record.seq = seq;
       this.#store.run(
         "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
         record.id,
