@@ -169,7 +169,7 @@ const clientFrame = (raw: string): void => {
   void connection.handle(raw);
 };
 
-export const clientSubscribes = () => {
+export const clientSubscribes = (): void => {
   clientFrame('{"op":"subscribe","target":"t"}');
 };
 

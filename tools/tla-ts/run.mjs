@@ -159,9 +159,15 @@ const COPIES = [
         edits: [
           {
             find: 'import { Args, Refusal } from "@yuki/host-core/wire";',
-            replace: 'import { Args, Refusal } from "./args.ts";',
+            replace:
+              'import { Args } from "./args.ts";\nimport { RefusalError as Refusal } from "./refusal.ts";',
           },
         ],
+      },
+      {
+        from: "packages/host-core/src/refusal.ts",
+        to: "plugins/refusal.ts",
+        stripTypes: true,
       },
       {
         from: "packages/host-core/src/args.ts",
@@ -544,7 +550,9 @@ async function install(pkg) {
 /** The checker's entry point, installed as pinned first. */
 async function cli() {
   for (const pkg of PACKAGES) {
-    if (!installed(pkg)) await install(pkg);
+    if (!installed(pkg)) {
+      await install(pkg);
+    }
   }
   return join(cache, "node_modules", "tla", "dist", "cli.js");
 }

@@ -145,16 +145,3 @@ export class Args<A = unknown> {
     return value;
   }
 }
-
-/** An error with a stable code, for a client that translates it (see `ErrorProblem`). */
-export class Refusal extends Error {
-  readonly problem: { code: string; params?: Record<string, string | number> };
-  constructor(
-    code: string,
-    message: string,
-    params?: Record<string, string | number>,
-  ) {
-    super(message);
-    this.problem = { code, ...(params === undefined ? {} : { params }) };
-  }
-}

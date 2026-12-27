@@ -1,6 +1,5 @@
 /** Product wire registration and state projection. */
 import { Args } from "./args";
-export { Args, Refusal } from "./args";
 import type {
   KnownStateTarget,
   OperationActions,
@@ -12,6 +11,9 @@ import type {
 import type { OpContext, OpMeta } from "./pipe/types";
 import type { Wire } from "./pipe/wire-service";
 import { createHash } from "node:crypto";
+
+export { Args } from "./args";
+export { RefusalError as Refusal } from "./refusal";
 
 /**
  * Low-level state projection helper over `wire.stateOf` without product catalog bounds (used by

@@ -125,6 +125,9 @@ export interface WireTransport extends Wire {
   dispose: () => void;
 }
 
+const pacerKey = (socketId: number, target: string): string =>
+  `${socketId}\u0000${target}`;
+
 export function createWire(options: WireOptions = {}): WireTransport {
   const warn = options.warn ?? (() => undefined);
   const registry = createTargetRegistry();
@@ -149,8 +152,6 @@ export function createWire(options: WireOptions = {}): WireTransport {
   };
   /** One pacer per socket per target: pacing is per subscriber, because floors are. */
   const pacers = new Map<string, FramePacer>();
-  const pacerKey = (socketId: number, target: string): string =>
-    `${socketId}\u0000${target}`;
   const floorFor = (): number =>
     options.backgroundIntervalMs ?? BACKGROUND_INTERVAL_MS;
   const pacerFor = (socketId: number, target: string): FramePacer => {
@@ -172,7 +173,7 @@ export function createWire(options: WireOptions = {}): WireTransport {
       next: () => {
         const owed = state.pending(socketId, target);
         if (owed === undefined) {
-          return undefined;
+          return;
         }
         return {
           frame: owed.frame,

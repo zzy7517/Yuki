@@ -135,7 +135,7 @@ export const orderedCallAnswers = (ok: boolean) => {
     return;
   }
   if (!closed) {
-    settled.push(started[started.length - 1] ?? "");
+    settled.push(started.at(-1) ?? "");
   }
   const resolve = resolveOrdered;
   const reject = rejectOrdered;

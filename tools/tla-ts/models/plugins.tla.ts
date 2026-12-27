@@ -1,5 +1,5 @@
 // The host plugin platform's manager — REAL code: apps/host/src/plugins/manager.ts
-// (`HostPluginManager`), with `Args` and `Refusal` from packages/host-core/src/args.ts. The manager is loaded
+// (`HostPluginManager`), with `Args` and `Refusal` from packages/host-core/src/{args,refusal}.ts. The manager is loaded
 // from `.scratch/plugins/`, which run.mjs builds from the current source before every run: a copy that
 // differs from the original in one import path. It loads the production argument readers directly
 // because the wire registration module also loads node:crypto, which the checker cannot import.
@@ -19,6 +19,10 @@
 //   - a disabled plugin exposes no action or slash name, hears no event, and its actions are refused;
 //   - a failed activation rolls back what it registered and leaves the plugin disabled;
 //   - no call to the manager is left unanswered.
+import type {
+  HostPlugin,
+  HostPluginContext,
+} from "../../../apps/host/src/plugins/types";
 import { HostPluginManager } from "../.scratch/plugins/manager.ts";
 
 type Plugin = "s" | "a";
@@ -59,7 +63,7 @@ let enabledAtOnce = 0;
 const warn = (_line: string): void => undefined;
 const manager = new HostPluginManager({ dataDir: "/unused", warn });
 
-const standIn = (p: Plugin): object => ({
+const standIn = (p: Plugin): HostPlugin => ({
   manifest: {
     id: p,
     name: p,
@@ -67,7 +71,7 @@ const standIn = (p: Plugin): object => ({
     description: p,
     capabilities: ["ui:actions", "events:read"],
   },
-  activate: (ctx: Record<string, (...args: unknown[]) => unknown>): unknown => {
+  activate: (ctx: HostPluginContext): void | Promise<void> => {
     log.push(`${p}:activate`);
     ctx.track(() => {
       log.push(`${p}:dispose:tracked`);
@@ -77,8 +81,8 @@ const standIn = (p: Plugin): object => ({
       label: p,
       slots: [],
       slash: p,
-      run: () => ({}),
-    }) as () => void;
+      run: () => ({ ok: true, kind: "notice" }),
+    });
     ctx.track(() => {
       log.push(`${p}:dispose:action`);
       off();
@@ -91,7 +95,6 @@ const standIn = (p: Plugin): object => ({
         gate = { resolve, reject };
       });
     }
-    return undefined;
   },
   deactivate: (): void => {
     log.push(`${p}:deactivate`);
@@ -99,7 +102,7 @@ const standIn = (p: Plugin): object => ({
 });
 
 for (const p of PLUGINS) {
-  manager.register(standIn(p) as never);
+  manager.register(standIn(p));
 }
 
 /** Returns the call's position in `answers`, or -1 when the bound stopped it. */
@@ -159,18 +162,20 @@ const enable = (p: Plugin): void => {
   }
 };
 
-const disable = (p: Plugin): void => call(p, "ok", () => manager.disable(p));
+const disable = (p: Plugin): void => {
+  call(p, "ok", () => manager.disable(p));
+};
 
-export const enableSync = () => {
+export const enableSync = (): void => {
   enable("s");
 };
-export const enableAsync = () => {
+export const enableAsync = (): void => {
   enable("a");
 };
-export const disableSync = () => {
+export const disableSync = (): void => {
   disable("s");
 };
-export const disableAsync = () => {
+export const disableAsync = (): void => {
   disable("a");
 };
 
@@ -202,16 +207,21 @@ export const runSlash = (p: Plugin) =>
     manager.runSlash(`/${p}`),
   );
 
-export const hostEmits = () => {
+export const hostEmits = (): void => {
   if (calls >= 4) {
     return;
   }
   calls += 1;
   expectedEvents += PLUGINS.filter((p) => manager.isEnabled(p)).length;
-  manager.emitDomainEvent({ kind: "task:status_changed" } as never);
+  manager.emitDomainEvent({
+    kind: "task:status_changed",
+    taskId: "t",
+    status: "done",
+    at: calls,
+  });
 };
 
-export const hostStops = () => {
+export const hostStops = (): void => {
   if (calls >= 4) {
     return;
   }
@@ -222,7 +232,7 @@ export const hostStops = () => {
   });
 };
 
-export const stoppedHostHasNoActivePlugins = () =>
+export const stoppedHostHasNoActivePlugins = (): boolean =>
   !stopped || PLUGINS.every((p) => !manager.isEnabled(p));
 
 const rolledBack = (at: number): boolean =>
