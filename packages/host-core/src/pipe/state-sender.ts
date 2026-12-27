@@ -66,6 +66,11 @@ export interface StateSender {
   subscriptions: (socketId: number) => string[];
   /** Say that a target's state may have moved: whoever is behind gets what it is missing. */
   push: (target: string) => AddressedFrame[];
+  /** Share a projection only among subscribers ready in this synchronous push. */
+  forEachSubscriber: (
+    target: string,
+    visit: (socketId: number) => void,
+  ) => void;
   /**
    * What one socket is owed for one target, right now — the same decision `push` makes,
    * for one subscriber, without advancing its baseline until `commit()` runs. `undefined`
@@ -94,6 +99,9 @@ export interface StateSender {
 export function createStateSender(options: StateSenderOptions): StateSender {
   /** socket → target → what that socket holds. */
   const subscriptions = new Map<number, Map<string, Baseline>>();
+  let batch:
+    | { target: string; snapshot?: StateSnapshot | undefined }
+    | undefined = undefined;
 
   const diffFor = (
     socketId: number,
@@ -137,7 +145,7 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     return computed.addressed;
   };
 
-  return {
+  const sender: StateSender = {
     subscribe(socketId, target, filter): ServerFrame[] {
       const held = subscriptions.get(socketId) ?? new Map<string, Baseline>();
       subscriptions.set(socketId, held);
@@ -204,10 +212,27 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       return out;
     },
 
+    forEachSubscriber(target, visit): void {
+      // A nested push supersedes this read. Never restore an older snapshot.
+      batch = { target };
+      try {
+        for (const { socketId } of sender.watchersOf(target)) {
+          if (sender.watches(socketId, target)) {
+            visit(socketId);
+          }
+        }
+      } finally {
+        batch = undefined;
+      }
+    },
+
     pending(socketId, target): PendingFrame | undefined {
       const baseline = subscriptions.get(socketId)?.get(target);
       if (baseline === undefined) return undefined;
-      const snapshot = options.snapshot(target);
+      const snapshot =
+        batch?.target === target
+          ? (batch.snapshot ??= options.snapshot(target))
+          : options.snapshot(target);
       if (snapshot === undefined) return undefined;
       const computed = diffFor(socketId, target, 1, snapshot, baseline);
       if (computed === undefined) return undefined;
@@ -222,9 +247,13 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     },
 
     resetTarget(target): void {
+      batch = undefined;
       for (const targets of subscriptions.values()) {
         const baseline = targets.get(target);
-        if (baseline !== undefined) baseline.revisions = undefined;
+        if (baseline !== undefined) {
+          // An older delivery still in the sink must not commit after this reset.
+          targets.set(target, { ...baseline, revisions: undefined });
+        }
       }
     },
 
@@ -252,4 +281,5 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       return count;
     },
   };
+  return sender;
 }

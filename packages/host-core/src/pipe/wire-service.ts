@@ -214,12 +214,14 @@ export function createWire(options: WireOptions = {}): Wire {
     // moment each subscriber's floor allows one, which is what bounds the wire instead of the
     // session's length (see pacer.ts).
     push: (target) => {
-      for (const watcher of state.watchersOf(target))
-        pacerFor(watcher.socketId, target).mark();
+      state.forEachSubscriber(target, (socketId) => {
+        pacerFor(socketId, target).mark();
+      });
     },
     pushNow: (target) => {
-      for (const watcher of state.watchersOf(target))
-        pacerFor(watcher.socketId, target).flush();
+      state.forEachSubscriber(target, (socketId) => {
+        pacerFor(socketId, target).flush();
+      });
     },
     event: (target, name, data, retain = true) => {
       // Strictly increasing per target: the time, or one past the last when two come in a
