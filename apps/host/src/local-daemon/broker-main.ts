@@ -53,7 +53,7 @@ const shimPath = join(hereDir, "local-mcp-shim.mjs");
 export function defaultBrokerFingerprint(baseDir = hereDir): string {
   const override = process.env.YUKI_BROKER_FINGERPRINT?.trim();
   if (override !== undefined && override !== "") {
-    return override.replace(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 32);
+    return override.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 32);
   }
   const hash = createHash("sha256");
   const hostRoot = resolve(baseDir, "..", "..");
@@ -61,7 +61,7 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
   // Traverse production workspace dependencies from the broker entry. Hash portable names,
   // never the symlink destinations or the installation directory. Read each package once.
   const seen = new Set<string>();
-  const include = (name: string, path: string): NonSharedBuffer => {
+  const include = (name: string, path: string): Buffer<ArrayBuffer> => {
     const bytes = readFileSync(path);
     hash.update(name).update("\0").update(bytes).update("\0");
     return bytes;
@@ -103,12 +103,12 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
     // Hash executable files in the installed distribution, including local patches.
     if (name === "@botiverse/oar") {
       if (existsSync(join(pkg, "dist"))) {
-        sources(name + "/dist", join(pkg, "dist"));
+        sources(`${name}/dist`, join(pkg, "dist"));
       }
       return;
     }
     if (existsSync(join(pkg, "src"))) {
-      sources(name + "/src", join(pkg, "src"));
+      sources(`${name}/src`, join(pkg, "src"));
     }
     for (const dep of Object.keys(manifest.dependencies ?? {}).sort()) {
       if (dep.startsWith("@yuki/") || dep === "@botiverse/oar") {
