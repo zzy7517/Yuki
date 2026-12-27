@@ -2,6 +2,7 @@
  * Host schedules (`schedules/`): recurring independent sessions that never appear on the task
  * board and always deliver their report to the Inbox, plus idempotent SSH remote run ingestion.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -33,18 +34,20 @@ import { Conversations, Timeline } from "../src/conversations/store";
 import { Engine } from "../src/conversations/engine";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Machines } from "../src/machines";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { Projects } from "../src/projects";
 import { RuntimeProfiles } from "../src/runtime-profiles";
 import { RuntimeBindings } from "../src/runtime-bindings";
 import { HostSchedules, type LocalScheduleRunner } from "../src/schedules";
+import type { ScheduleHosts } from "../src/schedules/transport";
 import { Settings } from "../src/settings";
 import { SshHosts } from "../src/ssh/hosts";
-import { Store } from "../src/store";
+import { Store, sqlNumber } from "@yuki/host-core/store";
 import {
   projectHasWork,
   agentHasWork,
   profileHasWork,
+  protectProfileRemoval,
 } from "../src/work-in-flight";
 import { TaskInbox } from "../src/tasks/inbox";
 import { section, until } from "./client";
@@ -53,8 +56,9 @@ import { CLAUDE, World, registryOf, runtimeOf } from "./world";
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function createHarness(options: {
@@ -63,7 +67,7 @@ function createHarness(options: {
   runtimeOf?: (runtimeId: string) => Runtime | undefined;
   runTimeoutMs?: number;
   maxConcurrentRuns?: number;
-  sshOverride?: SshHosts;
+  sshOverride?: ScheduleHosts;
   configureSsh?: (hosts: SshHosts) => void;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "yuki-schedules-"));
@@ -97,9 +101,9 @@ function createHarness(options: {
     (() => undefined) as never,
     () => undefined,
   );
-  const inbox = new TaskInbox(store, options.clock, () =>
-    wire.pushNow("inbox"),
-  );
+  const inbox = new TaskInbox(store, options.clock, () => {
+    wire.pushNow("inbox");
+  });
   const ssh = new SshHosts(store, {
     wire,
     dataDir: dir,
@@ -204,7 +208,7 @@ describe("host schedules", () => {
         name: "Morning repo check",
         prompt: "Check repo and report",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -232,7 +236,7 @@ describe("host schedules", () => {
       await h.schedules.waitForIdle();
 
       expect(calls).toBe(1);
-      const updated = h.schedules.store.get(created.id)!;
+      const updated = expectPresent(h.schedules.store.get(created.id));
       expect(updated.status).toBe("completed");
       expect(updated.nextRunAt).toBeNull();
 
@@ -242,11 +246,18 @@ describe("host schedules", () => {
       expect(runs[0]?.conversationId).toBeTruthy();
 
       // Must NOT create any task on the task board.
-      const taskCount = h.store.value<number>("SELECT COUNT(*) FROM task");
+      const taskCount = h.store.readValue(
+        sqlNumber,
+        "SELECT COUNT(*) FROM task",
+      );
       expect(taskCount).toBe(0);
 
       // Standalone conversation exists, archived per archiveOnFinish, with prompt + reply.
-      const chat = h.engine.conversations.get(runs[0]!.conversationId!)!;
+      const chat = expectPresent(
+        h.engine.conversations.get(
+          expectPresent(expectPresent(runs[0]).conversationId),
+        ),
+      );
       expect(chat.taskId).toBeUndefined();
       expect(chat.ownContext).toBe(true);
       expect(chat.archived).toBe(true);
@@ -276,8 +287,40 @@ describe("host schedules", () => {
     "ingests SSH history once without replacing newer progress (%s)",
     async (scenario) => {
       const clock = Date.parse("2026-06-01T09:05:00.000Z");
+      const program = {
+        hello: {
+          capabilities: [
+            "schedules.guard",
+            "schedules.bind",
+            "schedules.upsert",
+          ],
+        },
+        request: async (method: string, params: Record<string, unknown>) => {
+          if (method === "schedules.bind") {
+            return { bound: true, endpoint: "original" };
+          }
+          if (method === "schedules.guard") {
+            return {
+              token: params.token,
+              status:
+                params.phase === "prepare"
+                  ? "ready"
+                  : params.phase === "apply"
+                    ? "applied"
+                    : "released",
+            };
+          }
+          return { synced: true };
+        },
+      };
       const h = createHarness({
         clock: () => clock,
+        sshOverride: {
+          list: () => [],
+          program: () => program,
+          onChange: () => () => undefined,
+          watch: () => () => undefined,
+        },
         runner: async () => ({
           output: "unused",
           error: null,
@@ -302,7 +345,7 @@ describe("host schedules", () => {
           name: "Nightly remote audit",
           prompt: "Audit remote repo",
           projectId: sshProject.id,
-          directoryId: sshProject.directories[0]!.id,
+          directoryId: expectPresent(sshProject.directories[0]).id,
           machineId: "ssh-machine-1",
           agentId: null,
           runtimeId: "claude",
@@ -407,7 +450,9 @@ describe("host schedules", () => {
           scenario === "unchanged" ? remoteRun.nextRunAt : before?.nextRunAt,
         );
         const chatId = first?.conversationId;
-        if (!chatId) throw new Error("Missing run conversation");
+        if (chatId === undefined || chatId === null || chatId === "") {
+          throw new Error("Missing run conversation");
+        }
         const chat = h.engine.conversations.get(chatId);
         expect(chat?.projectId).toBe(sshProject.id);
         if (scenario !== "legacy") {
@@ -441,7 +486,7 @@ describe("host schedules", () => {
         name: "Daily report",
         prompt: "Report status",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -488,7 +533,7 @@ describe("host schedules", () => {
       expect(runs[0]?.finishedAt).toBe(clock);
       expect(runs[0]?.error).toBeTruthy();
 
-      const recovered = h.schedules.store.get(sched.id)!;
+      const recovered = expectPresent(h.schedules.store.get(sched.id));
       expect(recovered.nextRunAt).toBe(Date.parse("2026-06-05T09:00:00.000Z"));
     } finally {
       h.close();
@@ -510,7 +555,7 @@ describe("host schedules", () => {
         name: "Failing check",
         prompt: "Run risky command",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -535,14 +580,18 @@ describe("host schedules", () => {
       h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
-      const updated = h.schedules.store.get(sched.id)!;
+      const updated = expectPresent(h.schedules.store.get(sched.id));
       expect(updated.status).toBe("active");
       expect(updated.lastError).toContain("Permission approval");
       expect(updated.nextRunAt).toBe(Date.parse("2026-06-02T09:00:00.000Z"));
 
       const runs = h.schedules.store.listRuns(sched.id);
       expect(runs[0]?.status).toBe("failed");
-      const chat = h.engine.conversations.get(runs[0]!.conversationId!)!;
+      const chat = expectPresent(
+        h.engine.conversations.get(
+          expectPresent(expectPresent(runs[0]).conversationId),
+        ),
+      );
       expect(chat.archived).toBe(false);
       expect(chat.taskId).toBeUndefined();
 
@@ -696,7 +745,7 @@ describe("host schedules", () => {
         name: "Prefixed model",
         prompt: "Say hello",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -782,7 +831,7 @@ describe("host schedules", () => {
           agentId: localAgent.id,
           cron: "0 9 * * *",
         }),
-      ).rejects.toThrow(/machine/i);
+      ).rejects.toThrow(/machine/iu);
 
       // Omitting agentId on SSH project must NOT fall back to machineId=null local agent.
       await expect(
@@ -791,7 +840,7 @@ describe("host schedules", () => {
           projectId: remoteProjectId,
           cron: "0 9 * * *",
         }),
-      ).rejects.toThrow(/machine/i);
+      ).rejects.toThrow(/machine/iu);
 
       // Explicitly assigning a systemRole (captain) agent must fail.
       await expect(
@@ -801,7 +850,7 @@ describe("host schedules", () => {
           agentId: captain.id,
           cron: "0 9 * * *",
         }),
-      ).rejects.toThrow(/regular agent/i);
+      ).rejects.toThrow(/regular agent/iu);
 
       // Using machineId=null agent on the local (primary) project succeeds.
       const ok = await world.call<ScheduleResults["create"]>(
@@ -852,7 +901,7 @@ describe("host schedules", () => {
         name: "Worktree check",
         prompt: "Check git",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -878,7 +927,7 @@ describe("host schedules", () => {
 
       expect(seenCwds).toHaveLength(1);
       expect(seenCwds[0]).toContain("schedule-worktrees");
-      expect(existsSync(seenCwds[0]!)).toBe(false);
+      expect(existsSync(expectPresent(seenCwds[0]))).toBe(false);
     } finally {
       h.close();
     }
@@ -899,7 +948,7 @@ describe("host schedules", () => {
         name: "DST job",
         prompt: "Run once on fall-back",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -923,8 +972,8 @@ describe("host schedules", () => {
       h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
-      const updated = h.schedules.store.get(sched.id)!;
-      expect(new Date(updated.nextRunAt!).toISOString()).toBe(
+      const updated = expectPresent(h.schedules.store.get(sched.id));
+      expect(new Date(expectPresent(updated.nextRunAt)).toISOString()).toBe(
         "2026-11-02T06:30:00.000Z",
       );
     } finally {
@@ -985,7 +1034,7 @@ describe("host schedules", () => {
         name: "Timeout job",
         prompt: "Hang",
         projectId: h1.project.id,
-        directoryId: h1.project.directories[0]!.id,
+        directoryId: expectPresent(h1.project.directories[0]).id,
         machineId: h1.primary.id,
         agentId: h1.agent.id,
         runtimeId: "claude",
@@ -1034,7 +1083,7 @@ describe("host schedules", () => {
         name: "Stop job",
         prompt: "Hang until stop",
         projectId: h2.project.id,
-        directoryId: h2.project.directories[0]!.id,
+        directoryId: expectPresent(h2.project.directories[0]).id,
         machineId: h2.primary.id,
         agentId: h2.agent.id,
         runtimeId: "claude",
@@ -1187,7 +1236,7 @@ describe("host schedules", () => {
         name: "Archived run",
         prompt: "Archive me",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -1217,7 +1266,7 @@ describe("host schedules", () => {
         name: "Open run",
         prompt: "Keep open",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -1260,7 +1309,7 @@ describe("host schedules", () => {
         name: "Manual vs Scheduled",
         prompt: "Check",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -1287,7 +1336,7 @@ describe("host schedules", () => {
         trigger: "manual",
         scheduledFor: clock,
         startedAt: clock,
-        finishedAt: clock + 1_000,
+        finishedAt: clock + 1000,
         status: "succeeded",
         conversationId: null,
         agentId: h.agent.id,
@@ -1340,7 +1389,7 @@ describe("host schedules", () => {
       trigger: "schedule",
       scheduledFor: clock,
       startedAt: clock,
-      finishedAt: clock + 1_000,
+      finishedAt: clock + 1000,
       status: "succeeded",
       runtimeId: "claude",
       cwd: "/srv/gone",
@@ -1384,21 +1433,42 @@ describe("host schedules", () => {
           ...(kind === "bound" ? ["schedules.bind"] : []),
         ],
       },
-      request: async (method: string, params: Record<string, unknown>) => {
+      request: async (
+        method: string,
+        params: Record<string, unknown>,
+      ): Promise<unknown> => {
         calls.push({ method, params });
-        if (method === "schedules.bind") return { bound: true };
+        if (method === "schedules.bind") {
+          return { bound: true, endpoint: "remote-root" };
+        }
+        if (method === "schedules.guard") {
+          return {
+            token: params.token,
+            status:
+              params.phase === "prepare"
+                ? "ready"
+                : params.phase === "apply"
+                  ? "applied"
+                  : "released",
+          };
+        }
         if (method === "schedules.runNow") {
           return { run: manual };
         }
-        if (method === "schedules.pullRuns")
+        if (method === "schedules.pullRuns") {
           return { runs, schedules: [existing] };
-        if (method === "schedules.sync") await onSync?.();
+        }
+        if (method === "schedules.sync" && Array.isArray(params.schedules)) {
+          await onSync?.();
+          return { synced: params.schedules.length };
+        }
         return { synced: true, deleted: true };
       },
     };
     let notify:
       | ((method: string, params: Record<string, unknown>) => void)
       | undefined = undefined;
+    let connected = program;
     const connection = {
       online: true,
       list: () => [{ machineId }],
@@ -1415,11 +1485,14 @@ describe("host schedules", () => {
         notify?.("schedules.runUpdated", { run, scope });
       },
       onChange: () => () => undefined,
-      program: () => (connection.online ? program : null),
+      replace(next: typeof program) {
+        connected = next;
+      },
+      program: () => (connection.online ? connected : null),
     };
     const h = createHarness({
       clock: () => 2,
-      sshOverride: connection as unknown as SshHosts,
+      sshOverride: connection,
     });
     try {
       h.store.run(
@@ -1441,7 +1514,7 @@ describe("host schedules", () => {
         runtimeId: "claude",
         machineId,
         agentId: null,
-        directoryId: project.directories[0]!.id,
+        directoryId: expectPresent(project.directories[0]).id,
         timezone: "UTC",
         isolation: "local",
         archiveOnFinish: false,
@@ -1449,7 +1522,7 @@ describe("host schedules", () => {
         thinkingLevel: null,
         maxRuns: null,
         status: "active",
-        nextRunAt: 60000,
+        nextRunAt: 60_000,
         lastRunAt: null,
         pausedAt: null,
         lastError: null,
@@ -1459,14 +1532,15 @@ describe("host schedules", () => {
       });
       const { id } = schedule;
       existing = { id };
-      if (kind !== "unowned")
+      if (kind !== "unowned") {
         existing.owner = {
           projectId: kind === "conflicting" ? "other" : project.id,
           directoryId:
             kind === "different directory"
               ? "other"
-              : project.directories[0]!.id,
+              : expectPresent(project.directories[0]).id,
         };
+      }
       manual = {
         ...remoteReceipt("manual", id, 2),
         trigger: "manual",
@@ -1493,6 +1567,7 @@ describe("host schedules", () => {
         schedule,
         calls,
         connection,
+        program,
         manual,
         runs,
         foreign,
@@ -1502,6 +1577,370 @@ describe("host schedules", () => {
       throw error;
     }
   }
+
+  it.each(["pause", "delete"])(
+    "refuses remote %s before changing any state while offline",
+    async (action) => {
+      const { h, connection, id, schedule, calls } = remoteSchedule("bound");
+      try {
+        connection.online = false;
+        const change =
+          action === "pause"
+            ? h.schedules.pauseSchedule(id)
+            : h.schedules.deleteSchedule(id);
+        await expect(change).rejects.toMatchObject({
+          problem: { code: "machine_offline" },
+        });
+        expect(h.schedules.store.get(id)).toEqual(schedule);
+        expect(calls).toEqual([]);
+        connection.online = true;
+        await h.schedules.syncMachine(schedule.machineId);
+        expect(h.schedules.store.get(id)?.status).toBe("active");
+        expect(calls.some(({ method }) => method === "schedules.delete")).toBe(
+          false,
+        );
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it("never mistakes a replacement SSH route for the original schedule endpoint", async () => {
+    const { h, connection, program, machineId, id, calls } =
+      remoteSchedule("bound");
+    try {
+      program.hello.capabilities.push("schedules.guard");
+      await h.schedules.syncMachine(machineId);
+      calls.length = 0;
+      connection.replace({
+        hello: program.hello,
+        request: async (method, params) => {
+          if (method === "schedules.bind") {
+            return { bound: true, endpoint: "other" };
+          }
+          return program.request(method, params);
+        },
+      });
+      connection.update(
+        remoteReceipt("other-machine", id, 2),
+        `${h.primary.id}:${machineId}`,
+      );
+      expect(h.schedules.store.getRun("other-machine")).toBeUndefined();
+      await expect(h.schedules.deleteSchedule(id)).rejects.toMatchObject({
+        problem: { code: "machine_offline" },
+      });
+      await h.schedules.syncMachine(machineId);
+      expect(calls).toEqual([]);
+      expect(h.schedules.getView(id)?.status).toBe("active");
+      connection.replace(program);
+      await expect(h.schedules.deleteSchedule(id)).resolves.toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("refuses to mark a changed plan as published even when both writes have the same timestamp", async () => {
+    const { h, id, program, machineId, schedule } = remoteSchedule("bound");
+    try {
+      const request = program.request;
+      program.request = async (method, params) => {
+        const result = await request(method, params);
+        if (method === "schedules.sync") {
+          h.schedules.store.update(id, {
+            prompt: "Edited",
+            updatedAt: schedule.updatedAt,
+          });
+        }
+        return result;
+      };
+      await h.schedules.syncMachine(machineId);
+      expect(h.schedules.store.get(id)?.remoteSyncedAt).toBeNull();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("requires a positive publication acknowledgment before syncing or triggering a run", async () => {
+    const { h, id, calls, program, machineId } = remoteSchedule("bound");
+    try {
+      const request = program.request;
+      program.request = async (method, params) => {
+        if (method === "schedules.upsert") {
+          return { synced: false };
+        }
+        if (method === "schedules.sync") {
+          return { synced: 0 };
+        }
+        return request(method, params);
+      };
+      await h.schedules.syncMachine(machineId);
+      expect(h.schedules.store.get(id)?.remoteSyncedAt).toBeNull();
+      await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+        problem: { code: "bad_state" },
+      });
+      expect(calls.some(({ method }) => method === "schedules.runNow")).toBe(
+        false,
+      );
+    } finally {
+      h.close();
+    }
+  });
+
+  it("requires fresh verification even if a legacy record is already paused locally", async () => {
+    const { h, id, connection } = remoteSchedule("bound");
+    try {
+      h.schedules.store.update(id, { status: "paused", nextRunAt: null });
+      connection.online = false;
+      await expect(h.schedules.pauseSchedule(id)).rejects.toMatchObject({
+        problem: { code: "machine_offline" },
+      });
+    } finally {
+      h.close();
+    }
+  });
+
+  it("rejects a late SSH acknowledgment from a previous connection before writing or acknowledging any history", async () => {
+    const { h, connection, program, machineId, id, calls, manual } =
+      remoteSchedule("bound");
+    try {
+      const request = program.request;
+      program.request = async (method, params) => {
+        const reply = await request(method, params);
+        if (method === "schedules.runNow") {
+          connection.replace({ ...program });
+        }
+        return reply;
+      };
+      await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+        problem: { code: "bad_state" },
+      });
+      expect(h.schedules.store.getRun(manual.id)).toBeUndefined();
+      expect(calls.some(({ params }) => "ackRunIds" in params)).toBe(false);
+      h.schedules.store.update(id, { remoteSyncedAt: null });
+      connection.replace(program);
+      program.request = async (method, params) => {
+        const reply = await request(method, params);
+        if (method === "schedules.sync") {
+          connection.replace({ ...program });
+        }
+        return reply;
+      };
+      await h.schedules.syncMachine(machineId);
+      expect(h.schedules.store.get(id)?.remoteSyncedAt).toBeNull();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("requires proof for the original remote definition before transferring a plan to another executor", async () => {
+    const { h, connection, id, schedule } = remoteSchedule("bound");
+    try {
+      connection.online = false;
+      await expect(
+        h.schedules.updateSchedule({
+          id,
+          projectId: h.project.id,
+          agentId: h.agent.id,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "machine_offline" } });
+      expect(h.schedules.store.get(id)).toEqual(schedule);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("refuses a batch before an archive, memory change or session release on any member", async () => {
+    const { h, project, connection, id } = remoteSchedule("bound");
+    const commit = vi.fn(() => {
+      h.projects.update(project.id, { archived: true });
+      h.projects.update(h.project.id, { archived: true });
+    });
+    try {
+      connection.online = false;
+      await expect(
+        h.schedules.changeProjects(
+          [h.project.id, project.id],
+          "archive",
+          commit,
+        ),
+      ).rejects.toMatchObject({ problem: { code: "machine_offline" } });
+      expect(commit).not.toHaveBeenCalled();
+      expect(h.projects.require(project.id).archived).toBe(false);
+      expect(h.projects.require(h.project.id).archived).toBe(false);
+      expect(h.schedules.store.get(id)?.status).toBe("active");
+      await h.schedules.changeProjects([h.project.id], "archive", () => {
+        h.projects.update(h.project.id, { archived: true });
+      });
+      expect(h.projects.require(h.project.id).archived).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("does not allow domain writers to bypass protection for an offline remote plan", () => {
+    const { h, project, machineId, connection, id } = remoteSchedule("bound");
+    try {
+      connection.online = false;
+      h.store.run(
+        "INSERT INTO agent(id, machine_id, name, runtime, created_at, updated_at) VALUES ('worker', ?, 'Remote', 'claude', 1, 1)",
+        machineId,
+      );
+      h.schedules.store.update(id, { agentId: "worker" });
+      expect(() => h.projects.update(project.id, { archived: true })).toThrow();
+      expect(() => {
+        h.agents.delete("worker");
+      }).toThrow();
+      expect(h.agents.get("worker")).toBeDefined();
+      expect(h.projects.require(project.id).archived).toBe(false);
+      h.store.run("UPDATE project SET archived = 1 WHERE id = ?", project.id);
+      expect(() => h.projects.delete([project.id])).toThrow();
+      expect(h.projects.require(project.id).archived).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("refuses an offline agent deletion and forced account deletion before marking or releasing", async () => {
+    const { h, machineId, connection, id } = remoteSchedule("bound");
+    const release = vi.fn(async () => undefined);
+    const profiles = new RuntimeProfiles(h.store, {
+      dataDir: h.dir,
+      primary: h.primary,
+      ssh: {
+        isMachine: () => true,
+        requireRuntimes: () => {
+          throw new Error("no remote connection");
+        },
+      },
+    });
+    try {
+      h.store.run(
+        "INSERT INTO runtime_profile(id, machine_id, runtime, label, created_at, updated_at) VALUES ('old-profile', ?, 'claude', 'Work', 1, 1)",
+        machineId,
+      );
+      h.store.run(
+        "INSERT INTO agent(id, machine_id, name, runtime, profile_id, created_at, updated_at) VALUES ('worker', ?, 'Remote', 'claude', 'old-profile', 1, 1)",
+        machineId,
+      );
+      h.schedules.store.update(id, { agentId: "worker" });
+      connection.online = false;
+      await expect(
+        profiles.delete("old-profile", {
+          force: true,
+          isRuntimeOnlyAgent: () => true,
+          releaseBoundAgents: release,
+        }),
+      ).rejects.toBeDefined();
+      expect(release).not.toHaveBeenCalled();
+      expect(profiles.get("old-profile")?.id).toBe("old-profile");
+      await expect(
+        h.schedules.deleteAgent("worker", () => {
+          h.agents.delete("worker");
+        }),
+      ).rejects.toMatchObject({ problem: { code: "machine_offline" } });
+      expect(h.agents.get("worker")?.id).toBe("worker");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("checks an earlier remote account even after the agent switched runtimes", async () => {
+    const { h, machineId, id, program } = remoteSchedule("bound");
+    const remove = vi.fn();
+    program.hello.capabilities.push("schedules.guard");
+    const request = program.request;
+    program.request = async (method, params) => {
+      if (
+        method === "schedules.guard" &&
+        params.phase === "prepare" &&
+        params.profileId === "old-profile"
+      ) {
+        return { status: "busy", token: params.token };
+      }
+      return request(method, params);
+    };
+    try {
+      h.store.run(
+        "INSERT INTO agent(id, machine_id, name, runtime, created_at, updated_at) VALUES ('worker', ?, 'Remote', 'codex', 1, 1)",
+        machineId,
+      );
+      h.schedules.store.update(id, { agentId: "worker", runtimeId: null });
+      await expect(
+        protectProfileRemoval(
+          h.store,
+          {
+            id: "old-profile",
+            machineId,
+            runtime: "claude",
+          },
+          remove,
+        ),
+      ).rejects.toMatchObject({ problem: { code: "profile_in_use" } });
+      h.schedules.store.update(id, { runtimeId: "codex" });
+      h.schedules.stop();
+      await expect(
+        protectProfileRemoval(
+          h.store,
+          { id: "old-profile", machineId, runtime: "claude" },
+          remove,
+        ),
+      ).rejects.toMatchObject({ problem: { code: "machine_offline" } });
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      h.close();
+    }
+  });
+
+  it.each(["busy", "unknown", "malformed", "disconnect", "changed", "ok"])(
+    "verifies the live daemon immediately before deleting a plan (%s)",
+    async (scenario) => {
+      const { h, connection, program, id, schedule, calls } =
+        remoteSchedule("bound");
+      program.hello.capabilities.push("schedules.guard");
+      const request = program.request;
+      program.request = async (method, params) => {
+        const reply = await request(method, params);
+        if (params.phase === "prepare") {
+          if (scenario === "malformed") {
+            return {};
+          }
+          if (scenario === "unknown" || scenario === "busy") {
+            return { status: scenario, token: params.token };
+          }
+        }
+        if (params.phase === "apply") {
+          if (scenario === "disconnect") {
+            connection.online = false;
+          }
+          if (scenario === "changed") {
+            h.schedules.store.update(id, { prompt: "new" });
+          }
+        }
+        return reply;
+      };
+      try {
+        const deleting = h.schedules.deleteSchedule(id);
+        if (scenario === "ok") {
+          await expect(deleting).resolves.toBe(true);
+          expect(h.schedules.store.get(id)).toBeUndefined();
+          expect(
+            calls
+              .filter(({ method }) => method === "schedules.guard")
+              .map(({ params }) => params.phase),
+          ).toEqual(["prepare", "apply", "release"]);
+        } else {
+          await expect(deleting).rejects.toMatchObject({
+            problem: { code: expect.any(String) },
+          });
+          expect(h.schedules.store.get(id)?.prompt).toBe(
+            scenario === "changed" ? "new" : schedule.prompt,
+          );
+        }
+      } finally {
+        h.close();
+      }
+    },
+  );
 
   it.each(["bound", "known"] as const)(
     "verifies and sends the paused plan before a manual SSH run (%s)",
@@ -1710,7 +2149,7 @@ describe("host schedules", () => {
   });
 
   it("does not start watching SSH machines again after the scheduler stops", () => {
-    const listeners = new Set<(machineId: string) => void>();
+    const listeners = new Set<(machineId: string, removed?: boolean) => void>();
     const unwatch = vi.fn<() => void>();
     const watch = vi.fn(() => unwatch);
     const h = createHarness({
@@ -1732,20 +2171,24 @@ describe("host schedules", () => {
       notify?.("shared");
       notify?.("shared");
       expect(watch).toHaveBeenCalledTimes(1);
+      notify?.("shared", true);
+      expect(unwatch).toHaveBeenCalledTimes(1);
+      notify?.("shared");
+      expect(watch).toHaveBeenCalledTimes(2);
       h.schedules.stop();
       expect(listeners.size).toBe(0);
       notify?.("shared");
-      expect(watch).toHaveBeenCalledTimes(1);
+      expect(watch).toHaveBeenCalledTimes(2);
     } finally {
       h.close();
     }
-    expect(unwatch).toHaveBeenCalledTimes(1);
+    expect(unwatch).toHaveBeenCalledTimes(2);
   });
 
   it("resends the bound snapshot when a project is archived during sync", async () => {
     const sent = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const { h, machineId, project, id, calls } = remoteSchedule(
+    const { h, machineId, project, id, calls, program } = remoteSchedule(
       "bound",
       async () => {
         sent.resolve();
@@ -1755,9 +2198,11 @@ describe("host schedules", () => {
     try {
       const first = h.schedules.syncMachine(machineId);
       await sent.promise;
-      h.projects.update(project.id, { archived: true });
-      const archived = h.schedules.onProjectArchived(project.id);
-      const repeated = h.schedules.onProjectArchived(project.id);
+      program.hello.capabilities.push("schedules.guard");
+      const archived = h.schedules.changeProjects([project.id], "archive", () =>
+        h.projects.update(project.id, { archived: true }),
+      );
+      const repeated = h.schedules.syncMachine(machineId);
       release.resolve();
       await Promise.all([first, archived, repeated]);
       expect(
@@ -1771,7 +2216,7 @@ describe("host schedules", () => {
     }
   });
 
-  it("keeps another project's plan when reconnecting after an offline deletion", async () => {
+  it("keeps another project's plan when recovering a legacy offline deletion", async () => {
     const { h, machineId, project, schedule, connection, calls } =
       remoteSchedule("bound");
     try {
@@ -1786,11 +2231,17 @@ describe("host schedules", () => {
         ...schedule,
         id: "other-plan",
         projectId: other.id,
-        directoryId: other.directories[0]!.id,
+        directoryId: expectPresent(other.directories[0]).id,
       });
-      h.projects.update(project.id, { archived: true });
-      await h.schedules.onProjectArchived(project.id);
-      await h.schedules.onProjectDeleted(h.projects.delete([project.id]));
+      // A host from before guarded changes could commit these rows offline.
+      h.store.run(
+        "UPDATE project SET archived = 1, deleted_at = 5 WHERE id = ?",
+        project.id,
+      );
+      h.schedules.store.update(schedule.id, {
+        status: "paused",
+        nextRunAt: null,
+      });
       expect(calls).toEqual([]);
 
       connection.online = true;
@@ -1812,19 +2263,19 @@ describe("host schedules", () => {
 
   for (const action of ["archive", "soft-delete"] as const) {
     it.each(ownership)(
-      `cleans up only owned remote schedules on project ${action} (%s)`,
+      `recovers only owned remote schedules after legacy project ${action} (%s)`,
       async (kind) => {
         const { h, project, id, calls, connection } = remoteSchedule(kind);
         try {
-          // On soft-delete the archive happened offline. The daemon still has its active copy.
-          connection.online = action === "archive";
-          h.projects.update(project.id, { archived: true });
-          await h.schedules.onProjectArchived(project.id);
-          if (action === "soft-delete") {
-            connection.online = true;
-            const deleted = h.projects.delete([project.id]);
-            await h.schedules.onProjectDeleted(deleted);
-          }
+          // Keep reconciliation for an archive already committed by a pre-guard host.
+          h.store.run(
+            "UPDATE project SET archived = 1, deleted_at = ? WHERE id = ?",
+            action === "soft-delete" ? 5 : null,
+            project.id,
+          );
+          h.schedules.store.update(id, { status: "paused", nextRunAt: null });
+          connection.online = true;
+          await h.schedules.syncMachine("shared");
           expect(h.schedules.store.get(id)?.status).toBe("paused");
           expect(
             calls.some((call) => call.params.ackRunIds !== undefined),
@@ -1840,8 +2291,11 @@ describe("host schedules", () => {
             expect(writes).toEqual([
               { method: "schedules.sync", params: { schedules: [] } },
             ]);
-          } else if (kind === "known") expect(writes).toEqual([remove]);
-          else expect(writes).toEqual([]);
+          } else if (kind === "known") {
+            expect(writes).toEqual([remove]);
+          } else {
+            expect(writes).toEqual([]);
+          }
         } finally {
           h.close();
         }
@@ -1855,7 +2309,10 @@ describe("host schedules", () => {
       const { h, machineId, id, calls } = remoteSchedule(kind);
       try {
         await h.schedules.syncMachine(machineId);
-        await h.schedules.deleteSchedule(id);
+        await expect(h.schedules.deleteSchedule(id)).rejects.toMatchObject({
+          problem: { code: "remote_upgrade_required" },
+        });
+        expect(h.schedules.getView(id)).toBeDefined();
         const writes = calls.filter(
           (call) =>
             call.method !== "schedules.pullRuns" ||
@@ -1869,14 +2326,14 @@ describe("host schedules", () => {
           expect(writes.map(({ method }) => method)).toEqual([
             "schedules.bind",
             "schedules.sync",
-            "schedules.delete",
           ]);
         } else if (kind === "known") {
           expect(writes.map(({ method }) => method)).toEqual([
             "schedules.upsert",
-            "schedules.delete",
           ]);
-        } else expect(writes).toEqual([]);
+        } else {
+          expect(writes).toEqual([]);
+        }
       } finally {
         h.close();
       }
@@ -1898,8 +2355,9 @@ describe("host schedules", () => {
     const ssh = {
       list: () => [],
       onChange: () => () => undefined,
+      watch: () => () => undefined,
       program: () => program,
-    } as unknown as SshHosts;
+    };
     const h = createHarness({ clock: () => 1, sshOverride: ssh });
     try {
       await h.schedules.syncMachine("shared");
@@ -1916,6 +2374,13 @@ describe("host schedules", () => {
       | ((method: string, params: Record<string, unknown>) => void)
       | undefined;
 
+    const program = {
+      hello: { capabilities: ["schedules.bind", "schedules.pullRuns"] },
+      request: async (method: string, params: Record<string, unknown>) => {
+        ackCalls.push({ method, params });
+        return { runs: [], schedules: [] };
+      },
+    };
     const fakeSsh = {
       list: () => [{ machineId: "ssh-deleted-test" }],
       onChange: () => () => undefined,
@@ -1927,19 +2392,8 @@ describe("host schedules", () => {
         return () => undefined;
       },
       program: (machineId: string) =>
-        machineId === "ssh-deleted-test"
-          ? {
-              hello: { capabilities: ["schedules.bind", "schedules.pullRuns"] },
-              request: async (
-                method: string,
-                params: Record<string, unknown>,
-              ) => {
-                ackCalls.push({ method, params });
-                return { runs: [], schedules: [] };
-              },
-            }
-          : null,
-    } as unknown as SshHosts;
+        machineId === "ssh-deleted-test" ? program : null,
+    };
 
     const h = createHarness({
       clock: () => clock,
@@ -1999,7 +2453,7 @@ describe("host schedules", () => {
         name: "Same ms runs",
         prompt: "Check",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -2076,7 +2530,7 @@ describe("host schedules", () => {
     });
     try {
       const dispatch = (action: string, args: unknown) =>
-        h.wire.registry.dispatch(
+        h.wire.dispatch(
           { op: "call", target: "schedules", action, args },
           { reply: () => undefined },
         );
@@ -2085,7 +2539,7 @@ describe("host schedules", () => {
         name: "Race pause",
         prompt: "Initial prompt",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -2110,7 +2564,7 @@ describe("host schedules", () => {
         name: "Race delete",
         prompt: "Initial prompt",
         projectId: h.project.id,
-        directoryId: h.project.directories[0]!.id,
+        directoryId: expectPresent(h.project.directories[0]).id,
         machineId: h.primary.id,
         agentId: h.agent.id,
         runtimeId: "claude",
@@ -2157,7 +2611,7 @@ describe("host schedules", () => {
       releaseResolve();
       await updatingPause;
 
-      const afterPause = h.schedules.store.get(schedPause.id)!;
+      const afterPause = expectPresent(h.schedules.store.get(schedPause.id));
       expect(afterPause.status).toBe("paused");
       expect(afterPause.pausedAt).not.toBeNull();
       expect(afterPause.nextRunAt).toBeNull();
@@ -2324,7 +2778,7 @@ describe("host schedules", () => {
           name,
           prompt: `Run ${name}`,
           projectId: h.project.id,
-          directoryId: h.project.primary!.id,
+          directoryId: expectPresent(h.project.primary).id,
           machineId: h.primary.id,
           agentId: h.agent.id,
           runtimeId: "claude",
@@ -2353,21 +2807,21 @@ describe("host schedules", () => {
       await until(() => started.length === 2, "two schedules start");
       // Only 2 of the 3 due schedules start concurrently, ordered oldest-due first.
       expect(started).toEqual(["A-oldest", "B-middle"]);
-      expect(h.schedules.store.get(sC.id)!.nextRunAt).toBe(clock);
+      expect(expectPresent(h.schedules.store.get(sC.id)).nextRunAt).toBe(clock);
 
       // Free one slot and tick again: the 3rd due schedule starts immediately.
-      resolvers.get("A-oldest")!();
+      expectPresent(resolvers.get("A-oldest"))();
       await until(
         () => h.schedules.runningLocal().length === 1,
         "one slot freed",
       );
-      clock += 1_000;
+      clock += 1000;
       h.schedules.tick(clock);
       await until(() => started.length === 3, "third schedule starts");
       expect(started).toEqual(["A-oldest", "B-middle", "C-latest"]);
 
-      resolvers.get("B-middle")!();
-      resolvers.get("C-latest")!();
+      expectPresent(resolvers.get("B-middle"))();
+      expectPresent(resolvers.get("C-latest"))();
       await h.schedules.waitForIdle();
       expect(h.schedules.store.listRuns(sA.id)).toHaveLength(1);
       expect(h.schedules.store.listRuns(sB.id)).toHaveLength(1);
@@ -2410,7 +2864,9 @@ it.each(["installation", "session", "pause-resume"])(
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const pauseDuring = async (step: string) => {
-      if ((phase === "pause-resume" ? "installation" : phase) !== step) return;
+      if ((phase === "pause-resume" ? "installation" : phase) !== step) {
+        return;
+      }
       entered.resolve();
       await release.promise;
     };
@@ -2419,7 +2875,9 @@ it.each(["installation", "session", "pause-resume"])(
       calls.push("prompt");
     });
     const install = runtime.installation?.bind(runtime);
-    if (!install) throw new Error("Missing installation probe");
+    if (!install) {
+      throw new Error("Missing installation probe");
+    }
     vi.spyOn(runtime, "installation").mockImplementation(async (...args) => {
       await pauseDuring("installation");
       return install(...args);
@@ -2450,12 +2908,13 @@ it.each(["installation", "session", "pause-resume"])(
         agentId: h.agent.id,
         prompt: "Do not send after a pause",
       });
-      now = schedule.nextRunAt!;
+      now = expectPresent(schedule.nextRunAt);
       h.schedules.tick(now);
       await entered.promise;
       await h.schedules.pauseSchedule(schedule.id);
-      if (phase === "pause-resume")
+      if (phase === "pause-resume") {
         await h.schedules.resumeSchedule(schedule.id);
+      }
       release.resolve();
       await h.schedules.waitForIdle();
       expect(calls).toEqual(
@@ -2568,13 +3027,15 @@ it.each([
       if (selected) {
         // A named agent is resolved synchronously. Delete it before the
         // awaiting caller resumes and commits the plan.
-        h.agents.delete(selected.id);
-        h.projects.clearDeletedAgent(selected.id);
-        h.schedules.onAgentDeleted(selected.id);
+        await h.schedules.deleteAgent(selected.id, () => {
+          h.agents.delete(selected.id);
+          h.projects.clearDeletedAgent(selected.id);
+        });
       } else {
         await resolving.promise;
-        h.projects.update(target.id, { archived: true });
-        await h.schedules.onProjectArchived(target.id);
+        await h.schedules.changeProjects([target.id], "archive", () =>
+          h.projects.update(target.id, { archived: true }),
+        );
         release.resolve();
       }
       await expect(pending).rejects.toMatchObject({

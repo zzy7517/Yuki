@@ -7,9 +7,9 @@ import type {
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Projects } from "../projects";
-import type { Store } from "../store";
+import type { Store } from "@yuki/host-core/store";
 import type { TaskInbox } from "../tasks/inbox";
 import type { AgentSchedulePolicy } from "./agent-policy";
 import type { ScheduleExecution } from "./execution";

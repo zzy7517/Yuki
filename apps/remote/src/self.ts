@@ -72,8 +72,9 @@ let sha: string | undefined;
 
 /** sha256 of this file: the content hash the host names a build by, and checks `hello` against. */
 function selfSha256(): string {
-  if (sha === undefined)
+  if (sha === undefined) {
     sha = createHash("sha256").update(readFileSync(selfPath())).digest("hex");
+  }
   return sha;
 }
 
@@ -121,8 +122,12 @@ export function identity() {
 
 /** The C library a Linux runs on: Node's own needs one, and the one the host sends is built for glibc. */
 export function libc(): "glibc" | "musl" | "darwin" | "unknown" | null {
-  if (process.platform === "darwin") return "darwin";
-  if (process.platform !== "linux") return null;
+  if (process.platform === "darwin") {
+    return "darwin";
+  }
+  if (process.platform !== "linux") {
+    return null;
+  }
   const report = process.report?.getReport() as
     | { header?: { glibcVersionRuntime?: string } }
     | string
@@ -130,14 +135,17 @@ export function libc(): "glibc" | "musl" | "darwin" | "unknown" | null {
   if (
     typeof report === "object" &&
     report !== null &&
-    report.header?.glibcVersionRuntime
-  )
+    report.header?.glibcVersionRuntime !== undefined &&
+    report.header?.glibcVersionRuntime !== ""
+  ) {
     return "glibc";
+  }
   for (const loader of [
     "/lib/ld-musl-x86_64.so.1",
     "/lib/ld-musl-aarch64.so.1",
-  ])
+  ]) {
     if (existsSync(loader)) return "musl";
+  }
   return "unknown";
 }
 
@@ -150,7 +158,7 @@ interface OwnProcess {
 
 /** This process and its parents as the kernel counts them (Linux's `/proc`; nulls elsewhere). */
 export function ownProcess(): OwnProcess {
-  const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/.exec(
+  const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/u.exec(
     safeRead("/proc/self/stat"),
   );
   return {

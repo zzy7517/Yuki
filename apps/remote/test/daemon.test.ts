@@ -347,8 +347,21 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const b = await Client.open(one.paths.socket);
     const bindA = { scope: "A", localIds: [] };
     try {
-      expect((await a.ask("hello")).capabilities).toContain("schedules.bind");
-      await a.ask("schedules.bind", bindA);
+      const { capabilities } = await a.ask("hello");
+      expect(capabilities).toContain("schedules.bind");
+      expect(capabilities).toContain("schedules.guard");
+      const { endpoint } = await a.ask<{ endpoint: string }>(
+        "schedules.bind",
+        bindA,
+      );
+      expect(endpoint).toBeTruthy();
+      const prepare = {
+        phase: "prepare",
+        operation: "delete",
+        ids: ["private"],
+        token: "proof",
+      };
+      await b.refuse("schedules.guard", prepare, ErrorCode.bad_request);
       await b.refuse(
         "schedules.sync",
         { schedules: [] },
@@ -366,6 +379,30 @@ describe("the daemon", { timeout: 90_000 }, () => {
         status: "paused",
       };
       await a.ask("schedules.upsert", { schedule });
+      await a.refuse(
+        "schedules.guard",
+        { ...prepare, ids: [] },
+        ErrorCode.bad_request,
+      );
+      await a.refuse(
+        "schedules.guard",
+        { ...prepare, phase: "erase" },
+        ErrorCode.bad_request,
+      );
+      expect(await b.ask("schedules.guard", prepare)).toMatchObject({
+        status: "unknown",
+      });
+      expect(await a.ask("schedules.guard", prepare)).toMatchObject({
+        status: "ready",
+      });
+      await a.refuse("schedules.runNow", { id: schedule.id }, ErrorCode.busy);
+      expect(
+        await b.ask("schedules.guard", { phase: "release", token: "proof" }),
+      ).toMatchObject({ status: "unknown" });
+      await a.refuse("schedules.upsert", { schedule }, ErrorCode.bad_request);
+      expect(
+        await a.ask("schedules.guard", { phase: "release", token: "proof" }),
+      ).toMatchObject({ status: "released" });
       await a.refuse("schedules.sync", {}, ErrorCode.bad_request);
       // A conflict anywhere rejects the entire snapshot, including the new ID.
       await b.refuse(
@@ -398,10 +435,15 @@ describe("the daemon", { timeout: 90_000 }, () => {
         },
         { params: { run, scope: "A" } },
       ]);
+      expect(await a.ask("schedules.guard", prepare)).toMatchObject({
+        status: "ready",
+      });
       a.drop();
       const again = await Client.open(one.paths.socket);
       try {
-        await again.ask("schedules.bind", bindA);
+        expect(await again.ask("schedules.bind", bindA)).toMatchObject({
+          endpoint,
+        });
         expect(await again.ask("schedules.pullRuns")).toMatchObject({
           runs: [run],
           schedules: [schedule],

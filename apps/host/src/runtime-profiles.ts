@@ -7,7 +7,7 @@
  * The database stores only opaque IDs, display labels, and the read-only shared
  * host assets flag — never credentials or filesystem paths.
  */
-import { profileHasWork } from "./work-in-flight";
+import { profileHasWork, protectProfileRemoval } from "./work-in-flight";
 import {
   isIsolatedProfileRuntime,
   isMultiAccountRestrictedRuntime,
@@ -26,9 +26,16 @@ import {
 import type { RemoteRuntimes } from "./ssh/runtimes";
 import { join } from "node:path";
 import type { MachineRecord } from "./machines";
-import type { Row, Store } from "./store";
-import { newId } from "./store";
-import { Refusal } from "./wire";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlNumber,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
+
+import { Refusal } from "@yuki/host-core/wire";
 
 const COLUMNS =
   "id, machine_id, runtime, label, shared_host_assets, deleting_at, cleanup_status, created_at, updated_at";
@@ -77,7 +84,9 @@ class KeyedLock {
     this.#chains.set(key, next);
     void next
       .finally(() => {
-        if (this.#chains.get(key) === next) this.#chains.delete(key);
+        if (this.#chains.get(key) === next) {
+          this.#chains.delete(key);
+        }
       })
       .catch(() => undefined);
     return next;
@@ -108,7 +117,7 @@ export class RuntimeProfiles {
 
   /** Return an active (non-deleted, non-deleting) profile by id. */
   get(profileId: string): RuntimeProfileView | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM runtime_profile WHERE id = ? AND deleted_at IS NULL AND deleting_at IS NULL`,
       profileId,
     );
@@ -117,7 +126,7 @@ export class RuntimeProfiles {
 
   /** Return any non-deleted profile row, including one awaiting cleanup retry. */
   #getLiving(profileId: string): RuntimeProfileView | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM runtime_profile WHERE id = ? AND deleted_at IS NULL`,
       profileId,
     );
@@ -136,7 +145,8 @@ export class RuntimeProfiles {
       }
       return record;
     }
-    const deleted = this.#store.value<number>(
+    const deleted = this.#store.readValue(
+      sqlNumber,
       "SELECT 1 FROM runtime_profile WHERE id = ? AND deleted_at IS NOT NULL",
       profileId,
     );
@@ -176,7 +186,7 @@ export class RuntimeProfiles {
     readonly includeDeleting?: boolean;
   }): RuntimeProfileView[] {
     const clauses = ["deleted_at IS NULL"];
-    if (!filter?.includeDeleting) {
+    if (filter?.includeDeleting !== true) {
       clauses.push("deleting_at IS NULL");
     }
     const params: string[] = [];
@@ -189,7 +199,7 @@ export class RuntimeProfiles {
       params.push(filter.runtime);
     }
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM runtime_profile WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC`,
         ...params,
       )
@@ -201,7 +211,7 @@ export class RuntimeProfiles {
     runtime: IsolatedProfileRuntime,
     profileId: string,
   ): Promise<string | undefined> {
-    return await this.#local.existingHome(runtime, profileId);
+    return this.#local.existingHome(runtime, profileId);
   }
 
   /** Prepare a primary-machine profile on disk and return its isolated env overlay. */
@@ -257,7 +267,7 @@ export class RuntimeProfiles {
         "Account name contains invalid characters.",
       );
     }
-    const existing = this.#store.get<Row>(
+    const existing = this.#store.get(
       "SELECT id FROM runtime_profile WHERE machine_id = ? AND runtime = ? AND lower(label) = lower(?) AND id <> ? AND deleted_at IS NULL",
       machineId,
       runtime,
@@ -320,7 +330,7 @@ export class RuntimeProfiles {
     const machineId = input.machineId ?? this.#primary.id;
     const sharedHostAssets = input.sharedHostAssets === true;
 
-    return await this.#lock.run(`create:${machineId}:${runtime}`, async () => {
+    return this.#lock.run(`create:${machineId}:${runtime}`, async () => {
       const label = this.#assertLabel(input.label, machineId, runtime);
       const id = newId();
 
@@ -387,7 +397,7 @@ export class RuntimeProfiles {
         }
         if (
           error instanceof Error &&
-          /UNIQUE constraint failed/i.test(error.message)
+          /UNIQUE constraint failed/iu.test(error.message)
         ) {
           throw new Refusal(
             "profile_label_taken",
@@ -406,7 +416,7 @@ export class RuntimeProfiles {
     readonly label?: string;
     readonly sharedHostAssets?: boolean;
   }): Promise<RuntimeProfileView> {
-    return await this.#lock.run(`profile:${input.profileId}`, async () => {
+    return this.#lock.run(`profile:${input.profileId}`, async () => {
       const current = this.require(input.profileId);
       const label =
         input.label === undefined
@@ -493,7 +503,7 @@ export class RuntimeProfiles {
     readonly credentialsCleared: boolean;
     readonly cleanupStatus: RuntimeProfileCleanupStatus;
   }> {
-    return await this.#lock.run(`profile:${profileId}`, async () => {
+    return this.#lock.run(`profile:${profileId}`, async () => {
       const record = this.#getLiving(profileId);
       if (record === undefined) {
         // Delegate to `require` so removed vs unknown error semantics stay consistent.
@@ -507,66 +517,101 @@ export class RuntimeProfiles {
         );
       }
 
-      const boundAgents = this.#store.all<{ id: string; name: string }>(
-        "SELECT id, name FROM agent WHERE profile_id = ? AND deleted_at IS NULL",
-        profileId,
-      );
-      const namedAgents = boundAgents.filter(
-        (one) => !(options?.isRuntimeOnlyAgent?.(one.id) ?? false),
-      );
-      if (namedAgents.length > 0) {
-        throw new Refusal(
-          "profile_in_use",
-          `This account is used by ${namedAgents.map((one) => one.name).join(", ")}. Switch or delete those agents first.`,
-          {
-            reason: "agent",
-            profileId,
-            agents: namedAgents.map((one) => one.name).join(","),
-          },
+      const checkUsage = (): string[] => {
+        const boundAgents = this.#store.readAll(
+          rowOf({ id: sqlText, name: sqlText }),
+          "SELECT id, name FROM agent WHERE profile_id = ? AND deleted_at IS NULL",
+          profileId,
         );
-      }
-
-      if (boundAgents.length > 0 && options?.checkDefaultReferences) {
-        const refError = options.checkDefaultReferences(
-          boundAgents.map((one) => one.id),
+        const namedAgents = boundAgents.filter(
+          (one) => !(options?.isRuntimeOnlyAgent?.(one.id) ?? false),
         );
-        if (refError) {
-          throw new Refusal("profile_in_use", refError, {
-            reason: "default",
-            profileId,
-          });
+        if (namedAgents.length > 0) {
+          throw new Refusal(
+            "profile_in_use",
+            `This account is used by ${namedAgents.map((one) => one.name).join(", ")}. Switch or delete those agents first.`,
+            {
+              reason: "agent",
+              profileId,
+              agents: namedAgents.map((one) => one.name).join(","),
+            },
+          );
         }
-      }
 
-      if (profileHasWork(this.#store, profileId)) {
-        throw new Refusal(
-          "profile_in_use",
-          "This account has active sessions or tasks running. Stop them first.",
-          { reason: "busy", profileId },
+        if (boundAgents.length > 0 && options?.checkDefaultReferences) {
+          const refError = options.checkDefaultReferences(
+            boundAgents.map((one) => one.id),
+          );
+          if (refError !== undefined && refError !== "") {
+            throw new Refusal("profile_in_use", refError, {
+              reason: "default",
+              profileId,
+            });
+          }
+        }
+
+        if (profileHasWork(this.#store, profileId)) {
+          throw new Refusal(
+            "profile_in_use",
+            "This account has active sessions or tasks running. Stop them first.",
+            { reason: "busy", profileId },
+          );
+        }
+
+        return boundAgents.map((one) => one.id);
+      };
+      checkUsage();
+      // Never retire a session or disable the profile on the strength of an
+      // offline snapshot. Also pin the transport for the eventual logout.
+      const remote =
+        record.machineId === this.#primary.id
+          ? undefined
+          : this.#requireRemoteCapable(
+              record.machineId,
+              "runtime.profileRemove",
+            );
+      const program = remote?.joined;
+      const verifyConnection = (): void => {
+        if (remote && (program === null || remote.joined !== program)) {
+          throw new Refusal(
+            "machine_offline",
+            "Reconnect the original SSH machine and try again.",
+            {
+              machineId: record.machineId,
+            },
+          );
+        }
+      };
+      const markDeleting = (): string[] => {
+        verifyConnection();
+        const ids = checkUsage();
+        // Atomically lock the row in deleting state before any async work so no
+        // concurrent create/update/bind/login/session can acquire this profile.
+        const deletingNow = this.#now();
+        this.#store.run(
+          "UPDATE runtime_profile SET deleting_at = COALESCE(deleting_at, ?), updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+          deletingNow,
+          deletingNow,
+          profileId,
         );
-      }
 
-      // Atomically lock the row in deleting state before any async work so no
-      // concurrent create/update/bind/login/session can acquire this profile.
-      const deletingNow = this.#now();
-      this.#store.run(
-        "UPDATE runtime_profile SET deleting_at = COALESCE(deleting_at, ?), updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-        deletingNow,
-        deletingNow,
-        profileId,
-      );
+        return ids;
+      };
+      const boundAgents = remote
+        ? await protectProfileRemoval(this.#store, record, markDeleting)
+        : markDeleting();
 
       // Release any idle live CLI processes bound to runtime-only agents for this
       // profile before running logout and deleting `<profileDir>/home`.
       if (boundAgents.length > 0 && options?.releaseBoundAgents !== undefined) {
-        await options.releaseBoundAgents(boundAgents.map((one) => one.id));
+        await options.releaseBoundAgents(boundAgents);
       }
 
       let credentialsCleared = false;
       let cleanupStatus: RuntimeProfileCleanupStatus = "unverified";
       const force = options?.force === true;
 
-      if (record.machineId === this.#primary.id) {
+      if (!remote) {
         await options?.beforeLocalRemove?.(record);
         const runtimeImpl = this.#runtimes?.seats.get(record.runtime)?.runtime;
         const result = await this.#local.remove(record.runtime, record.id, {
@@ -576,10 +621,7 @@ export class RuntimeProfiles {
         credentialsCleared = result.credentialsCleared;
         cleanupStatus = result.cleanupStatus;
       } else {
-        const remote = this.#requireRemoteCapable(
-          record.machineId,
-          "runtime.profileRemove",
-        );
+        verifyConnection();
         const result = await remote.rpc(
           "runtime.profileRemove",
           {

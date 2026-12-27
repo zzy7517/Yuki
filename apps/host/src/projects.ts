@@ -22,7 +22,7 @@
  * that host's home. A host that was forgotten leaves its projects recorded and out of the lists
  * (`list`), so they come back when the host is added again.
  */
-import { projectHasWork } from "./work-in-flight";
+import { projectHasWork, requireScheduleGuard } from "./work-in-flight";
 import {
   MAX_PROJECT_DESCRIPTION,
   RUST_ACCELERATION_MODES,
@@ -48,9 +48,15 @@ import {
   realKey,
   type Repository,
 } from "./git";
-import type { Row, Store } from "./store";
-import { newId } from "./store";
-import { Refusal } from "./wire";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlText,
+  sqlNumber,
+} from "@yuki/host-core/store";
+
+import { Refusal } from "@yuki/host-core/wire";
 
 /** A directory on a machine: a place, with an identity that outlives the projects using it. */
 export interface DirectoryRecord {
@@ -256,7 +262,7 @@ function recordOf(
  */
 export function remoteKey(raw: string, os: string | null | undefined): string {
   const value = raw.normalize("NFC");
-  const path = value === "/" ? value : value.replace(/\/+$/, "");
+  const path = value === "/" ? value : value.replace(/\/+$/u, "");
   return os === "darwin" ? path.toLowerCase() : path;
 }
 
@@ -270,11 +276,14 @@ export function effectivePrimaryOf(
     | undefined,
   machineId?: string | null,
 ): DirectoryRecord | undefined {
-  if (project === undefined) return undefined;
+  if (project === undefined) {
+    return undefined;
+  }
   if (project.mode !== "git") {
     const dirs = project.directories ?? [];
-    if (machineId === undefined || machineId === null)
+    if (machineId === undefined || machineId === null) {
       return project.primary ?? dirs[0];
+    }
     return dirs.find((one) => one.machineId === machineId);
   }
   const checkouts = project.checkouts ?? [];
@@ -306,7 +315,10 @@ export const agentOtherMachine = (
   new Refusal(
     "agent_other_machine",
     `${agent.name} runs on another machine than this project does: whoever is to work in a project is to run on the machine it is on.`,
-    { agentId: agent.id, ...(machineId ? { machineId } : {}) },
+    {
+      agentId: agent.id,
+      ...(machineId !== null && machineId !== "" ? { machineId } : {}),
+    },
   );
 
 /**
@@ -322,7 +334,10 @@ export const directoryOtherMachine = (
   new Refusal(
     "directory_other_machine",
     `${directory.path} is on another machine than this project: a project's directories are all to be on one machine.`,
-    { directoryId: directory.id, ...(machineId ? { machineId } : {}) },
+    {
+      directoryId: directory.id,
+      ...(machineId !== null && machineId !== "" ? { machineId } : {}),
+    },
   );
 
 export const machineCheckoutMissing = (
@@ -394,17 +409,20 @@ export class Projects {
     this.#home = options.home ?? homedir();
     this.#now = options.now ?? Date.now;
     const git = options.git ?? "git";
-    this.#probe = options.probe ?? ((path) => inspect(path, git));
+    this.#probe =
+      options.probe ?? ((path): Promise<Repository> => inspect(path, git));
   }
 
   /* ---------------------------------------------------------------- projects */
 
   get(id: string): ProjectRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM project WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     const isGit = row.project_mode === "git";
     return recordOf(
       row,
@@ -417,7 +435,8 @@ export class Projects {
 
   /** A project's name, including one that has been soft-deleted, for historical display. */
   nameOf(id: string): string | undefined {
-    return this.#store.value<string>(
+    return this.#store.readValue(
+      sqlText,
       "SELECT name FROM project WHERE id = ?",
       id,
     );
@@ -426,7 +445,8 @@ export class Projects {
   /** Whether a project id exists in SQLite with `deleted_at IS NOT NULL`. */
   isDeleted(id: string): boolean {
     return (
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT 1 FROM project WHERE id = ? AND deleted_at IS NOT NULL",
         id,
       ) === 1
@@ -445,7 +465,7 @@ export class Projects {
   /** Soft-deleted projects' display metadata, for historical tasks, chats, and messages. */
   deleted(): DeletedProjectView[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT id, name, project_mode, deleted_at
            FROM project
           WHERE deleted_at IS NOT NULL
@@ -462,8 +482,9 @@ export class Projects {
   /** A project's directory: a refusal names what was asked for. */
   require(id: string): ProjectRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_project", `no project is ${id}`, { id });
+    }
     return record;
   }
 
@@ -479,9 +500,7 @@ export class Projects {
     const checkouts = this.#checkoutsByProject();
     const machineConfigs = this.#machineConfigsByProject();
     return this.#store
-      .all<Row>(
-        `SELECT ${COLUMNS} FROM project WHERE ${LISTED} ORDER BY created_at`,
-      )
+      .all(`SELECT ${COLUMNS} FROM project WHERE ${LISTED} ORDER BY created_at`)
       .map((row) => {
         const id = row.id as string;
         const isGit = row.project_mode === "git";
@@ -497,7 +516,7 @@ export class Projects {
 
   reposOf(projectId: string): ProjectRepoRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${REPO_COLUMNS} FROM project_repo WHERE project_id = ? ORDER BY position`,
         projectId,
       )
@@ -506,7 +525,7 @@ export class Projects {
 
   checkoutsOf(projectId: string): ProjectCheckoutRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT c.project_id AS checkout_project_id, c.repo_id AS checkout_repo_id,
                 c.machine_id AS checkout_machine_id, c.directory_id AS checkout_directory_id,
                 c.remote_name AS checkout_remote_name, c.preferred_remote_url AS checkout_preferred_remote_url,
@@ -539,7 +558,7 @@ export class Projects {
 
   machineConfigsOf(projectId: string): ProjectMachineConfigRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
            FROM project_machine_config
           WHERE project_id = ?
@@ -551,20 +570,23 @@ export class Projects {
 
   #reposByProject(): Map<string, ProjectRepoRecord[]> {
     const out = new Map<string, ProjectRepoRecord[]>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT ${REPO_COLUMNS} FROM project_repo ORDER BY project_id, position`,
     )) {
       const one = repoOf(row);
       const list = out.get(one.projectId);
-      if (list === undefined) out.set(one.projectId, [one]);
-      else list.push(one);
+      if (list === undefined) {
+        out.set(one.projectId, [one]);
+      } else {
+        list.push(one);
+      }
     }
     return out;
   }
 
   #checkoutsByProject(): Map<string, ProjectCheckoutRecord[]> {
     const out = new Map<string, ProjectCheckoutRecord[]>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT c.project_id AS checkout_project_id, c.repo_id AS checkout_repo_id,
               c.machine_id AS checkout_machine_id, c.directory_id AS checkout_directory_id,
               c.remote_name AS checkout_remote_name, c.preferred_remote_url AS checkout_preferred_remote_url,
@@ -593,23 +615,29 @@ export class Projects {
         updatedAt: Number(row.checkout_updated_at),
       };
       const list = out.get(one.projectId);
-      if (list === undefined) out.set(one.projectId, [one]);
-      else list.push(one);
+      if (list === undefined) {
+        out.set(one.projectId, [one]);
+      } else {
+        list.push(one);
+      }
     }
     return out;
   }
 
   #machineConfigsByProject(): Map<string, ProjectMachineConfigRecord[]> {
     const out = new Map<string, ProjectMachineConfigRecord[]>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
          FROM project_machine_config
         ORDER BY project_id, COALESCE(last_used_at, 0) DESC, updated_at DESC`,
     )) {
       const one = machineConfigOf(row);
       const list = out.get(one.projectId);
-      if (list === undefined) out.set(one.projectId, [one]);
-      else list.push(one);
+      if (list === undefined) {
+        out.set(one.projectId, [one]);
+      } else {
+        list.push(one);
+      }
     }
     return out;
   }
@@ -620,7 +648,9 @@ export class Projects {
     machineId: string,
   ): DirectoryRecord[] {
     const project = this.get(projectId);
-    if (project === undefined) return [];
+    if (project === undefined) {
+      return [];
+    }
     if (project.mode === "local") {
       return project.machineId === machineId ? project.directories : [];
     }
@@ -635,7 +665,9 @@ export class Projects {
     machineId: string,
   ): ProjectCheckoutRecord[] {
     const project = this.get(projectId);
-    if (project === undefined || project.mode !== "git") return [];
+    if (project === undefined || project.mode !== "git") {
+      return [];
+    }
     return project.checkouts.filter((one) => one.machineId === machineId);
   }
 
@@ -645,13 +677,19 @@ export class Projects {
     directoryId: string,
   ): { repo: ProjectRepoRecord; checkout: ProjectCheckoutRecord } | undefined {
     const project = this.get(projectId);
-    if (project === undefined || project.mode !== "git") return undefined;
+    if (project === undefined || project.mode !== "git") {
+      return undefined;
+    }
     const checkout = project.checkouts.find(
       (one) => one.directoryId === directoryId,
     );
-    if (checkout === undefined) return undefined;
+    if (checkout === undefined) {
+      return undefined;
+    }
     const repo = project.repos.find((one) => one.id === checkout.repoId);
-    if (repo === undefined) return undefined;
+    if (repo === undefined) {
+      return undefined;
+    }
     return { repo, checkout };
   }
 
@@ -661,7 +699,9 @@ export class Projects {
     machineId: string,
     repoIds?: readonly string[],
   ): DirectoryRecord[] {
-    if (project.mode !== "git") return this.selection(project.id);
+    if (project.mode !== "git") {
+      return this.selection(project.id);
+    }
     if (project.repos.length === 0) {
       throw new Refusal(
         "project_has_no_directory",
@@ -701,7 +741,7 @@ export class Projects {
     canonicalKey: string,
   ): DirectoryRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${DIRECTORY_COLUMNS} FROM directory
           WHERE machine_id = ? AND git_canonical_key = ?
           ORDER BY updated_at DESC`,
@@ -735,7 +775,7 @@ export class Projects {
   /** Every project's directories, in their order, from one read. */
   #directoriesByProject(): Map<string, DirectoryRecord[]> {
     const out = new Map<string, DirectoryRecord[]>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT link.project_id AS project_id, link.position AS position, link.default_branch AS project_default_branch,
               ${DIRECTORY_COLUMNS.split(", ")
                 .map((one) => `d.${one}`)
@@ -746,8 +786,11 @@ export class Projects {
       const projectId = row.project_id as string;
       const one = directoryOf(row);
       const known = out.get(projectId);
-      if (known === undefined) out.set(projectId, [one]);
-      else known.push(one);
+      if (known === undefined) {
+        out.set(projectId, [one]);
+      } else {
+        known.push(one);
+      }
     }
     return out;
   }
@@ -755,7 +798,7 @@ export class Projects {
   /** Whether the machine a project is on is an SSH host's (`ssh/hosts.ts`), not this one. */
   #remote(machineId: string): boolean {
     return (
-      this.#store.get<Row>(
+      this.#store.get(
         "SELECT 1 FROM machine WHERE id = ? AND kind = 'ssh'",
         machineId,
       ) !== undefined
@@ -764,8 +807,10 @@ export class Projects {
 
   /** The home a path is shown by: the machine's, which an SSH host says of itself when it is reached. */
   #homeOf(machineId: string): string | null {
-    if (!this.#remote(machineId)) return this.#home;
-    const machine = this.#store.get<Row>(
+    if (!this.#remote(machineId)) {
+      return this.#home;
+    }
+    const machine = this.#store.get(
       "SELECT home FROM machine WHERE id = ?",
       machineId,
     );
@@ -774,8 +819,10 @@ export class Projects {
 
   /** The system an SSH host said it has (`uname -s`, lower-cased); null until it is reached, and for this machine. */
   #systemOf(machineId: string): string | null {
-    if (!this.#remote(machineId)) return null;
-    const machine = this.#store.get<Row>(
+    if (!this.#remote(machineId)) {
+      return null;
+    }
+    const machine = this.#store.get(
       "SELECT os FROM machine WHERE id = ?",
       machineId,
     );
@@ -786,7 +833,7 @@ export class Projects {
 
   /** A directory by its id: its own, not the project's. */
   directory(id: string): DirectoryRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE id = ?`,
       id,
     );
@@ -796,15 +843,16 @@ export class Projects {
   /** A directory, or a refusal that names it (`unknown_directory`). */
   requireDirectory(id: string): DirectoryRecord {
     const record = this.directory(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_directory", `no directory is ${id}`, { id });
+    }
     return record;
   }
 
   /** The directories a project works in, in its order; empty for a project that lists none. */
   directoriesOf(projectId: string): DirectoryRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT link.position AS position, link.default_branch AS project_default_branch,
                 ${DIRECTORY_COLUMNS.split(", ")
                   .map((one) => `d.${one}`)
@@ -819,7 +867,7 @@ export class Projects {
   /** A project's primary directory. Undefined while it lists none. */
   primaryOf(projectId: string): DirectoryRecord | undefined {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT link.position AS position, link.default_branch AS project_default_branch,
                 ${DIRECTORY_COLUMNS.split(", ")
                   .map((one) => `d.${one}`)
@@ -838,12 +886,13 @@ export class Projects {
    */
   requirePrimary(project: { id: string; name: string }): DirectoryRecord {
     const directory = this.primaryOf(project.id);
-    if (directory === undefined)
+    if (directory === undefined) {
       throw new Refusal(
         "project_has_no_directory",
         `${project.name} works in no directory: add one to the project before working in it.`,
         { projectId: project.id },
       );
+    }
     return directory;
   }
 
@@ -859,19 +908,20 @@ export class Projects {
     machineId?: string | null,
   ): DirectoryRecord {
     const directory = effectivePrimaryOf(project, machineId);
-    if (directory === undefined)
+    if (directory === undefined) {
       throw new Refusal(
         "project_has_no_directory",
         `${project.name} works in no directory: add one to the project before working in it.`,
         { projectId: project.id },
       );
+    }
     return directory;
   }
 
   /** The projects that work in a directory (across both `project_directory` and `project_repo_checkout`). */
   projectsOfDirectory(directoryId: string): ProjectRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT project_id FROM project_directory WHERE directory_id = ?
          UNION
          SELECT project_id FROM project_repo_checkout WHERE directory_id = ?`,
@@ -894,7 +944,7 @@ export class Projects {
 
   /** The project at a path on a machine, when a directory there is that project's primary one. */
   at(machineId: string, path: string): DirectoryRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ? AND path = ?`,
       machineId,
       path,
@@ -909,14 +959,18 @@ export class Projects {
    */
   byKey(machineId: string, path: string): DirectoryRecord | undefined {
     const exact = this.at(machineId, path);
-    if (exact !== undefined) return exact;
+    if (exact !== undefined) {
+      return exact;
+    }
     const key = compareKey(path);
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (compareKey(one.path) === key) return one;
+      if (compareKey(one.path) === key) {
+        return one;
+      }
     }
     return undefined;
   }
@@ -931,14 +985,18 @@ export class Projects {
     path: string,
   ): Promise<DirectoryRecord | undefined> {
     const typed = this.at(machineId, path);
-    if (typed !== undefined) return typed;
+    if (typed !== undefined) {
+      return typed;
+    }
     const keys = new Set(await pathKeys(path));
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (keys.has(compareKey(one.path))) return one;
+      if (keys.has(compareKey(one.path))) {
+        return one;
+      }
     }
     return undefined;
   }
@@ -978,7 +1036,7 @@ export class Projects {
 
   /** The directory that is an agent's own, and the project it is. */
   homeOf(agentId: string): ProjectRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM project WHERE owner_agent_id = ? AND kind = 'agent_home' AND deleted_at IS NULL`,
       agentId,
     );
@@ -1008,29 +1066,38 @@ export class Projects {
     const found = await this.#probe(path);
     const root = found.root ?? path;
     const typed = this.byKey(machineId, path);
-    if (typed !== undefined) return { directory: typed, existed: true };
+    if (typed !== undefined) {
+      return { directory: typed, existed: true };
+    }
     if (compareKey(root) !== compareKey(path)) {
       const atRoot = this.byKey(machineId, root);
-      if (atRoot !== undefined) return { directory: atRoot, existed: true };
+      if (atRoot !== undefined) {
+        return { directory: atRoot, existed: true };
+      }
     }
     const real = await realKey(root);
     if (real !== null) {
-      for (const row of this.#store.all<Row>(
+      for (const row of this.#store.all(
         `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
         machineId,
       )) {
         const one = directoryOf(row);
-        if ((await realKey(one.path)) === real)
+        if ((await realKey(one.path)) === real) {
           return { directory: one, existed: true };
+        }
       }
     }
     if (found.mainCheckout !== null) {
       const checkout = await this.#checkoutOf(machineId, found.mainCheckout);
-      if (checkout !== undefined) return { directory: checkout, existed: true };
+      if (checkout !== undefined) {
+        return { directory: checkout, existed: true };
+      }
     }
     // Another add may have finished while the links above were followed.
     const raced = this.byKey(machineId, root);
-    if (raced !== undefined) return { directory: raced, existed: true };
+    if (raced !== undefined) {
+      return { directory: raced, existed: true };
+    }
     const directory: DirectoryRecord = {
       id: newId(),
       machineId,
@@ -1061,7 +1128,9 @@ export class Projects {
     const typed = this.at(input.machineId, input.path);
     if (typed !== undefined) {
       const known = this.projectOfDirectory(typed.id);
-      if (known !== undefined) return { record: known, existed: true };
+      if (known !== undefined) {
+        return { record: known, existed: true };
+      }
       const record = this.#insertProject({
         machineId: input.machineId,
         name: input.name,
@@ -1107,10 +1176,12 @@ export class Projects {
   }): Promise<{ record: ProjectRecord; existed: boolean }> {
     const { directory } = await this.#directoryAt(input);
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined) return { record: known, existed: true };
+    if (known !== undefined) {
+      return { record: known, existed: true };
+    }
     const record = this.#insertProject({
       machineId: directory.machineId,
-      name: input.name?.trim() || basename(directory.path),
+      name: (input.name?.trim() ?? "") || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
       description: "",
@@ -1139,10 +1210,12 @@ export class Projects {
       repository: input.repository,
     });
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined) return { record: known, existed: true };
+    if (known !== undefined) {
+      return { record: known, existed: true };
+    }
     const record = this.#insertProject({
       machineId: input.machineId,
-      name: input.name?.trim() || basename(directory.path),
+      name: (input.name?.trim() ?? "") || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
       description: "",
@@ -1156,15 +1229,19 @@ export class Projects {
     path: string,
   ): DirectoryRecord | undefined {
     const typed = this.at(machineId, path);
-    if (typed !== undefined) return typed;
+    if (typed !== undefined) {
+      return typed;
+    }
     const os = this.#systemOf(machineId);
     const key = remoteKey(path, os);
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (remoteKey(one.path, os) === key) return one;
+      if (remoteKey(one.path, os) === key) {
+        return one;
+      }
     }
     return undefined;
   }
@@ -1179,7 +1256,9 @@ export class Projects {
     repository: boolean;
   }): DirectoryRecord {
     const existing = this.#findRemoteDirectory(input.machineId, input.path);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const directory: DirectoryRecord = {
       id: newId(),
       machineId: input.machineId,
@@ -1203,23 +1282,31 @@ export class Projects {
     mainCheckout: string,
   ): Promise<DirectoryRecord | undefined> {
     const main = compareKey(mainCheckout);
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (compareKey(one.path) !== main) continue;
+      if (compareKey(one.path) !== main) {
+        continue;
+      }
       if (one.git === null) {
         const found = await this.#probe(one.path).catch(() => undefined);
         const kept = found === undefined ? null : keptOf(found);
-        if (kept === null) continue;
+        if (kept === null) {
+          continue;
+        }
         this.#store.run(
           "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
           kept ? 1 : 0,
           one.id,
         );
-        if (!kept) continue;
-      } else if (one.git !== true) continue;
+        if (!kept) {
+          continue;
+        }
+      } else if (one.git !== true) {
+        continue;
+      }
       return this.directory(one.id) ?? one;
     }
     return undefined;
@@ -1235,7 +1322,7 @@ export class Projects {
     // An SSH host's directory was said of by the host when it was added (`addRemote`), and is
     // never asked of this machine's git.
     const rows = this.#store
-      .all<Row>(`SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE git IS NULL`)
+      .all(`SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE git IS NULL`)
       .map(directoryOf)
       .filter((one) => !this.#remote(one.machineId));
     const answers = await Promise.all(
@@ -1247,7 +1334,9 @@ export class Projects {
     let written = 0;
     for (const { id, found } of answers) {
       const kept = found === undefined ? null : keptOf(found);
-      if (kept === null) continue;
+      if (kept === null) {
+        continue;
+      }
       written += this.#store.run(
         "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
         kept ? 1 : 0,
@@ -1306,8 +1395,9 @@ export class Projects {
     if (
       change.shareReports !== undefined ||
       change.rustAcceleration !== undefined
-    )
+    ) {
       this.#checkEditable(current);
+    }
     const requested = change.rustAcceleration;
     if (requested !== undefined && !isRustAccelerationMode(requested)) {
       throw new Refusal(
@@ -1316,17 +1406,19 @@ export class Projects {
       );
     }
     const name = change.name?.trim();
-    if (change.name !== undefined && name === "")
+    if (change.name !== undefined && name === "") {
       throw new Refusal("name_required", "a project needs a name");
+    }
     if (
       change.description !== undefined &&
       change.description.length > MAX_DESCRIPTION
-    )
+    ) {
       throw new Refusal(
         "description_too_long",
         `a project's description is at most ${MAX_DESCRIPTION} characters`,
         { max: MAX_DESCRIPTION },
       );
+    }
     const next = {
       name: name ?? current.name,
       description: change.description ?? current.description,
@@ -1340,8 +1432,12 @@ export class Projects {
       next.archived === current.archived &&
       shareReports === current.shareReports &&
       rustAcceleration === current.rustAcceleration
-    )
+    ) {
       return current;
+    }
+    if (!current.archived && next.archived) {
+      requireScheduleGuard(this.#store, "project", id, "archive");
+    }
     this.#store.run(
       "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
       next.name,
@@ -1395,6 +1491,7 @@ export class Projects {
             { projectId: project.id, name: project.name },
           );
         }
+        requireScheduleGuard(this.#store, "project", id, "delete");
         targets.push(project);
       }
       const now = this.#now();
@@ -1418,11 +1515,12 @@ export class Projects {
    * project listed it already; a directory another project works in is shared, not copied.
    */
   #checkEditable(project: ProjectRecord): void {
-    if (project.kind === "agent_home")
+    if (project.kind === "agent_home") {
       throw new Refusal(
         "not_your_home",
         "An agent's home directory is private",
       );
+    }
   }
 
   async addDirectory(input: {
@@ -1439,11 +1537,12 @@ export class Projects {
   }> {
     const project = this.require(input.projectId);
     this.#checkEditable(project);
-    if (input.machineId !== project.machineId)
+    if (input.machineId !== project.machineId) {
       throw directoryOtherMachine(
         { id: "", path: input.path },
         project.machineId,
       );
+    }
     const found =
       input.found === undefined
         ? await this.#directoryAt({
@@ -1460,15 +1559,18 @@ export class Projects {
             existed: false,
           };
     const directory = found.directory;
-    for (const owner of this.projectsOfDirectory(directory.id))
+    for (const owner of this.projectsOfDirectory(directory.id)) {
       this.#checkEditable(owner);
-    if (directory.machineId !== project.machineId)
+    }
+    if (directory.machineId !== project.machineId) {
       throw directoryOtherMachine(directory, project.machineId);
+    }
     // The probe may have yielded to another request. Read the current link, append
     // and return the fresh list together, including on a repeated request.
     return this.#store.transaction(() => {
-      if (this.#linked(project.id, directory.id))
+      if (this.#linked(project.id, directory.id)) {
         return { record: this.require(project.id), directory, existed: true };
+      }
       this.#store.run(
         "UPDATE project SET updated_at = ? WHERE id = ?",
         this.#now(),
@@ -1487,17 +1589,19 @@ export class Projects {
     projectId: string,
     directoryId: string,
     value: string | null,
-  ) {
+  ): ProjectRecord {
     const project = this.require(projectId);
     this.#checkEditable(project);
     const directory = project.directories.find((one) => one.id === directoryId);
-    if (project.mode !== "local" || !directory)
+    if (project.mode !== "local" || !directory) {
       throw new Refusal(
         "directory_not_in_project",
         "Select a directory in this local project.",
       );
-    if (directory.git !== true)
+    }
+    if (directory.git !== true) {
       throw new Refusal("not_git_repository", "Select a Git directory.");
+    }
     const branch = this.#validateBranch(value);
     this.#store.transaction(() => {
       this.#store.run(
@@ -1531,9 +1635,13 @@ export class Projects {
   }
 
   #validateBranch(branch: string | null | undefined): string | null {
-    if (branch === undefined || branch === null) return null;
+    if (branch === undefined || branch === null) {
+      return null;
+    }
     const trimmed = branch.trim();
-    if (trimmed === "") return null;
+    if (trimmed === "") {
+      return null;
+    }
     if (
       !isValidBranchRef(trimmed) ||
       trimmed === "HEAD" ||
@@ -1565,7 +1673,7 @@ export class Projects {
       }
       return {
         ...sanitized,
-        name: one.name?.trim() || sanitized.repoName,
+        name: (one.name?.trim() ?? "") || sanitized.repoName,
         defaultBranch: this.#validateBranch(one.defaultBranch),
       };
     });
@@ -1580,7 +1688,7 @@ export class Projects {
       }
       seen.add(repo.canonicalKey);
     }
-    const projectName = input.name?.trim() || parsed[0]!.name;
+    const projectName = (input.name?.trim() ?? "") || parsed[0]!.name;
     if (projectName === "") {
       throw new Refusal("name_required", "A project needs a name.");
     }
@@ -1625,7 +1733,9 @@ export class Projects {
   }): { record: ProjectRecord; repo: ProjectRepoRecord } {
     const project = this.#requireGitProject(input.projectId);
     const sanitized = sanitizeGitRemote(input.remoteUrl);
-    if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+    if (!sanitized.ok) {
+      throw new Refusal(sanitized.code, sanitized.reason);
+    }
     if (
       project.repos.some((one) => one.canonicalKey === sanitized.canonicalKey)
     ) {
@@ -1638,7 +1748,7 @@ export class Projects {
     const repoId = newId();
     const now = this.#now();
     const position = project.repos.length;
-    const repoName = input.name?.trim() || sanitized.repoName;
+    const repoName = (input.name?.trim() ?? "") || sanitized.repoName;
     const defaultBranch = this.#validateBranch(input.defaultBranch);
     this.#store.transaction(() => {
       this.#store.run(
@@ -1686,7 +1796,9 @@ export class Projects {
     let canonicalKey = current.canonicalKey;
     if (input.remoteUrl !== undefined) {
       const sanitized = sanitizeGitRemote(input.remoteUrl);
-      if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+      if (!sanitized.ok) {
+        throw new Refusal(sanitized.code, sanitized.reason);
+      }
       if (
         sanitized.canonicalKey !== current.canonicalKey &&
         project.repos.some(
@@ -1827,7 +1939,9 @@ export class Projects {
       input.preferredRemoteUrl.trim() !== ""
     ) {
       const sanitized = sanitizeGitRemote(input.preferredRemoteUrl);
-      if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+      if (!sanitized.ok) {
+        throw new Refusal(sanitized.code, sanitized.reason);
+      }
       preferredRemoteUrl = sanitized.remoteUrl;
     }
 
@@ -1843,8 +1957,9 @@ export class Projects {
             path: input.path,
           })
         ).directory;
-    for (const owner of this.projectsOfDirectory(directory.id))
+    for (const owner of this.projectsOfDirectory(directory.id)) {
       this.#checkEditable(owner);
+    }
 
     const now = this.#now();
     this.#store.transaction(() => {
@@ -1904,7 +2019,9 @@ export class Projects {
     const existing = project.checkouts.find(
       (one) => one.repoId === input.repoId && one.machineId === input.machineId,
     );
-    if (existing === undefined) return project;
+    if (existing === undefined) {
+      return project;
+    }
     const activeTasks = this.#activeTasksInDirectory(
       project.id,
       existing.directoryId,
@@ -1995,7 +2112,9 @@ export class Projects {
 
   touchMachineUsed(projectId: string, machineId: string): void {
     const project = this.get(projectId);
-    if (project === undefined || project.mode !== "git") return;
+    if (project === undefined || project.mode !== "git") {
+      return;
+    }
     const now = this.#now();
     this.#store.run(
       `INSERT INTO project_machine_config (project_id, machine_id, last_used_at, updated_at)
@@ -2023,9 +2142,13 @@ export class Projects {
   }): ProjectRecord {
     const project = this.require(input.projectId);
     this.#checkEditable(project);
-    if (project.mode === "git") return project;
+    if (project.mode === "git") {
+      return project;
+    }
     const originMachineId = project.machineId;
-    if (originMachineId === null) return project;
+    if (originMachineId === null) {
+      return project;
+    }
     if (input.repos.length === 0) {
       throw new Refusal(
         "repo_required",
@@ -2130,7 +2253,8 @@ export class Projects {
 
   #activeTasksInDirectory(projectId: string, directoryId: string): number {
     const tasks = Number(
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         `SELECT COUNT(*) FROM task_workspace w
            JOIN task t ON t.id = w.task_id
           WHERE t.project_id = ?
@@ -2142,7 +2266,8 @@ export class Projects {
       ) ?? 0,
     );
     const schedules = Number(
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         `SELECT COUNT(*) FROM schedule
           WHERE project_id = ? AND directory_id = ? AND status = 'active'`,
         projectId,
@@ -2164,12 +2289,13 @@ export class Projects {
     const project = this.require(input.projectId);
     this.#checkEditable(project);
     const directory = this.requireDirectory(input.directoryId);
-    if (!this.#linked(project.id, directory.id))
+    if (!this.#linked(project.id, directory.id)) {
       throw new Refusal(
         "directory_not_in_project",
         `${directory.path} is not one of ${project.name}'s directories`,
         { projectId: project.id, directoryId: directory.id },
       );
+    }
     const uses = this.usesOf(project.id, directory.id);
     if (uses.conversations > 0 || uses.tasks > 0 || uses.schedules > 0) {
       throw new Refusal(
@@ -2203,14 +2329,15 @@ export class Projects {
     this.#checkEditable(project);
     const held = new Set(project.directories.map((one) => one.id));
     const asked = [...new Set(input.directoryIds)];
-    for (const id of asked)
+    for (const id of asked) {
       if (!held.has(id))
         throw new Refusal(
           "directory_not_in_project",
           `${id} is not one of ${project.name}'s directories`,
           { projectId: project.id, directoryId: id },
         );
-    if (asked.length !== held.size)
+    }
+    if (asked.length !== held.size) {
       throw new Refusal(
         "directories_incomplete",
         `${project.name} works in ${held.size} director(ies): every one of them is to be named`,
@@ -2219,17 +2346,19 @@ export class Projects {
           missing: [...held].filter((id) => !asked.includes(id)).join(","),
         },
       );
-    if (asked.every((id, at) => project.directories[at]?.id === id))
+    }
+    if (asked.every((id, at) => project.directories[at]?.id === id)) {
       return project;
+    }
     this.#store.transaction(() => {
-      asked.forEach((id, position) =>
+      asked.forEach((id, position) => {
         this.#store.run(
           "UPDATE project_directory SET position = ? WHERE project_id = ? AND directory_id = ?",
           position,
           project.id,
           id,
-        ),
-      );
+        );
+      });
       this.#store.run(
         "UPDATE project SET updated_at = ? WHERE id = ?",
         this.#now(),
@@ -2245,7 +2374,9 @@ export class Projects {
     directoryId: string;
   }): ProjectRecord {
     const project = this.require(input.projectId);
-    if (project.directories[0]?.id === input.directoryId) return project;
+    if (project.directories[0]?.id === input.directoryId) {
+      return project;
+    }
     return this.reorderDirectories({
       projectId: project.id,
       directoryIds: [
@@ -2267,7 +2398,8 @@ export class Projects {
   ): { conversations: number; tasks: number; schedules: number } {
     return {
       conversations: Number(
-        this.#store.value<number>(
+        this.#store.readValue(
+          sqlNumber,
           `SELECT COUNT(*) FROM conversation_directory link
              JOIN conversation c ON c.id = link.conversation_id
             WHERE c.project_id = ? AND link.directory_id = ?`,
@@ -2276,7 +2408,8 @@ export class Projects {
         ) ?? 0,
       ),
       tasks: Number(
-        this.#store.value<number>(
+        this.#store.readValue(
+          sqlNumber,
           `SELECT COUNT(*) FROM task_workspace workspace
              JOIN task t ON t.id = workspace.task_id
             WHERE t.project_id = ? AND workspace.directory_id = ?`,
@@ -2285,7 +2418,8 @@ export class Projects {
         ) ?? 0,
       ),
       schedules: Number(
-        this.#store.value<number>(
+        this.#store.readValue(
+          sqlNumber,
           `SELECT COUNT(*) FROM schedule
             WHERE project_id = ? AND directory_id = ? AND status = 'active'`,
           projectId,
@@ -2309,18 +2443,20 @@ export class Projects {
   ): DirectoryRecord[] {
     const project = this.require(projectId);
     const asked = [...new Set((named ?? []).filter((id) => id !== ""))];
-    if (asked.length === 0)
+    if (asked.length === 0) {
       return [this.requireEffectivePrimary(project, machineId)];
+    }
     const held = effectiveDirectoriesOf(project, machineId);
     return asked.map((id) => {
       const one = held.find((directory) => directory.id === id);
       if (one === undefined) {
         // A directory that is gone is not the project's, and a client is told which it is: one it
         // can forget, or one of another project's it may not name here.
-        if (this.directory(id) === undefined)
+        if (this.directory(id) === undefined) {
           throw new Refusal("unknown_directory", `no directory is ${id}`, {
             directoryId: id,
           });
+        }
         throw new Refusal(
           "directory_not_in_project",
           `${id} is not one of ${project.name}'s directories`,
@@ -2336,22 +2472,28 @@ export class Projects {
   legacyDirectories(ids: readonly string[], link = false): DirectoryRecord[] {
     const projects = [...new Set(ids)].map((id) => this.require(id));
     const first = projects[0];
-    if (!first) return [];
+    if (!first) {
+      return [];
+    }
     const directories = new Map<string, DirectoryRecord>();
     for (const project of projects) {
-      if (projects.length > 1) this.#checkEditable(project);
+      if (projects.length > 1) {
+        this.#checkEditable(project);
+      }
       const directory = this.requirePrimary(project);
-      if (directory.machineId !== first.machineId)
+      if (directory.machineId !== first.machineId) {
         throw new Refusal(
           "project_other_machine",
           `Project “${project.name}” is on a different machine`,
           { projectId: project.id, machineId: directory.machineId },
         );
+      }
       directories.set(directory.id, directory);
     }
     if (link) {
-      for (const id of directories.keys())
+      for (const id of directories.keys()) {
         if (!this.#linked(first.id, id)) this.#link(first.id, id);
+      }
     }
     return [...directories.values()];
   }
@@ -2359,8 +2501,9 @@ export class Projects {
   /* ---------------------------------------------------------------- reading */
 
   createEmpty(machineId: string, name: string): ProjectRecord {
-    if (!name.trim())
+    if (!name.trim()) {
       throw new Refusal("name_required", "A project needs a name");
+    }
     return this.#insertProject({
       machineId,
       name: name.trim(),
@@ -2426,7 +2569,8 @@ export class Projects {
   /** Link a directory to a project, last. */
   #link(projectId: string, directoryId: string): void {
     const position = Number(
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT COALESCE(MAX(position), -1) + 1 FROM project_directory WHERE project_id = ?",
         projectId,
       ) ?? 0,
@@ -2441,7 +2585,7 @@ export class Projects {
 
   #linked(projectId: string, directoryId: string): boolean {
     return (
-      this.#store.get<Row>(
+      this.#store.get(
         "SELECT 1 FROM project_directory WHERE project_id = ? AND directory_id = ?",
         projectId,
         directoryId,
@@ -2452,14 +2596,14 @@ export class Projects {
   /** The project's order, 0 first, with no ties. */
   #renumber(projectId: string): void {
     const ids = this.directoriesOf(projectId).map((one) => one.id);
-    ids.forEach((id, position) =>
+    ids.forEach((id, position) => {
       this.#store.run(
         "UPDATE project_directory SET position = ? WHERE project_id = ? AND directory_id = ?",
         position,
         projectId,
         id,
-      ),
-    );
+      );
+    });
   }
 
   #viewOf(record: ProjectRecord, facts: TaskFacts): ProjectView {
@@ -2539,7 +2683,11 @@ export class Projects {
       display: this.#displayOf(record),
       name: basename(record.path),
       git: record.git,
-      ...(record.defaultBranch ? { defaultBranch: record.defaultBranch } : {}),
+      ...(record.defaultBranch !== undefined &&
+      record.defaultBranch !== null &&
+      record.defaultBranch !== ""
+        ? { defaultBranch: record.defaultBranch }
+        : {}),
       position: record.position,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -2549,7 +2697,9 @@ export class Projects {
   /** The path as a person reads it: short under the home, itself elsewhere. A host that has not said where its home is shows the path itself. */
   #displayOf(record: DirectoryRecord): string {
     const home = this.#homeOf(record.machineId);
-    if (home === null || home === "") return record.path;
+    if (home === null || home === "") {
+      return record.path;
+    }
     const os = this.#remote(record.machineId)
       ? (this.#systemOf(record.machineId) ?? "linux")
       : process.platform;
@@ -2566,14 +2716,15 @@ export class Projects {
   /** Every project as a client reads it: its tasks read once for all of them. */
   views(): ProjectView[] {
     const facts = new Map<string, TaskFacts>();
-    for (const row of this.#store.all<Row>(FACTS_ALL))
+    for (const row of this.#store.all(FACTS_ALL)) {
       facts.set(row.id as string, factsOf(row));
+    }
     return this.list().map((one) =>
       this.#viewOf(one, facts.get(one.id) ?? NO_TASKS),
     );
   }
 
   #factsOf(id: string): TaskFacts {
-    return factsOf(this.#store.get<Row>(FACTS_ONE, id));
+    return factsOf(this.#store.get(FACTS_ONE, id));
   }
 }

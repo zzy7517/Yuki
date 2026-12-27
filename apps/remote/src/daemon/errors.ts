@@ -23,14 +23,17 @@ export const badRequest = (
 
 /** Any error, as the host is told of it. */
 export function shapeOf(error: unknown): RefusalShape {
-  if (error instanceof Refused) return error.shape;
+  if (error instanceof Refused) {
+    return error.shape;
+  }
   if (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
     "message" in error
-  )
+  ) {
     return error as RefusalShape;
+  }
   return { code: ErrorCode.runtime_error, message: errorMessage(error) };
 }
 

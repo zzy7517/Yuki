@@ -7,7 +7,7 @@ import {
 } from "@yuki/client-contracts";
 import { type HostSchedules } from "./schedules";
 import { type Agents } from "./agents";
-import { type Args, op, Refusal } from "./wire";
+import { type Args, op, Refusal } from "@yuki/host-core/wire";
 import { type Engine } from "./conversations/engine";
 import { namingSettings } from "./conversations/title";
 import { type MachineOf } from "./machine-work";
@@ -24,8 +24,8 @@ import { type RuntimeBindings } from "./runtime-bindings";
 import { type Settings } from "./settings";
 import { type LeaderMemory } from "./memory";
 import { type SshHosts } from "./ssh/hosts";
-import { newId } from "./store";
-import { type Wire } from "./pipe/wire-service";
+import { newId } from "@yuki/host-core/store";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 export interface AgentPlacementsHook {
   changed(agentId: string): void;
   projectDeleted?(project: ProjectRecord): Promise<void> | void;
@@ -72,10 +72,11 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
   const machineId = args.nullableString("machineId");
   const profileId = args.nullableString("profileId");
   const plugins = args.strings("plugins");
-  if (level !== undefined && level !== null && !isThinkingLevel(level))
+  if (level !== undefined && level !== null && !isThinkingLevel(level)) {
     throw new Refusal("unknown_level", `${level} is not a thinking level`, {
       level,
     });
+  }
   return {
     ...(name === undefined ? {} : { name }),
     ...(instructions === undefined ? {} : { instructions }),
@@ -127,25 +128,32 @@ export function registerAgentOps({
     for (const project of projectList) {
       for (const agentId of agentIds) {
         const agent = agents.get(agentId);
-        if (agent === undefined) continue;
+        if (agent === undefined) {
+          continue;
+        }
         const machineId = agent.machineId ?? primary.id;
         if (project.mode === "local") {
-          if (machineId !== project.machineId)
+          if (machineId !== project.machineId) {
             throw agentOtherMachine(agent, machineId);
+          }
         } else {
-          if (projects.checkoutsOnMachine(project.id, machineId).length === 0)
+          if (projects.checkoutsOnMachine(project.id, machineId).length === 0) {
             throw machineCheckoutMissing(
               project,
               machineId,
               project.repos.map((one) => one.id),
             );
+          }
         }
         machines.add(machineId);
       }
-      if (project.machineId !== null) machines.add(project.machineId);
+      if (project.machineId !== null) {
+        machines.add(project.machineId);
+      }
     }
-    for (const machineId of machines)
+    for (const machineId of machines) {
       if (machineId !== primary.id) ssh.requireRuntimes(machineId);
+    }
   };
 
   offs.push(
@@ -186,15 +194,18 @@ export function registerAgentOps({
       async (args) => {
         const machineId = args.string("machineId");
         const target = args.string("target");
-        if (target !== "skills" && target !== "mcp")
+        if (target !== "skills" && target !== "mcp") {
           throw new Error("Unknown library");
+        }
         const action = args.optionalString("action");
         return ssh.requireRuntimes(machineId).rpc(
           "runtime.library",
           {
             machineId,
             target,
-            ...(action ? { action, input: args.raw("input") } : {}),
+            ...(action !== undefined && action !== ""
+              ? { action, input: args.raw("input") }
+              : {}),
           },
           120_000,
         );
@@ -218,7 +229,9 @@ export function registerAgentOps({
     op(wire, "agents", "setDefault", (args) => {
       const agentId =
         args.raw("agentId") === null ? null : args.string("agentId");
-      if (agentId !== null) agents.require(agentId);
+      if (agentId !== null) {
+        agents.require(agentId);
+      }
       settings.set("chat.defaultAgent", agentId);
       wire.pushNow("agents");
       return { agentId };
@@ -242,7 +255,7 @@ export function registerAgentOps({
       // A run of a task is work too: its session would be opened again under the run. The run is
       // stopped on the task, and an agent is changed once it has.
       const onATask = agents.running().has(agentId);
-      if (answering && status !== "idle")
+      if (answering && status !== "idle") {
         throw new Refusal(
           "busy",
           onATask
@@ -253,14 +266,16 @@ export function registerAgentOps({
             status,
           },
         );
+      }
       const after = agents.update(agentId, fields, avatarSeed);
       // Where a skill is placed for the agent follows its runtime and its machine, so those are
       // looked at again (`skills/index.ts`).
       if (
         after.runtime !== before.runtime ||
         (after.machineId ?? primary.id) !== (before.machineId ?? primary.id)
-      )
+      ) {
         deps.placements.changed(agentId);
+      }
       if (
         after.runtime !== before.runtime ||
         (after.profileId ?? null) !== (before.profileId ?? null)
@@ -271,18 +286,19 @@ export function registerAgentOps({
         after.instructions !== before.instructions &&
         after.model === before.model &&
         after.thinkingLevel === before.thinkingLevel
-      )
+      ) {
         await sessions.releaseAgent(agentId);
-      else if (
+      } else if (
         after.model !== before.model ||
         after.thinkingLevel !== before.thinkingLevel
-      )
+      ) {
         await sessions.remodel(
           agentId,
           after.model === null
             ? null
             : after.model.slice(after.runtime.length + 1),
         );
+      }
       listsMoved();
       return {
         agent: agents.view(
@@ -295,35 +311,43 @@ export function registerAgentOps({
   offs.push(
     op(wire, "agents", "delete", async (args) => {
       const agentId = args.string("agentId");
-      bindings.checkEditable(agentId);
-      const agent = agents.require(agentId);
-      if (agent.systemRole)
-        throw new Refusal(
-          "agent_in_use",
-          "Built-in system agents cannot be deleted.",
-          { reason: "system", agentId },
-        );
-      const door = globalLeader();
-      if (door?.agentId === agentId)
-        throw new Refusal(
-          "global_leader_chat",
-          "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
-          { conversationId: door.conversationId },
-        );
-      const usedIn = [
-        defaultAgent() === agentId ? "default" : undefined,
-        namingSettings(settings).agentId === agentId ? "naming" : undefined,
-        memory.view().agentId === agentId ? "memory" : undefined,
-      ].filter((one): one is string => one !== undefined);
-      if (usedIn.length > 0)
-        throw new Refusal(
-          "agent_in_use",
-          "Choose another agent in settings first.",
-          { reason: "settings", agentId, settings: usedIn.join(",") },
-        );
-      agents.delete(agentId);
-      projects.clearDeletedAgent(agentId);
-      schedules.onAgentDeleted(agentId);
+      const checkReferences = (): void => {
+        bindings.checkEditable(agentId);
+        const agent = agents.require(agentId);
+        if (agent.systemRole) {
+          throw new Refusal(
+            "agent_in_use",
+            "Built-in system agents cannot be deleted.",
+            { reason: "system", agentId },
+          );
+        }
+        const door = globalLeader();
+        if (door?.agentId === agentId) {
+          throw new Refusal(
+            "global_leader_chat",
+            "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
+            { conversationId: door.conversationId },
+          );
+        }
+        const usedIn = [
+          defaultAgent() === agentId ? "default" : undefined,
+          namingSettings(settings).agentId === agentId ? "naming" : undefined,
+          memory.view().agentId === agentId ? "memory" : undefined,
+        ].filter((one): one is string => one !== undefined);
+        if (usedIn.length > 0) {
+          throw new Refusal(
+            "agent_in_use",
+            "Choose another agent in settings first.",
+            { reason: "settings", agentId, settings: usedIn.join(",") },
+          );
+        }
+      };
+      checkReferences();
+      await schedules.deleteAgent(agentId, () => {
+        checkReferences();
+        agents.delete(agentId);
+        projects.clearDeletedAgent(agentId);
+      });
       // Release any idle live runtime processes without dropping the persisted session rows.
       await sessions.releaseAgent(agentId);
       wire.pushNow("channels");
@@ -348,11 +372,12 @@ export function registerAgentOps({
           { action: "account" },
           args.optionalString("profileId"),
         );
-        if (result.kind !== "account")
+        if (result.kind !== "account") {
           throw new Refusal(
             "account_unavailable",
             "Runtime account unavailable",
           );
+        }
         return { account: result.account };
       },
       { unordered: true },

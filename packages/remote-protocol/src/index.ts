@@ -125,7 +125,7 @@ export const AGENT_SOCKET_NAME = `agent-${PROTOCOL}.sock`;
 /** PID file name for the current protocol major version. */
 export const AGENT_PID_NAME = `agent-${PROTOCOL}.pid`;
 /** Pattern matching a deployed build bundle under `versions/<sha256>.cjs`. */
-export const VERSION_BUILD_RE = /\/versions\/[0-9a-f]{64}\.cjs(?:\s|$)/;
+export const VERSION_BUILD_RE = /\/versions\/[0-9a-f]{64}\.cjs(?:\s|$)/u;
 
 /** What the relay prints first when it is joined to the daemon. */
 export const SENTINEL = `YUKI-REMOTE v${PROTOCOL} READY\n`;
@@ -173,20 +173,20 @@ export const BROWSER_STREAM_ACK_WINDOW = 1;
 /** The most an incompletely read frame may leave in the decoder before the connection is bad. */
 export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
 /** How often each end sends a keepalive frame, and how long without any frame ends the connection. */
-export const KEEPALIVE_MS = 5_000;
+export const KEEPALIVE_MS = 5000;
 export const TIMEOUT_MS = 20_000;
 
 /** JSON-RPC 2.0 error codes of this protocol (its own codes start at -32001). */
 export const ErrorCode = {
-  gap: -32001,
-  unknown_session: -32002,
-  unknown_bridge: -32003,
-  unknown_runtime: -32004,
-  runtime_error: -32005,
-  already_exists: -32006,
-  busy: -32007,
-  bad_request: -32008,
-  bridge_disconnected: -32009,
+  gap: -32_001,
+  unknown_session: -32_002,
+  unknown_bridge: -32_003,
+  unknown_runtime: -32_004,
+  runtime_error: -32_005,
+  already_exists: -32_006,
+  busy: -32_007,
+  bad_request: -32_008,
+  bridge_disconnected: -32_009,
   /** Embedded browser error codes (additive within `PROTOCOL = 1`). */
   unknown_browser: -32_010,
   browser_unavailable: -32_011,
@@ -595,8 +595,29 @@ export interface Methods extends BrowserMethods {
   >;
   /** Independent scheduled runs persisted and executed locally on this SSH machine. */
   readonly "schedules.bind": Method<
-    { readonly scope: string; readonly localIds: readonly string[] },
-    { readonly bound: true },
+    {
+      readonly scope: string;
+      readonly localIds: readonly string[];
+      /** Only sent to a daemon which advertises schedules.guard. */
+      readonly expectedEndpoint?: string;
+    },
+    { readonly bound: true; readonly endpoint?: string },
+    typeof ErrorCode.bad_request
+  >;
+  /** Optional. An older daemon may keep running plans without supporting protected changes. */
+  readonly "schedules.guard": Method<
+    | {
+        readonly phase: "prepare";
+        readonly token: string;
+        readonly operation: "pause" | "archive" | "delete";
+        readonly ids: readonly string[];
+        readonly profileId?: string;
+      }
+    | { readonly phase: "apply" | "release"; readonly token: string },
+    {
+      readonly token: string;
+      readonly status: "ready" | "busy" | "unknown" | "applied" | "released";
+    },
     typeof ErrorCode.bad_request
   >;
   readonly "schedules.sync": Method<
@@ -772,6 +793,7 @@ export interface Notifications {
 export type NotificationName = keyof Notifications;
 
 export const SCHEDULE_BIND_METHOD = "schedules.bind" satisfies MethodName;
+export const SCHEDULE_GUARD_METHOD = "schedules.guard" satisfies MethodName;
 /** A pending claim withdrawn before prompt delivery has no completion receipt. */
 export const SCHEDULE_RUN_DISCARDED = "schedules.runDiscarded";
 export interface ScheduleRunDiscarded {
@@ -1280,8 +1302,9 @@ export function encodeFrame(
 ): Buffer {
   const body =
     typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-  if (body.length > MAX_FRAME)
+  if (body.length > MAX_FRAME) {
     throw new Error(`frame too large: ${body.length} > ${MAX_FRAME}`);
+  }
   const header = Buffer.alloc(HEADER);
   header[0] = type;
   header.writeUInt32BE(id >>> 0, 1);
@@ -1301,8 +1324,9 @@ export function encodeJson(
 /** One frame's payload as a message; what is not JSON-RPC 2.0 throws. */
 export function parseJson(payload: Buffer): JsonRpcMessage {
   const message = JSON.parse(payload.toString("utf8")) as JsonRpcMessage;
-  if (message.jsonrpc !== "2.0")
+  if (message.jsonrpc !== "2.0") {
     throw new Error(`not JSON-RPC 2.0: ${String(message.jsonrpc)}`);
+  }
   return message;
 }
 
@@ -1314,7 +1338,9 @@ export function isJsonFrame(frame: Pick<Frame, "type">): boolean {
 /** Drain every complete frame available from `chunk` out of `decoder`. */
 export function decodeAllFrames(decoder: FrameDecoder, chunk: Buffer): Frame[] {
   const frames = [...decoder.feed(chunk)];
-  while (decoder.hasPending) frames.push(...decoder.flush());
+  while (decoder.hasPending) {
+    frames.push(...decoder.flush());
+  }
   return frames;
 }
 
@@ -1356,15 +1382,17 @@ export class FrameDecoder {
   }
 
   feed(chunk: Buffer): Frame[] {
-    if (chunk.length > 0)
+    if (chunk.length > 0) {
       this.#buffer =
         this.#buffer.length === 0
           ? chunk
           : Buffer.concat([this.#buffer, chunk]);
-    if (this.#buffer.length > MAX_RETAINED)
+    }
+    if (this.#buffer.length > MAX_RETAINED) {
       throw new Error(
         `frame decoder retained-input limit exceeded: ${this.#buffer.length}`,
       );
+    }
     return this.take();
   }
 
@@ -1390,9 +1418,12 @@ export class FrameDecoder {
     const frames: Frame[] = [];
     while (this.#buffer.length >= HEADER) {
       const length = this.#buffer.readUInt32BE(9) ?? 0;
-      if (length > MAX_FRAME)
+      if (length > MAX_FRAME) {
         throw new Error(`frame payload too large: ${length}`);
-      if (this.#buffer.length < HEADER + length) break;
+      }
+      if (this.#buffer.length < HEADER + length) {
+        break;
+      }
       const type = this.#buffer[0] ?? 0;
       const id = this.#buffer.readUInt32BE(1) ?? 0;
       const ack = this.#buffer.readUInt32BE(5) ?? 0;
@@ -1442,7 +1473,9 @@ export class SentinelReader {
   }
 
   feed(chunk: Buffer): SentinelRead {
-    if (this.#done) return { kind: "ready", rest: chunk, preamble: "" };
+    if (this.#done) {
+      return { kind: "ready", rest: chunk, preamble: "" };
+    }
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     for (;;) {
       const cut = this.#buffer.indexOf(0x0a);
@@ -1460,7 +1493,7 @@ export class SentinelReader {
       const line = this.#buffer
         .subarray(0, cut)
         .toString("utf8")
-        .replace(/\r$/, "");
+        .replace(/\r$/u, "");
       const rest = this.#buffer.subarray(cut + 1);
       if (line === SENTINEL.trim()) {
         this.#done = true;

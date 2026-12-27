@@ -18,11 +18,15 @@ import {
 } from "./git-remotes";
 import type { MachineOf } from "./machine-work";
 import type { MachineRecord } from "./machines";
-import type { Wire } from "./pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Places } from "./places";
-import { agentOtherMachine, type Projects } from "./projects";
+import {
+  agentOtherMachine,
+  type Projects,
+  type ProjectCheckoutRecord,
+} from "./projects";
 import type { SshHosts } from "./ssh/hosts";
-import { op, Refusal } from "./wire";
+import { op, Refusal } from "@yuki/host-core/wire";
 
 export interface ProjectGitOpsDeps {
   readonly wire: Wire;
@@ -53,7 +57,9 @@ export async function addGitProject(
 ): Promise<{ project: ProjectView; existed: boolean }> {
   const { projects, ssh, primary, machineOf, projectMoved } = deps;
   const { machineId, path, name } = input;
-  if (machineId !== primary.id) ssh.requireProgram(machineId);
+  if (machineId !== primary.id) {
+    ssh.requireProgram(machineId);
+  }
   const inspected = await inspectCheckout(machineOf(machineId), path);
   if (!inspected.repository) {
     throw new Refusal(
@@ -96,7 +102,7 @@ export async function addGitProject(
     );
   }
   const created = projects.createGit({
-    name: name?.trim() || remote.sanitized.repoName,
+    name: (name?.trim() ?? "") || remote.sanitized.repoName,
     repos: [
       {
         remoteUrl: remote.sanitized.remoteUrl,
@@ -134,17 +140,19 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
   const offs = [
     op(wire, "projects", "createGit", (args) => {
       const raw = args.raw("repos");
-      if (!Array.isArray(raw))
+      if (!Array.isArray(raw)) {
         throw new Refusal(
           "repo_required",
           "A Git project needs at least one repository.",
         );
+      }
       const repos = raw.map((item: unknown) => {
-        if (typeof item !== "object" || item === null)
+        if (typeof item !== "object" || item === null) {
           throw new Refusal(
             "invalid_repo",
             "Each repository must be an object.",
           );
+        }
         const obj = item as Record<string, unknown>;
         const remoteUrl =
           typeof obj.remoteUrl === "string" ? obj.remoteUrl : "";
@@ -179,8 +187,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
     }),
     op(wire, "projects", "setDirectoryDefaultBranch", (args) => {
       const branch = args.nullableString("defaultBranch");
-      if (branch === undefined)
+      if (branch === undefined) {
         throw new Refusal("bad_args", "Pass a branch name or null.");
+      }
       const project = projects.setDirectoryDefaultBranch(
         args.string("projectId"),
         args.string("directoryId"),
@@ -234,7 +243,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
           );
         }
         const machineNameOf = (machineId: string): string => {
-          if (machineId === primary.id) return primary.name;
+          if (machineId === primary.id) {
+            return primary.name;
+          }
           const record = ssh.byMachine(machineId);
           return record === undefined
             ? machineId
@@ -244,12 +255,16 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
         const requestedMachineId = args.nullableString("machineId");
         const candidates: string[] = [];
         const addCandidate = (machineId: string): void => {
-          if (!candidates.includes(machineId)) candidates.push(machineId);
+          if (!candidates.includes(machineId)) {
+            candidates.push(machineId);
+          }
         };
         const offlineBoundNames: string[] = [];
         const addOfflineBound = (machineId: string): void => {
           const name = machineNameOf(machineId);
-          if (!offlineBoundNames.includes(name)) offlineBoundNames.push(name);
+          if (!offlineBoundNames.includes(name)) {
+            offlineBoundNames.push(name);
+          }
         };
 
         if (requestedMachineId !== undefined && requestedMachineId !== null) {
@@ -290,16 +305,24 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
               const usedDiff =
                 (lastUsed.get(b.machineId) ?? 0) -
                 (lastUsed.get(a.machineId) ?? 0);
-              if (usedDiff !== 0) return usedDiff;
+              if (usedDiff !== 0) {
+                return usedDiff;
+              }
               const updatedDiff = b.updatedAt - a.updatedAt;
-              if (updatedDiff !== 0) return updatedDiff;
-              if (a.machineId === primary.id && b.machineId !== primary.id)
+              if (updatedDiff !== 0) {
+                return updatedDiff;
+              }
+              if (a.machineId === primary.id && b.machineId !== primary.id) {
                 return -1;
-              if (b.machineId === primary.id && a.machineId !== primary.id)
+              }
+              if (b.machineId === primary.id && a.machineId !== primary.id) {
                 return 1;
+              }
               return a.machineId.localeCompare(b.machineId);
             });
-          for (const one of onlineBound) addCandidate(one.machineId);
+          for (const one of onlineBound) {
+            addCandidate(one.machineId);
+          }
 
           for (const one of project.checkouts) {
             if (one.machineId === primary.id || ssh.online(one.machineId)) {
@@ -317,7 +340,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
           addCandidate(primary.id);
         }
 
-        const boundFor = (machineId: string) =>
+        const boundFor = (
+          machineId: string,
+        ): ProjectCheckoutRecord | undefined =>
           project.checkouts.find(
             (one) => one.repoId === repo.id && one.machineId === machineId,
           );
@@ -333,12 +358,14 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
             break;
           }
           if (machineId !== primary.id && !ssh.online(machineId)) {
-            if (bound !== undefined) addOfflineBound(machineId);
+            if (bound !== undefined) {
+              addOfflineBound(machineId);
+            }
             continue;
           }
           const limitMs = Math.min(
             REMOTE_BRANCHES_TIMEOUT_MS,
-            Math.max(1_000, remaining),
+            Math.max(1000, remaining),
           );
           let scratchDir: string | undefined;
           try {
@@ -399,7 +426,10 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
             `Bound machine (${offlineBoundNames.join(", ")}) is offline and remote branches could not be fetched from available machines.`,
             {
               machines: offlineBoundNames.join(", "),
-              ...(bestFailure?.detail ? { detail: bestFailure.detail } : {}),
+              ...(bestFailure?.detail !== undefined &&
+              bestFailure?.detail !== ""
+                ? { detail: bestFailure.detail }
+                : {}),
             },
           );
         }
@@ -431,7 +461,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
           );
         }
         const machineId = args.nullableString("machineId") ?? primary.id;
-        if (machineId !== primary.id) ssh.requireProgram(machineId);
+        if (machineId !== primary.id) {
+          ssh.requireProgram(machineId);
+        }
         const machine = machineOf(machineId);
         const rules = await machine.rules();
         const repoByKey = new Map(
@@ -476,12 +508,16 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
         }
         if (machineId === primary.id) {
           for (const recent of places.recent().slice(0, 6)) {
-            if (recent.parent) scanRoots.add(recent.parent.path);
+            if (recent.parent) {
+              scanRoots.add(recent.parent.path);
+            }
           }
         }
         for (const root of scanRoots) {
           const found = await machine.scanNested(root).catch(() => undefined);
-          if (found === undefined) continue;
+          if (found === undefined) {
+            continue;
+          }
           if (found.itself && !candidatePaths.has(root)) {
             candidatePaths.set(root, null);
           }
@@ -498,13 +534,21 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
           const inspected = await inspectCheckout(machine, path, {
             checkClean: true,
           }).catch(() => undefined);
-          if (inspected === undefined || !inspected.repository) continue;
+          if (inspected === undefined || !inspected.repository) {
+            continue;
+          }
           for (const remote of inspected.remotes) {
-            if (remote.sanitized === null) continue;
+            if (remote.sanitized === null) {
+              continue;
+            }
             const repo = repoByKey.get(remote.sanitized.canonicalKey);
-            if (repo === undefined) continue;
+            if (repo === undefined) {
+              continue;
+            }
             const dedup = `${repo.id}\u0000${inspected.path}`;
-            if (seen.has(dedup)) continue;
+            if (seen.has(dedup)) {
+              continue;
+            }
             seen.add(dedup);
             candidates.push({
               repoId: repo.id,
@@ -546,7 +590,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
           );
         }
         const machineId = args.nullableString("machineId") ?? primary.id;
-        if (machineId !== primary.id) ssh.requireProgram(machineId);
+        if (machineId !== primary.id) {
+          ssh.requireProgram(machineId);
+        }
         const machine = machineOf(machineId);
         const inspected = await inspectCheckout(machine, args.string("path"));
         if (!inspected.repository) {
@@ -617,10 +663,12 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       const defaultAgentId = args.nullableString("defaultAgentId");
       if (defaultAgentId !== undefined && defaultAgentId !== null) {
         const agent = agents.require(defaultAgentId);
-        if (agent.systemRole)
+        if (agent.systemRole) {
           throw new Refusal("unknown_agent", "Choose a project agent.");
-        if ((agent.machineId ?? primary.id) !== machineId)
+        }
+        if ((agent.machineId ?? primary.id) !== machineId) {
           throw agentOtherMachine(agent, machineId);
+        }
       }
       const rustAcceleration = args.optionalString("rustAcceleration") as
         | RustAccelerationMode
@@ -640,7 +688,9 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       "convertToGit",
       async (args) => {
         const project = projects.require(args.string("projectId"));
-        if (project.mode === "git") return { project: projects.view(project) };
+        if (project.mode === "git") {
+          return { project: projects.view(project) };
+        }
         if (project.machineId === null || project.directories.length === 0) {
           throw new Refusal(
             "project_has_no_directory",
@@ -710,6 +760,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
   ];
 
   return () => {
-    for (const off of offs.reverse()) off();
+    for (const off of offs.reverse()) {
+      off();
+    }
   };
 }

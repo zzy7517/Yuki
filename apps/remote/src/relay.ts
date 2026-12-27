@@ -44,13 +44,13 @@ interface RelayOptions {
 }
 
 /** How often the guard looks, and the silence it takes for a daemon gone. */
-const GUARD_MS = 1_000;
+const GUARD_MS = 1000;
 const SILENT_MS = 60_000;
 
 /** The pid the daemon's pid file names, when it names one; null when there is none to read. */
 function daemonPid(at: Paths): number | null {
-  const first = safeRead(at.pidFile).trim().split(/\s+/)[0];
-  return /^\d+$/.test(first ?? "") ? Number(first) : null;
+  const first = safeRead(at.pidFile).trim().split(/\s+/u)[0];
+  return /^\d+$/u.test(first ?? "") ? Number(first) : null;
 }
 
 /** Whether a process is living (another user's is, as far as this one can tell). */
@@ -106,7 +106,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
   const ended = Promise.withResolvers<RelayEnd>();
   let settled = false;
   const end = (result: RelayEnd): void => {
-    if (settled) return;
+    if (settled) {
+      return;
+    }
     settled = true;
     ended.resolve(result);
   };
@@ -130,13 +132,21 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
   socket.write(encodeFrame(FrameType.Handshake, 1, 0, hello));
 
   socket.on("data", (chunk: Buffer) => {
-    if (!output.write(chunk)) socket.pause();
+    if (!output.write(chunk)) {
+      socket.pause();
+    }
   });
   input.on("data", (chunk: Buffer) => {
-    if (!socket.write(chunk)) input.pause();
+    if (!socket.write(chunk)) {
+      input.pause();
+    }
   });
-  output.on("drain", () => socket.resume());
-  socket.on("drain", () => input.resume());
+  output.on("drain", () => {
+    socket.resume();
+  });
+  socket.on("drain", () => {
+    input.resume();
+  });
   socket.on("end", () => {
     output.end();
     end({ why: "daemon closed", code: 0 });
@@ -162,12 +172,16 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
   const guard = options.guard === false ? undefined : (options.guard ?? {});
   const daemon = daemonPid(options.paths ?? paths());
   let heard = Date.now();
-  socket.on("data", () => (heard = Date.now()));
+  socket.on("data", () => {
+    heard = Date.now();
+  });
   const watch =
     guard === undefined
       ? undefined
       : setInterval(() => {
-          if (settled) return;
+          if (settled) {
+            return;
+          }
           const silentMs = guard.silentMs ?? SILENT_MS;
           const sshGone =
             (options.input === undefined || process.stdin === options.input) &&
@@ -175,7 +189,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
             process.ppid !== own.ppid;
           const daemonGone = daemon !== null && !living(daemon);
           const silent = Date.now() - heard > silentMs;
-          if (!sshGone && !daemonGone && !silent) return;
+          if (!sshGone && !daemonGone && !silent) {
+            return;
+          }
           output.end();
           socket.destroy();
           end({
@@ -189,20 +205,26 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
         }, guard?.intervalMs ?? GUARD_MS);
   watch?.unref();
   void ended.promise.then(() => {
-    if (watch !== undefined) clearInterval(watch);
+    if (watch !== undefined) {
+      clearInterval(watch);
+    }
   });
   output.on("error", () => {
     // EPIPE: ssh is gone and nobody reads what the daemon sends.
     socket.destroy();
     end({ why: "stdout error: the SSH channel is gone", code: 1 });
   });
-  return await ended.promise;
+  return ended.promise;
 }
 
 async function writeOut(
   stream: NodeJS.WritableStream,
   text: string,
 ): Promise<void> {
-  await new Promise<void>((resolve) => stream.write(text, () => resolve()));
+  await new Promise<void>((resolve) => {
+    stream.write(text, () => {
+      resolve();
+    });
+  });
   stream.end();
 }

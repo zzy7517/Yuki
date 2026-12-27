@@ -6,20 +6,24 @@
  * - `session.contextBreakdown` returns `{ breakdown }` (or `{ breakdown: null }` when the runtime
  *   does not implement it) and propagates errors via `ErrorCode.runtime_error`.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ErrorCode } from "../src/protocol";
+import { ErrorCode } from "@yuki/remote-protocol";
 import { Client, startDaemon, type Daemon } from "./yard";
 
 const running: Daemon[] = [];
 const scratchDirs: string[] = [];
 
 afterEach(async () => {
-  while (running.length > 0) await running.pop()!.stop();
-  while (scratchDirs.length > 0)
-    rmSync(scratchDirs.pop()!, { recursive: true, force: true });
+  while (running.length > 0) {
+    await expectPresent(running.pop()).stop();
+  }
+  while (scratchDirs.length > 0) {
+    rmSync(expectPresent(scratchDirs.pop()), { recursive: true, force: true });
+  }
 });
 
 function writeBreakdownRuntimeFixture(): string {
@@ -154,9 +158,9 @@ describe("remote daemon session.contextBreakdown RPC", () => {
         } | null;
       }>("session.contextBreakdown", { sessionId: okStart.sessionId });
       expect(bdReply.breakdown).toEqual({
-        tokens: 12001,
-        contextWindow: 200000,
-        categories: [{ name: "System prompt", kind: "used", tokens: 12001 }],
+        tokens: 12_001,
+        contextWindow: 200_000,
+        categories: [{ name: "System prompt", kind: "used", tokens: 12_001 }],
       });
 
       // Confirm count incremented to 1 and subsequent session.members still does NOT increment it.

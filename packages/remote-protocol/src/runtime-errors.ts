@@ -24,7 +24,7 @@ function codec<Kind extends string, E extends Error, Fields extends object>(
 ) {
   return {
     kind,
-    encode(error: unknown) {
+    encode(error: unknown): ({ kind: Kind } & Fields) | undefined {
       return error instanceof ErrorType
         ? { kind, ...fields(error) }
         : undefined;
@@ -64,13 +64,17 @@ const codecs = [
     UnsupportedOptionError,
     (error) => {
       const { option } = error;
-      if (!(error instanceof ResumeCwdError)) return { option };
+      if (!(error instanceof ResumeCwdError)) {
+        return { option };
+      }
       const { sessionId, requestedCwd, reason } = error;
       return { option, resumeCwd: { sessionId, requestedCwd, reason } };
     },
     (message, { option, resumeCwd }) => {
       if (resumeCwd === undefined) {
-        if (typeof option !== "string") return undefined;
+        if (typeof option !== "string") {
+          return undefined;
+        }
         // A newer peer can name options unknown to this version of OAR.
         return new UnsupportedOptionError(
           option as UnsupportedOptionError["option"],
@@ -87,18 +91,21 @@ const codecs = [
           resumeCwd.reason !== "listing_unavailable") ||
         (resumeCwd.savedCwd !== undefined &&
           typeof resumeCwd.savedCwd !== "string")
-      )
+      ) {
         return undefined;
+      }
       const { sessionId, requestedCwd, reason, savedCwd } = resumeCwd;
-      if (reason !== "other_cwd")
+      if (reason !== "other_cwd") {
         return new ResumeCwdError(message, { sessionId, requestedCwd, reason });
-      if (savedCwd !== undefined)
+      }
+      if (savedCwd !== undefined) {
         return new ResumeCwdError(message, {
           sessionId,
           requestedCwd,
           reason,
           savedCwd,
         });
+      }
       // Protocol v1 omits savedCwd for other_cwd. OAR reads it as undefined.
       return new ResumeCwdError(message, {
         sessionId,
@@ -112,7 +119,9 @@ const codecs = [
     SessionNotFoundError,
     ({ sessionId }) => ({ sessionId }),
     (message, { sessionId }) => {
-      if (typeof sessionId !== "string") return undefined;
+      if (typeof sessionId !== "string") {
+        return undefined;
+      }
       return new SessionNotFoundError(sessionId, message, {
         method: "oar/open",
         native: {},
@@ -127,8 +136,9 @@ const codecs = [
       if (
         typeof sessionId !== "string" ||
         (reason !== "archived" && reason !== "in_use")
-      )
+      ) {
         return undefined;
+      }
       return new SessionUnavailableError(sessionId, message, {
         reason,
         method: "oar/open",
@@ -141,7 +151,9 @@ const codecs = [
     RuntimeFailureError,
     ({ failure, status }) => ({ failure, status }),
     (message, { failure, status }) => {
-      if (!isFailureClass(failure)) return undefined;
+      if (!isFailureClass(failure)) {
+        return undefined;
+      }
       return new RuntimeFailureError(
         failure,
         message,
@@ -159,8 +171,9 @@ const codecs = [
         (reported !== undefined &&
           reported !== null &&
           typeof reported !== "string")
-      )
+      ) {
         return undefined;
+      }
       return new ModelConfirmationError(message, {
         requested,
         reported: reported ?? null,
@@ -176,7 +189,9 @@ export type RuntimeErrorData =
 export function runtimeErrorData(error: unknown): RuntimeErrorData {
   for (const entry of codecs) {
     const data = entry.encode(error);
-    if (data !== undefined) return data;
+    if (data !== undefined) {
+      return data;
+    }
   }
   return {
     kind: "error",
@@ -192,8 +207,12 @@ export function rebuildRemoteError(message: string, data: unknown): Error {
   const fields = isRecord(data) ? data : {};
   const entry = codecs.find(({ kind }) => kind === fields.kind);
   const restored = entry?.decode(message, fields);
-  if (restored !== undefined) return restored;
+  if (restored !== undefined) {
+    return restored;
+  }
   const error = new Error(message);
-  if (typeof fields.name === "string") error.name = fields.name;
+  if (typeof fields.name === "string") {
+    error.name = fields.name;
+  }
   return error;
 }

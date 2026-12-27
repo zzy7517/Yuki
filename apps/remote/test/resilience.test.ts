@@ -9,7 +9,7 @@ import { join } from "node:path";
 import type { RawEvent } from "@botiverse/oar";
 import { afterEach, describe, expect, it } from "vitest";
 import { Ring, sweepJournals } from "../src/daemon/records";
-import { encodeJson } from "../src/protocol";
+import { encodeJson } from "@yuki/remote-protocol";
 import {
   Client,
   eventsOf,
@@ -66,8 +66,9 @@ function answerMcp(
         note.method !== "mcp.write" ||
         note.params.bridgeId !== bridgeId ||
         answered.has(note)
-      )
+      ) {
         continue;
+      }
       answered.add(note);
       const line = JSON.parse(String(note.params.data)) as {
         id?: number | string;
@@ -90,7 +91,9 @@ function answerMcp(
           ),
         );
       };
-      if (line.method === undefined || hold.has(line.method)) continue;
+      if (line.method === undefined || hold.has(line.method)) {
+        continue;
+      }
       switch (line.method) {
         case "initialize":
           reply({
@@ -124,7 +127,12 @@ function answerMcp(
       }
     }
   }, 15);
-  return { calls, stop: () => clearInterval(timer) };
+  return {
+    calls,
+    stop: () => {
+      clearInterval(timer);
+    },
+  };
 }
 
 describe("daemon resilience: WAL journal & MCP hold window", () => {
@@ -142,7 +150,7 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
         sessionId: "sess-1",
         seq,
         agentPath: [],
-        receivedAt: 1_000 + seq,
+        receivedAt: 1000 + seq,
         kind: "frame",
         body: {
           type: "demo",
@@ -161,7 +169,9 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
     const replayed: number[] = [];
     for (let after = -1; ; ) {
       const next = ring.next(after);
-      if (next === undefined) break;
+      if (next === undefined) {
+        break;
+      }
       replayed.push(next.seq);
       after = next.seq;
     }
@@ -192,7 +202,7 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
   });
 
   it("replays a full session from disk WAL even when hot memory retainBytes is tiny", async () => {
-    const one = await daemon({ retainBytes: 2_048, journalBytes: 256 * 1024 });
+    const one = await daemon({ retainBytes: 2048, journalBytes: 256 * 1024 });
     const client = await Client.open(one.paths.socket);
     try {
       const started = await client.ask<{ sessionId: string }>("session.start", {
@@ -239,7 +249,7 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
   }, 30_000);
 
   it("holds an in-flight MCP tools/call across host disconnect and replays it seamlessly on mcp.claim", async () => {
-    const one = await daemon({ mcpHoldMs: 8_000 });
+    const one = await daemon({ mcpHoldMs: 8000 });
     const host = await Client.open(one.paths.socket);
     const slow = answerMcp(host, "bridge-hold", new Set(["tools/call"]));
     const started = await host.ask<{ sessionId: string }>(
@@ -275,7 +285,9 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
     await host.closed;
     slow.stop();
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
     const back = await Client.open(one.paths.socket);
     const quick = answerMcp(back, "bridge-hold");
     try {
@@ -352,7 +364,9 @@ describe("daemon resilience: WAL journal & MCP hold window", () => {
     slow.stop();
 
     // Wait longer than mcpHoldMs so the hold timer expires.
-    await new Promise((resolve) => setTimeout(resolve, 900));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 900);
+    });
     const back = await Client.open(one.paths.socket);
     try {
       await back.ask("session.attach", { sessionId, afterSeq: -1 });

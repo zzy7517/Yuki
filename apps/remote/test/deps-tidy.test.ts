@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   mkdirSync,
@@ -18,7 +19,7 @@ import {
   FrameDecoder,
   FrameType,
   parseJson,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import { paths } from "../src/self";
 
 const dirs: string[] = [];
@@ -57,34 +58,44 @@ describe("remote daemon DepsTidy integration", () => {
       try {
         socket = await new Promise((resolve, reject) => {
           const s = createConnection(at.socket);
-          s.once("connect", () => resolve(s));
+          s.once("connect", () => {
+            resolve(s);
+          });
           s.once("error", reject);
         });
         break;
       } catch {
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => {
+          setTimeout(r, 25);
+        });
       }
     }
     expect(socket).toBeDefined();
 
     try {
       for (let i = 0; i < 40 && existsSync(staleDir); i += 1) {
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => {
+          setTimeout(r, 25);
+        });
       }
       expect(existsSync(staleDir)).toBe(false);
       expect(existsSync(freshDir)).toBe(true);
 
       const decoder = new FrameDecoder();
       const stopped = new Promise<void>((resolve) => {
-        socket!.on("data", (chunk: Buffer) => {
+        expectPresent(socket).on("data", (chunk: Buffer) => {
           for (const frame of decodeAllFrames(decoder, chunk)) {
-            if (frame.type !== FrameType.Regular) continue;
+            if (frame.type !== FrameType.Regular) {
+              continue;
+            }
             const msg = parseJson(frame.payload);
-            if (!("method" in msg) && msg.id === 1) resolve();
+            if (!("method" in msg) && msg.id === 1) {
+              resolve();
+            }
           }
         });
       });
-      socket!.write(
+      expectPresent(socket).write(
         encodeJson(
           {
             jsonrpc: "2.0",

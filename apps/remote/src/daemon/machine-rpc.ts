@@ -1,10 +1,10 @@
+import { isRecord } from "@yuki/json";
 import type { DictationInput } from "@yuki/client-contracts";
 import type { MethodName } from "@yuki/remote-protocol";
 import type { SessionResourceMonitor } from "../monitor";
 import { badRequest } from "./errors";
-import type { machineLibrary } from "./library";
+import type { machineLibrary } from "@yuki/machine-library";
 import {
-  isRecord,
   parseRemoteProfileRef,
   rpcGroup,
   text,

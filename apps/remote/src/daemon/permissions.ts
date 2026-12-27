@@ -14,8 +14,10 @@ export function selectMcpServers(
     canBridgeLocalStdio: boolean;
     loginOverlay: Readonly<Record<string, string>>;
   },
-) {
-  if (isLeaderLaunch(given)) return { given, local: [], direct: [] };
+): { given: SessionOptions; local: McpServer[]; direct: McpServer[] } {
+  if (isLeaderLaunch(given)) {
+    return { given, local: [], direct: [] };
+  }
   const { hostBuild, canBridgeLocalStdio, loginOverlay } = options;
   const hasOverlay = Object.keys(loginOverlay).length > 0;
   const withLoginEnv = (server: McpServer): McpServer =>
@@ -31,15 +33,21 @@ export function selectMcpServers(
         "command" in server &&
         server.env !== undefined &&
         Object.keys(server.env).length > 0
-      )
+      ) {
         local.push(withLoginEnv(server));
-      else kept.push(server);
+      } else {
+        kept.push(server);
+      }
     }
-    if (local.length > 0) given = { ...given, mcpServers: kept };
+    if (local.length > 0) {
+      given = { ...given, mcpServers: kept };
+    }
   }
   const direct: McpServer[] = [];
   const target = canBridgeLocalStdio ? local : direct;
-  for (const server of catalog) target.push(withLoginEnv(server));
+  for (const server of catalog) {
+    target.push(withLoginEnv(server));
+  }
   return { given, local, direct };
 }
 
@@ -55,10 +63,12 @@ export function machineOptions(
 ): SessionOptions {
   if (
     isLeaderLaunch(given) &&
-    (given.mcpServers?.length ||
+    ((given.mcpServers?.length !== undefined &&
+      Boolean(given.mcpServers?.length)) ||
       bridged.length > 1 ||
       bridged.some((server) => server.name !== YUKI_MCP_BRIDGE_NAME))
-  )
+  ) {
     throw new Error("Leader sessions only accept the Yuki host bridge");
+  }
   return { ...given, mcpServers: [...(given.mcpServers ?? []), ...bridged] };
 }

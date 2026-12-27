@@ -10,8 +10,8 @@
 
 - 登记、连接状态、重连和「这台机器有什么」：`SshHosts`（`apps/host/src/ssh/hosts.ts`，`~/.ssh/config` 解析与无守护进程 shell 目录回退位于同目录 `config-hosts.ts`、`shell-places.ts`）。
 - 留着的主连接和一次 `ssh` 子进程：`apps/host/src/ssh/run.ts`。
-- 把远端程序送上去并接上：`apps/host/src/ssh/deploy.ts`。
-- 本机这边看远端运行时的瘦客户端：`ThinRuntime`、`RemoteRuntimes`（`apps/host/src/ssh/runtimes.ts`）。
+- [部署器](../../apps/host/src/ssh/deploy.ts)选择版本并接入守护进程。[上传脚本](../../apps/host/src/ssh/transfer.ts)负责暂存、核验和发布文件。
+- [ThinRuntime](../../apps/host/src/ssh/thin-runtime.ts)向会话提供运行时接口。[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts)管理机器当前连接和运行时清单，[McpBridge](../../apps/host/src/ssh/mcp-bridge.ts)转发本机工具调用。
 - 远端进程：`apps/remote/src/daemon/daemon.ts`，git 与 worktree 用 `@yuki/reposcan`（`apps/remote/src/daemon/services.ts` 里的 `gitEnv`）。
 
 ## RPC 契约与分派
@@ -20,11 +20,15 @@
 
 [运行时错误](../../packages/remote-protocol/src/runtime-errors.ts)在独立入口配对编码和解码，转发帧的程序无需加载 OAR。主机只在必要字段有效时恢复对应的运行时错误。缺少会话 ID 等异常报文保留错误消息，避免误触发会话恢复。见[协议回放测试](../../apps/host/test/ssh-replay.test.ts)。
 
-[守护进程](../../apps/remote/src/daemon/daemon.ts)汇总注册表并从实际方法名生成能力列表，拒绝未知方法，统一处理停机检查和帧发送。[RPC 适配器](../../apps/remote/src/daemon/rpc.ts)按方法检查参数和返回类型，具体处理器仍校验来自连接的数据。
+[守护进程入口](../../apps/remote/src/daemon/daemon.ts)组装[机器服务](../../apps/remote/src/daemon/daemon-services.ts)和[资源监控](../../apps/remote/src/daemon/daemon-monitor.ts)。[请求分派](../../apps/remote/src/daemon/daemon-rpc.ts)从实际方法名生成能力列表。[连接管理](../../apps/remote/src/daemon/daemon-listener.ts)拒绝未知方法，断开时释放这条连接的计划保护和目录扫描。[记录发送](../../apps/remote/src/daemon/session-delivery.ts)按客户端确认进度处理回放和控制答复。[RPC 适配器](../../apps/remote/src/daemon/rpc.ts)按方法检查参数和返回类型，具体处理器仍校验来自连接的数据。
 
 - [会话请求](../../apps/remote/src/daemon/session-rpc.ts)处理接回、控制、重复操作、缺口和成员查询。开启、接回和控制的响应仍须等对应记录发送后才能写出。
 - [机器请求](../../apps/remote/src/daemon/machine-rpc.ts)处理机器资源和运行时操作。
 - [调度请求](../../apps/remote/src/daemon/schedule-rpc.ts)按连接校验计划归属，独立调度器负责持久化和触发。
+
+[进程启动](../../apps/remote/src/daemon/daemon-instance.ts)在核对 PID 和监听地址前获取独立的进程锁。锁文件位于 PID 文件旁，名称附加 `.startup`，由 SQLite 提供互斥，不存业务数据。监听成功后才清理遗留日志并释放启动锁。已有进程或并发启动都不能清理在用日志。[进程生命周期](../../apps/remote/src/daemon/daemon-lifecycle.ts)负责空闲检查、停机、信号处理与退出清理。见[复盘 094](../../postmortem/094-daemon-startup-ownership.md)。
+
+[会话启动](../../apps/remote/src/daemon/session-start.ts)在首次异步等待前预留主机会话标识。[启动配置](../../apps/remote/src/daemon/session-options.ts)解析账号、工具桥接和环境变量，账号隔离失败时不允许改用默认账号。打开的进程由启动方持有，初始记录与订阅就绪后才交给[会话生命周期](../../apps/remote/src/daemon/session-lifecycle.ts)。每个会话的磁盘日志目录独立分配。见[复盘 095](../../postmortem/095-daemon-session-publication.md)。
 
 ## 主要运行路径
 
@@ -34,7 +38,7 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。远端守护程序将 `session.contextBreakdown` 拆为独立 RPC（由 `hello.capabilities` 宣告），不再在 `session.members` 中顺带调用 `session.contextBreakdown()`，防止查 `resources` / `nativeSessionFile` 时误触发 Claude Code 的批量 `count_tokens` 请求；[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 在连接未宣告该能力的旧版守护程序时自动回退至 `session.members`，并统一解包 `{ error: string }` 向上抛出可读错误。验证见 [context-breakdown.test.ts](../../apps/remote/test/context-breakdown.test.ts) 与 [context-sources.test.ts](../../apps/host/test/context-sources.test.ts)。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
-Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 通过[守护进程](../../apps/remote/src/daemon/daemon.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。只读 PR 徽章（`workspace.pullRequest`）和[检查详情](../workspace/README.md)（`workspace.pullRequestDetails`）都传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。未传绑定信息的本地项目沿用 Git 探测。详情每次重新读取。旧守护进程未声明详情能力或读取失败时，主机返回 错误码 `unavailable`，不改用本机凭据，徽章仍可单独查询。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 分别通过[工作树处理器](../../apps/remote/src/daemon/worktree-rpc.ts)与[工作区处理器](../../apps/remote/src/daemon/workspace-rpc.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。只读 PR 徽章（`workspace.pullRequest`）和[检查详情](../workspace/README.md)（`workspace.pullRequestDetails`）都传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。未传绑定信息的本地项目沿用 Git 探测。详情每次重新读取。旧守护进程未声明详情能力或读取失败时，主机返回 错误码 `unavailable`，不改用本机凭据，徽章仍可单独查询。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.captureSnapshot`、`worktree.verifySnapshot`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
@@ -61,7 +65,7 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 ## 约束
 
 - 参数以数组传给 `ssh`。远端脚本是 `sh -c` 加逐字引号。`ProxyCommand` 和 `Match exec` 仍会由登录 shell 在本机执行，所以只接受用户自己看得懂的配置。
-- 问一台机器有什么的脚本（`Deployer.PROBE`；浏览目录、列文件、测试连接都会跑）只读，不删机器上的东西：两台电脑的 Yuki 共用一台远端机器时，一边正在写的文件不能被另一边的浏览删掉。传输中断留下的半截文件（`*.part`）在部署自己的开头（`bringUp`）清走，探测不去读它们。
+- 问一台机器有什么的脚本（`Deployer.PROBE`；浏览目录、列文件、测试连接都会跑）只读，不删机器上的东西：两台电脑的 Yuki 共用一台远端机器时，一边正在写的文件不能被另一边的浏览删掉。上传脚本仅清理本次独占创建的暂存目录，探测不读取临时文件。
 - 密码和私钥内容不写入主机状态，也不进日志。
 - 别的机器上的智能体不能进这台机器的项目（`agent_other_machine`）。主机没连着时不开工（`machine_offline`）。
 - 远端程序的环境在守护进程里再探一次登录 shell，不把 SSH 会话变量带进去。
@@ -74,13 +78,13 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 ## MCP 和技能
 
-Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求等待应答时关闭，且没有新连接接管，[守护进程](../../apps/remote/src/daemon/daemon.ts) 会根据 [McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 记录的断开状态，在发布会话前释放它。仅当释放完成并收到明确的 `leader_mcp_preload` 拒绝时，[RemoteRuntimes.open](../../apps/host/src/ssh/runtimes.ts) 才用新的桥接 ID 重试一次。正常结束的探测、普通断连和已经发出的消息不触发重试。验证见 [leader-preload.test.ts](../../apps/remote/test/leader-preload.test.ts)。
+Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求等待应答时关闭，且没有新连接接管，[会话启动](../../apps/remote/src/daemon/session-start.ts) 会根据 [McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 记录的断开状态，在发布会话前释放它。仅当释放完成并收到明确的 `leader_mcp_preload` 拒绝时，[RemoteRuntimes.open](../../apps/host/src/ssh/runtimes.ts) 才用新的桥接 ID 重试一次。正常结束的探测、普通断连和已经发出的消息不触发重试。验证见 [leader-preload.test.ts](../../apps/remote/test/leader-preload.test.ts)。
 
 [设置页](../../apps/client/src/pages/settings/library/machine-library.tsx) 按机器 ID 创建独立视图。主机声明 `agents.library` 后，本机继续订阅原有的 `mcp` 和 `skills`。选 SSH 主机时，[主机](../../apps/host/src/product.ts) 通过 `runtime.library` 把操作交给对应的远端程序。断线或远端不支持时不会回退到本机。切换机器会卸载旧视图，远端返回的序号用于丢弃较晚到达的旧快照。
 
-[远端资源库](../../apps/remote/src/daemon/library.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。
+[远端资源库](../../packages/machine-library/src/index.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。
 
-普通 SSH 会话启动时，[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端资源库的 MCP 服务。[selectMcpServers](../../apps/remote/src/daemon/permissions.ts) 根据运行时能力选择接入方式。若运行时接受 stdio 服务但拒绝明文凭据（`mcpServerCredentials`），守护进程用本机私有 socket 转发，CLI 只收到无凭据的 stdio 命令。主机的任务工具仍走主机桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。验证见 [permissions.test.ts](../../apps/remote/test/permissions.test.ts) 与 [library.test.ts](../../apps/remote/test/library.test.ts)。
+普通 SSH 会话启动时，[启动配置](../../apps/remote/src/daemon/session-options.ts) 按运行时加入远端资源库的 MCP 服务。[selectMcpServers](../../apps/remote/src/daemon/permissions.ts) 根据运行时能力选择接入方式。若运行时接受 stdio 服务但拒绝明文凭据（`mcpServerCredentials`），守护进程用本机私有 socket 转发，CLI 只收到无凭据的 stdio 命令。主机的任务工具仍走主机桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。验证见 [permissions.test.ts](../../apps/remote/test/permissions.test.ts) 与 [library.test.ts](../../apps/remote/test/library.test.ts)。
 
 验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。
 
@@ -94,9 +98,23 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 重新连接时，任务调度器恢复正在运行的任务。已经结束回复、仍有原生任务的会话由 [Sessions.rejoinBackground](../../apps/host/src/sessions/index.ts) 核对主机记录、运行时、工作目录和权限后接回。只恢复观察与工具连接，不为旧回复再建一轮。新版守护进程还会返回会话启动时的附加目录和 Rust 加速配置标识，供主机判断配置是否变化，旧版缺少这两个字段时沿用既有默认值。若启动记录已超出日志窗口，守护进程会随连接返回仍在运行的任务信息，供主机恢复列表，不重复写入聊天记录。旧版守护进程没有后台任务标志，不能主动接回这类会话。验证见 [SSH 重启测试](../../apps/host/test/ssh-agents.test.ts) 和 [守护进程测试](../../apps/remote/test/daemon.test.ts)。
 
+## 重连接回会话
+
+[连接客户端](../../apps/host/src/ssh/remote.ts)在握手成功后接管这台机器的会话游标。来自旧连接的迟到回执和关闭通知不能推进或删除新连接的游标。同一条流里，重复投递不回退游标。重新打开同 ID 的新流时先丢弃旧游标。
+
+[回放管理](../../apps/host/src/ssh/session-replay.ts)按连接和会话跟踪进行中的接回请求。守护进程在回复前就可能发出记录，因此发送请求前即安装[本地镜像](../../apps/host/src/ssh/session-mirror.ts)的起始位置。主机收到所需记录后才接管会话。遇到保留窗口缺口，按最早保留的序号继续。断线或新请求取代旧请求后，旧请求不能清空镜像、发布不完整会话或结束仍在运行的会话。见[复盘 083](../../postmortem/083-stale-ssh-session-replay.md)。
+
+## 并发上传和目录回退
+
+[Node 下载](../../apps/host/src/ssh/node-runtime.ts)按目标路径和摘要共享进行中的请求，重用缓存时重新验证。上传和解包在目标文件系统内独占创建临时目录，仅在写入和核验成功后移动到正式路径。两个连接可同时传输同一份文件。安装 Node 时只在最后发布时互斥，先检查对方是否已完成安装。脚本只清理自己创建的临时目录，旧版留下的 `.part` 不作删除依据。部署器仅从探测时已存在的完整版本对中选择过期文件。见[复盘 082](../../postmortem/082-ssh-deployment-temp-collision.md)。
+
+守护进程不可用时，[目录回退](../../apps/host/src/ssh/shell-places.ts)只解析命令成功且包含约定标记的输出。脚本报告路径不存在、目录无法读取与 SSH 没有给出有效回答时，分别保留对应错误。目录截断和排序与本地共用[目录列表](../../packages/places/src/listing.ts)。
+
 ## 定时任务常驻与同步
 
 绑定 SSH 机器项目的用户定时任务在连接时通过 `schedules.bind` 绑定主机与目标机器的持久标识，再由 `schedules.sync` / `schedules.upsert` / `schedules.delete` / `schedules.runNow` / `schedules.pullRuns` 同步到[远端调度器](../../apps/remote/src/daemon/schedules.ts)，状态原子写入远端根目录的 `schedules/state.json`。只要远端仍有 `active` 定时任务、在途执行或尚未被主机确认（ack）的执行记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)就不会在无连接时自动空闲退出，从而在本地主机休眠或 SSH 断线期间也能独立按 cron 触发；主机重连后幂等拉回执行结果并写入独立会话与收件箱，详见[定时任务](schedules.md)。验证见 `apps/remote/test/schedules.test.ts` 与 `apps/host/test/schedules.test.ts`。
+
+离线期间无法核实远端工作，主机拒绝归档和删除有关项目、删除执行者和账号、暂停或删除计划。重连后重新提交时，主机用 `schedules.guard` 核对实际运行并在远端暂时阻止新触发。旧守护进程仍可接新任务，无法提供证明时拒绝相关变更。详见 [ADR-0013](../adr/0013-remote-schedule-changes.md)。
 
 ## 内嵌浏览器节点
 

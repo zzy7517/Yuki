@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -28,8 +29,9 @@ import { createRemoteSchedules } from "../src/daemon/schedules";
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function makeFakeRegistry(
@@ -59,7 +61,9 @@ function makeFakeRegistry(
         async prompt(text: string) {
           void Promise.resolve(onPrompt?.(text)).then(() => {
             const emit = (event: Event) => {
-              for (const fn of observers) fn(event);
+              for (const fn of observers) {
+                fn(event);
+              }
             };
             if (mode === "ask") {
               emit({
@@ -148,6 +152,111 @@ function hostSchedule(root: string, clock: number): RemoteScheduleSpec {
 }
 
 describe("remote independent schedules", () => {
+  it("guards the prepared schedule against both manual and automatic starts until release", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-change-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec = hostSchedule(root, clock);
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("done"),
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager.init();
+    const prepare = {
+      phase: "prepare",
+      token: "first",
+      operation: "delete",
+      ids: [spec.id],
+    } as const;
+    try {
+      await manager.upsert(spec, "host");
+      await expect(manager.guard("other", 2, prepare)).resolves.toMatchObject({
+        status: "unknown",
+      });
+      await expect(manager.guard("host", 1, prepare)).resolves.toMatchObject({
+        status: "ready",
+      });
+      await manager.tick(clock);
+      expect(manager.hasInFlightRuns()).toBe(false);
+      await expect(manager.runNow(spec.id, "host")).rejects.toThrow();
+      await expect(
+        manager.guard("host", 2, { phase: "apply", token: "first" }),
+      ).resolves.toMatchObject({ status: "unknown" });
+      await expect(manager.upsert(spec, "host")).rejects.toThrow();
+      manager.releaseGuards(1);
+      await expect(manager.runNow(spec.id, "host")).resolves.toMatchObject({
+        run: { status: "succeeded" },
+      });
+      await expect(manager.guard("host", 2, prepare)).resolves.toMatchObject({
+        status: "ready",
+      });
+      await manager.guard("host", 2, { phase: "apply", token: "first" });
+      await manager.guard("host", 2, { phase: "release", token: "first" });
+      const snapshot = await manager.pullRuns(undefined, "host");
+      expect(snapshot.schedules).toEqual([]);
+      expect(snapshot.runs).toHaveLength(1);
+      await expect(manager.runNow(spec.id, "host")).rejects.toThrow();
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  it("denies deletion during setup but permits revoking the automatic claim by pausing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-revoke-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec = hostSchedule(root, clock);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const discarded = Promise.withResolvers<void>();
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("done", "ok", undefined, async () => {
+        entered.resolve();
+        await release.promise;
+      }),
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+      onRunDiscarded: () => {
+        discarded.resolve();
+      },
+    });
+    await manager.init();
+    try {
+      await manager.upsert(spec, "host");
+      await manager.tick(clock);
+      await entered.promise;
+      const prepare = {
+        phase: "prepare",
+        token: "hold",
+        ids: [spec.id],
+      } as const;
+      await expect(
+        manager.guard("host", 1, { ...prepare, operation: "delete" }),
+      ).resolves.toMatchObject({ status: "busy" });
+      await expect(
+        manager.guard("host", 1, { ...prepare, operation: "pause" }),
+      ).resolves.toMatchObject({ status: "ready" });
+      await manager.guard("host", 1, { phase: "apply", token: "hold" });
+      await manager.guard("host", 1, { phase: "release", token: "hold" });
+      release.resolve();
+      await discarded.promise;
+      expect(await manager.pullRuns(undefined, "host")).toMatchObject({
+        schedules: [{ status: "paused" }],
+        runs: [],
+      });
+    } finally {
+      release.resolve();
+      await manager.stop();
+    }
+  });
+
   it("keeps an in-flight notification with its owner when another host reuses the schedule ID after ACK", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-schedule-rebind-"));
     dirs.push(root);
@@ -386,7 +495,9 @@ describe("remote independent schedules", () => {
       "Repository is clean: 0 failing checks.",
     );
 
-    const afterAck = await reloaded.pullRuns([pulled.runs[0]!.id]);
+    const afterAck = await reloaded.pullRuns([
+      expectPresent(pulled.runs[0]).id,
+    ]);
     expect(afterAck.runs).toHaveLength(0);
     expect(reloaded.hasActiveWork()).toBe(false);
     await reloaded.stop();
@@ -520,7 +631,7 @@ describe("remote independent schedules", () => {
 
     const seenOptions: SessionOptions[] = [];
     const baseRegistry = makeFakeRegistry("ok");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const wrappedRuntime = {
       ...baseRuntime,
       session: async (
@@ -657,14 +768,16 @@ describe("remote independent schedules", () => {
     const { root, nowMs, spec } = worktreeSchedule();
     const seenCwds: string[] = [];
     const baseRegistry = makeFakeRegistry("ok");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const wrappedRuntime = {
       ...baseRuntime,
       session: async (
         installation: Parameters<Runtime["session"]>[0],
         options: SessionOptions,
       ) => {
-        if (options.cwd) seenCwds.push(options.cwd);
+        if (options.cwd) {
+          seenCwds.push(options.cwd);
+        }
         return baseRuntime.session(installation, options);
       },
     } as unknown as Runtime;
@@ -687,7 +800,7 @@ describe("remote independent schedules", () => {
     const { run } = await manager.runNow("sched-wt");
     expect(run.status).toBe("succeeded");
     expect(seenCwds).toHaveLength(1);
-    const worktreePath = seenCwds[0]!;
+    const worktreePath = expectPresent(seenCwds[0]);
     expect(worktreePath).toContain("schedule-worktrees");
     expect(existsSync(worktreePath)).toBe(false);
     await manager.stop();
@@ -701,7 +814,7 @@ describe("remote independent schedules", () => {
 
     let clock = Date.parse("2026-11-01T05:30:00.000Z"); // 01:30 EDT (first occurrence)
     const baseRegistry = makeFakeRegistry("ok");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const wrappedRuntime = {
       ...baseRuntime,
       session: async (
@@ -762,9 +875,11 @@ describe("remote independent schedules", () => {
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]?.status).toBe("succeeded");
-    expect(new Date(emitted[0]!.nextRunAt!).toISOString()).toBe(
-      "2026-11-02T06:30:00.000Z",
-    );
+    expect(
+      new Date(
+        expectPresent(expectPresent(emitted[0]).nextRunAt),
+      ).toISOString(),
+    ).toBe("2026-11-02T06:30:00.000Z");
   });
 
   it("enforces run timeout and aborts/disposes active sessions on timeout and stop()", async () => {
@@ -916,7 +1031,9 @@ describe("remote independent schedules", () => {
       now: () => clock,
       log: () => undefined,
       onRunUpdated: (run) => {
-        if (run.trigger === "schedule") scheduledRunDone();
+        if (run.trigger === "schedule") {
+          scheduledRunDone();
+        }
       },
     });
     await manager.init();
@@ -1057,7 +1174,9 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => t0,
       log: () => undefined,
-      onRunUpdated: () => runDone(),
+      onRunUpdated: () => {
+        runDone();
+      },
     });
     await manager.init();
     const spec: RemoteScheduleSpec = {
@@ -1090,7 +1209,7 @@ describe("remote independent schedules", () => {
         ...spec,
         nextRunAt: t0,
         runCount: 1,
-        updatedAt: t0 + 1_000,
+        updatedAt: t0 + 1000,
       },
     ]);
 
@@ -1132,7 +1251,7 @@ describe("remote independent schedules", () => {
 
     let sessionCalls = 0;
     const baseRegistry = makeFakeRegistry("should-never-run");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const spyingRuntime = {
       ...baseRuntime,
       session: async (
@@ -1156,7 +1275,9 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => clock,
       log: () => undefined,
-      onRunUpdated: (run) => emitted.push(run),
+      onRunUpdated: (run) => {
+        emitted.push(run);
+      },
     });
     await manager.init();
 
@@ -1397,7 +1518,7 @@ describe("remote independent schedules", () => {
 
     let sessionCalls = 0;
     const baseRegistry = makeFakeRegistry("ok");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const spyingRuntime = {
       ...baseRuntime,
       session: async (
@@ -1424,7 +1545,9 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => clock,
       log: () => undefined,
-      onRunUpdated: () => firstDone(),
+      onRunUpdated: () => {
+        firstDone();
+      },
     });
     await manager.init();
 
@@ -1461,7 +1584,9 @@ describe("remote independent schedules", () => {
       updatedAt: clock,
     });
     await manager.tick(clock);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
     expect(sessionCalls).toBe(1);
     const pulled = await manager.pullRuns();
     expect(pulled.schedules[0]).toMatchObject({
@@ -1572,7 +1697,7 @@ describe("remote independent schedules", () => {
 
     let sessionCalls = 0;
     const baseRegistry = makeFakeRegistry("should-not-run");
-    const baseRuntime = baseRegistry.get("claude")!;
+    const baseRuntime = expectPresent(baseRegistry.get("claude"));
     const spyingRuntime = {
       ...baseRuntime,
       session: async (
@@ -1646,7 +1771,9 @@ describe("remote independent schedules", () => {
       updatedAt: clock + 1,
     });
     await Promise.all([ticking, pausing]);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
 
     expect(sessionCalls).toBe(0);
     const pulled = await manager.pullRuns();
@@ -1666,10 +1793,14 @@ describe("remote independent schedules", () => {
     const resolvers = new Map<string, () => void>();
     const completedRuns: string[] = [];
     const waitFor = async (pred: () => boolean, label: string) => {
-      const deadline = Date.now() + 3_000;
+      const deadline = Date.now() + 3000;
       while (!pred()) {
-        if (Date.now() > deadline) throw new Error(`Timed out: ${label}`);
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out: ${label}`);
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 10);
+        });
       }
     };
     const registry = makeFakeRegistry("ok", "ok", (text) => {
@@ -1686,7 +1817,9 @@ describe("remote independent schedules", () => {
       maxConcurrentRuns: 2,
       log: () => undefined,
       onRunUpdated: (run) => {
-        if (run.status !== "running") completedRuns.push(run.scheduleId);
+        if (run.status !== "running") {
+          completedRuns.push(run.scheduleId);
+        }
       },
     });
     await manager.init();
@@ -1727,15 +1860,15 @@ describe("remote independent schedules", () => {
         ?.nextRunAt,
     ).toBe(clock);
 
-    resolvers.get("first")!();
+    expectPresent(resolvers.get("first"))();
     await waitFor(() => completedRuns.includes("s1"), "first run finished");
-    clock += 1_000;
+    clock += 1000;
     await manager.tick(clock);
     await waitFor(() => started.length === 3, "third run started");
     expect(started).toEqual(["first", "second", "third"]);
 
-    resolvers.get("second")!();
-    resolvers.get("third")!();
+    expectPresent(resolvers.get("second"))();
+    expectPresent(resolvers.get("third"))();
     await manager.stop();
   });
 
@@ -1772,9 +1905,12 @@ describe("remote independent schedules", () => {
         login: emptyLogin,
         now: () => clock,
         statCwd: async () => {
-          if (phase !== "installation") await wait();
-          if (phase === "missingDirectory")
+          if (phase !== "installation") {
+            await wait();
+          }
+          if (phase === "missingDirectory") {
             throw Object.assign(new Error("gone"), { code: "ENOENT" });
+          }
           return { isDirectory: () => true };
         },
         log: () => undefined,
@@ -1818,7 +1954,7 @@ describe("remote independent schedules", () => {
         },
         scope,
       );
-      const nextRunAt = clock + 86400000;
+      const nextRunAt = clock + 86_400_000;
       if (phase === "pause-resume") {
         await manager.upsert(
           { ...spec, nextRunAt, updatedAt: clock + 2 },
@@ -1827,7 +1963,9 @@ describe("remote independent schedules", () => {
       }
       gate.resolve();
       try {
-        await vi.waitFor(() => expect(manager.hasInFlightRuns()).toBe(false));
+        await vi.waitFor(() => {
+          expect(manager.hasInFlightRuns()).toBe(false);
+        });
       } finally {
         await manager.stop();
       }
@@ -1847,8 +1985,9 @@ describe("remote independent schedules", () => {
       expect(finished).not.toHaveBeenCalled();
       const pulled = await manager.pullRuns(undefined, scope);
       expect(pulled.runs).toEqual([]);
-      if (phase === "pause-resume")
+      if (phase === "pause-resume") {
         expect(pulled.schedules[0]?.nextRunAt).toBe(nextRunAt);
+      }
     },
   );
 });

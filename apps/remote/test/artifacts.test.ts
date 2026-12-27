@@ -5,6 +5,7 @@
  * - `artifact.writeWorkspace`: nested directory creation, `file_exists` refusal without
  *   `overwrite`, overwrite when requested, symlink rejection, and live daemon RPC dispatch.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { MAX_BINARY_ARTIFACT_BYTES } from "@yuki/client-contracts";
 import {
   mkdirSync,
@@ -31,7 +32,7 @@ import {
   FrameDecoder,
   FrameType,
   parseJson,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import { paths } from "../src/self";
 
 let root: string;
@@ -269,7 +270,9 @@ describe("artifact.writeWorkspace", () => {
     const err = settled.filter((r) => r.status === "rejected");
     expect(ok).toHaveLength(1);
     expect(err).toHaveLength(1);
-    expect((err[0]!.reason as Refused).shape.data?.code).toBe("file_exists");
+    expect((expectPresent(err[0]).reason as Refused).shape.data?.code).toBe(
+      "file_exists",
+    );
     expect(["writer-A", "writer-B"]).toContain(
       readFileSync(join(workspace, "race.txt"), "utf8"),
     );
@@ -305,7 +308,9 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
         const deadline = Date.now() + 10_000;
         const attempt = (): void => {
           const s = createConnection(at.socket);
-          s.once("connect", () => resolve(s));
+          s.once("connect", () => {
+            resolve(s);
+          });
           s.once("error", () => {
             s.destroy();
             if (Date.now() > deadline) {
@@ -329,14 +334,21 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
     >();
     socket.on("data", (chunk: Buffer) => {
       for (const frame of decodeAllFrames(decoder, chunk)) {
-        if (frame.type !== FrameType.Regular) continue;
+        if (frame.type !== FrameType.Regular) {
+          continue;
+        }
         const msg = parseJson(frame.payload);
         if ("id" in msg && !("method" in msg)) {
           const entry = pending.get(msg.id as number);
-          if (!entry) continue;
+          if (!entry) {
+            continue;
+          }
           pending.delete(msg.id as number);
-          if (msg.error !== undefined) entry.reject(msg.error);
-          else entry.resolve(msg.result);
+          if (msg.error !== undefined) {
+            entry.reject(msg.error);
+          } else {
+            entry.resolve(msg.result);
+          }
         }
       }
     });
@@ -349,7 +361,9 @@ describe("daemon JSON-RPC integration for artifact methods", () => {
       new Promise<T>((resolve, reject) => {
         const id = reqId++;
         pending.set(id, {
-          resolve: (v) => resolve(v as T),
+          resolve: (v) => {
+            resolve(v as T);
+          },
           reject,
         });
         socket.write(encodeJson({ jsonrpc: "2.0", id, method, params }, id, 0));

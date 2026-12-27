@@ -4,6 +4,7 @@
  * that says what it heard. It prints the sentinel once the daemon took the socket and copies
  * both ways; with no daemon it says so in the sentinel's place and goes.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { spawn } from "node:child_process";
 import {
   mkdirSync,
@@ -25,13 +26,14 @@ import {
   SENTINEL_REFUSED,
   type Frame,
   type JsonRpcMessage,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import { built, until } from "./yard";
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A socket standing for the daemon: what it is sent, and a way to send back. */
@@ -58,19 +60,27 @@ async function fakeDaemon(): Promise<{
       state.frames.push(...decoder.feed(chunk), ...decoder.flush());
     });
   });
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(socketPath, resolve);
+  });
   return {
     socketPath,
     received: () => Buffer.concat(chunks),
     frames: state.frames,
     peers: state.peers,
     send: (bytes) => {
-      for (const peer of state.peers) peer.write(bytes);
+      for (const peer of state.peers) {
+        peer.write(bytes);
+      }
     },
     close: () =>
       new Promise<void>((resolve) => {
-        for (const peer of state.peers) peer.destroy();
-        server.close(() => resolve());
+        for (const peer of state.peers) {
+          peer.destroy();
+        }
+        server.close(() => {
+          resolve();
+        });
       }),
   };
 }
@@ -87,13 +97,18 @@ async function relay(root: string, more: string[] = []) {
   );
   let out = Buffer.alloc(0);
   let err = "";
-  child.stdout.on(
-    "data",
-    (chunk: Buffer) => (out = Buffer.concat([out, chunk])),
-  );
-  child.stderr.on("data", (chunk: Buffer) => (err += chunk.toString("utf8")));
+  child.stdout.on("data", (chunk: Buffer) => {
+    out = Buffer.concat([out, chunk]);
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    err += chunk.toString("utf8");
+  });
   const exit = new Promise<{ code: number | null; signal: string | null }>(
-    (resolve) => child.on("exit", (code, signal) => resolve({ code, signal })),
+    (resolve) => {
+      child.on("exit", (code, signal) => {
+        resolve({ code, signal });
+      });
+    },
   );
   return { child, exit, out: () => out, err: () => err };
 }
@@ -106,8 +121,10 @@ describe("the relay", { timeout: 60_000 }, () => {
     expect(run.out().subarray(0, SENTINEL.length).toString()).toBe(SENTINEL);
     // First through: the relay's hello, as a handshake frame.
     await until(() => daemon.frames.length >= 1, "the relay's hello");
-    const hello = parseJson(daemon.frames[0]!.payload) as JsonRpcMessage;
-    expect(daemon.frames[0]!.type).toBe(FrameType.Handshake);
+    const hello = parseJson(
+      expectPresent(daemon.frames[0]).payload,
+    ) as JsonRpcMessage;
+    expect(expectPresent(daemon.frames[0]).type).toBe(FrameType.Handshake);
     expect(hello).toMatchObject({
       method: "client.hello",
       params: { kind: "relay", pid: run.child.pid },
@@ -119,8 +136,8 @@ describe("the relay", { timeout: 60_000 }, () => {
       0,
       '{"jsonrpc":"2.0","id":1,"method":"ping"}',
     );
-    run.child.stdin!.write(ask.subarray(0, 5));
-    run.child.stdin!.write(ask.subarray(5));
+    expectPresent(run.child.stdin).write(ask.subarray(0, 5));
+    expectPresent(run.child.stdin).write(ask.subarray(5));
     const answer = encodeFrame(
       FrameType.Regular,
       1,
@@ -139,7 +156,7 @@ describe("the relay", { timeout: 60_000 }, () => {
     ).toEqual(answer);
     expect(run.err()).toBe("");
     // The channel's end is the relay's: it goes, and tells the daemon by ending its side.
-    run.child.stdin!.end();
+    expectPresent(run.child.stdin).end();
     const gone = await run.exit;
     expect(gone.code).toBe(0);
     await until(
@@ -153,7 +170,7 @@ describe("the relay", { timeout: 60_000 }, () => {
     const daemon = await fakeDaemon();
     const run = await relay(join(daemon.socketPath, "..", ".."));
     await until(() => daemon.peers.length === 1, "the relay to join");
-    daemon.peers[0]!.end();
+    expectPresent(daemon.peers[0]).end();
     const gone = await run.exit;
     expect(gone.code).toBe(0);
     expect(run.out().subarray(0, SENTINEL.length).toString()).toBe(SENTINEL);
@@ -176,7 +193,9 @@ describe("the relay", { timeout: 60_000 }, () => {
     const daemon = await fakeDaemon();
     const root = join(daemon.socketPath, "..", "..");
     const dead = spawn(process.execPath, ["-e", "process.exit(0)"]);
-    await new Promise((resolve) => dead.on("exit", resolve));
+    await new Promise((resolve) => {
+      dead.on("exit", resolve);
+    });
     writeFileSync(
       join(root, "run", "agent-1.pid"),
       `${dead.pid} 1 ${"0".repeat(64)}\n`,
@@ -207,11 +226,15 @@ describe("the relay", { timeout: 60_000 }, () => {
     ]);
     await until(() => daemon.peers.length === 2, "the second relay to join");
     const beat = encodeFrame(FrameType.KeepAlive, 1, 0, "");
-    const pulse = setInterval(() => daemon.peers[1]!.write(beat), 100);
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    const pulse = setInterval(() => {
+      expectPresent(daemon.peers[1]).write(beat);
+    }, 100);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 800);
+    });
     clearInterval(pulse);
     expect(speaking.child.exitCode).toBeNull();
-    speaking.child.stdin!.end();
+    expectPresent(speaking.child.stdin).end();
     const stayed = await speaking.exit;
     expect(stayed.code).toBe(0);
     await daemon.close();

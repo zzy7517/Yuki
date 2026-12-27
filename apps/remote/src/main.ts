@@ -45,7 +45,9 @@ async function selftest(): Promise<void> {
     child.stdout.on("data", (chunk: Buffer) => {
       out += chunk.toString("utf8");
     });
-    child.on("close", () => resolve(out));
+    child.on("close", () => {
+      resolve(out);
+    });
   });
   child.stdin.end("yuki-remote selftest\n");
   const answer = await echoed;
@@ -92,7 +94,7 @@ async function inventory(): Promise<void> {
 async function environment(): Promise<void> {
   const { loginShellEnvironment, profileShell } = await import("./login-env");
   const capture = await loginShellEnvironment({
-    timeoutMs: number("--timeout-ms", 5_000),
+    timeoutMs: number("--timeout-ms", 5000),
     ...(option("--shell") === undefined
       ? {}
       : { shell: option("--shell") ?? profileShell() }),
@@ -120,7 +122,7 @@ async function environment(): Promise<void> {
 
 async function daemon(): Promise<void> {
   const loginShell = !has("--no-login-shell");
-  const loginTimeoutMs = number("--login-timeout-ms", 5_000);
+  const loginTimeoutMs = number("--login-timeout-ms", 5000);
   let login: import("./login-env").LoginShellCapture | undefined;
   if (loginShell) {
     const { loginShellEnvironment } = await import("./login-env");
@@ -203,8 +205,9 @@ async function main(): Promise<void> {
           ? {}
           : { timeoutMs: Number(option("--timeout-ms")) }),
       });
-      if (end.code !== 0 && !end.why.startsWith("refused"))
+      if (end.code !== 0 && !end.why.startsWith("refused")) {
         process.stderr.write(`yuki-remote connect: ${end.why}\n`);
+      }
       process.exit(end.code);
       return;
     }

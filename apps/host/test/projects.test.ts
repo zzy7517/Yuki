@@ -6,6 +6,8 @@
  * the agents. The repositories are real git, in temporary directories. How git itself is asked
  * and run is `git.test.ts`; the first brief that carries a description is `task-runs.test.ts`.
  */
+import { sqlNullableNumber, rowOf } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   BoardTaskView,
   ProjectResults,
@@ -27,8 +29,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { section, until, World, type WorldOptions } from "./world";
-import { CLAUDE, refused, registryOf } from "./world";
+import {
+  section,
+  until,
+  World,
+  type WorldOptions,
+  CLAUDE,
+  refused,
+  registryOf,
+} from "./world";
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const git = (cwd: string, ...args: string[]): string =>
@@ -78,10 +87,10 @@ async function yard(
   ): Promise<ProjectView> => {
     const shown = () => world.projects().find((one) => one.id === id);
     await until(
-      () => shown() !== undefined && does(shown()!),
+      () => shown() !== undefined && does(expectPresent(shown())),
       `the list to show ${id}`,
     );
-    return shown()!;
+    return expectPresent(shown());
   };
   /** The projects a page lists: an agent's own directory is not one of them. */
   const page = () => world.projects().filter((one) => one.kind === "project");
@@ -104,7 +113,7 @@ it("scopes the default branch to a project link even when two projects use the s
     mkdirSync(docs);
     const one = (await add(code)).project;
     const two = (await add(docs)).project;
-    const directoryId = one.primaryDirectoryId!;
+    const directoryId = expectPresent(one.primaryDirectoryId);
     const set = (projectId: string, id: string, defaultBranch: string | null) =>
       world.call<ProjectResults["setDirectoryDefaultBranch"]>(
         "projects",
@@ -113,15 +122,16 @@ it("scopes the default branch to a project link even when two projects use the s
       );
     await refused(set(two.id, directoryId, "main"), "directory_not_in_project");
     await refused(
-      set(two.id, two.primaryDirectoryId!, "main"),
+      set(two.id, expectPresent(two.primaryDirectoryId), "main"),
       "not_git_repository",
     );
     await world.call("projects", "addDirectory", {
       projectId: two.id,
       path: code,
     });
-    for (const invalid of ["--force", "bad..ref", "yuki/task-2", "HEAD"])
+    for (const invalid of ["--force", "bad..ref", "yuki/task-2", "HEAD"]) {
       await refused(set(one.id, directoryId, invalid), "invalid_branch");
+    }
     const saved = await set(one.id, directoryId, " release/v1 ");
     expect(saved.project.directories?.[0]?.defaultBranch).toBe("release/v1");
     await set(two.id, directoryId, "develop");
@@ -346,8 +356,9 @@ describe("adding a project", () => {
 describe("a new project", () => {
   const saved = { ...process.env };
   afterEach(() => {
-    for (const key of Object.keys(process.env))
+    for (const key of Object.keys(process.env)) {
       if (!(key in saved)) delete process.env[key];
+    }
     Object.assign(process.env, saved);
   });
   /**
@@ -358,8 +369,9 @@ describe("a new project", () => {
    */
   let configDir: string | undefined;
   afterAll(() => {
-    if (configDir !== undefined)
+    if (configDir !== undefined) {
       rmSync(configDir, { recursive: true, force: true });
+    }
   });
   function authorConfig(withAuthor: boolean): void {
     configDir ??= mkdtempSync(join(tmpdir(), "yuki-gitconfig-"));
@@ -378,8 +390,9 @@ describe("a new project", () => {
       "GIT_COMMITTER_NAME",
       "GIT_COMMITTER_EMAIL",
       "EMAIL",
-    ])
+    ]) {
       delete process.env[key];
+    }
   }
 
   it("is a directory, a repository with a first commit, and then a project", async () => {
@@ -434,7 +447,7 @@ describe("a new project", () => {
       // nothing Windows reserves, and never git's own `.git`.
       for (const name of [
         "a/b",
-        "a\\b",
+        String.raw`a\b`,
         ".",
         "..",
         "a\tb",
@@ -444,8 +457,9 @@ describe("a new project", () => {
         ".GIT",
         "con",
         "a:b",
-      ])
+      ]) {
         await refused(create(parent, name), "name_invalid");
+      }
       await refused(create(join(dir, "nowhere"), "Ideas"), "not_found");
       expect(page()).toEqual([]);
       expect(existsSync(join(parent, "Ideas"))).toBe(false);
@@ -661,7 +675,7 @@ describe("what a project says of itself and of its tasks", () => {
         status: "backlog",
         tasks: [{ title: "Write", assignee: agent.id }],
       });
-      const write = tasks[0]!;
+      const write = expectPresent(tasks[0]);
       expect(write).toMatchObject({
         projectId: project.id,
         conversationId: null,
@@ -684,7 +698,7 @@ describe("what a project says of itself and of its tasks", () => {
           () => seen()?.tasks?.total === total && seen()?.tasks?.done === done,
           `the project to count ${done} of ${total} (it counts ${JSON.stringify(seen()?.tasks)})`,
         );
-        return seen()!;
+        return expectPresent(seen());
       };
       await counted(1, 0);
       // A project that is not there is refused; under a conversation, the one named is not read.
@@ -696,13 +710,15 @@ describe("what a project says of itself and of its tasks", () => {
         "unknown_project",
       );
       const chat = await world.conversation(project.id, [agent.id]);
-      const inChat = (
-        await make(world, {
-          projectId: project.id,
-          conversationId: chat.id,
-          tasks: [{ title: "In the chat", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const inChat = expectPresent(
+        (
+          await make(world, {
+            projectId: project.id,
+            conversationId: chat.id,
+            tasks: [{ title: "In the chat", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
       await counted(2, 0);
       const set = (taskId: string, status: string) =>
         world.call("tasks", "update", { taskId, status });
@@ -716,13 +732,15 @@ describe("what a project says of itself and of its tasks", () => {
       const last = Math.max(...board.map((one) => one.updatedAt));
       expect(shown.lastActivityAt).toBe(Math.max(shown.updatedAt, last));
 
-      const more = (
-        await make(world, {
-          projectId: project.id,
-          status: "backlog",
-          tasks: [{ title: "More", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const more = expectPresent(
+        (
+          await make(world, {
+            projectId: project.id,
+            status: "backlog",
+            tasks: [{ title: "More", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
       await counted(2, 1);
       // Archived tasks are not counted; their change is still the project's last one.
       const before = Date.now();
@@ -734,20 +752,24 @@ describe("what a project says of itself and of its tasks", () => {
       const elsewhere = join(dir, "other");
       mkdirSync(elsewhere);
       const other = (await add(elsewhere)).project;
-      const parentTask = (
-        await make(world, {
-          projectId: project.id,
-          status: "backlog",
-          tasks: [{ title: "The parent", assignee: agent.id }],
-        })
-      ).tasks[0]!;
-      const child = (
-        await make(world, {
-          projectId: other.id,
-          parent: parentTask.id,
-          tasks: [{ title: "Under it", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const parentTask = expectPresent(
+        (
+          await make(world, {
+            projectId: project.id,
+            status: "backlog",
+            tasks: [{ title: "The parent", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
+      const child = expectPresent(
+        (
+          await make(world, {
+            projectId: other.id,
+            parent: parentTask.id,
+            tasks: [{ title: "Under it", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
       expect(child).toMatchObject({
         parentId: parentTask.id,
         projectId: project.id,
@@ -820,7 +842,9 @@ describe("the projects there already are", () => {
       const plainAsked = asked(notes);
       expect(repositoryAsked).toBeGreaterThan(0);
       expect(plainAsked).toBeGreaterThan(0);
-      for (let i = 0; i < 5; i += 1) await after.call("tasks", "list", {});
+      for (let i = 0; i < 5; i += 1) {
+        await after.call("tasks", "list", {});
+      }
       await after.call("agents", "runtimes", {});
       expect(asked(code)).toBe(repositoryAsked);
       expect(asked(notes)).toBe(plainAsked);
@@ -863,12 +887,13 @@ describe("the projects there already are", () => {
     before.host.store.run("UPDATE directory SET git = NULL");
     const dataDir = before.dataDir;
     // The directory a project works in has an id of its own: it is not the project's.
-    const repoDirectory = repo.project.primaryDirectoryId!;
-    const plainDirectory = plain.project.primaryDirectoryId!;
+    const repoDirectory = expectPresent(repo.project.primaryDirectoryId);
+    const plainDirectory = expectPresent(plain.project.primaryDirectoryId);
     await before.halt();
 
     const stored = (world: World, id: string) =>
-      world.host.store.get<{ git: number | null }>(
+      world.host.store.readOne(
+        rowOf({ git: sqlNullableNumber }),
         "SELECT git FROM directory WHERE id = ?",
         id,
       )?.git;

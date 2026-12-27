@@ -8,6 +8,7 @@
  *   shutdown & unattended idle timeout, attach mode preserving user Chrome, frame backpressure
  *   without starving `session.record`, and bundle/selftest verification).
  */
+import { expectPresent } from "../../../test/expect-present";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
@@ -40,7 +41,7 @@ import {
   type RemoteBrowserClosedNotification,
   type RemoteBrowserFrameNotification,
   type RemoteBrowserStateNotification,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import {
   built,
   Client,
@@ -100,7 +101,9 @@ class FakeCdpServer {
     params: Record<string, unknown> = {},
     sessionId?: string,
   ): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     const payload = JSON.stringify({
       method,
       params,
@@ -114,7 +117,9 @@ class FakeCdpServer {
   public createSocket(): CdpSocket {
     return {
       send: (data: string): void => {
-        if (this.#closed) throw new Error("closed");
+        if (this.#closed) {
+          throw new Error("closed");
+        }
         const parsed = JSON.parse(data) as {
           id?: number;
           method?: string;
@@ -133,7 +138,9 @@ class FakeCdpServer {
         const handler = this.#handlers.get(call.method);
         const result = handler !== undefined ? handler(call) : {};
         queueMicrotask(() => {
-          if (this.#closed) return;
+          if (this.#closed) {
+            return;
+          }
           const reply = JSON.stringify({ id: call.id, result });
           for (const listener of this.#messageListeners) {
             listener(reply);
@@ -141,7 +148,9 @@ class FakeCdpServer {
         });
       },
       close: (code = 1000, reason = ""): void => {
-        if (this.#closed) return;
+        if (this.#closed) {
+          return;
+        }
         this.#closed = true;
         for (const listener of this.#closeListeners) {
           listener(code, reason);
@@ -149,11 +158,15 @@ class FakeCdpServer {
       },
       onMessage: (handler) => {
         this.#messageListeners.add(handler);
-        return () => this.#messageListeners.delete(handler);
+        return () => {
+          this.#messageListeners.delete(handler);
+        };
       },
       onClose: (handler) => {
         this.#closeListeners.add(handler);
-        return () => this.#closeListeners.delete(handler);
+        return () => {
+          this.#closeListeners.delete(handler);
+        };
       },
       onError: () => () => undefined,
     };
@@ -273,27 +286,33 @@ function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer } {
   const messages: string[] = [];
   let offset = 0;
   while (offset + 2 <= buf.length) {
-    const opcode = buf[offset]! & 0x0f;
-    const masked = (buf[offset + 1]! & 0x80) !== 0;
-    let len = buf[offset + 1]! & 0x7f;
+    const opcode = expectPresent(buf[offset]) & 0x0f;
+    const masked = (expectPresent(buf[offset + 1]) & 0x80) !== 0;
+    let len = expectPresent(buf[offset + 1]) & 0x7f;
     let cursor = offset + 2;
     if (len === 126) {
-      if (cursor + 2 > buf.length) break;
+      if (cursor + 2 > buf.length) {
+        break;
+      }
       len = buf.readUInt16BE(cursor);
       cursor += 2;
     } else if (len === 127) {
-      if (cursor + 8 > buf.length) break;
+      if (cursor + 8 > buf.length) {
+        break;
+      }
       len = Number(buf.readBigUInt64BE(cursor));
       cursor += 8;
     }
     const maskLen = masked ? 4 : 0;
-    if (cursor + maskLen + len > buf.length) break;
+    if (cursor + maskLen + len > buf.length) {
+      break;
+    }
     const mask = masked ? buf.subarray(cursor, cursor + 4) : null;
     cursor += maskLen;
     const payload = Buffer.from(buf.subarray(cursor, cursor + len));
     if (mask !== null) {
       for (let i = 0; i < payload.length; i += 1) {
-        payload[i] = payload[i]! ^ mask[i % 4]!;
+        payload[i] = expectPresent(payload[i]) ^ expectPresent(mask[i % 4]);
       }
     }
     offset = cursor + len;
@@ -406,11 +425,15 @@ async function startLoopbackFakeAttachChrome(): Promise<{
         }
       }
     });
-    socket.on("close", () => sockets.delete(socket));
+    socket.on("close", () => {
+      sockets.delete(socket);
+    });
   });
 
   await new Promise<void>((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve());
+    server.listen(0, "127.0.0.1", () => {
+      resolve();
+    });
   });
   const addr = server.address();
   const port = typeof addr === "object" && addr !== null ? addr.port : 0;
@@ -419,8 +442,14 @@ async function startLoopbackFakeAttachChrome(): Promise<{
     port,
     server,
     close: async () => {
-      for (const sock of sockets) sock.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const sock of sockets) {
+        sock.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     },
   };
 }
@@ -739,9 +768,15 @@ describe("createRemoteBrowsers unit behavior", () => {
       platform: "linux",
       log: () => undefined,
       isClientWritable: () => writable,
-      onFrame: (_clientId, frame) => frames.push(frame),
-      onState: (state) => states.push(state),
-      onClosed: (note) => closed.push(note),
+      onFrame: (_clientId, frame) => {
+        frames.push(frame);
+      },
+      onState: (state) => {
+        states.push(state);
+      },
+      onClosed: (note) => {
+        closed.push(note);
+      },
       createEngine: (engineOptions) =>
         new BrowserEngine({
           ...engineOptions,
@@ -778,7 +813,7 @@ describe("createRemoteBrowsers unit behavior", () => {
 
     // Cap page-controlled text before encoding a human console reply over SSH.
     const longText = "字".repeat(120_000);
-    for (let i = 0; i < 20; i++)
+    for (let i = 0; i < 20; i++) {
       cdp.emitEvent(
         "Log.entryAdded",
         {
@@ -790,6 +825,7 @@ describe("createRemoteBrowsers unit behavior", () => {
         },
         fakeState.sessionId(),
       );
+    }
     const errors = await manager.command({
       browserId: opened.browserId,
       actor: "human",
@@ -899,7 +935,9 @@ describe("createRemoteBrowsers unit behavior", () => {
       },
       fakeState.sessionId(),
     );
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
     expect(frames).toHaveLength(0);
 
     // Emit burst of 4 valid frames without ack -> ONLY 1 frame in flight!
@@ -915,7 +953,7 @@ describe("createRemoteBrowsers unit behavior", () => {
       );
     }
     expect(frames).toHaveLength(1);
-    const firstSeq = frames[0]!.seq;
+    const firstSeq = expectPresent(frames[0]).seq;
 
     // Simulate congested SSH socket writer (`!writable`): acking releases next frame into deferred slot.
     writable = false;
@@ -932,7 +970,7 @@ describe("createRemoteBrowsers unit behavior", () => {
     writable = true;
     manager.onClientWritable(7);
     expect(frames).toHaveLength(2);
-    expect(frames[1]!.seq).toBeGreaterThan(firstSeq);
+    expect(expectPresent(frames[1]).seq).toBeGreaterThan(firstSeq);
 
     // An oversized frame restarts at lower quality. Disconnect stops the last encoder.
     expect(fakeState.screencastStarts()).toBeGreaterThan(1);
@@ -993,7 +1031,9 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     });
     daemons.push(one);
     const client = await Client.open(one.paths.socket);
-    cleanupFns.push(async () => client.end());
+    cleanupFns.push(async () => {
+      client.end();
+    });
 
     // 1. hello advertises all 7 browser.* capabilities.
     const hello = await client.ask<{ capabilities: string[] }>("hello");
@@ -1027,7 +1067,7 @@ describe("bundled yuki-remote.cjs browser integration", () => {
       scope: "ws-remote-a",
       url: "http://127.0.0.1:5173/dashboard",
     });
-    expect(opened.browserId).toMatch(/^tab_/);
+    expect(opened.browserId).toMatch(/^tab_/u);
     expect(existsSync(pidFile)).toBe(true);
     const chromePid = Number(readFileSync(pidFile, "utf8").trim());
     expect(living(chromePid)).toBe(true);
@@ -1051,7 +1091,9 @@ describe("bundled yuki-remote.cjs browser integration", () => {
 
     await until(() => frameNotes().length >= 1, "first browser.frame");
     // Give any excess un-gated frames time to arrive if backpressure were broken.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 60);
+    });
     expect(frameNotes()).toHaveLength(1);
 
     // 5. While frame 1 is unacked, session.start + session.record still flows with zero starvation!
@@ -1067,7 +1109,7 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     );
 
     // 6. Sending browser.streamAck unlocks the next queued frame.
-    const seq1 = Number(frameNotes()[0]!.seq);
+    const seq1 = Number(expectPresent(frameNotes()[0]).seq);
     const acked = await client.ask<{ ok: boolean }>("browser.streamAck", {
       browserId: opened.browserId,
       viewerId: "viewer-rpc-1",
@@ -1100,8 +1142,8 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     const fakeChrome = createFakeChromiumScript(fixtureDir, pidFile);
 
     const one = await startDaemon({
-      idleMs: 1_500,
-      unattendedMs: 1_500,
+      idleMs: 1500,
+      unattendedMs: 1500,
       extraArgs: ["--browser-unattended-ms", "400"],
       env: { YUKI_CHROME_PATH: fakeChrome },
     });
@@ -1142,7 +1184,9 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     });
     daemons.push(one);
     const client = await Client.open(one.paths.socket);
-    cleanupFns.push(async () => client.end());
+    cleanupFns.push(async () => {
+      client.end();
+    });
 
     const probe = await client.ask<{
       available: boolean;
@@ -1199,7 +1243,9 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     });
     daemons.push(one);
     const client = await Client.open(one.paths.socket);
-    cleanupFns.push(async () => client.end());
+    cleanupFns.push(async () => {
+      client.end();
+    });
 
     const opened = await client.ask<{ browserId: string }>("browser.open", {
       scope: "ws-ifidle",

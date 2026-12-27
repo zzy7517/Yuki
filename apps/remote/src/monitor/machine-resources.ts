@@ -29,7 +29,7 @@ import {
 
 export const DEFAULT_MEMORY_REFRESH_MS = 30_000;
 export const DEFAULT_DISK_REFRESH_MS = 60_000;
-export const DEFAULT_MIN_CPU_WINDOW_MS = 1_000;
+export const DEFAULT_MIN_CPU_WINDOW_MS = 1000;
 
 export interface MachineResourceSamplerDeps {
   readonly now?: () => number;
@@ -85,15 +85,21 @@ export class MachinePresenceResourceSampler {
 
   constructor(deps: MachineResourceSamplerDeps = {}) {
     const platform = deps.platform ?? process.platform;
-    this.#now = deps.now ?? (() => Date.now());
+    this.#now = deps.now ?? ((): number => Date.now());
     this.#diskPath = deps.diskPath;
     this.#readCpu = deps.readCpu ?? readDeviceCpuSample;
-    this.#readLoadAvg1m = deps.readLoadAvg1m ?? (() => readLoadAvg1m(platform));
+    this.#readLoadAvg1m =
+      deps.readLoadAvg1m ?? ((): number | null => readLoadAvg1m(platform));
     this.#readFallbackMemory =
       deps.readFallbackMemory ??
-      (() => ({ totalBytes: totalmem(), freeBytes: freemem() }));
+      ((): { totalBytes: number; freeBytes: number } => ({
+        totalBytes: totalmem(),
+        freeBytes: freemem(),
+      }));
     this.#readMemoryPressure =
-      deps.readMemoryPressure ?? (() => readMemoryPressureReading(platform));
+      deps.readMemoryPressure ??
+      ((): Promise<MemoryPressureReading> =>
+        readMemoryPressureReading(platform));
     this.#readDisk = deps.readDisk ?? readDiskSnapshot;
     this.#memoryRefreshMs = deps.memoryRefreshMs ?? DEFAULT_MEMORY_REFRESH_MS;
     this.#diskRefreshMs = deps.diskRefreshMs ?? DEFAULT_DISK_REFRESH_MS;
@@ -200,7 +206,9 @@ export class MachinePresenceResourceSampler {
   }
 
   #maybeRefreshMemory(nowMs: number): void {
-    if (this.#memoryInFlight !== null) return;
+    if (this.#memoryInFlight !== null) {
+      return;
+    }
     if (
       this.#cachedMemory !== null &&
       nowMs - this.#cachedMemory.atMs < this.#memoryRefreshMs
@@ -227,8 +235,12 @@ export class MachinePresenceResourceSampler {
   }
 
   #maybeRefreshDisk(nowMs: number): void {
-    if (this.#diskPath === undefined || this.#diskPath === "") return;
-    if (this.#diskInFlight !== null) return;
+    if (this.#diskPath === undefined || this.#diskPath === "") {
+      return;
+    }
+    if (this.#diskInFlight !== null) {
+      return;
+    }
     if (
       this.#cachedDisk !== null &&
       nowMs - this.#cachedDisk.atMs < this.#diskRefreshMs
@@ -258,7 +270,9 @@ export function resourcesMeaningfullyChanged(
   prev: MachineResourcesView | undefined,
   next: MachineResourcesView,
 ): boolean {
-  if (prev === undefined) return true;
+  if (prev === undefined) {
+    return true;
+  }
   if (prev.cpu.percent !== next.cpu.percent) {
     if (
       prev.cpu.percent === null ||
@@ -268,9 +282,15 @@ export function resourcesMeaningfullyChanged(
       return true;
     }
   }
-  if (prev.memory.usedPercent !== next.memory.usedPercent) return true;
-  if (prev.memory.pressure !== next.memory.pressure) return true;
-  if ((prev.disk === undefined) !== (next.disk === undefined)) return true;
+  if (prev.memory.usedPercent !== next.memory.usedPercent) {
+    return true;
+  }
+  if (prev.memory.pressure !== next.memory.pressure) {
+    return true;
+  }
+  if ((prev.disk === undefined) !== (next.disk === undefined)) {
+    return true;
+  }
   if (
     prev.disk &&
     next.disk &&

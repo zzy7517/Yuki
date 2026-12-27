@@ -1,7 +1,7 @@
 import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
 import { WORKSPACE_IMAGE_BYTES } from "@yuki/client-contracts";
-import { workspaceImage } from "../src/workspace-image";
+import { workspaceImage } from "@yuki/reposcan/workspace-image";
 
 // Two red pixels, encoded in each static format.
 const examples = [
