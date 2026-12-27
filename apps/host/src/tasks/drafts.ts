@@ -9,7 +9,7 @@ import {
 } from "@yuki/client-contracts";
 import type { Timeline } from "../conversations/store";
 import { STARTING_STATUSES } from "./status";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /** The half of a conversation's timeline a draft needs: its own row, and the decisions on it. */
 type DraftTimeline = Pick<Timeline, "append" | "get" | "setData" | "setKind">;
@@ -61,7 +61,9 @@ export class TaskDrafts {
   ): () => void {
     this.#heard = heard;
     return () => {
-      if (this.#heard === heard) this.#heard = undefined;
+      if (this.#heard === heard) {
+        this.#heard = undefined;
+      }
     };
   }
   /**
@@ -117,9 +119,12 @@ export class TaskDrafts {
     messageId: string,
   ): { row: MessageView; taskId: string } | undefined {
     const row = this.#timeline.get(messageId);
-    if (row === undefined || row.conversationId !== conversationId)
+    if (row === undefined || row.conversationId !== conversationId) {
       return undefined;
-    if (row.kind !== "task_card") return undefined;
+    }
+    if (row.kind !== "task_card") {
+      return undefined;
+    }
     const taskId = row.data.taskId;
     return typeof taskId === "string" ? { row, taskId } : undefined;
   }
@@ -132,7 +137,9 @@ export class TaskDrafts {
     try {
       return this.require(conversationId, messageId);
     } catch (error) {
-      if (error instanceof Refusal) return undefined;
+      if (error instanceof Refusal) {
+        return undefined;
+      }
       throw error;
     }
   }
@@ -142,23 +149,28 @@ export class TaskDrafts {
     conversationId: string,
     messageId: string,
   ): { row: MessageView; data: TaskDraftData } {
-    const refusal = (code: string, message: string) =>
+    const refusal = (code: string, message: string): Refusal =>
       new Refusal(code, message, { id: messageId });
     const row = this.#timeline.get(messageId);
-    if (row === undefined || row.conversationId !== conversationId)
+    if (row === undefined || row.conversationId !== conversationId) {
       throw refusal(
         "unknown_draft",
         `no draft is ${messageId} in this conversation`,
       );
-    if (row.kind === "task_card")
+    }
+    if (row.kind === "task_card") {
       throw refusal("draft_confirmed", "this draft is already a task");
-    if (row.kind !== "task_draft")
+    }
+    if (row.kind !== "task_draft") {
       throw refusal("not_a_draft", `this row is a ${row.kind}, not a draft`);
+    }
     const data = row.data as Partial<TaskDraftData>;
-    if (data.discarded === true)
+    if (data.discarded === true) {
       throw refusal("draft_discarded", "this draft was discarded");
-    if (typeof data.title !== "string" || data.title.trim() === "")
+    }
+    if (typeof data.title !== "string" || data.title.trim() === "") {
       throw refusal("draft_no_title", "this draft has no title");
+    }
     return { row, data: data as TaskDraftData };
   }
 

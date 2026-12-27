@@ -14,8 +14,15 @@ import {
   TASK_RESULT_SQL,
 } from "../conversations/message-queries";
 import { taskMessageMeta } from "@yuki/client-contracts";
-import type { Row, Store } from "../store";
-import { clipWords } from "../text";
+import {
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+  sqlNullableText,
+  sqlNullableNumber,
+} from "@yuki/host-core/store";
+import { clipWords } from "@yuki/host-core/text";
 
 export const MAX_DELTA_TASKS = 8;
 export const MAX_DELTA_CHARS = 4096;
@@ -82,40 +89,42 @@ export interface LeaderFactsDigest {
   commit: () => void;
 }
 
-interface CursorRow extends Row {
-  task_id: string;
-  seen_status: string;
-  seen_archived: number;
-  seen_message_seq: number;
-  seen_activity_at: number;
-  seen_activity_id: string;
-}
+const readCursorRow = rowOf({
+  task_id: sqlText,
+  seen_status: sqlText,
+  seen_archived: sqlNumber,
+  seen_message_seq: sqlNumber,
+  seen_activity_at: sqlNumber,
+  seen_activity_id: sqlText,
+});
+type CursorRow = ReturnType<typeof readCursorRow>;
 
-interface CandidateRow extends Row {
-  id: string;
-  number: number;
-  title: string;
-  status: string;
-  project_name: string | null;
-  archived_at: number | null;
-  updated_at: number;
-  exec_chat_id: string | null;
-  settled_msg_seq: number;
-  latest_msg_at: number;
-  latest_activity_at: number;
-  latest_activity_id: string | null;
-  latest_run_status: string | null;
-  latest_run_error: string | null;
-}
+const readCandidateRow = rowOf({
+  id: sqlText,
+  number: sqlNumber,
+  title: sqlText,
+  status: sqlText,
+  project_name: sqlNullableText,
+  archived_at: sqlNullableNumber,
+  updated_at: sqlNumber,
+  exec_chat_id: sqlNullableText,
+  settled_msg_seq: sqlNumber,
+  latest_msg_at: sqlNumber,
+  latest_activity_at: sqlNumber,
+  latest_activity_id: sqlNullableText,
+  latest_run_status: sqlNullableText,
+  latest_run_error: sqlNullableText,
+});
+type CandidateRow = ReturnType<typeof readCandidateRow>;
 
-interface ExecMessageRow extends Row {
-  seq: number;
-  kind: string;
-  author: string;
-  status: string;
-  text: string;
-  data: string;
-}
+const readExecMessageRow = rowOf({
+  seq: sqlNumber,
+  kind: sqlText,
+  author: sqlText,
+  status: sqlText,
+  text: sqlText,
+  data: sqlText,
+});
 
 interface CursorSnapshot {
   taskId: string;
@@ -203,7 +212,8 @@ export class LeaderFactsDelta {
     const now = this.#now();
     const priorByTask = new Map(
       this.#store
-        .all<CursorRow>(
+        .readAll(
+          readCursorRow,
           `SELECT task_id, seen_status, seen_archived, seen_message_seq, seen_activity_at, seen_activity_id
              FROM leader_task_cursor WHERE conversation_id = ?`,
           conversationId,
@@ -211,7 +221,8 @@ export class LeaderFactsDelta {
         .map((row) => [row.task_id, row] as const),
     );
 
-    const candidates = this.#store.all<CandidateRow>(
+    const candidates = this.#store.readAll(
+      readCandidateRow,
       `${CANDIDATE_SELECT}
         WHERE (t.project_id IS NULL OR (p.kind = 'project' AND p.archived = 0))
           AND (
@@ -225,7 +236,9 @@ export class LeaderFactsDelta {
         LIMIT ${MAX_CANDIDATE_SCAN}`,
       conversationId,
     );
-    if (candidates.length === 0) return undefined;
+    if (candidates.length === 0) {
+      return undefined;
+    }
 
     const baselineCursors: CursorSnapshot[] = [];
     const changed: Array<{
@@ -261,7 +274,9 @@ export class LeaderFactsDelta {
           (next.seenActivityAt === Number(prior.seen_activity_at) &&
             next.seenActivityId !== "" &&
             next.seenActivityId !== prior.seen_activity_id);
-        if (!statusChanged && !msgChanged && !activityChanged) continue;
+        if (!statusChanged && !msgChanged && !activityChanged) {
+          continue;
+        }
         changed.push({
           row,
           prior,
@@ -308,8 +323,11 @@ export class LeaderFactsDelta {
         continue;
       }
       const block = this.#renderTask(item);
-      if (block === undefined) baselineCursors.push(item.next);
-      else rendered.push({ cursor: item.next, block });
+      if (block === undefined) {
+        baselineCursors.push(item.next);
+      } else {
+        rendered.push({ cursor: item.next, block });
+      }
     }
 
     const selected: string[] = [];
@@ -326,7 +344,9 @@ export class LeaderFactsDelta {
       const leftAfter = rendered.length - (i + 1);
       const footerLen =
         leftAfter > 0 ? 1 + deferredFooter(leftAfter).length : 0;
-      if (len + 1 + entry.block.length + footerLen > this.#maxChars) break;
+      if (len + 1 + entry.block.length + footerLen > this.#maxChars) {
+        break;
+      }
       selected.push(entry.block);
       deliveredCursors.push(entry.cursor);
       len += 1 + entry.block.length;
@@ -334,34 +354,44 @@ export class LeaderFactsDelta {
 
     const deferredCount = rendered.length - selected.length;
     if (selected.length === 0) {
-      if (baselineCursors.length === 0) return undefined;
+      if (baselineCursors.length === 0) {
+        return undefined;
+      }
       return {
         text: "",
         count: 0,
         deferredCount,
-        commit: () => this.#writeCursors(conversationId, baselineCursors),
+        commit: () => {
+          this.#writeCursors(conversationId, baselineCursors);
+        },
       };
     }
 
     const parts = [OPEN_HEADER, ...selected];
-    if (deferredCount > 0) parts.push(deferredFooter(deferredCount));
+    if (deferredCount > 0) {
+      parts.push(deferredFooter(deferredCount));
+    }
     parts.push(CLOSE_TAG);
     const toCommit = [...baselineCursors, ...deliveredCursors];
     return {
       text: `${parts.join("\n")}\n\n`,
       count: selected.length,
       deferredCount,
-      commit: () => this.#writeCursors(conversationId, toCommit),
+      commit: () => {
+        this.#writeCursors(conversationId, toCommit);
+      },
     };
   }
 
   markTaskRead(conversationId: string, taskId: string): void {
-    const row = this.#store.get<CandidateRow>(
+    const row = this.#store.readOne(
+      readCandidateRow,
       `${CANDIDATE_SELECT} WHERE t.id = ?`,
       taskId,
     );
-    if (row !== undefined)
+    if (row !== undefined) {
       this.#writeCursors(conversationId, [snapshotOf(row)]);
+    }
   }
 
   #alreadyPosted(
@@ -370,7 +400,8 @@ export class LeaderFactsDelta {
     upToSeq: number,
     taskActivityAt: number,
   ): boolean {
-    const row = this.#store.get<{ created_at: number }>(
+    const row = this.#store.readOne(
+      rowOf({ created_at: sqlNumber }),
       `SELECT created_at FROM message
         WHERE conversation_id = ? AND seq <= ?
           AND ${TASK_RESULT_SQL}
@@ -397,7 +428,8 @@ export class LeaderFactsDelta {
     let latestQuestion: string | undefined;
 
     if (row.exec_chat_id !== null && msgChanged) {
-      const msgs = this.#store.all<ExecMessageRow>(
+      const msgs = this.#store.readAll(
+        readExecMessageRow,
         `SELECT seq, kind, author, status, text, data FROM (
            SELECT seq, kind, author, status, text, data FROM message
             WHERE conversation_id = ? AND seq > ? AND seq <= ?
@@ -410,21 +442,29 @@ export class LeaderFactsDelta {
 
       for (let i = 0; i < msgs.length; i++) {
         const msg = msgs[i]!;
-        if (msg.kind !== "message") continue;
+        if (msg.kind !== "message") {
+          continue;
+        }
         if (msg.author === "user" && Number(msg.seq) > 1) {
           const user = clipWords(msg.text, MAX_EXCERPT_CHARS);
-          if (user === "") continue;
+          if (user === "") {
+            continue;
+          }
           let worker: string | undefined;
           for (let j = i + 1; j < msgs.length; j++) {
             const after = msgs[j]!;
-            if (after.author === "user") break;
+            if (after.author === "user") {
+              break;
+            }
             if (
               after.author === "agent" &&
               after.status === "done" &&
               !isRoutineExecutorMessage(parseJson(after.data))
             ) {
               const clipped = clipWords(after.text, MAX_EXCERPT_CHARS);
-              if (clipped !== "") worker = clipped;
+              if (clipped !== "") {
+                worker = clipped;
+              }
             }
           }
           exchanges.push({ user, worker });
@@ -432,10 +472,16 @@ export class LeaderFactsDelta {
           const data = parseJson(msg.data);
           const meta = taskMessageMeta(data);
           const clipped = clipWords(msg.text, MAX_EXCERPT_CHARS);
-          if (clipped === "") continue;
-          if (meta.taskReport) latestReport = clipped;
-          else if (meta.taskQuestion) latestQuestion = clipped;
-          else if (!isRoutineExecutorMessage(data)) latestReply = clipped;
+          if (clipped === "") {
+            continue;
+          }
+          if (meta.taskReport) {
+            latestReport = clipped;
+          } else if (meta.taskQuestion) {
+            latestQuestion = clipped;
+          } else if (!isRoutineExecutorMessage(data)) {
+            latestReply = clipped;
+          }
         }
       }
     }
@@ -477,7 +523,7 @@ export class LeaderFactsDelta {
 
     const attrs = [
       `task="#${row.number}"`,
-      ...(row.project_name
+      ...(row.project_name !== null && row.project_name !== ""
         ? [`project="${escapeXmlAttr(row.project_name)}"`]
         : []),
       `status="${escapeXmlAttr(row.status)}"`,
@@ -491,7 +537,9 @@ export class LeaderFactsDelta {
     const lines: string[] = [];
     for (const ex of recentExchanges) {
       lines.push(`  direct_user: ${ex.user}`);
-      if (ex.worker !== undefined) lines.push(`  worker_reply: ${ex.worker}`);
+      if (ex.worker !== undefined) {
+        lines.push(`  worker_reply: ${ex.worker}`);
+      }
     }
     if (latestReport !== undefined) {
       if (!recentExchanges.some((ex) => ex.worker === latestReport)) {
@@ -500,9 +548,12 @@ export class LeaderFactsDelta {
     } else if (latestReply !== undefined && recentExchanges.length === 0) {
       lines.push(`  worker_reply: ${latestReply}`);
     }
-    if (latestQuestion !== undefined)
+    if (latestQuestion !== undefined) {
       lines.push(`  question: ${latestQuestion}`);
-    if (runError !== undefined) lines.push(`  run_error: ${runError}`);
+    }
+    if (runError !== undefined) {
+      lines.push(`  run_error: ${runError}`);
+    }
 
     return lines.length > 0
       ? `<task_update ${attrs.join(" ")}>\n${lines.join("\n")}\n</task_update>`
@@ -513,7 +564,9 @@ export class LeaderFactsDelta {
     conversationId: string,
     cursors: readonly CursorSnapshot[],
   ): void {
-    if (cursors.length === 0) return;
+    if (cursors.length === 0) {
+      return;
+    }
     const now = this.#now();
     this.#store.transaction(() => {
       for (const c of cursors) {

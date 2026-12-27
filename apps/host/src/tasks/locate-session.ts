@@ -104,7 +104,9 @@ function defaultStorageKindOf(runtime: string): StorageKind {
   if (isBuiltinAgentRuntime(runtime)) {
     return DEFAULT_RUNTIME_STORAGE_KIND[runtime];
   }
-  if (runtime.startsWith("acp.")) return "unknown";
+  if (runtime.startsWith("acp.")) {
+    return "unknown";
+  }
   return "id_only_opaque";
 }
 
@@ -113,8 +115,10 @@ function expectsNativeFileLocator(runtime: string): boolean {
 }
 
 function displayPathOf(path: string, home: string | null): string {
-  if (home === null || home === "") return path;
-  const isWin = /^[a-zA-Z]:[/\\]|^\\\\/.test(home);
+  if (home === null || home === "") {
+    return path;
+  }
+  const isWin = /^[a-zA-Z]:[/\\]|^\\\\/u.test(home);
   const shown = new PathRules(isWin ? "win32" : "posix", home).display(path);
   return isWin && shown.startsWith("~\\") ? shown.replaceAll("\\", "/") : shown;
 }
@@ -165,11 +169,14 @@ function otherRunsOf(
   const others: Record<string, unknown>[] = [];
   for (let i = 0; i < runs.length; i++) {
     const run = runs[i]!;
-    if (run.id === selectedId) continue;
+    if (run.id === selectedId) {
+      continue;
+    }
     others.push(formatRunSummary(run, i + 1, selectedSessionId, agentOf));
   }
-  if (others.length <= MAX_OTHER_RUNS)
+  if (others.length <= MAX_OTHER_RUNS) {
     return { otherRuns: others, omittedOtherRuns: 0 };
+  }
   return {
     otherRuns: others.slice(-MAX_OTHER_RUNS),
     omittedOtherRuns: others.length - MAX_OTHER_RUNS,
@@ -193,8 +200,9 @@ function parseRequest(
       typeof value !== "string" ||
       !value.trim() ||
       value.includes("\0")
-    )
+    ) {
       return { error: `Invalid argument: ${key}` };
+    }
     fields[key] = value.trim();
   }
   const {
@@ -203,12 +211,17 @@ function parseRequest(
     lane = "executor",
     selector = "latest_with_session",
   } = fields;
-  if (!task) return { error: "Specify `task` by number (e.g. '#198') or id." };
+  if (task === undefined || task === "") {
+    return { error: "Specify `task` by number (e.g. '#198') or id." };
+  }
   const matchedLane = LANES.find((value) => value === lane);
-  if (!matchedLane) return { error: `lane must be one of ${LANES.join(", ")}` };
+  if (!matchedLane) {
+    return { error: `lane must be one of ${LANES.join(", ")}` };
+  }
   const matchedSelector = SELECTORS.find((value) => value === selector);
-  if (!matchedSelector)
+  if (!matchedSelector) {
     return { error: `selector must be one of ${SELECTORS.join(", ")}` };
+  }
   return { task, run, lane: matchedLane, selector: matchedSelector };
 }
 
@@ -252,7 +265,7 @@ function lookupTask(
     path: null,
     displayPath: null,
   };
-  if (!record)
+  if (!record) {
     return {
       answer: jsonAnswer({
         scope: "single_task_run_location",
@@ -264,6 +277,7 @@ function lookupTask(
         ],
       }),
     };
+  }
   const task = { number: record.number, id: record.id };
   try {
     authorize(record.projectId);
@@ -288,7 +302,7 @@ function lookupTask(
   }
 
   const detail = deps.board.detail(record.id);
-  if (!detail)
+  if (!detail) {
     return {
       answer: jsonAnswer({
         scope: "single_task_run_location",
@@ -297,6 +311,7 @@ function lookupTask(
         access: ACCESS_NOTICE,
       }),
     };
+  }
   const project =
     detail.projectId === null ? undefined : deps.projects.get(detail.projectId);
   const runs = detail.runs;
@@ -336,11 +351,15 @@ function selectRun(
   runs: readonly TaskRunView[],
   { run: requested, lane, selector }: LocationRequest,
 ): Selection | NoRun {
-  if (runs.length === 0) return "never_run";
+  if (runs.length === 0) {
+    return "never_run";
+  }
   if (requested !== undefined) {
     const byId = runs.findIndex((run) => run.id === requested);
-    const byNumber = /^#?([1-9]\d*)$/.exec(requested);
-    if (byId < 0 && !byNumber) return "run_not_found";
+    const byNumber = /^#?([1-9]\d*)$/u.exec(requested);
+    if (byId < 0 && !byNumber) {
+      return "run_not_found";
+    }
     const index = byId >= 0 ? byId + 1 : Number(byNumber?.[1]);
     const run = runs[index - 1];
     return run ? { run, index, rule: "explicit_run" } : "run_not_found";
@@ -350,15 +369,22 @@ function selectRun(
     .map((run, i) => ({ run, index: i + 1, rule: selector }))
     .filter(({ run }) => lane === "any" || lane === runLane(run));
   const last = candidates.at(-1);
-  if (!last) return "no_runs_in_lane";
-  if (selector === "active")
+  if (!last) {
+    return "no_runs_in_lane";
+  }
+  if (selector === "active") {
     return (
       candidates.findLast(({ run }) => isExecutingRunStatus(run.status)) ??
       "no_active_run"
     );
-  if (selector === "latest") return last;
+  }
+  if (selector === "latest") {
+    return last;
+  }
   const previous = candidates.findLast(({ run }) => run.sessionId !== null);
-  if (!previous || previous.run.id === last.run.id) return last;
+  if (!previous || previous.run.id === last.run.id) {
+    return last;
+  }
   return {
     ...previous,
     note: `Newest run #${last.index} (${last.run.id}, ${last.run.status}) has no session yet; selected latest run with a session (#${previous.index}, ${previous.run.id}).`,
@@ -475,19 +501,21 @@ function nativeLocationOf(
             : `Execution machine is offline, and runtime "${runtime}" does not expose a verifiable native session file path via OAR. Path is intentionally omitted rather than guessed from nativeId.`,
       };
     case "not_live":
-      if (persisted)
+      if (persisted) {
         return {
           locationStatus: "cached_unverified",
           reason: "session_not_live",
           ...persisted,
           note: "Session process is not currently live; showing the last runtime-verified path without restarting the CLI.",
         };
-      if (!expectsFile)
+      }
+      if (!expectsFile) {
         return {
           locationStatus: "id_only",
           reason: "runtime_no_file_locator",
           note: `Runtime "${runtime}" does not expose a verifiable native session file path via OAR. Path is intentionally omitted rather than guessed from nativeId.`,
         };
+      }
       return {
         locationStatus: "unavailable",
         reason: "session_not_live_and_unpersisted",
@@ -510,11 +538,12 @@ async function sessionMetadata(
         : "session_not_opened";
     return { yukiSession: null, nativeLocation: missingLocation(reason) };
   }
-  if (session === undefined)
+  if (session === undefined) {
     return {
       yukiSession: { sessionId: run.sessionId, deleted: true },
       nativeLocation: missingLocation("session_record_deleted"),
     };
+  }
 
   const home = deps.machineHome(machine.id);
   const cached =
@@ -696,7 +725,7 @@ export function locateTaskSessionTool(
     async handler(input): Promise<HostToolResult> {
       try {
         const request = parseRequest(input);
-        if ("error" in request)
+        if ("error" in request) {
           return jsonAnswer(
             {
               scope: "single_task_run_location",
@@ -706,8 +735,11 @@ export function locateTaskSessionTool(
             },
             true,
           );
+        }
         const task = lookupTask(deps, request.task, authorize);
-        if ("answer" in task) return task.answer;
+        if ("answer" in task) {
+          return task.answer;
+        }
         const selection = selectRun(task.runs, request);
         if (typeof selection === "string") {
           const reason =

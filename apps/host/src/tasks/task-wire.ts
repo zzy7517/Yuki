@@ -1,45 +1,47 @@
+import { sqlText, sqlNullableText, rowOf } from "@yuki/host-core/store";
 import {
   type reviewResolver,
   usesDefaultReviewer,
   bugReviewSpec,
 } from "./worker-runtime";
-import type {
-  BoardTaskDetail,
-  TaskActor,
-  TaskArchivedFilter,
-  TaskArgs,
-  TaskDraftEdits,
-  TaskFields,
-  TaskResults,
-  TaskWorkspaceMode,
+import {
+  type BoardTaskDetail,
+  type TaskActor,
+  type TaskArchivedFilter,
+  type TaskArgs,
+  type TaskDraftEdits,
+  type TaskFields,
+  type TaskResults,
+  type TaskWorkspaceMode,
+  TASK_ARCHIVED_FILTERS,
 } from "@yuki/client-contracts";
-import { TASK_ARCHIVED_FILTERS } from "@yuki/client-contracts";
+
 import { scopedModel } from "../agents";
-import { attachmentBytes } from "../attachments";
-import type { Attachments } from "../attachments";
+import { attachmentBytes, type Attachments } from "../attachments";
+
 import { type ProjectRecord } from "../projects";
 import type { MutationDedup } from "../relay/devices";
-import { Args, op, publish, Refusal } from "../wire";
+import { Args, op, publish, Refusal } from "@yuki/host-core/wire";
 import { computeTaskUsage, taskTreeIds } from "./usage";
-import {
-  type TaskBoard,
-  type DependencyInput,
-  type FieldsInput,
-  type NewTaskInput,
-} from "./board";
+import { type TaskBoard, type FieldsInput } from "./board";
 import {
   boardSettings,
   saveBoardSettings,
   type TaskArchiver,
 } from "./archiver";
-import { confirmedModel, taskFromDraft } from "./creation";
+import {
+  confirmedModel,
+  taskFromDraft,
+  type DependencyInput,
+  type NewTaskInput,
+} from "./creation";
 import { landingStatus } from "./drafts";
 import { workable } from "./status";
 import type { TaskQuestions } from "./questions";
 import { executorOf } from "./store";
 import { type TaskRunStore, viewOf as runViewOf } from "./runs";
 import type { TaskRunner } from "./runner";
-import type { Tasks, TasksDeps } from "./index";
+import type { TasksDeps, WorkspaceFor } from "./dependencies";
 
 const USER: TaskActor = { kind: "user", agentId: null };
 
@@ -52,11 +54,14 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 /** `archived` as a call sends it: absent is the board without the archived tasks. */
 function archivedFilterOf(value: unknown): TaskArchivedFilter | undefined {
-  if (value === undefined) return undefined;
-  if (!(TASK_ARCHIVED_FILTERS as readonly unknown[]).includes(value))
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!(TASK_ARCHIVED_FILTERS as readonly unknown[]).includes(value)) {
     throw new TypeError(
       `tasks.list: archived is ${TASK_ARCHIVED_FILTERS.join(" or ")}`,
     );
+  }
   return value as TaskArchivedFilter;
 }
 
@@ -80,11 +85,14 @@ function requireValidWorkspaceArg(
   where: string,
   asked: string | undefined,
 ): TaskWorkspaceMode | undefined {
-  if (asked === undefined) return undefined;
-  if (asked !== "worktree" && asked !== "local")
+  if (asked === undefined) {
+    return undefined;
+  }
+  if (asked !== "worktree" && asked !== "local") {
     throw new TypeError(
       `${where} is not configurable, got ${JSON.stringify(asked)}`,
     );
+  }
   return asked;
 }
 
@@ -99,7 +107,9 @@ function requireHostWorkspace(
   resolved: TaskWorkspaceMode,
 ): void {
   const mode = requireValidWorkspaceArg(where, asked);
-  if (mode === undefined || mode === resolved) return;
+  if (mode === undefined || mode === resolved) {
+    return;
+  }
   throw new TypeError(
     resolved === "worktree"
       ? `${where} cannot be "local"; Git repositories always use an isolated worktree`
@@ -121,9 +131,12 @@ function draftEditsOf(args: Args): FieldsInput & {
   projectId?: string | undefined;
 } {
   const raw = args.raw("edits");
-  if (raw === undefined || raw === null) return {};
-  if (!isObject(raw))
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isObject(raw)) {
     throw new TypeError("tasks.confirmDraft: edits must be an object");
+  }
   const edits = new Args<TaskDraftEdits>({
     op: "call",
     target: "tasks",
@@ -148,19 +161,22 @@ function draftEditsOf(args: Args): FieldsInput & {
 
 /** A string of `tasks.create`: `tasks.create: <what> must be a string`. */
 function stringOf(value: unknown, what: string): string {
-  if (typeof value !== "string")
+  if (typeof value !== "string") {
     throw new TypeError(`tasks.create: ${what} must be a string`);
+  }
   return value;
 }
 
 /** `create`'s `tasks`: what each one is, as the board reads it (`NewTaskInput`). */
 function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
   const raw = args.raw("tasks");
-  if (!Array.isArray(raw) || raw.length === 0)
+  if (!Array.isArray(raw) || raw.length === 0) {
     throw new TypeError("tasks.create: tasks must be a list of at least one");
+  }
   return raw.map((entry, i) => {
-    if (!isObject(entry))
+    if (!isObject(entry)) {
       throw new TypeError(`tasks.create: tasks[${i}] must be an object`);
+    }
     const one = new Args<NewTaskInput>({
       op: "call",
       target: "tasks",
@@ -168,8 +184,9 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
       args: entry,
     });
     const dependsOn = entry.dependsOn ?? [];
-    if (!Array.isArray(dependsOn))
+    if (!Array.isArray(dependsOn)) {
       throw new TypeError(`tasks.create: tasks[${i}].dependsOn must be a list`);
+    }
     return {
       bugReview: bugReviewSpec(entry.bugReview),
       title: one.string("title"),
@@ -178,10 +195,11 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
       assignee: one.string("assignee"),
       modelOverride: one.optionalString("modelOverride"),
       dependsOn: dependsOn.map((edge, j): DependencyInput => {
-        if (!isObject(edge) || typeof edge.task !== "string")
+        if (!isObject(edge) || typeof edge.task !== "string") {
           throw new TypeError(
             `tasks.create: tasks[${i}].dependsOn[${j}] needs a task`,
           );
+        }
         return { task: edge.task, requireDone: edge.requireDone === true };
       }),
       after: indexesOf(entry.after, `tasks[${i}].after`),
@@ -196,12 +214,15 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
 
 /** A list of batch indexes; absent is none. */
 function indexesOf(value: unknown, what: string): number[] | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined) {
+    return undefined;
+  }
   if (
     !Array.isArray(value) ||
     !value.every((n) => typeof n === "number" && Number.isInteger(n))
-  )
+  ) {
     throw new TypeError(`tasks.create: ${what} must be a list of integers`);
+  }
   return value as number[];
 }
 
@@ -213,7 +234,7 @@ interface TaskServices {
   attachments: Attachments;
   dedup: MutationDedup;
   archiver: Pick<TaskArchiver, "sweep">;
-  workspaceFor: Tasks["workspaceFor"];
+  workspaceFor: WorkspaceFor;
   resolveReview: ReturnType<typeof reviewResolver>;
   machineForAgent(agentId: string | undefined): string | undefined;
   executorOn(agentId: string, projectId: string, target?: string): void;
@@ -256,19 +277,24 @@ export function registerTaskOps(
     messageId: string,
   ): TaskResults["confirmDraft"] | undefined {
     const already = deps.drafts.madeBy(conversationId, messageId);
-    if (already === undefined) return undefined;
+    if (already === undefined) {
+      return undefined;
+    }
     const made = board.detail(already.taskId);
-    if (made === undefined)
+    if (made === undefined) {
       throw unknownTask(
         already.taskId,
         `the task this draft made is gone: ${already.taskId}`,
       );
+    }
     return { task: made, message: already.row };
   }
 
   /** A task a call names, before anything is read or written: a refusal when there is none. */
   function knownTask(taskId: string): void {
-    if (board.find(taskId) === undefined) throw unknownTask(taskId);
+    if (board.find(taskId) === undefined) {
+      throw unknownTask(taskId);
+    }
   }
 
   offs.push(
@@ -287,23 +313,24 @@ export function registerTaskOps(
     op(wire, "tasks", "usage", async (args): Promise<TaskResults["usage"]> => {
       const taskId = args.string("taskId");
       const includeSubtasks = args.optionalBoolean("includeSubtasks") ?? false;
-      if (board.detail(taskId) === undefined) throw unknownTask(taskId);
+      if (board.detail(taskId) === undefined) {
+        throw unknownTask(taskId);
+      }
       // Explicit history requests may recover late native records. The board's
       // reactive reads remain synchronous and never initiate filesystem I/O.
       for (const id of taskTreeIds(deps.store, taskId, includeSubtasks)) {
-        const sessions = deps.store.all<{
-          session_id: string;
-          machine_id: string | null;
-        }>(
+        const sessions = deps.store.readAll(
+          rowOf({ session_id: sqlText, machine_id: sqlNullableText }),
           "SELECT DISTINCT session_id,machine_id FROM task_run WHERE task_id=? AND session_id IS NOT NULL",
           id,
         );
-        for (const run of sessions)
+        for (const run of sessions) {
           await deps.sessions.recoverUsage?.(
             run.session_id,
             null,
             run.machine_id,
           );
+        }
       }
       return {
         usage: computeTaskUsage(
@@ -323,7 +350,7 @@ export function registerTaskOps(
       "create",
       async (args): Promise<TaskResults["create"]> => {
         const clientMutationId = args.optionalString("clientMutationId");
-        return await services.dedup.runAsync(
+        return services.dedup.runAsync(
           clientMutationId,
           "tasks.create",
           {
@@ -360,12 +387,13 @@ export function registerTaskOps(
               parent === undefined &&
               ((free && !project) ||
                 project?.kind === "agent_home" ||
-                project?.archived)
-            )
+                project?.archived === true)
+            ) {
               throw new Refusal(
                 "project_required",
                 "Choose an active code project on the agent's machine. The free chat stays the source.",
               );
+            }
             const owns =
               project !== undefined &&
               parent === undefined &&
@@ -386,13 +414,14 @@ export function registerTaskOps(
               machineId: inferredMachineId,
               ...(askedRepoIds.length > 0 ? { repoIds: askedRepoIds } : {}),
             });
-            for (const task of tasks)
+            for (const task of tasks) {
               if (task.bugReview)
                 task.review = await services.resolveReview(
                   task.bugReview,
                   task.assignee,
                   task.modelOverride,
                 );
+            }
             services.executorsOn(tasks, places.projectId, places.machineId);
             services.onThisMachine(
               deps.projects.get(places.projectId),
@@ -407,6 +436,7 @@ export function registerTaskOps(
               tasks: board.make(
                 {
                   tasks,
+                  probed: places,
                   parent,
                   conversationId,
                   ...(owns ? { projectId: project.id } : {}),
@@ -489,6 +519,7 @@ export function registerTaskOps(
             const [child] = board.make(
               {
                 parent: parent.id,
+                probed: places,
                 delegated: true,
                 workspace,
                 tasks: [
@@ -529,12 +560,14 @@ export function registerTaskOps(
         // A click that arrived twice confirms the same row again: it returns the task the first
         // one made, rather than a second task from one proposal.
         const already = confirmedDraftResult(conversationId, messageId);
-        if (already !== undefined) return already;
+        if (already !== undefined) {
+          return already;
+        }
         const { row, data } = deps.drafts.require(conversationId, messageId);
         // Who does it: the user's own choice in the form, else the draft's, else the agent that
         // proposed it, which does the work itself.
         const assignee = edits.assignee ?? data.assignee ?? row.agentId ?? "";
-        if (assignee === "")
+        if (assignee === "") {
           throw new Refusal(
             "draft_no_executor",
             "this draft names no executor",
@@ -542,28 +575,31 @@ export function registerTaskOps(
               id: messageId,
             },
           );
+        }
         const targetProjectId = edits.projectId ?? data.projectId;
         const checkTargetProject = (parentId: string | undefined): void => {
           if (targetProjectId !== undefined) {
             const targetProject = deps.projects.require(targetProjectId);
-            if (targetProject.kind === "agent_home" || targetProject.archived)
+            if (targetProject.kind === "agent_home" || targetProject.archived) {
               throw new Refusal(
                 "invalid_project",
                 "Choose an active code project outside the agent home directory.",
                 { id: targetProjectId },
               );
+            }
           } else if (parentId === undefined) {
             const conv = deps.conversations.get(conversationId);
             const first =
               conv === undefined
                 ? undefined
                 : deps.projects.get(conv.projectId);
-            if (first?.kind === "agent_home")
+            if (first?.kind === "agent_home") {
               throw new Refusal(
                 "project_required",
                 "this chat is not bound to a project; choose a target project before creating a task",
                 { id: messageId },
               );
+            }
           }
         };
         checkTargetProject(data.parentId);
@@ -603,12 +639,15 @@ export function registerTaskOps(
             )
           : undefined;
         const raceMade = confirmedDraftResult(conversationId, messageId);
-        if (raceMade !== undefined) return raceMade;
+        if (raceMade !== undefined) {
+          return raceMade;
+        }
         const latest = deps.drafts.require(conversationId, messageId);
         checkTargetProject(latest.data.parentId);
         const [task] = board.make(
           {
             tasks: [{ ...taskFromDraft(latest.data, assignee, edits), review }],
+            probed: places,
             conversationId,
             ...(latest.data.parentId === undefined
               ? {}
@@ -627,10 +666,11 @@ export function registerTaskOps(
           },
           USER,
         );
-        if (task === undefined)
+        if (task === undefined) {
           throw new Refusal("draft_no_task", "the draft made no task", {
             id: messageId,
           });
+        }
         const message = deps.drafts.confirmed(latest.row, task);
         wire.pushNow(`conversations.${conversationId}`);
         return { task, message };
@@ -657,41 +697,53 @@ export function registerTaskOps(
       const next = args.string("agentId");
       const { engine, agents, projects, store } = deps;
       const chat = engine.conversations.require(id);
-      const task = chat.taskId ? board.find(chat.taskId) : undefined;
-      const project = task?.projectId
-        ? projects.get(task.projectId)
-        : undefined;
+      const task =
+        chat.taskId !== undefined && chat.taskId !== ""
+          ? board.find(chat.taskId)
+          : undefined;
+      const project =
+        task?.projectId !== undefined &&
+        task?.projectId !== null &&
+        task?.projectId !== ""
+          ? projects.get(task.projectId)
+          : undefined;
       if (
         !task ||
         !project ||
         project.kind !== "project" ||
         project.archived ||
         chat.archived ||
-        task.archivedAt ||
+        (task.archivedAt !== undefined &&
+          task.archivedAt !== null &&
+          Boolean(task.archivedAt)) ||
         board.isPlan(task.id) ||
         project.id !== chat.projectId
-      )
+      ) {
         throw new Refusal(
           "task_unavailable",
           "Choose a task with an executor.",
         );
-      if (executorOf(task) !== previous || chat.stewardId !== previous)
+      }
+      if (executorOf(task) !== previous || chat.stewardId !== previous) {
         throw new Refusal(
           "leader_changed",
           "The executor changed. Select the agent again.",
         );
+      }
       if (
         services.runs.openOf(task.id).length ||
         engine.timeline.active(id).length ||
         services.questions.waiting(task.id) ||
         engine.queue.inputs(id, null).length
-      )
+      ) {
         throw new Refusal(
           "leader_busy",
           "Finish the pending work before switching agents.",
         );
-      if (agents.require(next).systemRole)
+      }
+      if (agents.require(next).systemRole) {
         throw new Refusal("unknown_agent", "Choose a project agent.");
+      }
       const override = args.nullableString("modelOverride");
       if (previous !== next || override !== undefined) {
         const model = scopedModel(agents.require(next), override);
@@ -704,8 +756,9 @@ export function registerTaskOps(
             deps.now?.() ?? Date.now(),
             task.id,
           );
-          if (previous !== next)
+          if (previous !== next) {
             engine.conversations.switchProjectAgent(id, next);
+          }
         });
         wire.pushNow("tasks");
         wire.pushNow(`tasks.${task.id}`);
@@ -776,8 +829,9 @@ export function registerTaskOps(
         const file = await services.attachments.read(
           args.string("attachmentId"),
         );
-        if (file === undefined)
+        if (file === undefined) {
           throw new Refusal("not_found", "there is no such file");
+        }
         return {
           contentType: file.attachment.contentType,
           data: (await attachmentBytes(file.path)).toString("base64"),
@@ -801,8 +855,9 @@ export function registerTaskOps(
   offs.push(
     op(wire, "tasks", "link", (args): TaskResults["link"] => {
       const conversationId = args.nullableString("conversationId");
-      if (conversationId === undefined)
+      if (conversationId === undefined) {
         throw new Error("tasks.link needs conversationId (or null)");
+      }
       return {
         task: board.link(args.string("taskId"), conversationId, USER),
       };
@@ -812,8 +867,9 @@ export function registerTaskOps(
   offs.push(
     op(wire, "tasks", "setParent", (args): TaskResults["setParent"] => {
       const parent = args.nullableString("parent");
-      if (parent === undefined)
+      if (parent === undefined) {
         throw new Error("tasks.setParent needs parent (or null)");
+      }
       return { task: board.setParent(args.string("taskId"), parent, USER) };
     }),
   );
@@ -885,8 +941,9 @@ export function registerTaskOps(
         ...(one === undefined ? [] : [one]),
         ...args.strings("taskIds"),
       ];
-      if (ids.length === 0)
+      if (ids.length === 0) {
         throw new Error("tasks.unarchive needs taskId or taskIds");
+      }
       return { tasks: board.unarchive(ids, USER) };
     }),
   );

@@ -6061,6 +6061,90 @@ describe("the host's tools", () => {
     }
   }, 20_000);
 
+  it.each(["moved", "ended"])(
+    "rechecks the originating Worker after the workspace probe when its task has %s",
+    async (change) => {
+      const finish = latch();
+      const probing = latch();
+      const resume = latch();
+      let worker: Tools | undefined;
+      const ada = model(async (turn, tools) => {
+        worker = served(tools);
+        await holdsUntil(turn, finish);
+      });
+      const { world, task, agent, project } = await yard({
+        runtimes: [claude(ada.turn)],
+        plain: true,
+      });
+      try {
+        const dir = join(world.dataDir, "target");
+        mkdirSync(dir);
+        const target = await world.project(dir);
+        await world.call("tasks", "setSettings", { createTasksDirectly: true });
+        const parent = await task({ title: "Parent" });
+        await page(world, parent.id);
+        await until(() => worker !== undefined, "the Worker to start");
+        const { tasks } = world.host.product;
+        const actor = { kind: "user", agentId: null } as const;
+        const ancestors = tasks.board.make(
+          {
+            projectId: project.id,
+            status: "backlog",
+            tasks: Array.from({ length: 4 }, (_, i) => ({
+              title: `Ancestor ${i}`,
+              assignee: agent.id,
+              ...(i > 0 ? { under: i - 1 } : {}),
+            })),
+          },
+          actor,
+        );
+        vi.spyOn(tasks, "workspaceIn").mockImplementationOnce(async () => {
+          probing.open();
+          await resume.wait;
+          return "local";
+        });
+        const call = served(worker).call("create_subtask", {
+          title: "Delayed delegation",
+          project: target.project.id,
+          assignee: agent.id,
+          goal: "Check this",
+          acceptance: "Run tests",
+          status: "backlog",
+        });
+        await Promise.race([
+          probing.wait,
+          call.then((result) => {
+            throw new Error(result.text);
+          }),
+        ]);
+        if (change === "moved") {
+          tasks.board.setParent(
+            parent.id,
+            expectPresent(ancestors[3]).id,
+            actor,
+          );
+        } else {
+          finish.open();
+          await runIs(world, parent.id, "completed");
+        }
+        resume.open();
+        const result = await call;
+        expect(result.text).toMatch(
+          change === "moved" ? /depth limit/iu : /stopped/iu,
+        );
+        expect(result.refused).toBe(true);
+        expect(
+          tasks.board.list().some((row) => row.title === "Delayed delegation"),
+        ).toBe(false);
+      } finally {
+        resume.open();
+        finish.open();
+        await world.stop();
+      }
+    },
+    20_000,
+  );
+
   it("lets a Worker use a different model and skill for just its child", async () => {
     const delegate: Act = async (turn, tools) => {
       const mine = served(tools);

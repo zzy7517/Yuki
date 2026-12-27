@@ -21,8 +21,16 @@ import {
  * (queued, starting, running, then one of the three ends), and a run that ended never changes
  * again, so a late write from a run that was already stopped is dropped rather than undone.
  */
-import type { Row, Store } from "../store";
-import { newId } from "../store";
+import {
+  type Store,
+  newId,
+  sqlText,
+  sqlLiteral,
+  sqlNullableText,
+  sqlNumber,
+  sqlNullableNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 
 export interface RunRecord extends TaskRunView {
   taskId: string;
@@ -48,29 +56,30 @@ export interface RunRecord extends TaskRunView {
   asked: boolean;
 }
 
-interface RunRow extends Row {
-  id: string;
-  task_id: string;
-  role: RunRecord["role"];
-  machine_id: string | null;
-  agent_id: string | null;
-  status: string;
-  queue_reason: string | null;
-  session_id: string | null;
-  continues_run_id: string | null;
-  workspace: string | null;
-  nudged: number;
-  error: string | null;
-  error_code: string | null;
-  retryable: number | null;
-  last_event_at: number | null;
-  waits_for_deps: number;
-  reported: number;
-  asked: number;
-  created_at: number;
-  started_at: number | null;
-  finished_at: number | null;
-}
+const readRunRow = rowOf({
+  id: sqlText,
+  task_id: sqlText,
+  role: sqlLiteral("executor", "reviewer", "bug_review"),
+  machine_id: sqlNullableText,
+  agent_id: sqlNullableText,
+  status: sqlText,
+  queue_reason: sqlNullableText,
+  session_id: sqlNullableText,
+  continues_run_id: sqlNullableText,
+  workspace: sqlNullableText,
+  nudged: sqlNumber,
+  error: sqlNullableText,
+  error_code: sqlNullableText,
+  retryable: sqlNullableNumber,
+  last_event_at: sqlNullableNumber,
+  waits_for_deps: sqlNumber,
+  reported: sqlNumber,
+  asked: sqlNumber,
+  created_at: sqlNumber,
+  started_at: sqlNullableNumber,
+  finished_at: sqlNullableNumber,
+});
+type RunRow = ReturnType<typeof readRunRow>;
 
 const recordOf = (row: RunRow): RunRecord => ({
   id: row.id,
@@ -170,7 +179,8 @@ export class TaskRunStore {
   }
 
   get(id: string): RunRecord | undefined {
-    const row = this.#store.get<RunRow>(
+    const row = this.#store.readOne(
+      readRunRow,
       "SELECT * FROM task_run WHERE id = ?",
       id,
     );
@@ -179,7 +189,8 @@ export class TaskRunStore {
 
   /** Only an open run of this task can reclaim its reply after a restart. */
   isOpen(taskId: string, runId: string): boolean {
-    const status = this.#store.value<string>(
+    const status = this.#store.readValue(
+      sqlText,
       "SELECT status FROM task_run WHERE task_id=? AND id=?",
       taskId,
       runId,
@@ -190,7 +201,8 @@ export class TaskRunStore {
   /** A task's runs, oldest first. */
   ofTask(taskId: string): RunRecord[] {
     return this.#store
-      .all<RunRow>(
+      .readAll(
+        readRunRow,
         `SELECT r.*, s.session_title FROM task_run r LEFT JOIN session s ON s.id = r.session_id
          WHERE r.task_id = ? ORDER BY r.created_at, r.rowid`,
         taskId,
@@ -207,7 +219,8 @@ export class TaskRunStore {
     agentId?: string | null,
     role: RunRecord["role"] = agentId == null ? "executor" : "reviewer",
   ): RunRecord | undefined {
-    const row = this.#store.get<RunRow>(
+    const row = this.#store.readOne(
+      readRunRow,
       `SELECT * FROM task_run
         WHERE task_id = ? AND agent_id IS ? AND role = ? AND session_id IS NOT NULL
         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
@@ -221,7 +234,8 @@ export class TaskRunStore {
   /** Runs waiting for their turn, in the order they were asked for. */
   queued(): RunRecord[] {
     return this.#store
-      .all<RunRow>(
+      .readAll(
+        readRunRow,
         "SELECT * FROM task_run WHERE status = 'queued' ORDER BY created_at, rowid",
       )
       .map(recordOf);
@@ -235,7 +249,8 @@ export class TaskRunStore {
   /** Open runs belonging to an agent (either as a review lane or as the task's executor). */
   openOfAgent(agentId: string): RunRecord[] {
     return this.#store
-      .all<RunRow>(
+      .readAll(
+        readRunRow,
         `SELECT r.* FROM task_run r
           JOIN task t ON t.id = r.task_id
           WHERE r.status IN (${ACTIVE_RUN_SQL})
@@ -340,7 +355,8 @@ export class TaskRunStore {
   isReported(id: string): boolean {
     return (
       Number(
-        this.#store.value<number>(
+        this.#store.readValue(
+          sqlNumber,
           "SELECT reported FROM task_run WHERE id = ?",
           id,
         ) ?? 0,
@@ -382,7 +398,8 @@ export class TaskRunStore {
   /** The runs that are starting or going, wherever they are. */
   open(): RunRecord[] {
     return this.#store
-      .all<RunRow>(
+      .readAll(
+        readRunRow,
         `SELECT * FROM task_run WHERE status IN (${EXECUTING_RUN_SQL}) ORDER BY created_at, rowid`,
       )
       .map(recordOf);

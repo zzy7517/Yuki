@@ -10,7 +10,8 @@ import type {
 } from "@yuki/client-contracts";
 import type { TaskBoard } from "./board";
 import { branchSlug } from "./branch-name";
-import { taskFromDraft, taskTitle } from "./creation";
+import { requireProbedPlacement, taskFromDraft, taskTitle } from "./creation";
+import type { ChainDepthBudgetCheck } from "./worker-messages";
 import {
   bugReviewProperty,
   bugReviewSpec,
@@ -141,9 +142,12 @@ function proposedDescription(input: {
   const goal = input.goal?.trim() ?? "";
   const decided = input.decided?.trim() ?? "";
   const acceptance = input.acceptance?.trim() ?? "";
-  if (goal === "") throw new Error("a task needs a goal");
-  if (acceptance === "")
+  if (goal === "") {
+    throw new Error("a task needs a goal");
+  }
+  if (acceptance === "") {
     throw new Error("a task needs to say how the work will be judged done");
+  }
   return [
     "**Goal**",
     "",
@@ -157,11 +161,16 @@ function proposedDescription(input: {
 }
 
 /** Validate these after resolving the executor, before looking up dependent tasks or reviews. */
-export function proposalStart(input: ToolInput) {
-  if (input.workspace !== undefined)
+export function proposalStart(input: ToolInput): {
+  branchSlug?: string;
+  base?: string;
+  status: "backlog" | "todo";
+} {
+  if (input.workspace !== undefined) {
     throw new Error(
       "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
     );
+  }
   const status = startingStatus(stringOf(input, "status"), "tool");
   const base = stringOf(input, "base")?.trim();
   const slug = branchSlug(input.branch_slug);
@@ -180,7 +189,7 @@ export function proposalExecution(
   return {
     ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
     ...(review ? { bugReview: review } : {}),
-    ...(selected?.modelOverride
+    ...(selected?.modelOverride !== undefined && selected?.modelOverride !== ""
       ? { modelOverride: selected.modelOverride }
       : {}),
   };
@@ -216,15 +225,14 @@ export interface Proposal {
   turnMessageId?: string | undefined;
   /** Explicitly allow a duplicate open title in the same project and parent. */
   allowDuplicate?: boolean | undefined;
-  /** Re-validate proposer liveness after async workspace resolution before creating the task. */
-  beforeCreate?: (() => void) | undefined;
-  /** Automated delegation chain depth to persist when creating a task directly. */
-  chainDepth?: number | undefined;
+  /** Revalidate the originating turn and read its current budget at the write boundary. */
+  beforeCreate: () => ChainDepthBudgetCheck | undefined;
 }
 
 /** What a proposal left behind: the row, and the task when one was made at once. */
 interface ProposalWritten {
   reviewer?: string | undefined;
+  reminder?: string | undefined;
   message: MessageView;
   /** The task, when the settings let the proposal be one; absent for a draft. */
   task?: BoardTaskDetail | undefined;
@@ -268,14 +276,21 @@ export class TaskProposals {
         })
       : undefined;
     if (review) {
-      proposal.beforeCreate?.();
-      placement();
       data.bugReview = review.spec;
-      if (review.dispatch) data.bugReviewDispatch = review.dispatch;
+      if (review.dispatch) {
+        data.bugReviewDispatch = review.dispatch;
+      }
     }
-    if (!this.direct)
+    const revalidate = (): ChainDepthBudgetCheck | undefined => {
+      const budget = proposal.beforeCreate();
+      requireProbedPlacement(places, placement());
+      return budget;
+    };
+    if (!this.direct) {
+      const budget = revalidate();
       return {
         reviewer: review?.label,
+        reminder: budget?.reminder,
         message: this.#deps.drafts.propose({
           conversationId,
           agentId,
@@ -285,13 +300,12 @@ export class TaskProposals {
             : { turnMessageId: proposal.turnMessageId }),
         }),
       };
+    }
     const workspace = await this.#deps.workspaceFor(
       places.projectId,
       places.directoryIds,
     );
-    proposal.beforeCreate?.();
-    // A competing proposal may have created the task while the workspace was probed.
-    placement();
+    const budget = revalidate();
     // The user authorized direct creation. Credit the agent that proposed the work.
     const [task] = this.#deps.board.make(
       {
@@ -302,18 +316,20 @@ export class TaskProposals {
           : { parent: data.parentId, delegated: data.delegated }),
         ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
         status: landingStatus(data),
+        probed: places,
         workspace,
         madeBy: agentId,
-        ...(proposal.chainDepth !== undefined && proposal.chainDepth > 0
-          ? { chainDepth: proposal.chainDepth }
-          : {}),
+        ...(budget ? { chainDepth: budget.nextDepth } : {}),
       },
       USER,
     );
-    if (task === undefined) throw new Error("the proposal made no task");
+    if (task === undefined) {
+      throw new Error("the proposal made no task");
+    }
     return {
       task,
       reviewer: review?.label,
+      reminder: budget?.reminder,
       message: this.#deps.drafts.made({
         conversationId,
         agentId,
@@ -350,7 +366,7 @@ export function proposalSaid(input: {
     ? dispatchText(input.dispatch)
     : input.executor;
   const under =
-    (input.written.reviewer
+    (input.written.reviewer !== undefined && input.written.reviewer !== ""
       ? " Bug Review: " + input.written.reviewer + "."
       : "") +
     (input.subtaskOf === undefined
@@ -381,7 +397,7 @@ export const projectsOf = (task: BoardTaskView): readonly string[] =>
 
 /** A title as it is compared: case and extra spaces do not make two tasks of one piece of work. */
 const foldedTitle = (title: string): string =>
-  title.trim().replace(/\s+/g, " ").toLowerCase();
+  title.trim().replaceAll(/\s+/gu, " ").toLowerCase();
 
 /** Archived tasks may still be open. Only done and cancelled are over. */
 function requireNoDuplicate(

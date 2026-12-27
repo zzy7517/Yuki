@@ -13,7 +13,7 @@ import type {
   TaskUsageBrief,
   TaskUsageView,
 } from "@yuki/client-contracts";
-import type { Row, Store } from "../store";
+import type { Row, Store } from "@yuki/host-core/store";
 import {
   evaluateUsageRow,
   parseRawUsageRow,
@@ -37,7 +37,9 @@ interface RunRow {
 
 let defaultCatalog: PriceCatalog | undefined;
 function fallbackCatalog(): PriceCatalog {
-  if (defaultCatalog === undefined) defaultCatalog = new PriceCatalog();
+  if (defaultCatalog === undefined) {
+    defaultCatalog = new PriceCatalog();
+  }
   return defaultCatalog;
 }
 
@@ -47,8 +49,10 @@ export function taskTreeIds(
   taskId: string,
   includeSubtasks: boolean,
 ): string[] {
-  if (!includeSubtasks) return [taskId];
-  const rows = store.all<Row>(
+  if (!includeSubtasks) {
+    return [taskId];
+  }
+  const rows = store.all(
     `WITH RECURSIVE tree(id) AS (
       SELECT id FROM task WHERE id = ?
       UNION ALL
@@ -62,7 +66,7 @@ export function taskTreeIds(
 
 /** Return `[taskId, parentId, grandparentId, ...]` for pushing updates up the tree. */
 export function taskAncestorIds(store: Store, taskId: string): string[] {
-  const rows = store.all<Row>(
+  const rows = store.all(
     `WITH RECURSIVE anc(id, parent_id) AS (
       SELECT id, parent_id FROM task WHERE id = ?
       UNION ALL
@@ -78,9 +82,11 @@ function loadRunsAndUsage(
   store: Store,
   taskIds: string[],
 ): { runs: RunRow[]; usageRows: RawUsageRow[] } {
-  if (taskIds.length === 0) return { runs: [], usageRows: [] };
+  if (taskIds.length === 0) {
+    return { runs: [], usageRows: [] };
+  }
   const placeholders = taskIds.map(() => "?").join(", ");
-  const runs = store.all<Row>(
+  const runs = store.all(
     `SELECT r.id, r.task_id, r.agent_id, t.assignee_agent AS executor_id,
             r.status, r.session_id, r.started_at, r.finished_at, r.created_at
      FROM task_run r
@@ -102,7 +108,7 @@ function loadRunsAndUsage(
   let rawUsage: Row[];
   if (sessionIds.length > 0) {
     const sPlaceholders = sessionIds.map(() => "?").join(", ");
-    rawUsage = store.all<Row>(
+    rawUsage = store.all(
       `SELECT ${RAW_USAGE_COLUMNS}
        FROM usage
        WHERE task_id IN (${placeholders})
@@ -112,7 +118,7 @@ function loadRunsAndUsage(
       ...sessionIds,
     );
   } else {
-    rawUsage = store.all<Row>(
+    rawUsage = store.all(
       `SELECT ${RAW_USAGE_COLUMNS}
        FROM usage
        WHERE task_id IN (${placeholders})
@@ -155,17 +161,25 @@ function usageForRuns(
     candidates: RunRow[],
     at: number,
   ): RunRow | undefined => {
-    if (candidates.length === 0) return undefined;
-    if (candidates.length === 1) return candidates[0];
+    if (candidates.length === 0) {
+      return undefined;
+    }
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
     for (const r of candidates) {
       const start = r.started_at ?? r.created_at;
       const end = r.finished_at ?? Number.POSITIVE_INFINITY;
-      if (at >= start && at <= end) return r;
+      if (at >= start && at <= end) {
+        return r;
+      }
     }
     // Nothing in a window: latest run that had already started, or first run for an early row.
     let matched = candidates[0]!;
     for (const r of candidates) {
-      if ((r.started_at ?? r.created_at) <= at) matched = r;
+      if ((r.started_at ?? r.created_at) <= at) {
+        matched = r;
+      }
     }
     return matched;
   };
@@ -181,7 +195,9 @@ function usageForRuns(
     const candidates =
       (row.sessionId !== null ? bySession.get(row.sessionId) : undefined) ??
       (row.taskId !== null ? byTask.get(row.taskId) : undefined);
-    if (candidates === undefined || candidates.length === 0) continue;
+    if (candidates === undefined || candidates.length === 0) {
+      continue;
+    }
     const matched = pickByWindow(candidates, row.at);
     if (matched !== undefined) {
       result.get(matched.id)!.push(row);
@@ -255,7 +271,9 @@ export function computeTaskUsage(
     }
 
     const runTokens = runAcc.toTaskTokenTotals();
-    if (runTokens === null) runsWithoutData += 1;
+    if (runTokens === null) {
+      runsWithoutData += 1;
+    }
 
     const mentioned = run.agent_id !== null;
     runViews.push({
@@ -308,8 +326,10 @@ export function computeTaskUsageBrief(
   pricing: PriceCatalog = fallbackCatalog(),
 ): TaskUsageBrief | null {
   const view = computeTaskUsage(store, taskId, includeSubtasks, pricing);
-  if (view.totals.runs === 0) return null;
-  const activeRun = store.get<Row>(
+  if (view.totals.runs === 0) {
+    return null;
+  }
+  const activeRun = store.get(
     `SELECT session_id FROM task_run
      WHERE task_id IN (${view.taskIds.map(() => "?").join(", ")})
        AND status IN ('starting', 'running')

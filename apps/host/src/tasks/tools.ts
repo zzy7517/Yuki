@@ -25,19 +25,18 @@
  *   through a supported runtime and continue the same turn. Reviewers cannot ask.
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
+import type { RunRecord } from "./runs";
 import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import { dispatchText, type WorkerRuntime } from "./worker-runtime";
-import type {
-  BoardTaskDetail,
-  BoardTaskView,
-  TaskActivityView,
-  TaskActor,
-  TaskDependencyView,
-  TaskDraftData,
-  TaskRefView,
-  WorkerMessageKind,
-} from "@yuki/client-contracts";
 import {
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type TaskActivityView,
+  type TaskActor,
+  type TaskDependencyView,
+  type TaskDraftData,
+  type TaskRefView,
+  type WorkerMessageKind,
   archivedEntry,
   dependencyEntry,
   executorProgressData,
@@ -47,7 +46,9 @@ import {
   subtaskEntry,
   titleEntry,
   unarchivedEntry,
+  type TaskMessageData,
 } from "@yuki/client-contracts";
+
 import type { HostTool } from "@botiverse/oar/mcp";
 import { failure, schema, stringOf } from "./tool-input";
 import { requireTask } from "./graph";
@@ -99,10 +100,26 @@ import {
   WORKER_MESSAGE_MAX_BODY_BYTES,
   type TurnOrchestrationState,
   type WorkerMessageGuard,
+  type ChainDepthBudgetCheck,
 } from "./worker-messages";
 
 /** Maximum ancestor depth allowed when delegating a subtask across projects. */
 export const MAX_CROSS_PROJECT_DELEGATION_DEPTH = 4;
+
+function requireDelegationDepth(
+  board: Pick<TaskBoard, "find">,
+  source: TaskRecord,
+): void {
+  let current = source;
+  for (let depth = 1; current.parentId !== null; depth += 1) {
+    if (depth >= MAX_CROSS_PROJECT_DELEGATION_DEPTH) {
+      throw new Error(
+        `Cross-project delegation depth limit (${MAX_CROSS_PROJECT_DELEGATION_DEPTH}) reached; finish this task or coordinate with an existing Worker instead.`,
+      );
+    }
+    current = requireTask(current.parentId, board.find(current.parentId));
+  }
+}
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
 export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
@@ -269,7 +286,9 @@ function reading(deps: TaskReadingDeps) {
   /** A `dependency` entry in words: the host writes only its data, and a model reads English. */
   const dependencySaid = (data: TaskActivityView["data"]): string | null => {
     const read = dependencyEntry(data);
-    if (read === undefined) return null;
+    if (read === undefined) {
+      return null;
+    }
     const other = `#${read.number} "${read.title}"`;
     switch (read.action) {
       case "added":
@@ -291,19 +310,27 @@ function reading(deps: TaskReadingDeps) {
 
   /** A `parent` or `subtask` entry in words, from its data, like `dependencySaid`. */
   const treeSaid = (activity: TaskActivityView): string | null => {
-    const named = (ref: { number: number; title: string }) =>
+    const named = (ref: { number: number; title: string }): string =>
       `#${ref.number} "${ref.title}"`;
     if (activity.kind === "parent") {
       const read = parentEntry(activity.data);
-      if (read === undefined) return null;
-      if (read.to !== null) return `A subtask of ${named(read.to)}.`;
+      if (read === undefined) {
+        return null;
+      }
+      if (read.to !== null) {
+        return `A subtask of ${named(read.to)}.`;
+      }
       return read.deleted
         ? `${named(read.from!)} was deleted, so this task is no longer a subtask of it.`
         : `No longer a subtask of ${named(read.from!)}.`;
     }
-    if (activity.kind !== "subtask") return null;
+    if (activity.kind !== "subtask") {
+      return null;
+    }
     const read = subtaskEntry(activity.data);
-    if (read === undefined) return null;
+    if (read === undefined) {
+      return null;
+    }
     switch (read.action) {
       case "added":
         return `${named(read.task)} is a subtask of this task.`;
@@ -326,7 +353,9 @@ function reading(deps: TaskReadingDeps) {
           : "put away by hand";
       return `Archived (${why})${read.with === null ? "" : ` with #${read.with.number}`}: off the board's lists until something new happens on it.`;
     }
-    if (activity.kind !== "unarchived") return null;
+    if (activity.kind !== "unarchived") {
+      return null;
+    }
     const read = unarchivedEntry(activity.data);
     return read.cause === "manual"
       ? `Back on the board${read.with === null ? "" : ` with #${read.with.number}`}.`
@@ -335,7 +364,7 @@ function reading(deps: TaskReadingDeps) {
 
   /** A move kept as a value, in words: the status or the title it went from and to. */
   const moveSaid = (activity: TaskActivityView): string | null => {
-    const moved = (from: string | null, to: string) =>
+    const moved = (from: string | null, to: string): string =>
       `${from ?? "nothing"} -> ${to}`;
     if (activity.kind === "status") {
       const move = statusEntry(activity.data);
@@ -382,14 +411,22 @@ function visibleToWorker(
   },
   projects?: Pick<DiscoveryProjects, "get">,
 ): boolean {
-  if (source.id === target.id) return true;
+  if (source.id === target.id) {
+    return true;
+  }
   if (source.projectId !== null && source.projectId === target.projectId) {
-    if (projects === undefined) return true;
+    if (projects === undefined) {
+      return true;
+    }
     const project = projects.get(source.projectId);
     return project === undefined || !project.archived;
   }
-  if (target.projectId == null || target.archivedAt != null) return false;
-  if (projects === undefined) return false;
+  if (target.projectId == null || target.archivedAt != null) {
+    return false;
+  }
+  if (projects === undefined) {
+    return false;
+  }
   const project = projects.get(target.projectId);
   return (
     project !== undefined && project.kind === "project" && !project.archived
@@ -425,12 +462,13 @@ export function readingTool(
   const get: HostTool = {
     name: "get_task",
     description:
-      "Read one task: its description, workspace, runs, and timeline (comments, status changes), " +
-      'and archive status. Pass detail "summary" to omit the full description and timeline and ' +
-      "read only compact metadata plus the indexed run list." +
-      (canLocate
-        ? " Native agent session storage locations are not loaded here; call locate_task_session when needed."
-        : ""),
+      `Read one task: its description, workspace, runs, and timeline (comments, status changes), ` +
+      `and archive status. Pass detail "summary" to omit the full description and timeline and ` +
+      `read only compact metadata plus the indexed run list.${
+        canLocate
+          ? " Native agent session storage locations are not loaded here; call locate_task_session when needed."
+          : ""
+      }`,
     inputSchema: schema({
       task: {
         type: "string",
@@ -448,17 +486,20 @@ export function readingTool(
         const record = taskOf(stringOf(input, "task") ?? "");
         authorize?.(record.projectId);
         if (
-          workerId &&
+          workerId !== undefined &&
+          workerId !== "" &&
           !visibleToWorker(taskOf(workerId), record, deps.projects)
-        )
+        ) {
           throw new Error(
             "This Worker can only read tasks in active projects.",
           );
+        }
         const mode = stringOf(input, "detail") ?? "full";
-        if (mode !== "full" && mode !== "summary")
+        if (mode !== "full" && mode !== "summary") {
           throw new Error(
             `detail is "full" or "summary", not ${JSON.stringify(mode)}`,
           );
+        }
         const detail = board.detail(record.id)!;
         const activities = board.activity(detail.id);
         // Where it works, a project at a time: a task that works in several has a line each.
@@ -509,7 +550,7 @@ export function readingTool(
             : `Part of: ${detail.ancestors!.map(refLine).join(" › ")}`,
           (detail.children ?? []).length === 0
             ? undefined
-            : `Subtasks${detail.runsWithChildren ? " (independent Workers)" : " (its status comes from them)"}:\n${detail.children!.map(refLine).join("\n")}`,
+            : `Subtasks${detail.runsWithChildren === true ? " (independent Workers)" : " (its status comes from them)"}:\n${detail.children!.map(refLine).join("\n")}`,
           (detail.dependsOn ?? []).length === 0
             ? undefined
             : `Waits for:\n${detail.dependsOn!.map(edgeLine).join("\n")}`,
@@ -529,7 +570,9 @@ export function readingTool(
               ? null
               : `description (${detail.description.length} chars)`,
             `timeline (${activities.length} entries)`,
-            ...(memorySessionId ? ["execution transcript replies"] : []),
+            ...(memorySessionId !== undefined && memorySessionId !== ""
+              ? ["execution transcript replies"]
+              : []),
             ...(canLocate ? ["native session storage locations"] : []),
           ].filter((item): item is string => item !== null);
           const next = [
@@ -538,7 +581,7 @@ export function readingTool(
                   `locate_task_session(task="#${detail.number}", run="<run_id>") for native session location metadata`,
                 ]
               : []),
-            ...(memorySessionId
+            ...(memorySessionId !== undefined && memorySessionId !== ""
               ? [
                   `memory_read(session_id=${JSON.stringify(memorySessionId)}) for verbatim executor replies and tool logs`,
                 ]
@@ -563,13 +606,13 @@ export function readingTool(
             ? `\n\nLatest Worker report${consumedReports.length === 1 ? "" : "s"} (marked read):\n${consumedReports.map((report) => `- ${report}`).join("\n")}`
             : "";
         const fullUnloaded = [
-          ...(memorySessionId
+          ...(memorySessionId !== undefined && memorySessionId !== ""
             ? ["ordinary executor replies and tool logs"]
             : []),
           ...(canLocate ? ["native session storage locations"] : []),
         ];
         const fullNext = [
-          ...(memorySessionId
+          ...(memorySessionId !== undefined && memorySessionId !== ""
             ? [
                 `memory_read(session_id=${JSON.stringify(memorySessionId)}) for verbatim execution transcript`,
               ]
@@ -581,7 +624,7 @@ export function readingTool(
             : []),
         ];
         const locateFooter =
-          canLocate && !memorySessionId
+          canLocate && (memorySessionId === undefined || memorySessionId === "")
             ? `\n\n[layer: task_full | unloaded: native session storage locations. Next: call locate_task_session(task="#${detail.number}", run="<run_id>") when you need where a run's native session is stored.]`
             : fullUnloaded.length > 0
               ? `\n\n[layer: task_full | unloaded: ${fullUnloaded.join(", ")}. Next: ${fullNext.join("; ")}.]`
@@ -605,19 +648,20 @@ function runTools(
   const { taskOf, nameOf } = reading(deps);
   const archivedNotice = archivedNote(board, nameOf);
 
-  const task = () => taskOf(who.taskId);
+  const task = (): TaskRecord => taskOf(who.taskId);
 
   /**
    * The run this session is working on, asked each time: the session is the task's and outlives a
    * run, so the tools made when it was opened are still there when a later run of the same task is
    * called upon them.
    */
-  const workingRun = () => {
+  const workingRun = (): RunRecord => {
     const run = runner.workingRunOf(who.taskId);
-    if (run === undefined)
+    if (run === undefined) {
       throw new Error(
         "no run of this task is going, so there is nothing to report to",
       );
+    }
     return run;
   };
 
@@ -636,7 +680,9 @@ function runTools(
     inputSchema: schema({}, [], true),
     handler() {
       try {
-        if (deps.projects === undefined) return "This host has no projects.";
+        if (deps.projects === undefined) {
+          return "This host has no projects.";
+        }
         return formatProjectsList({
           projects: deps.projects,
           machineName,
@@ -681,8 +727,9 @@ function runTools(
     ),
     handler(input) {
       try {
-        if (deps.agents === undefined || deps.projects === undefined)
+        if (deps.agents === undefined || deps.projects === undefined) {
           return "This host has no agents.";
+        }
         const askedProject = stringOf(input, "project")?.trim() ?? "";
         const target =
           askedProject === ""
@@ -730,26 +777,32 @@ function runTools(
       !workable(row.status) ||
       board.isPlan(row.id) ||
       execId === null
-    )
+    ) {
       return false;
+    }
     if (deps.agents !== undefined) {
       const exec = deps.agents.get(execId);
-      if (exec === undefined || exec.systemRole !== null) return false;
+      if (exec === undefined || exec.systemRole !== null) {
+        return false;
+      }
     }
     return true;
   };
 
   /** Resolve the active parent Worker when this task is a subtask of an open Worker. */
   const openParentWorker = (source: TaskRecord): TaskRecord | undefined => {
-    if (source.parentId === null) return undefined;
+    if (source.parentId === null) {
+      return undefined;
+    }
     const parent = board.find(source.parentId);
     if (
       parent === undefined ||
       parent.id === source.id ||
       !visibleToWorker(source, parent, deps.projects) ||
       !isOpenWorker(parent)
-    )
+    ) {
       return undefined;
+    }
     return parent;
   };
 
@@ -759,7 +812,7 @@ function runTools(
       workerMessageKind?: WorkerMessageKind | undefined;
       chainDepth?: number | undefined;
     },
-  ) => {
+  ): { sourceWhere: string; data: TaskMessageData } => {
     const sourceProject =
       source.projectId === null
         ? undefined
@@ -833,23 +886,34 @@ function runTools(
             : deps.projects !== undefined
               ? resolveCodeProject(deps.projects, askedProject, machineName)
               : undefined;
-        if (askedProject !== "" && filterProject === undefined)
+        if (askedProject !== "" && filterProject === undefined) {
           throw new Error(`no project is ${askedProject}`);
+        }
         const { line } = reading(deps);
         const projectSuffix = (
           taskId: string,
           projectId: string | null | undefined,
         ): string => {
-          if (projectId == null || deps.projects === undefined) return "";
+          if (projectId == null || deps.projects === undefined) {
+            return "";
+          }
           const project = deps.projects.get(projectId);
-          if (project === undefined) return "";
+          if (project === undefined) {
+            return "";
+          }
           const rowMachineId = board.find(taskId)?.machineId;
           return `; project "${project.name}" ${formatProjectMachineWhere(project, rowMachineId, machineName)}`;
         };
         const rows = board.list({ usage: false }).filter((row) => {
-          if (filterProject !== undefined && row.projectId !== filterProject.id)
+          if (
+            filterProject !== undefined &&
+            row.projectId !== filterProject.id
+          ) {
             return false;
-          if (row.id === source.id) return true;
+          }
+          if (row.id === source.id) {
+            return true;
+          }
           return (
             visibleToWorker(source, row, deps.projects) && isOpenWorker(row)
           );
@@ -907,34 +971,43 @@ function runTools(
         runner.requireGoing(run, "the message was not sent");
         const source = task();
         const target = taskOf(stringOf(input, "task") ?? "");
-        if (source.id === target.id)
+        if (source.id === target.id) {
           throw new Error("Choose a different Worker.");
-        if (!visibleToWorker(source, target, deps.projects))
+        }
+        if (!visibleToWorker(source, target, deps.projects)) {
           throw new Error("Choose a Worker in an active project.");
+        }
         const targetExecutorId = executorOf(target);
         if (
           board.isPlan(target.id) ||
           target.archivedAt != null ||
           !workable(target.status) ||
-          !targetExecutorId
-        )
+          targetExecutorId === null ||
+          targetExecutorId === ""
+        ) {
           throw new Error("Choose an open task with a Worker.");
+        }
         if (deps.agents !== undefined) {
           const targetAgent = deps.agents.get(targetExecutorId);
-          if (targetAgent === undefined || targetAgent.systemRole !== null)
+          if (targetAgent === undefined || targetAgent.systemRole !== null) {
             throw new Error("Choose an open task with a Worker.");
+          }
         }
         const body = stringOf(input, "body")?.trim();
-        if (!body) throw new Error("A Worker message needs text.");
-        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+        if (body === undefined || body === "") {
+          throw new Error("A Worker message needs text.");
+        }
+        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES) {
           throw new Error(
             `Worker message is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep messages concise.`,
           );
+        }
         const rawDelivery = stringOf(input, "delivery") ?? "queue";
-        if (rawDelivery !== "queue" && rawDelivery !== "steer")
+        if (rawDelivery !== "queue" && rawDelivery !== "steer") {
           throw new Error(
             `delivery is queue or steer, not ${JSON.stringify(rawDelivery)}`,
           );
+        }
         const turnState = orchestrationStateOf(source.id, run.id);
         assertNoReverseMessageWorker(turnState, target.id, target.number);
         const budget = checkChainDepthBudget(turnState.chainDepth);
@@ -999,11 +1072,14 @@ function runTools(
         const run = workingRun();
         runner.requireGoing(run, "the report was not sent");
         const body = stringOf(input, "body")?.trim();
-        if (!body) throw new Error("report_to_leader needs text.");
-        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+        if (body === undefined || body === "") {
+          throw new Error("report_to_leader needs text.");
+        }
+        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES) {
           throw new Error(
             `Report is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
           );
+        }
         const source = task();
         const turnState = orchestrationStateOf(source.id, run.id);
         const { sourceWhere, data: messageData } = sourceMetadataOf(source, {
@@ -1027,10 +1103,11 @@ function runTools(
           );
           return `Report sent to parent task #${parent.number} (queued).`;
         }
-        if (deps.deliverToLeader === undefined)
+        if (deps.deliverToLeader === undefined) {
           throw new Error(
             "No global Leader is configured; use ask_user or finish_task instead.",
           );
+        }
         deps.deliverToLeader({
           taskId: source.id,
           taskNumber: source.number,
@@ -1082,14 +1159,19 @@ function runTools(
         const run = workingRun();
         runner.requireGoing(run, "the question was not sent");
         const question = stringOf(input, "question")?.trim();
-        if (!question) throw new Error("ask_leader needs a question.");
+        if (question === undefined || question === "") {
+          throw new Error("ask_leader needs a question.");
+        }
         const context = stringOf(input, "context")?.trim() ?? "";
         const content =
           context === "" ? question : `${question}\n\nContext:\n${context}`;
-        if (Buffer.byteLength(content, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+        if (
+          Buffer.byteLength(content, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES
+        ) {
           throw new Error(
             `Question is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
           );
+        }
         const source = task();
         const turnState = orchestrationStateOf(source.id, run.id);
         const { sourceWhere, data: messageData } = sourceMetadataOf(source, {
@@ -1114,10 +1196,11 @@ function runTools(
           );
           return `Question sent to parent task #${parent.number} (queued). End your turn if you are waiting for their reply.`;
         }
-        if (deps.deliverToLeader === undefined)
+        if (deps.deliverToLeader === undefined) {
           throw new Error(
             "No global Leader is configured; use ask_user or finish_task instead.",
           );
+        }
         deps.deliverToLeader({
           taskId: source.id,
           taskNumber: source.number,
@@ -1166,18 +1249,21 @@ function runTools(
           status === "done" ||
           status === "cancelled" ||
           status === "in_review"
-        )
+        ) {
           throw new Error(
             status === "in_review"
               ? "use finish_task to move the task to review"
               : `moving the task to ${status} is for the user to decide`,
           );
+        }
         runner.requireGoing(workingRun(), "the task was not changed");
         const archived = archivedNotice.before(who.taskId);
         const fields: Record<string, string> = {};
         for (const key of ["title", "description", "status"]) {
           const value = stringOf(input, key);
-          if (value !== undefined) fields[key] = value;
+          if (value !== undefined) {
+            fields[key] = value;
+          }
         }
         const updated = board.update(task().id, fields, actor);
         return `#${updated.number} is now [${updated.status}] "${updated.title}".${archived?.after() ?? ""}`;
@@ -1238,41 +1324,52 @@ function runTools(
     inputSchema: proposalSchema("worker"),
     async handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the draft was not written");
+        const run = workingRun();
+        runner.requireGoing(run, "the draft was not written");
         const archived = archivedNotice.before(who.taskId);
         const { title, description, askedAssignee, askedProject } =
           proposalText(input, "worker");
-        const run = workingRun();
         const source = task();
-        const turnState = orchestrationStateOf(source.id, run.id);
-        const budget = checkChainDepthBudget(turnState.chainDepth);
         const targetProject =
           askedProject === ""
             ? undefined
             : deps.projects !== undefined
               ? resolveCodeProject(deps.projects, askedProject, machineName)
               : undefined;
-        if (askedProject !== "" && targetProject === undefined)
+        if (askedProject !== "" && targetProject === undefined) {
           throw new Error(`no project is ${askedProject}`);
+        }
         const crossProject =
           targetProject !== undefined && targetProject.id !== source.projectId;
-        if (crossProject) {
-          let depth = 0;
-          let current: TaskRecord | undefined = source;
-          const seen = new Set<string>([source.id]);
-          while (current?.parentId != null) {
-            if (seen.has(current.parentId)) break;
-            seen.add(current.parentId);
-            depth += 1;
-            current = board.find(current.parentId);
-          }
-          if (depth >= MAX_CROSS_PROJECT_DELEGATION_DEPTH)
-            throw new Error(
-              `Cross-project delegation depth limit (${MAX_CROSS_PROJECT_DELEGATION_DEPTH}) reached; finish this task or coordinate with an existing Worker instead.`,
-            );
-        }
         const explicitProjectId = crossProject ? targetProject.id : undefined;
         const effectiveProjectId = targetProject?.id ?? source.projectId;
+        const checkSource = (): ChainDepthBudgetCheck => {
+          runner.requireGoing(run, "the draft was not written");
+          const current = task();
+          if (
+            current.projectId !== source.projectId ||
+            current.machineId !== source.machineId
+          ) {
+            throw new Error("Task changed. Retry the task.");
+          }
+          if (crossProject) {
+            requireDelegationDepth(board, current);
+          }
+          if (
+            deps.projects &&
+            effectiveProjectId !== null &&
+            effectiveProjectId !== ""
+          ) {
+            const latest = deps.projects.get(effectiveProjectId);
+            if (!latest || latest.kind !== "project" || latest.archived) {
+              throw new Error("Project changed. Retry the task.");
+            }
+          }
+          return checkChainDepthBudget(
+            orchestrationStateOf(current.id, run.id).chainDepth,
+          );
+        };
+        checkSource();
         const selected = await deps.workerRuntime?.(
           input,
           effectiveProjectId,
@@ -1280,30 +1377,29 @@ function runTools(
           crossProject ? "cross_project" : undefined,
           crossProject ? undefined : (source.machineId ?? undefined),
         );
-        const checkSource = () => {
-          runner.requireGoing(run, "the draft was not written");
-          if (targetProject !== undefined) {
-            const latest = deps.projects?.get(targetProject.id);
-            if (!latest || latest.kind !== "project" || latest.archived)
-              throw new Error("Project changed. Retry the task.");
-          }
-        };
         checkSource();
         let assignee: { id: string; name: string } | undefined;
         if (selected) {
           const selectedAgent = deps.agents?.get(selected.id);
-          if (selectedAgent !== undefined && selectedAgent.systemRole !== null)
+          if (
+            selectedAgent !== undefined &&
+            selectedAgent.systemRole !== null
+          ) {
             throw new Error("Choose an ordinary agent.");
+          }
           assignee = { id: selected.id, name: nameOf(selected.id) };
         } else if (askedAssignee !== "") {
-          if (deps.agents === undefined)
+          if (deps.agents === undefined) {
             throw new Error(`no agent is "${askedAssignee}"`);
+          }
           const resolvedId = resolveAssignee(askedAssignee, deps.agents);
-          if (resolvedId === undefined)
+          if (resolvedId === undefined) {
             throw new Error(`no agent is "${askedAssignee}"`);
+          }
           const agent = deps.agents.get(resolvedId);
-          if (agent === undefined || agent.systemRole !== null)
+          if (agent === undefined || agent.systemRole !== null) {
             throw new Error("Choose an ordinary agent.");
+          }
           assignee = { id: agent.id, name: agent.name };
         }
         // What the board would refuse when the user confirms the draft is said now, before a row
@@ -1314,10 +1410,11 @@ function runTools(
           explicitProjectId,
         );
         const start = proposalStart(input);
-        if (start.base)
+        if (start.base !== undefined && start.base !== "") {
           baseTaskNumber(start.base, effectiveProjectId, (number) =>
             board.find(number),
           );
+        }
         const data: TaskDraftData = {
           ...proposalExecution(input, selected),
           title,
@@ -1336,7 +1433,6 @@ function runTools(
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
-          chainDepth: budget.nextDepth,
           beforeCreate: checkSource,
         });
         const said =
@@ -1347,9 +1443,9 @@ function runTools(
             executor: assignee?.name ?? nameOf(who.agentId),
             subtaskOf: taskOf(who.taskId),
           }) + (archived?.after() ?? "");
-        return budget.reminder === undefined
+        return written.reminder === undefined
           ? said
-          : `${said}\n${budget.reminder}`;
+          : `${said}\n${written.reminder}`;
       } catch (error) {
         return failure(error);
       }
@@ -1391,7 +1487,9 @@ function runTools(
     async handler(input) {
       try {
         const question = stringOf(input, "question")?.trim() ?? "";
-        if (question === "") throw new Error("ask_user needs a question");
+        if (question === "") {
+          throw new Error("ask_user needs a question");
+        }
         const run = workingRun();
         runner.requireGoing(run, "the question was not asked");
         const options = [] as string[];
@@ -1400,20 +1498,23 @@ function runTools(
           if (
             !Array.isArray(raw) ||
             !raw.every((one) => typeof one === "string")
-          )
+          ) {
             throw new Error("ask_user options are a list of strings");
+          }
           for (const one of raw as string[]) {
             const option = one.trim();
-            if (option === "")
+            if (option === "") {
               throw new Error("ask_user options cannot be empty");
+            }
             options.push(option);
           }
         }
         const context = stringOf(input, "context")?.trim() ?? "";
         refuseOversizedAsk({ prompt: question, context, options });
         const multi = input.allowMultiple;
-        if (multi !== undefined && typeof multi !== "boolean")
+        if (multi !== undefined && typeof multi !== "boolean") {
           throw new Error("ask_user allowMultiple is true or false");
+        }
         const archived = archivedNotice.before(who.taskId);
         const on = task();
         await deps.questions.ask({
@@ -1430,8 +1531,9 @@ function runTools(
         const currentStatus = deps.board.find(on.id)?.status ?? on.status;
         return (
           `Your question is waiting for the user. Task #${on.number} is [${currentStatus}]. End your ` +
-          `turn now: do no more work until their answer starts your next run.` +
-          (archived?.after() ?? "")
+          `turn now: do no more work until their answer starts your next run.${
+            archived?.after() ?? ""
+          }`
         );
       } catch (error) {
         return failure(error);
@@ -1461,13 +1563,15 @@ function runTools(
     async handler(input) {
       try {
         const summary = stringOf(input, "summary");
-        if (summary === undefined)
+        if (summary === undefined) {
           throw new Error("finish_task needs a summary");
+        }
         const status = stringOf(input, "status") ?? "in_review";
-        if (status !== "in_review" && status !== "blocked")
+        if (status !== "in_review" && status !== "blocked") {
           throw new Error(
             `finish_task status is in_review or blocked, not ${JSON.stringify(input.status)}`,
           );
+        }
         const run = workingRun();
         runner.requireGoing(run, "there is nothing to report");
         const said = await runner.submit(run.id, { summary, status });

@@ -98,7 +98,9 @@ export function requireTask<T extends GraphTask>(
   reference: string,
   task: T | undefined,
 ): T {
-  if (task === undefined) throw new Error(`no such task: ${reference}`);
+  if (task === undefined) {
+    throw new Error(`no such task: ${reference}`);
+  }
   return task;
 }
 
@@ -108,7 +110,9 @@ export function checkNewDependency(
   target: GraphTask,
   waiter?: GraphTask,
 ): void {
-  if (target.status !== "cancelled") return;
+  if (target.status !== "cancelled") {
+    return;
+  }
   const blocked = waiter ? `${nameOf(waiter)} cannot` : "nothing can";
   throw new Error(`${nameOf(target)} is cancelled, so ${blocked} wait for it`);
 }
@@ -166,13 +170,15 @@ export class TaskGraph {
   constructor(tasks: Iterable<GraphTask>, edges: Iterable<GraphEdge>) {
     const all = [...tasks].sort((a, b) => a.number - b.number);
     this.#tasks = new Map(all.map((task) => [task.id, task]));
-    for (const task of all)
+    for (const task of all) {
       if (task.parentId !== null && this.#tasks.has(task.parentId))
         push(this.#children, task.parentId, task);
+    }
     for (const edge of edges) {
       // An edge to a task this graph was not given is not one it can answer for.
-      if (!this.#tasks.has(edge.taskId) || !this.#tasks.has(edge.dependsOnId))
+      if (!this.#tasks.has(edge.taskId) || !this.#tasks.has(edge.dependsOnId)) {
         continue;
+      }
       this.#edges.push(edge);
       push(this.#out, edge.taskId, edge);
       push(this.#in, edge.dependsOnId, edge);
@@ -192,7 +198,9 @@ export class TaskGraph {
 
   /** Only plan parents derive their status from their children. Delegating Workers still run. */
   derivesStatus(id: string): boolean {
-    return this.hasChildren(id) && !this.#tasks.get(id)?.runsWithChildren;
+    return (
+      this.hasChildren(id) && this.#tasks.get(id)?.runsWithChildren !== true
+    );
   }
 
   hasChildren(id: string): boolean {
@@ -206,7 +214,9 @@ export class TaskGraph {
     let parent = this.#tasks.get(id)?.parentId ?? null;
     while (parent !== null && !seen.has(parent)) {
       const task = this.#tasks.get(parent);
-      if (task === undefined) break;
+      if (task === undefined) {
+        break;
+      }
       out.push(task);
       seen.add(parent);
       parent = task.parentId;
@@ -234,13 +244,18 @@ export class TaskGraph {
    */
   derive(id: string): Derived | undefined {
     const children = this.childrenOf(id);
-    if (!this.derivesStatus(id)) return undefined;
+    if (!this.derivesStatus(id)) {
+      return undefined;
+    }
     const live: BoardTaskStatus[] = children
       .map((child) => child.status)
       .filter((status) => status !== "cancelled");
-    if (live.length === 0)
+    if (live.length === 0) {
       return { status: "blocked", reason: "all_cancelled" };
-    if (live.every((status) => status === "later")) return undefined;
+    }
+    if (live.every((status) => status === "later")) {
+      return undefined;
+    }
     const status = DERIVATION.find(([holds]) => holds(live))![1];
     return { status, reason: "subtasks" };
   }
@@ -264,7 +279,7 @@ export class TaskGraph {
     for (const [owner, inherited] of [
       [id, false] as const,
       ...this.ancestorsOf(id).map((a) => [a.id, true] as const),
-    ])
+    ]) {
       for (const edge of this.dependenciesOf(owner)) {
         const existing = byTarget.get(edge.dependsOnId);
         if (existing !== undefined) {
@@ -275,15 +290,22 @@ export class TaskGraph {
         byTarget.set(edge.dependsOnId, held);
         out.push(held);
       }
+    }
     return out;
   }
 
   /** Where one edge stands. A manual plan's status is its subtasks', so it answers for them. */
   stateOf(edge: GraphEdge): TaskDependencyState {
     const target = this.#tasks.get(edge.dependsOnId)!;
-    if (target.status === "cancelled") return "cancelled";
-    if (target.status === "done") return "resolved";
-    if (target.status === "in_review" && !edge.requireDone) return "resolved";
+    if (target.status === "cancelled") {
+      return "cancelled";
+    }
+    if (target.status === "done") {
+      return "resolved";
+    }
+    if (target.status === "in_review" && !edge.requireDone) {
+      return "resolved";
+    }
     return "waiting";
   }
 
@@ -294,11 +316,18 @@ export class TaskGraph {
     for (const edge of this.heldBy(id)) {
       const state = this.stateOf(edge);
       const target = this.#tasks.get(edge.dependsOnId)!;
-      if (state === "waiting") waitingOn.push(target);
-      else if (state === "cancelled") cancelled.push(target);
+      if (state === "waiting") {
+        waitingOn.push(target);
+      } else if (state === "cancelled") {
+        cancelled.push(target);
+      }
     }
-    if (cancelled.length > 0) return { state: "broken", cancelled, waitingOn };
-    if (waitingOn.length > 0) return { state: "waiting", waitingOn };
+    if (cancelled.length > 0) {
+      return { state: "broken", cancelled, waitingOn };
+    }
+    if (waitingOn.length > 0) {
+      return { state: "waiting", waitingOn };
+    }
     return { state: "resolved" };
   }
 
@@ -313,26 +342,32 @@ export class TaskGraph {
   checkEdge(taskId: string, dependsOnId: string): void {
     const task = requireTask(taskId, this.#tasks.get(taskId));
     const target = requireTask(dependsOnId, this.#tasks.get(dependsOnId));
-    if (taskId === dependsOnId)
+    if (taskId === dependsOnId) {
       throw new Error(`${nameOf(task)} cannot wait for itself`);
-    if (this.dependenciesOf(taskId).some((e) => e.dependsOnId === dependsOnId))
+    }
+    if (
+      this.dependenciesOf(taskId).some((e) => e.dependsOnId === dependsOnId)
+    ) {
       return;
+    }
     checkNewDependency(target, task);
     // The two cycles the tree makes by itself, said plainly.
-    if (this.ancestorsOf(taskId).some((t) => t.id === dependsOnId))
+    if (this.ancestorsOf(taskId).some((t) => t.id === dependsOnId)) {
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}: it is part of it, and waiting for a parent is waiting for all of its subtasks, itself included`,
       );
-    if (this.descendantsOf(taskId).some((t) => t.id === dependsOnId))
+    }
+    if (this.descendantsOf(taskId).some((t) => t.id === dependsOnId)) {
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}, its own subtask: a subtask waits for what its parents wait for, so it would wait for itself`,
       );
+    }
     const after = new TaskGraph(this.#tasks.values(), [
       ...this.#edges,
       { taskId, dependsOnId, requireDone: false },
     ]);
     const cycle = after.#cycle(taskId);
-    if (cycle !== undefined)
+    if (cycle !== undefined) {
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}: that would close a cycle, ${cycle}${
           this.hasChildren(dependsOnId) ||
@@ -343,6 +378,7 @@ export class TaskGraph {
             : ""
         }`,
       );
+    }
   }
 
   /**
@@ -354,30 +390,34 @@ export class TaskGraph {
   checkParent(taskId: string, parentId: string): void {
     const task = requireTask(taskId, this.#tasks.get(taskId));
     const parent = requireTask(parentId, this.#tasks.get(parentId));
-    if (task.parentId === parentId) return;
+    if (task.parentId === parentId) {
+      return;
+    }
     if (
       taskId === parentId ||
       this.descendantsOf(taskId).some((t) => t.id === parentId)
-    )
+    ) {
       throw new Error(
         `${nameOf(parent)} cannot be the parent of ${nameOf(task)}: a task cannot be its own ancestor`,
       );
+    }
     // Match checkEdge's ancestor/descendant refusal rules even when `parent.runsWithChildren` is true.
     const above = [parent, ...this.ancestorsOf(parentId)];
     const below = [task, ...this.descendantsOf(taskId)];
-    const parentCycle = (cycle: string) =>
+    const parentCycle = (cycle: string): Error =>
       new Error(
         `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, ${cycle}${TREE_HINT}`,
       );
-    const checkCrossing = (from: GraphTask[], to: GraphTask[]) => {
+    const checkCrossing = (from: GraphTask[], to: GraphTask[]): void => {
       const targets = new Map(to.map((target) => [target.id, target]));
       for (const source of from) {
         for (const edge of this.dependenciesOf(source.id)) {
           const target = targets.get(edge.dependsOnId);
-          if (target)
+          if (target) {
             throw parentCycle(
               `#${source.number} → #${target.number} → #${source.number}`,
             );
+          }
         }
       }
     };
@@ -390,7 +430,9 @@ export class TaskGraph {
       this.#edges,
     );
     const cycle = after.#cycle(taskId);
-    if (cycle !== undefined) throw parentCycle(cycle);
+    if (cycle !== undefined) {
+      throw parentCycle(cycle);
+    }
   }
 
   /**
@@ -403,8 +445,9 @@ export class TaskGraph {
   derivedBase(id: string, directoryId?: string | null): DerivedBase {
     const task = this.#tasks.get(id);
     const edges = this.dependenciesOf(id);
-    if (task === undefined || edges.length !== 1 || this.derivesStatus(id))
+    if (task === undefined || edges.length !== 1 || this.derivesStatus(id)) {
       return { kind: "none" };
+    }
     const target = this.#tasks.get(edges[0]!.dependsOnId)!;
     const where = directoryId ?? task.workspaces?.[0]?.directoryId;
     if (
@@ -413,8 +456,9 @@ export class TaskGraph {
       target.workspaceMode !== "worktree" ||
       !(target.workspaces ?? []).some((one) => one.directoryId === where) ||
       this.derivesStatus(target.id)
-    )
+    ) {
       return { kind: "none" };
+    }
     if (target.status === "done") {
       return { kind: "head", task: target };
     }
@@ -433,10 +477,15 @@ export class TaskGraph {
   #waitsFor(id: string): string[] {
     const out = new Set<string>();
     const include = (target: string): void => {
-      if (!this.derivesStatus(target)) out.add(target);
-      else for (const child of this.childrenOf(target)) include(child.id);
+      if (!this.derivesStatus(target)) {
+        out.add(target);
+      } else {
+        for (const child of this.childrenOf(target)) include(child.id);
+      }
     };
-    for (const edge of this.heldBy(id)) include(edge.dependsOnId);
+    for (const edge of this.heldBy(id)) {
+      include(edge.dependsOnId);
+    }
     return [...out];
   }
 
@@ -446,13 +495,19 @@ export class TaskGraph {
     const path: string[] = [];
     const onPath = new Set<string>();
     const walk = (id: string): string[] | undefined => {
-      if (onPath.has(id)) return [...path.slice(path.indexOf(id)), id];
-      if (done.has(id)) return undefined;
+      if (onPath.has(id)) {
+        return [...path.slice(path.indexOf(id)), id];
+      }
+      if (done.has(id)) {
+        return undefined;
+      }
       path.push(id);
       onPath.add(id);
       for (const next of this.#waitsFor(id)) {
         const found = walk(next);
-        if (found !== undefined) return found;
+        if (found !== undefined) {
+          return found;
+        }
       }
       path.pop();
       onPath.delete(id);
@@ -461,8 +516,9 @@ export class TaskGraph {
     };
     for (const id of [from, ...this.#tasks.keys()]) {
       const found = walk(id);
-      if (found !== undefined)
+      if (found !== undefined) {
         return found.map((at) => `#${this.#tasks.get(at)!.number}`).join(" → ");
+      }
     }
     return undefined;
   }
@@ -470,6 +526,9 @@ export class TaskGraph {
 
 function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const list = map.get(key);
-  if (list === undefined) map.set(key, [value]);
-  else list.push(value);
+  if (list === undefined) {
+    map.set(key, [value]);
+  } else {
+    list.push(value);
+  }
 }

@@ -49,14 +49,16 @@ export function resolveCodeProject(
   const byId =
     projects.get(wanted) ?? projects.list().find((one) => one.id === wanted);
   if (byId !== undefined) {
-    if (byId.kind === "agent_home")
+    if (byId.kind === "agent_home") {
       throw new Error(
         "cannot create a task in an agent home directory; call list_projects and pass a code project",
       );
-    if (byId.archived)
+    }
+    if (byId.archived) {
       throw new Error(
         `project "${byId.name}" (${byId.id}) is archived; call list_projects to choose an active project`,
       );
+    }
     return byId;
   }
   const active = activeCodeProjects(projects);
@@ -65,7 +67,9 @@ export function resolveCodeProject(
       ? (one.checkouts ?? []).some((c) => c.directory.path === wanted)
       : one.primary?.path === wanted,
   );
-  if (byPath.length === 1) return byPath[0]!;
+  if (byPath.length === 1) {
+    return byPath[0]!;
+  }
 
   const atIndex = wanted.lastIndexOf("@");
   if (atIndex > 0 && atIndex < wanted.length - 1) {
@@ -86,7 +90,9 @@ export function resolveCodeProject(
           ? (one.checkouts ?? []).some((c) => matchesHost(c.machineId))
           : matchesHost(one.machineId)),
     );
-    if (byNameAndHost.length === 1) return byNameAndHost[0]!;
+    if (byNameAndHost.length === 1) {
+      return byNameAndHost[0]!;
+    }
     if (byNameAndHost.length > 1) {
       const candidates = byNameAndHost
         .map((one) => one.primary?.path ?? `${one.name} (${one.id})`)
@@ -99,12 +105,15 @@ export function resolveCodeProject(
 
   const lower = wanted.toLowerCase();
   const matches = active.filter((one) => one.name.toLowerCase() === lower);
-  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 1) {
+    return matches[0]!;
+  }
   if (matches.length > 1) {
     const candidates = matches
       .map((one) => {
         const host = machineName?.(one.machineId);
-        const label = host ? `${one.name}@${host}` : one.name;
+        const label =
+          host !== undefined && host !== "" ? `${one.name}@${host}` : one.name;
         const detail = one.primary?.path ?? one.id;
         return `${label} (${detail})`;
       })
@@ -126,7 +135,9 @@ export function formatProjectsList(options: {
   showDirectories?: ((project: ProjectRecord) => boolean) | undefined;
 }): string {
   const all = activeCodeProjects(options.projects);
-  if (all.length === 0) return "This host has no projects.";
+  if (all.length === 0) {
+    return "This host has no projects.";
+  }
   const lines = all.map((one) => {
     if (one.mode === "git") {
       const reposSummary = one.repos.map((r) => r.canonicalKey).join(", ");
@@ -150,8 +161,8 @@ export function formatProjectsList(options: {
     const online =
       one.machineId !== null && options.isMachineOnline(one.machineId);
     const dirs =
-      options.showDirectories?.(one) && one.directories.length > 1
-        ? "; directories: " + one.directories.map((dir) => dir.path).join(", ")
+      options.showDirectories?.(one) === true && one.directories.length > 1
+        ? `; directories: ${one.directories.map((dir) => dir.path).join(", ")}`
         : "";
     return (
       `- ${one.name}, ${one.primary?.path ?? "no directory"}, ` +
@@ -168,10 +179,14 @@ export function resolveHost(
 ): HostInfo {
   const wanted = asked.trim();
   const byId = hosts.find((host) => host.id === wanted);
-  if (byId !== undefined) return byId;
+  if (byId !== undefined) {
+    return byId;
+  }
   const lower = wanted.toLowerCase();
   const matches = hosts.filter((host) => host.name.toLowerCase() === lower);
-  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 1) {
+    return matches[0]!;
+  }
   if (matches.length > 1) {
     const candidates = matches
       .map((host) => `${host.name} (${host.id})`)
@@ -195,16 +210,21 @@ function formatRuntimeLine(info: AgentRuntimeInfo): string {
     info.label && info.label.toLowerCase() !== info.id.toLowerCase()
       ? ` (${info.label})`
       : "";
-  if (info.models.length === 0) return `- ${info.id}${label}`;
+  if (info.models.length === 0) {
+    return `- ${info.id}${label}`;
+  }
   const ordered = [
     ...info.models.filter((model) => model.default),
     ...info.models.filter((model) => !model.default),
   ];
   const shown = ordered.slice(0, MAX_DISPLAYED_MODELS).map((model) => {
     const meta: string[] = [];
-    if (model.default) meta.push("default");
-    if (!model.effortsUnknown && model.efforts.length > 0)
+    if (model.default) {
+      meta.push("default");
+    }
+    if (model.effortsUnknown !== true && model.efforts.length > 0) {
       meta.push(`efforts: ${model.efforts.join(", ")}`);
+    }
     return meta.length === 0 ? model.id : `${model.id} (${meta.join("; ")})`;
   });
   const extra =
@@ -227,13 +247,12 @@ export function formatHostRuntimes(
     unauthenticated.length === 0
       ? ""
       : `\nUnauthenticated: ${unauthenticated.map((info) => info.id).join(", ")}`;
-  if (available.length === 0)
+  if (available.length === 0) {
     return `No available runtimes on ${host.name} (online).${footer}`;
-  return (
-    `Available runtimes on ${host.name} (online):\n` +
-    available.map(formatRuntimeLine).join("\n") +
-    footer
-  );
+  }
+  return `Available runtimes on ${host.name} (online):\n${available
+    .map(formatRuntimeLine)
+    .join("\n")}${footer}`;
 }
 
 /** Derive known hosts from primary, projects and agents when an explicit host list is absent. */
@@ -245,21 +264,31 @@ export function collectKnownHosts(options: {
   isMachineOnline: (machineId: string) => boolean;
 }): HostInfo[] {
   const byId = new Map<string, HostInfo>();
-  const add = (id: string, name?: string) => {
-    if (!id || byId.has(id)) return;
+  const add = (id: string, name?: string): void => {
+    if (!id || byId.has(id)) {
+      return;
+    }
     byId.set(id, {
       id,
       name: name ?? options.machineName(id),
       online: options.isMachineOnline(id),
     });
   };
-  if (options.primary) add(options.primary.id, options.primary.name);
-  for (const project of options.projects?.list() ?? []) {
-    if (project.machineId) add(project.machineId);
-    for (const c of project.checkouts ?? []) add(c.machineId);
+  if (options.primary) {
+    add(options.primary.id, options.primary.name);
   }
-  for (const agent of options.agents?.list() ?? [])
-    if (agent.machineId) add(agent.machineId);
+  for (const project of options.projects?.list() ?? []) {
+    if (project.machineId !== null && project.machineId !== "") {
+      add(project.machineId);
+    }
+    for (const c of project.checkouts ?? []) {
+      add(c.machineId);
+    }
+  }
+  for (const agent of options.agents?.list() ?? []) {
+    if (agent.machineId !== null && agent.machineId !== "")
+      add(agent.machineId);
+  }
   return [...byId.values()];
 }
 
@@ -290,7 +319,9 @@ export function listHostRuntimesTool(options: {
       try {
         options.before?.();
         const known = options.hosts();
-        if (known.length === 0) return "This host has no machines.";
+        if (known.length === 0) {
+          return "This host has no machines.";
+        }
         const raw = input.host;
         const asked = typeof raw === "string" ? raw.trim() : "";
         let target: HostInfo;
@@ -298,24 +329,24 @@ export function listHostRuntimesTool(options: {
           if (known.length === 1) {
             target = known[0]!;
           } else {
-            return (
-              "Hosts:\n" +
-              known
-                .map(
-                  (host) =>
-                    `- ${host.name} (${host.online ? "online" : "offline"})`,
-                )
-                .join("\n") +
-              "\nPass `host` to query available runtimes on a specific host."
-            );
+            return `Hosts:\n${known
+              .map(
+                (host) =>
+                  `- ${host.name} (${host.online ? "online" : "offline"})`,
+              )
+              .join(
+                "\n",
+              )}\nPass \`host\` to query available runtimes on a specific host.`;
           }
         } else {
           target = resolveHost(known, asked);
         }
-        if (!target.online)
+        if (!target.online) {
           return `Host "${target.name}" is offline; available runtimes cannot be checked while it is offline.`;
-        if (!options.hostRuntimes)
+        }
+        if (!options.hostRuntimes) {
           return `Runtime list unavailable for ${target.name}.`;
+        }
         const rows = await options.hostRuntimes(target.id);
         return formatHostRuntimes(target, rows);
       } catch (error) {
@@ -344,7 +375,8 @@ export function formatAgentsList(options: {
   const lines = options.agents
     .list()
     .filter(
-      (agent) => !options.runtimeOnly?.(agent.id) || agent.id === door?.agentId,
+      (agent) =>
+        options.runtimeOnly?.(agent.id) !== true || agent.id === door?.agentId,
     )
     .map((agent) => {
       const machine = agent.machineId ?? options.primaryId;
@@ -387,12 +419,12 @@ export function whyAgentIneligibleForProject(options: {
       if (
         !(project.checkouts ?? []).some((c) => c.machineId === agentMachineId)
       ) {
-        return options.chatContext
+        return options.chatContext === true
           ? `${machineName(agentMachineId)} has no bound checkout for Git project ${project.name}`
           : `has no bound checkout on ${machineName(agentMachineId)}`;
       }
     } else if (project.machineId !== agentMachineId) {
-      return options.chatContext
+      return options.chatContext === true
         ? `${machineName(agentMachineId)} is where it runs, and this chat works in ${project.name} on ${machineName(project.machineId)}`
         : `runs on ${machineName(agentMachineId)} instead of ${machineName(project.machineId)}`;
     }
@@ -411,7 +443,9 @@ export function effectiveTaskMachineId(
   if (taskMachineId !== null && taskMachineId !== undefined) {
     return taskMachineId;
   }
-  if (project === undefined) return null;
+  if (project === undefined) {
+    return null;
+  }
   if (project.mode === "git") {
     const machines = [
       ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
@@ -434,7 +468,9 @@ export function formatProjectMachineWhere(
     const machines = [
       ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
     ];
-    if (machines.length === 0) return "with no machine bound yet";
+    if (machines.length === 0) {
+      return "with no machine bound yet";
+    }
     return `on ${machines.map((id) => machineName(id)).join(", ")}`;
   }
   return `on ${machineName(project.machineId)}`;

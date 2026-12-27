@@ -5,8 +5,8 @@
  */
 import type { BrowserHostArgs } from "@yuki/client-contracts";
 import { randomUUID } from "node:crypto";
-import type { Wire } from "../pipe/wire-service";
-import { Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   createClientBrowserNode,
   createSshBrowserNode,

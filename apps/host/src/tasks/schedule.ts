@@ -6,7 +6,7 @@ import {
 import type { Engine } from "../conversations/engine";
 import type { ConversationSchedule } from "../conversations/execution";
 import type { ConversationRecord } from "../conversations/store";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type { TaskBoard } from "./board";
 import type { BugReviews } from "./bug-review";
 import type { TaskRunStore } from "./runs";
@@ -33,20 +33,27 @@ export class TaskSchedule {
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
-  #requireExecutor(taskId: string) {
+  #requireExecutor(taskId: string): void {
     const task = this.board.detail(taskId);
     if (
       !task ||
       (!workable(task.status) && task.status !== "later") ||
-      task.archivedAt ||
-      (task.children?.length && !task.runsWithChildren) ||
-      !task.executionConversationId ||
-      !this.engine.conversations.require(task.executionConversationId).stewardId
-    )
+      (task.archivedAt !== undefined &&
+        task.archivedAt !== null &&
+        Boolean(task.archivedAt)) ||
+      (task.children?.length !== undefined &&
+        Boolean(task.children?.length) &&
+        task.runsWithChildren !== true) ||
+      task.executionConversationId === undefined ||
+      task.executionConversationId === "" ||
+      (this.engine.conversations.require(task.executionConversationId)
+        .stewardId ?? "") === ""
+    ) {
       throw new Refusal(
         "task_unavailable",
         "This task has no available executor.",
       );
+    }
   }
 
   /** Report `queued` on the execution chat member while an executor run waits
@@ -55,8 +62,13 @@ export class TaskSchedule {
     conversation: ConversationRecord,
     agentId: string,
   ): MemberStatus | undefined {
-    if (!conversation.taskId || conversation.stewardId !== agentId)
+    if (
+      conversation.taskId === undefined ||
+      conversation.taskId === "" ||
+      conversation.stewardId !== agentId
+    ) {
       return undefined;
+    }
     const open = this.runs
       .openOf(conversation.taskId)
       .find(
@@ -74,37 +86,47 @@ export class TaskSchedule {
   ): ConversationSchedule | undefined {
     const { stewardId, id: conversationId } = conversation;
     const reviewId =
-      conversation.scope === "task" && !conversation.taskId
+      conversation.scope === "task" &&
+      (conversation.taskId === undefined || conversation.taskId === "")
         ? this.reviews.owner(conversation.id)
         : undefined;
     const taskId = conversation.taskId ?? reviewId;
-    if (!taskId) return;
+    if (taskId === undefined || taskId === "") {
+      return;
+    }
     return {
       owner: { kind: "task", id: taskId },
       mentions: (requested) => {
-        if (requested.some((id) => id !== stewardId))
+        if (requested.some((id) => id !== stewardId)) {
           throw new Refusal(
             "task_executor_only",
             "Only the task executor can answer here.",
           );
+        }
         return [];
       },
       record: (write) => {
-        if (reviewId)
+        if (reviewId !== undefined && reviewId !== "") {
           throw new Refusal(
             "task_executor_only",
             "Send messages to the main task.",
           );
+        }
         this.#requireExecutor(taskId);
         const message = this.board.recordMessage(taskId, USER, write);
-        if (message.data.delivery !== "queue")
+        if (message.data.delivery !== "queue") {
           this.runner.preemptReview(taskId);
+        }
         return message;
       },
-      pump: () => this.runner.pump(),
+      pump: () => {
+        this.runner.pump();
+      },
       stop: (reply) => {
         const runId = taskMessageMeta(reply.data).taskRunId;
-        if (runId !== null) this.runner.interrupt(taskId, runId);
+        if (runId !== null) {
+          this.runner.interrupt(taskId, runId);
+        }
       },
       reported: (reply) => taskMessageMeta(reply.data).taskReport,
       recovers: (reply) => {
@@ -117,8 +139,12 @@ export class TaskSchedule {
         const interruptedIds: string[] = [];
         const open = this.runs.openOf(taskId);
         // A dependency pause preserves pending inputs without an open executor run.
-        if (!reviewId && !open.some((run) => run.agentId === null))
+        if (
+          (reviewId === undefined || reviewId === "") &&
+          !open.some((run) => run.agentId === null)
+        ) {
           this.engine.queue.clear({ taskId, agentId: null });
+        }
         for (const run of open) {
           if (
             run.agentId === null &&
@@ -140,7 +166,9 @@ export class TaskSchedule {
       busy: () => this.runs.openOf(taskId).some((run) => run.agentId === null),
       retried: (failed) => {
         const failedRunId = taskMessageMeta(failed.data).taskRunId;
-        if (failedRunId === null) return false;
+        if (failedRunId === null) {
+          return false;
+        }
         const runs = this.runs
           .ofTask(taskId)
           .filter((run) => run.agentId === null);
@@ -148,12 +176,14 @@ export class TaskSchedule {
         return at >= 0 && at < runs.length - 1;
       },
       retry: (failed, source) => {
-        if (reviewId)
+        if (reviewId !== undefined && reviewId !== "") {
           throw new Refusal("task_executor_only", "Retry the main task.");
+        }
         this.#requireExecutor(taskId);
         const meta = taskMessageMeta(failed.data);
-        if (meta.taskRunId === null)
+        if (meta.taskRunId === null) {
           throw new Refusal("task_unavailable", "The task is unavailable.");
+        }
         const inputs =
           meta.inputIds.length > 0
             ? meta.inputIds.map((id) => {
@@ -162,11 +192,12 @@ export class TaskSchedule {
                   !row ||
                   row.conversationId !== conversationId ||
                   row.kind !== "message"
-                )
+                ) {
                   throw new Refusal(
                     "unknown_message",
                     "An input of this turn is missing.",
                   );
+                }
                 return row;
               })
             : [source];

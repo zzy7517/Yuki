@@ -1,6 +1,6 @@
 import type { TaskWorkspaceResults } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
-import { op } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { op } from "@yuki/host-core/wire";
 import type { TaskTerminals } from "./terminal";
 import { ptyBackend } from "../terminal/pty";
 import { workspaceOwner, type directoryFor } from "./workspace-owner";
@@ -17,7 +17,9 @@ export function registerTerminalOps(
   terminals: TaskTerminals,
   panelDirectory: ReturnType<typeof directoryFor>,
 ): void {
-  if (!ptyBackend()) return;
+  if (!ptyBackend()) {
+    return;
+  }
   offs.push(
     op(
       wire,

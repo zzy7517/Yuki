@@ -29,7 +29,9 @@ export function resolveAssignee(
   agents: Pick<Agents, "get" | "list">,
 ): string | undefined {
   const wanted = assignee?.trim() ?? "";
-  if (wanted === "") return undefined;
+  if (wanted === "") {
+    return undefined;
+  }
 
   const all = agents.list();
   const listed = (): string =>
@@ -38,18 +40,23 @@ export function resolveAssignee(
       : `the agents are: ${formatAgents(all)}`;
 
   const byId = agents.get(wanted);
-  if (byId !== undefined) return byId.id;
+  if (byId !== undefined) {
+    return byId.id;
+  }
 
   let named = all.filter((a) => a.name.trim() === wanted);
   if (named.length === 0) {
     const folded = wanted.toLowerCase();
     named = all.filter((a) => a.name.trim().toLowerCase() === folded);
   }
-  if (named.length === 1) return named[0]!.id;
-  if (named.length > 1)
+  if (named.length === 1) {
+    return named[0]!.id;
+  }
+  if (named.length > 1) {
     throw new Error(
       `more than one agent is called "${wanted}"; name the assignee by id: ${named.map((a) => a.id).join(", ")}`,
     );
+  }
 
   throw new Error(
     `no agent is "${wanted}" (assignee is an agent's name or id); ${listed()}`,

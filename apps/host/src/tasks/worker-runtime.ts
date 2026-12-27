@@ -9,11 +9,13 @@ import {
   type TaskDispatchTiersConfig,
   isAgentRuntime,
   isThinkingLevel,
+  type TaskBugReviewSpec,
+  type AgentView,
 } from "@yuki/client-contracts";
-import type { TaskBugReviewSpec } from "@yuki/client-contracts";
-import type { AgentSnapshot } from "../agents";
+
+import { type AgentSnapshot, type Agents, scopedModel } from "../agents";
 import { resolveAssignee } from "./assignee";
-import { type Agents, scopedModel } from "../agents";
+
 import type { Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 
@@ -113,24 +115,28 @@ export function dispatchToolsFor(
 
 export function dispatchText(dispatch: TaskDispatch): string {
   const runtime = `runtime=${dispatch.runtime}, model=${dispatch.model ?? "default"}, thinkingLevel=${dispatch.thinkingLevel ?? "default"}`;
-  return dispatch.agentName
+  return dispatch.agentName !== undefined && dispatch.agentName !== ""
     ? `tier=${dispatch.tier} → agent=${dispatch.agentName} (${runtime})`
     : `tier=${dispatch.tier} → ${runtime}`;
 }
 
 export function withSkills(description: string, input: Input): string {
   const skills = input.skills;
-  if (skills === undefined) return description;
+  if (skills === undefined) {
+    return description;
+  }
   if (
     !Array.isArray(skills) ||
     !skills.every(
-      (item) => typeof item === "string" && item.trim() && !/[\r\n]/.test(item),
+      (item) =>
+        typeof item === "string" && item.trim() && !/[\r\n]/u.test(item),
     )
-  )
+  ) {
     throw new Error("skills must be a list of skill names");
+  }
   const names = [...new Set(skills.map((item) => item.trim()))];
   return names.length
-    ? description + "\n\nUse these skills for this task: " + names.join(", ")
+    ? `${description}\n\nUse these skills for this task: ${names.join(", ")}`
     : description;
 }
 
@@ -247,7 +253,12 @@ async function drawTier(
           agent.thinkingLevel !== null && isThinkingLevel(agent.thinkingLevel)
             ? agent.thinkingLevel
             : null,
-        ...(!isNamed && agent.profileId ? { profileId: agent.profileId } : {}),
+        ...(!isNamed &&
+        agent.profileId !== undefined &&
+        agent.profileId !== null &&
+        agent.profileId !== ""
+          ? { profileId: agent.profileId }
+          : {}),
         ...(isNamed ? { agentId: agent.id, agentName: agent.name } : {}),
       });
     } else {
@@ -255,12 +266,18 @@ async function drawTier(
       const runtimeUsable =
         available.has(candidate.runtime) ||
         (Boolean(candidate.profileId) && installed.has(candidate.runtime));
-      if (!runtimeUsable) continue;
+      if (!runtimeUsable) {
+        continue;
+      }
       availableChoices.push({
         runtime: candidate.runtime,
         model: modelId(candidate.runtime, candidate.model),
         thinkingLevel: candidate.thinkingLevel ?? null,
-        ...(candidate.profileId ? { profileId: candidate.profileId } : {}),
+        ...(candidate.profileId !== undefined &&
+        candidate.profileId !== null &&
+        candidate.profileId !== ""
+          ? { profileId: candidate.profileId }
+          : {}),
       });
     }
   }
@@ -282,9 +299,17 @@ async function drawTier(
     runtime: picked.runtime,
     model: picked.model,
     thinkingLevel: picked.thinkingLevel,
-    ...(picked.profileId ? { profileId: picked.profileId } : {}),
-    ...(picked.agentId ? { agentId: picked.agentId } : {}),
-    ...(picked.agentName ? { agentName: picked.agentName } : {}),
+    ...(picked.profileId !== undefined &&
+    picked.profileId !== null &&
+    picked.profileId !== ""
+      ? { profileId: picked.profileId }
+      : {}),
+    ...(picked.agentId !== undefined && picked.agentId !== ""
+      ? { agentId: picked.agentId }
+      : {}),
+    ...(picked.agentName !== undefined && picked.agentName !== ""
+      ? { agentName: picked.agentName }
+      : {}),
   };
 }
 
@@ -292,14 +317,16 @@ function bindDispatch(
   bindings: Pick<RuntimeBindings, "resolve">,
   dispatch: TaskDispatch,
   machineId: string,
-) {
+): Promise<AgentView> {
   const { runtime, model, thinkingLevel, profileId } = dispatch;
   return bindings.resolve({
     runtime,
     model,
     thinkingLevel,
     machineId,
-    ...(profileId ? { profileId } : {}),
+    ...(profileId !== undefined && profileId !== null && profileId !== ""
+      ? { profileId }
+      : {}),
   });
 }
 
@@ -324,25 +351,32 @@ export function workerRuntime(
       assertExclusiveTier(input);
     }
     if (typeof input.assignee === "string" && input.assignee.trim()) {
-      if (input.runtime !== undefined || input.thinkingLevel !== undefined)
+      if (input.runtime !== undefined || input.thinkingLevel !== undefined) {
         throw new Error("Use either a runtime configuration or an assignee.");
+      }
       if (input.model === undefined) {
         return undefined;
       }
       const id = resolveAssignee(input.assignee, agents);
-      if (!id || bindings.has(id))
+      if (id === undefined || id === "" || bindings.has(id)) {
         throw new Error(
           "Use either a runtime or a named assignee to configure this model.",
         );
+      }
       const named = agents.require(id);
       const raw = typeof input.model === "string" ? input.model.trim() : "";
-      if (!raw) throw new Error("Invalid model");
+      if (!raw) {
+        throw new Error("Invalid model");
+      }
       return {
         id,
         modelOverride: scopedModel(named, modelId(named.runtime, raw)),
       };
     }
-    const project = projectId ? projects.get(projectId) : undefined;
+    const project =
+      projectId !== null && projectId !== ""
+        ? projects.get(projectId)
+        : undefined;
     const requestedMachine =
       typeof input.machine === "string" && input.machine.trim() !== ""
         ? input.machine.trim()
@@ -375,34 +409,42 @@ export function workerRuntime(
         project !== undefined &&
         targetMachineId === null &&
         project.mode === "git"
-      )
+      ) {
         throw new Error(
           `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
         );
+      }
       if (
         project !== undefined &&
         defaultMachine !== null &&
         targetMachineId !== null &&
         defaultMachine !== targetMachineId
-      )
+      ) {
         throw new Error(
           "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
         );
+      }
       return leaderRole ? { id: base } : undefined;
     }
     if (!project || project.kind !== "project" || project.archived) {
-      if (hasTier) requestedTier(input, routing?.read() ?? {});
+      if (hasTier) {
+        requestedTier(input, routing?.read() ?? {});
+      }
       throw new Error("Choose an active project for the Worker.");
     }
     if (targetMachineId === null) {
-      if (hasTier) requestedTier(input, routing?.read() ?? {});
+      if (hasTier) {
+        requestedTier(input, routing?.read() ?? {});
+      }
       throw new Error(
         `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
       );
     }
     if (hasTier) {
       const tier = requestedTier(input, routing?.read(targetMachineId) ?? {});
-      if (!routing) throw invalidTier({});
+      if (!routing) {
+        throw invalidTier({});
+      }
       const dispatch = await drawTier(
         routing,
         agents,
@@ -411,12 +453,14 @@ export function workerRuntime(
         targetMachineId,
         tier,
       );
-      const agentId = dispatch.agentId
-        ? dispatch.agentId
-        : (await bindDispatch(bindings, dispatch, targetMachineId)).id;
+      const agentId =
+        dispatch.agentId !== undefined && dispatch.agentId !== ""
+          ? dispatch.agentId
+          : (await bindDispatch(bindings, dispatch, targetMachineId)).id;
       const latest = projects.get(project.id);
-      if (!latest || latest.archived)
+      if (!latest || latest.archived) {
         throw new Error("Project changed. Retry the task.");
+      }
       return { id: agentId, dispatch };
     }
     const defaults = agents.require(base);
@@ -425,10 +469,11 @@ export function workerRuntime(
       defaultMachine !== null &&
       defaultMachine !== targetMachineId &&
       input.runtime === undefined
-    )
+    ) {
       throw new Error(
         "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
       );
+    }
     const agent = await resolveExecutorSpec(
       bindings,
       input,
@@ -437,8 +482,9 @@ export function workerRuntime(
       defaultMachine === targetMachineId,
     );
     const latest = projects.get(project.id);
-    if (!latest || latest.archived)
+    if (!latest || latest.archived) {
       throw new Error("Project changed. Retry the task.");
+    }
     return { id: agent.id };
   };
 }
@@ -460,9 +506,12 @@ export const bugReviewProperty = {
 };
 
 export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
-  if (raw === undefined) return;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+  if (raw === undefined) {
+    return;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Invalid bug_review");
+  }
   const input: Record<string, unknown> = Object.fromEntries(
     Object.entries(raw),
   );
@@ -474,24 +523,28 @@ export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
         key !== "tier" &&
         !Object.hasOwn(bugReviewProperty.properties, key),
     )
-  )
+  ) {
     throw new Error(
       "Expected bug_review with enabled: true and an optional executor",
     );
+  }
   const { assignee, tier, runtime, model, thinkingLevel } = input;
-  if (input.maxRounds !== undefined && input.max_rounds !== undefined)
+  if (input.maxRounds !== undefined && input.max_rounds !== undefined) {
     throw new Error("Specify the round limit once");
+  }
   const { max_rounds: rounds = 2, maxRounds = rounds } = input;
-  if (maxRounds !== 1 && maxRounds !== 2)
+  if (maxRounds !== 1 && maxRounds !== 2) {
     throw new Error("Choose one or two review rounds");
+  }
   const spec: TaskBugReviewSpec = { enabled: true, maxRounds };
   if (assignee !== undefined) {
     if (
       typeof assignee !== "string" ||
       !assignee.trim() ||
       [tier, runtime, model, thinkingLevel].some((x) => x !== undefined)
-    )
+    ) {
       throw new Error("Choose only one Bug Review executor");
+    }
     spec.assignee = assignee.trim();
   }
   if (tier !== undefined) {
@@ -501,10 +554,11 @@ export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
       runtime !== undefined ||
       model !== undefined ||
       thinkingLevel !== undefined
-    )
+    ) {
       throw new Error(
         "Choose a review tier without runtime, model or thinkingLevel",
       );
+    }
     spec.tier = selected;
   }
   if (
@@ -512,21 +566,27 @@ export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
     model !== undefined ||
     thinkingLevel !== undefined
   ) {
-    if (typeof runtime !== "string" || !isAgentRuntime(runtime))
+    if (typeof runtime !== "string" || !isAgentRuntime(runtime)) {
       throw new Error("Choose a review runtime");
+    }
     spec.runtime = runtime;
     if (model !== undefined) {
       if (
         typeof model !== "string" ||
         !model.trim() ||
-        (model.includes(":") && !model.startsWith(runtime + ":"))
-      )
+        (model.includes(":") && !model.startsWith(`${runtime}:`))
+      ) {
         throw new Error("Invalid review model");
+      }
       spec.model = model.trim();
     }
     if (thinkingLevel !== undefined) {
-      if (typeof thinkingLevel !== "string" || !isThinkingLevel(thinkingLevel))
+      if (
+        typeof thinkingLevel !== "string" ||
+        !isThinkingLevel(thinkingLevel)
+      ) {
         throw new Error("Invalid review thinking level");
+      }
       spec.thinkingLevel = thinkingLevel;
     }
   }
@@ -558,20 +618,30 @@ export function heterogeneousCandidates<
   main: { id?: string; runtime: string; model?: string | null },
 ): readonly T[] {
   const runtimes = usable.filter((c) => c.runtime !== main.runtime);
-  if (runtimes.length) return runtimes;
+  if (runtimes.length) {
+    return runtimes;
+  }
   const models = usable.filter(
     (c) => modelId(c.runtime, c.model) !== modelId(main.runtime, main.model),
   );
-  if (models.length) return models;
-  if (main.id) {
+  if (models.length) {
+    return models;
+  }
+  if (main.id !== undefined && main.id !== "") {
     const others = usable.filter((c) => c.agentId !== main.id);
-    if (others.length) return others;
+    if (others.length) {
+      return others;
+    }
   }
   return usable;
 }
 
 export function usesDefaultReviewer(spec: TaskBugReviewSpec): boolean {
-  return !spec.assignee && !spec.runtime && !spec.tier;
+  return (
+    (spec.assignee === undefined || spec.assignee === "") &&
+    spec.runtime === undefined &&
+    !spec.tier
+  );
 }
 
 export function reviewResolver(
@@ -591,7 +661,7 @@ export function reviewResolver(
     const target = main.machineId ?? primary;
     // A preference cannot enable a review. Explicit assignments and existing drafts win.
     let savedBinding: ReturnType<Agents["get"]>;
-    if (!keepChoice && usesDefaultReviewer(spec)) {
+    if (keepChoice !== true && usesDefaultReviewer(spec)) {
       const saved = readDefault(target);
       const agent =
         saved && "agentId" in saved ? agents.get(saved.agentId) : undefined;
@@ -607,14 +677,15 @@ export function reviewResolver(
         }
       } else {
         const tier = saved && "tier" in saved ? saved.tier : taskTier;
-        if (tier && routing.read(target)[tier]?.length) {
+        if (tier && Boolean(routing.read(target)[tier]?.length)) {
           spec = { ...spec, tier };
         }
       }
     }
     const named = resolveAssignee(spec.assignee, agents);
-    if (named && bindings.has(named))
+    if (named !== undefined && named !== "" && bindings.has(named)) {
       throw new Error("Choose a named agent or an explicit review runtime");
+    }
     const defaults = { ...main, model: modelOverride ?? main.model };
     const dispatch = spec.tier
       ? frozen?.tier === spec.tier
@@ -632,12 +703,13 @@ export function reviewResolver(
     // A named worker on SSH can use a runtime outside the client's vocabulary.
     // Reuse that registered identity in a separate review session. This grants
     // no authority to name an arbitrary runtime in a tool argument.
-    const registered = named
-      ? agents.require(named)
-      : (savedBinding ??
-        (usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
-          ? main
-          : undefined));
+    const registered =
+      named !== undefined && named !== ""
+        ? agents.require(named)
+        : (savedBinding ??
+          (usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
+            ? main
+            : undefined));
     const pickedAgent =
       dispatch?.agentId !== undefined
         ? agents.get(dispatch.agentId)
@@ -658,12 +730,16 @@ export function reviewResolver(
             defaults,
             target,
             // An explicit runtime uses its own defaults, even when it matches the Worker.
-            !spec.runtime,
+            spec.runtime === undefined,
           ));
-    if (reviewer.systemRole || (reviewer.machineId ?? primary) !== target)
+    if (reviewer.systemRole || (reviewer.machineId ?? primary) !== target) {
       throw new Error("Choose an ordinary reviewer on the task's machine");
+    }
     return {
-      spec: named ? { ...spec, assignee: named } : spec,
+      spec:
+        named !== undefined && named !== ""
+          ? { ...spec, assignee: named }
+          : spec,
       agentId: reviewer.id,
       label: dispatch ? dispatchText(dispatch) : reviewer.name,
       dispatch,
@@ -681,16 +757,21 @@ export async function resolveExecutorSpec(
   >,
   targetMachineId: string,
   inheritDefaults: boolean,
-) {
-  const read = (key: string) => {
+): Promise<AgentView> {
+  const read = (key: string): string | undefined => {
     const value = input[key];
-    if (value === undefined) return;
-    if (typeof value !== "string" || !value.trim())
+    if (value === undefined) {
+      return;
+    }
+    if (typeof value !== "string" || !value.trim()) {
       throw new Error("Invalid " + key);
+    }
     return value.trim();
   };
   const runtime = read("runtime") ?? defaults.runtime;
-  if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
+  if (!isAgentRuntime(runtime)) {
+    throw new Error("Unknown runtime");
+  }
   const useDefault = runtime === defaults.runtime && inheritDefaults;
   const model =
     modelId(runtime, read("model")) ?? (useDefault ? defaults.model : null);
@@ -698,8 +779,9 @@ export async function resolveExecutorSpec(
     read("thinkingLevel") ??
     (useDefault && model === defaults.model ? defaults.thinkingLevel : null);
   const profileId = useDefault ? (defaults.profileId ?? null) : null;
-  if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
+  if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
     throw new Error("Unknown thinking level");
+  }
   return bindings.resolve({
     runtime,
     machineId: targetMachineId,

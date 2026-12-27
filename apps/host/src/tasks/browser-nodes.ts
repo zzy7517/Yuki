@@ -62,8 +62,8 @@ import type {
 } from "@yuki/remote-protocol";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
-import type { Wire } from "../pipe/wire-service";
-import { Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Refusal } from "@yuki/host-core/wire";
 
 export const DEFAULT_MAX_TABS_PER_SCOPE = 5;
 export const DEFAULT_MAX_TOTAL_TABS = 16;

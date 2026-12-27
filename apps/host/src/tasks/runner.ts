@@ -1126,8 +1126,16 @@ export class TaskRunner implements TaskRuns {
    * Throws what the model is told; `undone` completes the sentence.
    */
   requireGoing(run: RunRecord, undone: string): void {
-    const going = isExecutingRunStatus(run.status);
-    if (going && this.#live.get(run.id)?.stopped === undefined) return;
+    const live = this.#live.get(run.id);
+    const current = this.#deps.runs.get(run.id);
+    if (
+      live &&
+      live.stopped === undefined &&
+      current &&
+      isExecutingRunStatus(current.status)
+    ) {
+      return;
+    }
     throw new Error(stopped(undone));
   }
 

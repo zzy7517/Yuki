@@ -7,12 +7,10 @@
  * Refresh authorization after runtime discovery and before writing a proposal.
  */
 import type { WorkerRuntime } from "./worker-runtime";
-import type {
-  BoardTaskDetail,
-  BoardTaskView,
-  TaskDraftData,
-} from "@yuki/client-contracts";
 import {
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type TaskDraftData,
   askedDelivery,
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
@@ -20,6 +18,7 @@ import {
   leaderCommentData,
   TASK_STATUSES,
 } from "@yuki/client-contracts";
+
 import type { HostTool } from "@botiverse/oar/mcp";
 import { failure, schema, stringOf } from "./tool-input";
 import { requireTask } from "./graph";
@@ -44,8 +43,8 @@ import type { TaskRunner } from "./runner";
 import type { InboxKind, TaskInbox } from "./inbox";
 import { archivedNote } from "./archived";
 import { resolveAssignee } from "./assignee";
-import type { TaskProposals } from "./proposals";
 import {
+  type TaskProposals,
   PROPOSAL_CONSTRAINTS_RULE,
   projectsOf,
   proposalSaid,
@@ -54,7 +53,8 @@ import {
   proposalStart,
   proposalExecution,
 } from "./proposals";
-import { executorOf } from "./store";
+
+import { executorOf, type TaskRecord } from "./store";
 import {
   ago,
   leaderRole,
@@ -81,7 +81,10 @@ import {
   type SessionLocationDeps,
 } from "./locate-session";
 import { readingTool } from "./tools";
-import { checkChainDepthBudget } from "./worker-messages";
+import {
+  checkChainDepthBudget,
+  type ChainDepthBudgetCheck,
+} from "./worker-messages";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
@@ -230,9 +233,12 @@ function stringsOf(
   key: string,
 ): string[] {
   const value = input[key];
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every((one) => typeof one === "string"))
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value) || !value.every((one) => typeof one === "string")) {
     throw new Error(`${key} is a list of task numbers or ids`);
+  }
   return (value as string[])
     .map((one) => one.trim())
     .filter((one) => one !== "");
@@ -270,27 +276,32 @@ export function conversationTools(
       typeof who.conversationId === "function"
         ? who.conversationId()
         : who.conversationId;
-    if (id === null) return undefined;
+    if (id === null) {
+      return undefined;
+    }
     return conversations.get(id);
   };
-  const conversation = () => {
+  const conversation = (): ConversationRecord => {
     const id =
       typeof who.conversationId === "function"
         ? who.conversationId()
         : who.conversationId;
-    if (id === null)
+    if (id === null) {
       throw new Error(
         who.projectId === undefined
           ? "no turn of this session is under way, so there is no chat for this to act in"
           : "this project has no chat yet, so there is nowhere for this to go: it needs a chat of the project",
       );
+    }
     const found = conversations.get(id);
-    if (found === undefined)
+    if (found === undefined) {
       throw new Error("this conversation is gone, so there is nothing to ask");
-    if (found.archived)
+    }
+    if (found.archived) {
       throw new Error(
         "this conversation is archived, so nothing new goes on it",
       );
+    }
     return found;
   };
   /**
@@ -304,10 +315,11 @@ export function conversationTools(
     const found = maybeConversation();
     if (found !== undefined) {
       // As it always was for a chat's tools: an archived chat is read nothing.
-      if (found.archived)
+      if (found.archived) {
         throw new Error(
           "this conversation is archived, so nothing new goes on it",
         );
+      }
       return {
         conversation: found,
         project: deps.projects.get(found.projectId),
@@ -317,10 +329,11 @@ export function conversationTools(
       who.projectId === undefined
         ? undefined
         : deps.projects.get(who.projectId);
-    if (project === undefined)
+    if (project === undefined) {
       throw new Error(
         "no turn of this session is under way, so there is nothing for this to act in",
       );
+    }
     return { conversation: undefined, project };
   };
   const nameOf = (agentId: string): string =>
@@ -370,7 +383,7 @@ export function conversationTools(
       chatContext: true,
     });
 
-  const ledProjects = () => {
+  const ledProjects = (): ProjectRecord[] | undefined => {
     const at = place();
     return projectsLedBy(
       {
@@ -382,12 +395,16 @@ export function conversationTools(
       deps.projects.list(),
     );
   };
-  const authorize = (projectId: string | null) => {
+  const authorize = (projectId: string | null): void => {
     const led = ledProjects();
-    if (!led || projectId === null) return;
-    if (led.some((one) => one.id === projectId)) return;
+    if (!led || projectId === null) {
+      return;
+    }
+    if (led.some((one) => one.id === projectId)) {
+      return;
+    }
     const target = deps.projects.get(projectId);
-    if (target?.archived) {
+    if (target?.archived === true) {
       throw new Error(
         `Project "${target.name}" is archived; unarchive it before managing its tasks`,
       );
@@ -491,12 +508,18 @@ export function conversationTools(
     const on = (task.waitingOn ?? [])
       .map((one) => `#${one.number} (${one.status})`)
       .join(", ");
-    if (task.queueReason === "task_busy")
+    if (task.queueReason === "task_busy") {
       return "waits for its own earlier run to end";
-    if (task.queueReason === "machine_offline")
+    }
+    if (task.queueReason === "machine_offline") {
       return "waits for its machine to come online";
-    if (on !== "") return `waits for ${on}`;
-    if (task.status === "blocked") return "blocked";
+    }
+    if (on !== "") {
+      return `waits for ${on}`;
+    }
+    if (task.status === "blocked") {
+      return "blocked";
+    }
     return "";
   };
 
@@ -517,7 +540,7 @@ export function conversationTools(
         ? undefined
         : conversations.get(task.conversationId);
     const run =
-      task.subtasks != null && !task.runsWithChildren
+      task.subtasks != null && task.runsWithChildren !== true
         ? "does not run itself: its status is its subtasks'"
         : task.runStatus === null
           ? "never run"
@@ -623,34 +646,39 @@ export function conversationTools(
           scope !== "project" &&
           scope !== "leading" &&
           scope !== "all"
-        )
+        ) {
           throw new Error(
             `scope is conversation, project, leading or all, not ${JSON.stringify(scope)}`,
           );
-        if (scope === "conversation" && chatless)
+        }
+        if (scope === "conversation" && chatless) {
           throw new Error(
             "this turn speaks as no chat, so there are no chat's tasks here: use scope project",
           );
+        }
         const view = stringOf(input, "view");
-        if (view !== undefined && view !== "open")
+        if (view !== undefined && view !== "open") {
           throw new Error(
             `view is "open", or left out for the plain list, not ${JSON.stringify(view)}`,
           );
+        }
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const assignee =
           asked === "" ? undefined : resolveAssignee(asked, agents);
-        if (asked !== "" && assignee === undefined)
+        if (asked !== "" && assignee === undefined) {
           throw new Error(`no agent is ${asked}`);
+        }
         const search = (stringOf(input, "search") ?? "").trim().toLowerCase();
         const status = stringOf(input, "status")?.trim();
         if (
           status !== undefined &&
           status !== "" &&
           !(TASK_STATUSES as readonly string[]).includes(status)
-        )
+        ) {
           throw new Error(
             `status is ${TASK_STATUSES.join(", ")}, not ${JSON.stringify(status)}`,
           );
+        }
         const wantedStatus =
           status === undefined || status === "" ? undefined : status;
         // Explicitly asking for done or cancelled includes closed tasks without needing a second flag.
@@ -658,10 +686,11 @@ export function conversationTools(
           input.include_closed === true ||
           wantedStatus === "done" ||
           wantedStatus === "cancelled";
-        if (view === "open" && includeClosed)
+        if (view === "open" && includeClosed) {
           throw new Error(
             'view "open" lists work that is not finished: leave include_closed out, and do not ask for done or cancelled',
           );
+        }
         const limit = input.limit;
         if (
           limit !== undefined &&
@@ -669,27 +698,30 @@ export function conversationTools(
             !Number.isInteger(limit) ||
             limit < 1 ||
             limit > 100)
-        )
+        ) {
           throw new Error("limit is a whole number from 1 to 100");
+        }
         const cursor = stringOf(input, "cursor")?.trim();
         const after =
           cursor === undefined || cursor === ""
             ? undefined
-            : Number(cursor.replace(/^#/, ""));
-        if (after !== undefined && (!Number.isInteger(after) || after < 1))
+            : Number(cursor.replace(/^#/u, ""));
+        if (after !== undefined && (!Number.isInteger(after) || after < 1)) {
           throw new Error(
             "cursor is the number a page of this list ended with",
           );
+        }
 
         // Whose list this is. A Leader sees whole projects, by the role it has in this turn and
         // no other (`projectsLedBy`): the host says, never the model.
         const led = ledProjects();
-        if (scope === "leading" && led === undefined)
+        if (scope === "leading" && led === undefined) {
           throw new Error(
             at.project?.kind === "project"
               ? `a project has no Leader of its own, and you are not the global Leader in this turn: scope conversation, project or all is what you have`
               : "you are not the global Leader in this chat. Scope conversation or all is what you have",
           );
+        }
         const mine = at.conversation?.projectId ?? at.project?.id;
         const waiting = deps.waitingOnUser;
         // Without the usage briefs: no line here says them, and a Leader pages through them all.
@@ -700,37 +732,49 @@ export function conversationTools(
           usage: false,
         });
         const matching = all.filter((task) => {
-          if (led && !led.some((one) => one.id === task.projectId))
+          if (led && !led.some((one) => one.id === task.projectId)) {
             return false;
+          }
           if (
             scope === "conversation" &&
             task.conversationId !== at.conversation?.id
-          )
+          ) {
             return false;
+          }
           if (
             scope === "project" &&
             !projectsOf(task).some((id) => id === mine)
-          )
+          ) {
             return false;
+          }
           if (
             scope === "leading" &&
             !led!.some((one) => one.id === task.projectId)
-          )
+          ) {
             return false;
+          }
           if (view === "open") {
             // Not finished, and not put away: neither is work under way.
-            if (task.archivedAt != null || standingOf(task) === undefined)
+            if (task.archivedAt != null || standingOf(task) === undefined) {
               return false;
+            }
           } else {
-            if (!includeClosed && task.status === "done") return false;
-            if (!includeClosed && task.status === "cancelled") return false;
+            if (!includeClosed && task.status === "done") {
+              return false;
+            }
+            if (!includeClosed && task.status === "cancelled") {
+              return false;
+            }
           }
-          if (wantedStatus !== undefined && task.status !== wantedStatus)
+          if (wantedStatus !== undefined && task.status !== wantedStatus) {
             return false;
-          if (assignee !== undefined && executorOf(task) !== assignee)
+          }
+          if (assignee !== undefined && executorOf(task) !== assignee) {
             return false;
-          if (search !== "" && !task.title.toLowerCase().includes(search))
+          }
+          if (search !== "" && !task.title.toLowerCase().includes(search)) {
             return false;
+          }
           return true;
         });
         // A page is read newest first by number, which never moves; the first page of a paged
@@ -745,17 +789,21 @@ export function conversationTools(
             : sorted.filter((task) => task.number < after);
         const tasks = rest.slice(0, typeof limit === "number" ? limit : 20);
         if (tasks.length === 0) {
-          if (scope === "project" && isGeneralChat())
+          if (scope === "project" && isGeneralChat()) {
             return 'This chat is not bound to a project; use scope "conversation" or "all".';
-          if (after !== undefined)
+          }
+          if (after !== undefined) {
             return "Nothing comes after that cursor: the list is read to its end.";
+          }
           return "There is no task like that on the board.";
         }
         const more = rest.length - tasks.length;
         const last = tasks[tasks.length - 1]!.number;
         if (view !== "open") {
           const plain = `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${tasks.map(line).join("\n")}`;
-          if (more === 0) return plain;
+          if (more === 0) {
+            return plain;
+          }
           return paged
             ? `${plain}\n(${more} more not shown: call again with cursor "${last}" to read on.)`
             : `${plain}\n(${more} more match and are not listed: call again with view "open" to read them page by page.)`;
@@ -847,7 +895,7 @@ export function conversationTools(
   const archivedNotice = archivedNote(board, nameOf);
 
   /** The task a name or number stands for, or a refusal naming it. */
-  const taskOf = (asked: string) => {
+  const taskOf = (asked: string): TaskRecord => {
     const task = requireTask(asked, board.find(asked.trim()));
     authorize(task.projectId);
     return task;
@@ -869,13 +917,13 @@ export function conversationTools(
     inputSchema: proposalSchema("chat"),
     async handler(input) {
       try {
-        const currentChat = conversation();
-        const budget =
+        const source = conversation().id;
+        const turnMessageId = deps.turnOf?.(who.agentId, source);
+        const currentBudget = (): ChainDepthBudgetCheck | undefined =>
           deps.turnChainDepth === undefined
             ? undefined
-            : checkChainDepthBudget(
-                deps.turnChainDepth(who.agentId, currentChat.id),
-              );
+            : checkChainDepthBudget(deps.turnChainDepth(who.agentId, source));
+        currentBudget();
         const { title, description, askedAssignee, askedProject } =
           proposalText(input, "chat");
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
@@ -889,16 +937,18 @@ export function conversationTools(
             if (
               parentProjects.length > 0 &&
               !parentProjects.includes(targetProject.id)
-            )
+            ) {
               throw new Error(
                 `#${parent.number} works in another project; omit project for a subtask or pick a parent in ${targetProject.name}`,
               );
+            }
           }
         } else if (parent === undefined && isGeneralChat()) {
-          if (codeProjects().length > 0)
+          if (codeProjects().length > 0) {
             throw new Error(
               "this chat is not bound to a project; call list_projects and ask the user which code project to pass in `project`. Never guess.",
             );
+          }
           throw new Error(
             "this chat is not bound to a project and this host has no code projects yet; add a project before creating a task",
           );
@@ -910,7 +960,6 @@ export function conversationTools(
           targetProject?.id ??
           (parent ? projectsOf(parent)[0] : boundProject()?.id) ??
           null;
-        const source = conversation().id;
         const selected = await deps.workerRuntime?.(
           input,
           projectId,
@@ -918,10 +967,21 @@ export function conversationTools(
           leaderAtOpen,
           parent?.machineId ?? undefined,
         );
-        const checkSource = () => {
-          if (role() !== leaderAtOpen || conversation().id !== source)
+        const checkSource = (): ChainDepthBudgetCheck | undefined => {
+          if (role() !== leaderAtOpen || conversation().id !== source) {
             throw new Error("Leader changed. Retry in a new turn.");
-          if (projectId) authorize(projectId);
+          }
+          if (deps.turnOf?.(who.agentId, source) !== turnMessageId) {
+            throw new Error("The originating turn ended. Retry in a new turn.");
+          }
+          if (projectId !== null && projectId !== "") {
+            authorize(projectId);
+            const project = deps.projects.get(projectId);
+            if (!project || project.archived || project.kind !== "project") {
+              throw new Error("Project changed. Retry the task.");
+            }
+          }
+          return currentBudget();
         };
         checkSource();
         const assignee =
@@ -933,16 +993,21 @@ export function conversationTools(
           parent === undefined ? targetProject?.id : undefined,
         );
         const start = proposalStart(input);
-        if (start.base?.startsWith("#") && ledProjects()) taskOf(start.base);
+        if (start.base?.startsWith("#") === true && ledProjects()) {
+          taskOf(start.base);
+        }
         const seenDeps = new Set<string>();
         const dependsOn: { taskId: string; requireDone: boolean }[] = [];
         for (const askedDep of stringsOf(input, "depends_on")) {
           const task = taskOf(askedDep);
-          if (parent !== undefined && task.id === parent.id)
+          if (parent !== undefined && task.id === parent.id) {
             throw new Error(
               `#${task.number} cannot be both the parent and something this task waits for`,
             );
-          if (seenDeps.has(task.id)) continue;
+          }
+          if (seenDeps.has(task.id)) {
+            continue;
+          }
           seenDeps.add(task.id);
           dependsOn.push({ taskId: task.id, requireDone: false });
         }
@@ -963,13 +1028,8 @@ export function conversationTools(
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
-          ...(budget === undefined ? {} : { chainDepth: budget.nextDepth }),
           beforeCreate: checkSource,
-          ...(deps.turnOf === undefined
-            ? {}
-            : {
-                turnMessageId: deps.turnOf(who.agentId, conversation().id),
-              }),
+          turnMessageId,
         });
         const said = proposalSaid({
           written,
@@ -979,9 +1039,9 @@ export function conversationTools(
           ...(parent === undefined ? {} : { subtaskOf: parent }),
           sayDraftWaits: true,
         });
-        return budget?.reminder === undefined
+        return written.reminder === undefined
           ? said
-          : `${said}\n${budget.reminder}`;
+          : `${said}\n${written.reminder}`;
       } catch (error) {
         return failure(error);
       }
@@ -1017,7 +1077,9 @@ export function conversationTools(
         const currentChat = conversation();
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
-        if (body.trim() === "") throw new Error("a comment needs some text");
+        if (body.trim() === "") {
+          throw new Error("a comment needs some text");
+        }
         const asked = askedDelivery(stringOf(input, "delivery"));
         const budget =
           asked === "record" || deps.turnChainDepth === undefined
@@ -1051,39 +1113,51 @@ export function conversationTools(
   };
 
   const inboxOf = (): TaskInbox => {
-    if (deps.inbox === undefined) throw new Error("This host has no inbox.");
+    if (deps.inbox === undefined) {
+      throw new Error("This host has no inbox.");
+    }
     return deps.inbox;
   };
 
   const visibleInbox = () => {
     const led = ledProjects();
-    return (row: { taskId: string | null; conversationId: string | null }) => {
-      if (!led) return true;
-      if (row.taskId) {
+    return (row: {
+      taskId: string | null;
+      conversationId: string | null;
+    }): boolean => {
+      if (!led) {
+        return true;
+      }
+      if (row.taskId !== null && row.taskId !== "") {
         const projectId = board.find(row.taskId)?.projectId ?? null;
         return projectId === null || led.some((one) => one.id === projectId);
       }
-      const projectId = row.conversationId
-        ? conversations.get(row.conversationId)?.projectId
-        : null;
+      const projectId =
+        row.conversationId !== null && row.conversationId !== ""
+          ? conversations.get(row.conversationId)?.projectId
+          : null;
       return led.some((one) => one.id === projectId);
     };
   };
-  const inboxId = (asked: string) => {
-    if (!asked.startsWith("draft:") && !asked.startsWith("report:"))
+  const inboxId = (asked: string): string => {
+    if (!asked.startsWith("draft:") && !asked.startsWith("report:")) {
       return taskOf(asked).id;
-    if (!ledProjects()) return asked;
+    }
+    if (!ledProjects()) {
+      return asked;
+    }
     if (
       !inboxOf()
         .list("all")
         .filter(visibleInbox())
         .some((row) => row.id === asked)
-    )
+    ) {
       throw new Error(
         asked.startsWith("draft:")
           ? "No such draft in this scope"
           : "No such report in this scope",
       );
+    }
     return asked;
   };
 
@@ -1113,18 +1187,22 @@ export function conversationTools(
           view !== "unread" &&
           view !== "archived" &&
           view !== "snoozed"
-        )
+        ) {
           throw new Error("view is open, unread, archived or snoozed");
+        }
         const kind = stringOf(input, "kind");
         if (
           kind !== undefined &&
           !(INBOX_ITEM_KINDS as readonly string[]).includes(kind)
-        )
+        ) {
           throw new Error(`kind is ${INBOX_ITEM_KINDS.join(", ")}`);
+        }
         const rows = inboxOf()
           .list(view, kind as InboxKind | undefined)
           .filter(visibleInbox());
-        if (rows.length === 0) return "The inbox has nothing like that.";
+        if (rows.length === 0) {
+          return "The inbox has nothing like that.";
+        }
         return rows
           .map((row) => {
             const name =
@@ -1132,12 +1210,14 @@ export function conversationTools(
             const flags = [
               row.unread ? "unread" : "read",
               row.archived ? "archived" : "",
-              row.snoozeUntil ? "snoozed" : "",
+              row.snoozeUntil !== null && Boolean(row.snoozeUntil)
+                ? "snoozed"
+                : "",
               row.woke === "due"
                 ? `snooze ended, ${row.held} update(s) while away`
                 : "",
             ].filter((flag) => flag !== "");
-            return `- ${name}${row.report ? ` (${row.id})` : ""} [${row.kind}, ${flags.join(", ")}] ${row.detail}`;
+            return `- ${name}${row.report === true ? ` (${row.id})` : ""} [${row.kind}, ${flags.join(", ")}] ${row.detail}`;
           })
           .join("\n");
       } catch (error) {
@@ -1187,9 +1267,13 @@ export function conversationTools(
       try {
         const inbox = inboxOf();
         const ids = stringsOf(input, "tasks").map(inboxId);
-        if (ids.length === 0) throw new Error("name the tasks to mark");
+        if (ids.length === 0) {
+          throw new Error("name the tasks to mark");
+        }
         const changed = inbox.markRead(ids, input.unread === true);
-        if (changed.length === 0) return "Nothing in the inbox changed.";
+        if (changed.length === 0) {
+          return "Nothing in the inbox changed.";
+        }
         const word = input.unread === true ? "unread" : "read";
         return `Marked ${changed.length} inbox row${changed.length === 1 ? "" : "s"} ${word}.`;
       } catch (error) {
@@ -1220,10 +1304,14 @@ export function conversationTools(
       try {
         const inbox = inboxOf();
         const ids = stringsOf(input, "tasks").map(inboxId);
-        if (ids.length === 0) throw new Error("name the tasks to archive");
+        if (ids.length === 0) {
+          throw new Error("name the tasks to archive");
+        }
         const changed =
           input.unarchive === true ? inbox.unarchive(ids) : inbox.archive(ids);
-        if (changed.length === 0) return "Nothing in the inbox changed.";
+        if (changed.length === 0) {
+          return "Nothing in the inbox changed.";
+        }
         const word =
           input.unarchive === true ? "back in the inbox" : "archived";
         return `${changed.length} inbox row${changed.length === 1 ? " is" : "s are"} ${word}.`;
@@ -1239,7 +1327,7 @@ export function conversationTools(
     project: boundProject,
     request: () => who.request?.() ?? null,
   };
-  const role = () =>
+  const role = (): "global" | undefined =>
     leaderRole(
       {
         agentId: who.agentId,
@@ -1346,8 +1434,9 @@ export function conversationTools(
     ...tool,
     handler(input, context) {
       try {
-        if (role() !== leaderAtOpen)
+        if (role() !== leaderAtOpen) {
           throw new Error("Leader changed. Retry in a new turn.");
+        }
         return tool.handler(input, context);
       } catch (error) {
         return failure(error);

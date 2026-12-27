@@ -4,11 +4,11 @@ import type {
   InboxSections,
   TaskActor,
 } from "@yuki/client-contracts";
-import { op, publish, Refusal } from "../wire";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import type { TaskBoard } from "./board";
 import type { TaskInbox } from "./inbox";
 import type { TaskQuestions } from "./questions";
-import type { TasksDeps } from "./index";
+import type { TasksDeps } from "./dependencies";
 
 const USER: TaskActor = { kind: "user", agentId: null };
 
@@ -17,29 +17,36 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 /** `inbox.answer`'s response, as the contract has it; a shape it does not have is refused. */
 function responseOf(value: unknown): InboxResponse {
-  if (!isObject(value))
+  if (!isObject(value)) {
     throw new TypeError("inbox.answer: response must be an object");
-  if (value.kind === "none") return { kind: "none" };
+  }
+  if (value.kind === "none") {
+    return { kind: "none" };
+  }
   if (value.kind === "freeform") {
-    if (typeof value.text !== "string")
+    if (typeof value.text !== "string") {
       throw new TypeError("inbox.answer: response.text must be a string");
+    }
     return { kind: "freeform", text: value.text };
   }
-  if (value.kind !== "selection")
+  if (value.kind !== "selection") {
     throw new TypeError(
       "inbox.answer: response.kind is selection, freeform or none",
     );
+  }
   const selections = value.selections;
   if (
     !Array.isArray(selections) ||
     !selections.every((one) => typeof one === "string")
-  )
+  ) {
     throw new TypeError(
       "inbox.answer: response.selections must be a list of strings",
     );
+  }
   const comment = value.comment;
-  if (comment !== undefined && typeof comment !== "string")
+  if (comment !== undefined && typeof comment !== "string") {
     throw new TypeError("inbox.answer: response.comment must be a string");
+  }
   return {
     kind: "selection",
     selections: selections as string[],
@@ -81,15 +88,17 @@ export function registerInboxOps(
             if (
               item.kind === "draft" &&
               !item.archived &&
-              item.messageId &&
-              item.conversationId
+              item.messageId !== null &&
+              item.messageId !== "" &&
+              item.conversationId !== null &&
+              item.conversationId !== ""
             ) {
               const proposal = deps.drafts.pending(
                 item.conversationId,
                 item.messageId,
               );
               const chat = deps.conversations.get(item.conversationId);
-              if (proposal && chat)
+              if (proposal && chat) {
                 return {
                   ...item,
                   ...(chat.archived ||
@@ -97,14 +106,22 @@ export function registerInboxOps(
                     ? {}
                     : { draft: proposal.data }),
                   actorAgentId: proposal.row.agentId,
-                  ...(chat.taskId ? { draftTaskId: chat.taskId } : {}),
+                  ...(chat.taskId !== undefined && chat.taskId !== ""
+                    ? { draftTaskId: chat.taskId }
+                    : {}),
                 };
+              }
             }
-            if (!item.taskId) return item;
+            if (item.taskId === null || item.taskId === "") {
+              return item;
+            }
             const task = taskViews.get(item.taskId);
-            if (!task) return item;
-            if (item.report)
+            if (!task) {
+              return item;
+            }
+            if (item.report === true) {
               return { ...item, title: task.title, status: task.status };
+            }
             const nextAction =
               item.kind === "question"
                 ? "answer_question"
@@ -138,8 +155,10 @@ export function registerInboxOps(
         const id = args.string("id");
         const response = responseOf(args.raw("response"));
         const chat = await deps.chatQuestions.answerListed(id, response);
-        if (chat !== undefined) return chat;
-        return await questions.answer(id, response);
+        if (chat !== undefined) {
+          return chat;
+        }
+        return questions.answer(id, response);
       },
     ),
   );
@@ -162,19 +181,24 @@ export function registerInboxOps(
               .list()
               .some((p) => p.id === task.projectId && !p.archived)) ||
           inbox.review(taskId)?.id !== id
-        )
+        ) {
           throw new Refusal(
             "expired",
             "This delivery is no longer awaiting review.",
           );
+        }
         const decision = args.string("decision");
-        if (decision === "accept")
+        if (decision === "accept") {
           board.update(taskId, { status: "done" }, USER);
-        else if (decision === "return") {
+        } else if (decision === "return") {
           const feedback = args.string("feedback").trim();
-          if (!feedback) throw new Error("Describe the changes needed.");
+          if (!feedback) {
+            throw new Error("Describe the changes needed.");
+          }
           await board.returnForChanges(taskId, feedback, USER);
-        } else throw new Error("Expected accept or return.");
+        } else {
+          throw new Error("Expected accept or return.");
+        }
         return { taskId };
       },
     ),

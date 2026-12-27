@@ -13,7 +13,13 @@ import {
 } from "@yuki/client-contracts";
 import { joinedReplyOf } from "../conversations/joined-replies";
 import type { Timeline } from "../conversations/store";
-import type { Store } from "../store";
+import {
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+  sqlNullableText,
+} from "@yuki/host-core/store";
 import type { TaskRunStore } from "./runs";
 
 /** Rolling window for per-sender burst limits. */
@@ -62,10 +68,13 @@ export interface ChainDepthBudgetCheck {
 export function readChainDepth(
   data: Record<string, unknown> | undefined,
 ): number | undefined {
-  if (data === undefined) return undefined;
-  const raw = data.chainDepth;
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0)
+  if (data === undefined) {
     return undefined;
+  }
+  const raw = data.chainDepth;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    return undefined;
+  }
   return raw;
 }
 
@@ -73,9 +82,13 @@ export function readChainDepth(
 export function readWorkerMessageKind(
   data: Record<string, unknown> | undefined,
 ): WorkerMessageKind | undefined {
-  if (data === undefined) return undefined;
+  if (data === undefined) {
+    return undefined;
+  }
   const raw = data.workerMessageKind;
-  if (raw === "message" || raw === "report" || raw === "question") return raw;
+  if (raw === "message" || raw === "report" || raw === "question") {
+    return raw;
+  }
   return undefined;
 }
 
@@ -130,7 +143,9 @@ export function assertNoReverseMessageWorker(
   targetTaskId: string,
   targetTaskNumber: number,
 ): void {
-  if (!state.messageWorkerSenders.has(targetTaskId)) return;
+  if (!state.messageWorkerSenders.has(targetTaskId)) {
+    return;
+  }
   throw new Error(
     `Reverse message_worker to #${targetTaskNumber} is forbidden in this turn because #${targetTaskNumber} triggered your current turn via message_worker (prevents same-turn ping-pong loops). Record your result with finish_task or comment_task, use report_to_leader if #${targetTaskNumber} is your parent task, or wait for a new human message.`,
   );
@@ -187,7 +202,7 @@ interface SentMessage {
 }
 
 const normalizeBody = (body: string): string =>
-  body.trim().replace(/\s+/g, " ");
+  body.trim().replaceAll(/\s+/gu, " ");
 
 const pairKey = (a: string, b: string): string =>
   a < b ? `${a}\0${b}` : `${b}\0${a}`;
@@ -201,7 +216,7 @@ export class WorkerMessageGuard {
   readonly #records: SentMessage[] = [];
   #nextId = 1;
 
-  constructor(now: () => number = () => Date.now()) {
+  constructor(now: () => number = (): number => Date.now()) {
     this.#now = now;
   }
 
@@ -215,10 +230,11 @@ export class WorkerMessageGuard {
     body: string,
     targetNumber: number,
   ): () => void {
-    if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+    if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES) {
       throw new Error(
         `Worker message is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep messages concise.`,
       );
+    }
 
     const at = this.#now();
     this.#prune(at);
@@ -238,9 +254,13 @@ export class WorkerMessageGuard {
       if (entry.at >= burstCutoff) {
         if (entry.from === sourceTaskId) {
           senderTotal += 1;
-          if (entry.to === targetTaskId) senderToTarget += 1;
+          if (entry.to === targetTaskId) {
+            senderToTarget += 1;
+          }
         }
-        if (entry.to === targetTaskId) targetInbound += 1;
+        if (entry.to === targetTaskId) {
+          targetInbound += 1;
+        }
       }
       if (entry.at >= pairCutoff && entry.pair === pair) {
         pairCount += 1;
@@ -248,35 +268,41 @@ export class WorkerMessageGuard {
           entry.from === sourceTaskId &&
           entry.to === targetTaskId &&
           entry.normalizedBody === normalizedBody
-        )
+        ) {
           duplicateFound = true;
+        }
       }
     }
 
-    if (duplicateFound)
+    if (duplicateFound) {
       throw new Error(
         `Duplicate message to #${targetNumber} was already sent recently; wait for a reply instead of resending.`,
       );
+    }
 
-    if (senderToTarget >= WORKER_MESSAGE_MAX_PER_TARGET)
+    if (senderToTarget >= WORKER_MESSAGE_MAX_PER_TARGET) {
       throw new Error(
         `Rate limit reached: too many messages sent to #${targetNumber} in a short time. Wait before sending another.`,
       );
+    }
 
-    if (senderTotal >= WORKER_MESSAGE_MAX_PER_SENDER)
+    if (senderTotal >= WORKER_MESSAGE_MAX_PER_SENDER) {
       throw new Error(
         "Rate limit reached: too many Worker messages sent in a short time. Wait before sending another.",
       );
+    }
 
-    if (targetInbound >= WORKER_MESSAGE_MAX_INBOUND_PER_TARGET)
+    if (targetInbound >= WORKER_MESSAGE_MAX_INBOUND_PER_TARGET) {
       throw new Error(
         `Rate limit reached: #${targetNumber} has received too many messages in a short time. Wait before sending another.`,
       );
+    }
 
-    if (pairCount >= WORKER_MESSAGE_MAX_PAIR_EXCHANGES)
+    if (pairCount >= WORKER_MESSAGE_MAX_PAIR_EXCHANGES) {
       throw new Error(
         `Ping-pong limit reached between this task and #${targetNumber}. Pause messaging to avoid a loop; use get_task or ask_user if coordination is still needed.`,
       );
+    }
 
     const id = this.#nextId++;
     this.#records.push({
@@ -290,7 +316,9 @@ export class WorkerMessageGuard {
 
     return () => {
       const index = this.#records.findIndex((entry) => entry.id === id);
-      if (index !== -1) this.#records.splice(index, 1);
+      if (index !== -1) {
+        this.#records.splice(index, 1);
+      }
     };
   }
 
@@ -298,13 +326,16 @@ export class WorkerMessageGuard {
     const cutoff =
       now -
       Math.max(WORKER_MESSAGE_BURST_WINDOW_MS, WORKER_MESSAGE_PAIR_WINDOW_MS);
-    while (this.#records.length > 0 && this.#records[0]!.at < cutoff)
+    while (this.#records.length > 0 && this.#records[0]!.at < cutoff) {
       this.#records.shift();
+    }
   }
 }
 
 function parseJsonRecord(raw: string | undefined): Record<string, unknown> {
-  if (!raw) return {};
+  if (raw === undefined || raw === "") {
+    return {};
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     return typeof parsed === "object" &&
@@ -335,12 +366,8 @@ function collectTurnInputs(
 ): TurnOrchestrationInput[] {
   const byId = new Map(initial.map((entry) => [entry.id, entry] as const));
   if (agentId !== null) {
-    for (const row of store.all<{
-      id: string;
-      seq: number;
-      author: string;
-      data: string;
-    }>(
+    for (const row of store.readAll(
+      rowOf({ id: sqlText, seq: sqlNumber, author: sqlText, data: sqlText }),
       `SELECT id, seq, author, data FROM message
         WHERE conversation_id = ? AND seq >= ?
           AND ${HAS_JOINED_REPLIES_SQL}
@@ -383,12 +410,17 @@ export function resolveTaskTurnOrchestration(
   let ordered: TurnOrchestrationInput[] = [];
 
   if (chatId !== undefined) {
-    const replyRow = deps.store.get<{
-      id: string;
-      seq: number;
-      agent_id: string | null;
-      data: string;
-    }>(`SELECT id, seq, agent_id, data ${LAST_RUN_REPLY_SQL}`, chatId, runId);
+    const replyRow = deps.store.readOne(
+      rowOf({
+        id: sqlText,
+        seq: sqlNumber,
+        agent_id: sqlNullableText,
+        data: sqlText,
+      }),
+      `SELECT id, seq, agent_id, data ${LAST_RUN_REPLY_SQL}`,
+      chatId,
+      runId,
+    );
     if (replyRow !== undefined) {
       const initial: SequencedInput[] = [];
       for (const inputId of taskMessageMeta(parseJsonRecord(replyRow.data))
@@ -419,7 +451,8 @@ export function resolveTaskTurnOrchestration(
     .ofTask(taskId)
     .filter((entry) => entry.role === "executor");
   if (executorRuns[0]?.id === runId) {
-    const created = deps.store.get<{ data: string }>(
+    const created = deps.store.readOne(
+      rowOf({ data: sqlText }),
       `SELECT data FROM task_activity
         WHERE task_id = ? AND kind = 'created'
         ORDER BY created_at ASC, rowid ASC LIMIT 1`,
@@ -462,7 +495,9 @@ export function resolveConversationTurnChainDepth(
 ): number {
   const replyId = deps.turnOf?.(agentId, conversationId);
   const reply = replyId === undefined ? undefined : deps.timeline.get(replyId);
-  if (reply === undefined) return 0;
+  if (reply === undefined) {
+    return 0;
+  }
 
   const trigger =
     reply.replyToId === null ? undefined : deps.timeline.get(reply.replyToId);

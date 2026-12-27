@@ -13,140 +13,128 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
-import { TASK_RESULT_SQL } from "../conversations/message-queries";
-import { BugReviews, reviewTool } from "./bug-review";
-import { reviewResolver, workerRuntime } from "./worker-runtime";
-import type { HostInfo, HostRuntimesReader } from "./discovery";
-import type { RuntimeBindings } from "../runtime-bindings";
-import type {
-  MemberStatus,
-  TaskActivityView,
-  TaskDispatchTier,
-  TaskDispatchTiersByHost,
-  TaskDispatchTiersConfig,
-  TaskWorkspaceMode,
-  LayerMountSlots,
-  WorkspaceSessionInfo,
-} from "@yuki/client-contracts";
+import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { runGit, ASK_MS } from "../git";
+import { TaskBoard } from "./board";
+import type { TaskServices, TasksDeps } from "./dependencies";
+import { TaskChats } from "./chats";
 import {
-  configuredTiers,
-  defaultBugReviewerForMachine,
+  type TaskDispatchTiersConfig,
+  type TaskDispatchTiersByHost,
   dispatchTiersForMachine,
-  isExecutingRunStatus,
+  type TaskDispatchTier,
+  configuredTiers,
   TASK_DISPATCH_TIERS,
+  defaultBugReviewerForMachine,
+  type TaskWorkspaceMode,
+  type LayerMountSlots,
+  type WorkspaceSessionInfo,
+  type MemberStatus,
+  type TaskActivityView,
   TASK_OUTPUT_EVENT,
+  isExecutingRunStatus,
   taskMessageMeta,
 } from "@yuki/client-contracts";
+import { SessionToolServers } from "./session-tools";
+import {
+  TaskArchiver,
+  dispatchTiers,
+  dispatchTiersByHost,
+  dispatchPrompt,
+  boardSettings,
+  createTasksDirectly,
+  type saveBoardSettings,
+} from "./archiver";
+import { BugReviews, reviewTool } from "./bug-review";
+import { TaskRunner } from "./runner";
+import { TaskSchedule } from "./schedule";
+import { TaskRunStore } from "./runs";
+import { TaskProposals } from "./proposals";
+import { TaskQuestions } from "./questions";
+import { TaskInbox } from "./inbox";
+import { WorkspaceCleanup, type WorkspaceMachine, anyRuleOn } from "./cleanup";
+import {
+  TaskWorkspace,
+  type Owner,
+  type BoundCheckout,
+} from "./task-workspace";
+import { TaskTerminals } from "./terminal";
+import { TaskBrowsers } from "./browser";
+import { type Attachments, DRAFT_ATTACHMENT_TTL } from "../attachments";
+import { MutationDedup } from "../relay/devices";
+import {
+  WorkerMessageGuard,
+  resolveTaskTurnOrchestration,
+  resolveConversationTurnChainDepth,
+} from "./worker-messages";
+import { LeaderDelivery } from "./leader-delivery";
+import {
+  type WorkerRuntime,
+  workerRuntime,
+  reviewResolver,
+} from "./worker-runtime";
+import { TaskStore, executorOf, type TaskRecord } from "./store";
+import {
+  computeTaskUsageBrief,
+  taskAncestorIds,
+  computeTaskUsage,
+} from "./usage";
+import { attachSshBrowserNodes } from "../ssh/browsers";
+import { branchPrefix } from "./branch-name";
+import { TASK_RESULT_SQL } from "../conversations/message-queries";
 import {
   DepsTidy,
   depsRoot,
   inspectWorktree,
   worktreeInventory,
-  removeDeadWorktree,
   takeAwayWorktree,
+  removeDeadWorktree,
   unmountLayer,
 } from "@yuki/reposcan";
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
-import { ASK_MS, runGit } from "../git";
-import { messageOf } from "../store";
-import { type Agents, type AgentSnapshot } from "../agents";
+import { resolveAssignee } from "./assignee";
 import { onThisHost } from "../agent-files";
-import { DRAFT_ATTACHMENT_TTL } from "../attachments";
-import type { Attachments } from "../attachments";
-import type { Artifacts } from "../artifacts";
-import type { HostSchedules } from "../schedules";
-import type { Engine } from "../conversations/engine";
-import { describeConversation } from "../conversations/scope";
-import type { ConversationDrafts } from "../conversations/drafts";
-import { TaskChats } from "./chats";
-import { jsonObject } from "../json-columns";
 import {
-  type CompletionCandidate,
-  deliverCompletion,
-  selectCompletionDelivery,
-} from "./report";
-import type { ConversationRecord, Conversations } from "../conversations/store";
-import type { ConversationSchedule } from "../conversations/execution";
-import type { MachineOf } from "../machine-work";
-import type { MachineRecord } from "../machines";
-import type { Wire } from "../pipe/wire-service";
-import {
+  type ProjectRecord,
   agentOtherMachine,
   machineCheckoutMissing,
   type DirectoryRecord,
-  type ProjectRecord,
-  type Projects,
 } from "../projects";
-import type { Sessions, TaskToolServer } from "../sessions";
-import type { LocalDaemon } from "../local-daemon";
-import type { Settings } from "../settings";
-import { branchPrefix } from "./branch-name";
-import type { SshHosts } from "../ssh/hosts";
-import type { Store } from "../store";
-import type { PriceCatalog } from "../usage/pricing";
-import { MutationDedup } from "../relay/devices";
-import { publish, Refusal } from "../wire";
-import {
-  computeTaskUsage,
-  computeTaskUsageBrief,
-  taskAncestorIds,
-} from "./usage";
-import { TaskBoard, type NewTaskInput } from "./board";
-import {
-  boardSettings,
-  createTasksDirectly,
-  dispatchPrompt,
-  dispatchTiers,
-  dispatchTiersByHost,
-  saveBoardSettings,
-  TaskArchiver,
-} from "./archiver";
-import { resolveAssignee } from "./assignee";
-import { TaskDrafts } from "./drafts";
-import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
-import {
-  type ConversationToolDeps,
-  conversationTools,
-} from "./conversation-tools";
-import { LeaderRoundBudget } from "./leader-round-budget";
-import { SessionToolServers } from "./session-tools";
-import { leaderRole } from "./standing";
-import { TaskProposals } from "./proposals";
-import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
-import { TaskBrowsers, type TaskBrowsersDeps } from "./browser";
-import {
-  TaskWorkspace,
-  type BoundCheckout,
-  type Owner,
-} from "./task-workspace";
-import { TaskTerminals } from "./terminal";
-import { serveBrowserMcpTools } from "../mcp/browser";
-import { attachSshBrowserNodes } from "../ssh/browsers";
-import { TaskInbox } from "./inbox";
-import { TaskQuestions } from "./questions";
-import { FINISHED_SQL } from "./status";
-import { executorOf, type TaskRecord, TaskStore } from "./store";
-import { TaskRunStore } from "./runs";
-import { TaskSchedule } from "./schedule";
-import { TaskRunner } from "./runner";
-import { TaskOutputTracker } from "./output";
-import type { RunSessions } from "./conversation";
+import type { NewTaskInput } from "./creation";
 import { gitHere } from "./workspace";
-import { taskTools, TOOLS_SERVER } from "./tools";
 import {
-  resolveConversationTurnChainDepth,
-  resolveTaskTurnOrchestration,
-  WorkerMessageGuard,
-} from "./worker-messages";
-import type { LeaderFactsDelta } from "./leader-facts-delta";
-import { type LeaderReportBatchConfig } from "./leader-report-batcher";
-
-import { LeaderDelivery } from "./leader-delivery";
-
+  rowOf,
+  sqlNullableText,
+  sqlText,
+  sqlNumber,
+  messageOf,
+} from "@yuki/host-core/store";
+import { FINISHED_SQL } from "./status";
+import type { TaskToolServer } from "../sessions";
+import { describeConversation } from "../conversations/scope";
+import { Refusal, publish } from "@yuki/host-core/wire";
+import { serveBrowserMcpTools } from "../mcp/browser";
+import { serveMcpTools } from "@botiverse/oar/mcp";
+import { TOOLS_SERVER, taskTools } from "./tools";
+import type { HostInfo } from "./discovery";
+import { conversationTools } from "./conversation-tools";
+import { leaderRole } from "./standing";
+import { LeaderRoundBudget } from "./leader-round-budget";
+import type { AgentSnapshot } from "../agents";
+import type { ConversationRecord } from "../conversations/store";
+import type { ConversationSchedule } from "../conversations/execution";
+import { TaskOutputTracker } from "./output";
 import { registerTaskOps } from "./task-wire";
-import { registerInboxOps } from "./inbox-wire";
 import { registerWorkspaceOps } from "./workspace-wire";
+import { registerInboxOps } from "./inbox-wire";
+import { jsonObject } from "@yuki/host-core/json-columns";
+import {
+  type CompletionSelection,
+  type CompletionCandidate,
+  selectCompletionDelivery,
+  deliverCompletion,
+} from "./report";
+
 /** The git program the host runs, where nothing says otherwise. */
 const GIT = "git";
 
@@ -171,8 +159,9 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
       code === "ENOTDIR" ||
       code === "EACCES" ||
       code === "EPERM"
-    )
+    ) {
       return false;
+    }
     throw new Error("the machine did not answer", { cause: error });
   }
   try {
@@ -181,174 +170,12 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
     // A code that is not a number is a process that did not start (there is no git) or one that
     // was killed (the time ran out). A number is git's own answer, and it is no.
     const code = (error as { code?: unknown }).code;
-    if (typeof code !== "number") throw new Error("the machine did not answer");
+    if (typeof code !== "number") {
+      throw new Error("the machine did not answer");
+    }
     return false;
   }
   return true;
-}
-
-interface TaskServices {
-  schedules: HostSchedules;
-  collaboration: NonNullable<ConversationToolDeps["collab"]>;
-  showChat(id: string): () => void;
-}
-
-export interface TasksDeps {
-  bindings: RuntimeBindings;
-  hostRuntimes: HostRuntimesReader;
-  engine: Engine;
-  store: Store;
-  wire: Wire;
-  agents: Agents;
-  /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
-  attachments: Attachments;
-  /** Persistent artifacts store, projected into `BoardTaskDetail.artifacts` and exposed via MCP tools. */
-  artifacts?: Artifacts | undefined;
-  /** Push binary/image artifact bytes to an SSH remote machine's cache directory. */
-  pushArtifactToRemote?:
-    | ((
-        machineId: string,
-        cacheFilename: string,
-        bytes: Buffer,
-      ) => Promise<string | undefined>)
-    | undefined;
-  /** Notify conversation subscribers when a reply gains `data.artifacts`. */
-  conversationChanged?: ((conversationId: string) => void) | undefined;
-  projects: Pick<
-    Projects,
-    | "get"
-    | "require"
-    | "list"
-    | "directory"
-    | "legacyDirectories"
-    | "resolveGitWorkspaces"
-    | "touchMachineUsed"
-    | "checkoutsOnMachine"
-  >;
-  conversations: Pick<Conversations, "get" | "participants" | "taskChatId">;
-  /** The drafts an agent proposes, and what becomes of them (`drafts.ts`). */
-  drafts: TaskDrafts;
-  /**
-   * The reply row an agent of a conversation is writing now, by agent and conversation: what a
-   * proposal made from that chat hangs its row on, so the card is drawn in the turn that asked for
-   * it (`TaskDraftData.turnMessageId`). Left out, the row stands on its own.
-   */
-  turnOf?:
-    | ((agentId: string, conversationId: string) => string | undefined)
-    | undefined;
-  /** Optional host-plugin session tools (e.g. SQLite memory log plugin) merged into the session server. */
-  sessionTools?: (context: {
-    agentId: string;
-    conversationId: string | null | (() => string | null);
-    projectId?: string;
-    taskId?: string;
-  }) => { tools: readonly HostTool[]; instructions?: string };
-  /** Resolve an authorized memory-log session pointer for a task's execution conversation without coupling `Tasks` to plugin key conventions. */
-  executionMemorySession?: (
-    context: {
-      agentId: string;
-      conversationId: string | null | (() => string | null);
-      projectId?: string;
-      taskId?: string;
-    },
-    detail: {
-      projectId?: string | null | undefined;
-      archivedAt?: number | null | undefined;
-      executionConversationId?: string | undefined;
-    },
-  ) => string | undefined;
-  /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
-  globalLeader?:
-    | (() => { conversationId: string; agentId: string } | null)
-    | undefined;
-  chatQuestions: Pick<Engine["questions"], "pending" | "answerListed">;
-  settings: Settings;
-  warn: (message: string) => void;
-  /** The git program the board asks whether a directory is in a work tree. */
-  git?: string | undefined;
-  /** Whether a directory is inside a git work tree; the machine's git is asked unless a test answers. */
-  isRepository?: ((path: string) => Promise<boolean>) | undefined;
-  /** False leaves the archiver's looks off, at startup and hourly; a change of the settings is then what makes it look. */
-  timer?: boolean | undefined;
-  /** The time the archiver reads; the machine's unless a test sets it. */
-  now?: (() => number) | undefined;
-  /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
-  sessions: RunSessions &
-    Pick<
-      Sessions,
-      | "refusedOf"
-      | "forgetTask"
-      | "letGoTask"
-      | "settleTaskNativeChildren"
-      | "takesImages"
-      | "probeNativeFile"
-      | "onTaskOutput"
-      | "isDaemonHosted"
-      | "isLocalBrokerOnline"
-    >;
-  runtimeLabel(id: string, machineId?: string | null): string;
-  /** This machine, the primary: where a run of a project on it works. */
-  primary: MachineRecord;
-  /**
-   * The machine a run works on, whoever it is: this one, or an SSH host (`machine-work.ts`). A
-   * run asks it where its worktrees are made and what git says of them, and no caller decides
-   * which kind of machine it has.
-   */
-  machineOf: MachineOf;
-  /**
-   * The SSH hosts, whose projects tasks work in too: asked whether a project's host is linked,
-   * and how the machine a run works on stands. Left out, a task works on this machine alone.
-   */
-  ssh?:
-    | Pick<
-        SshHosts,
-        | "byMachine"
-        | "machineView"
-        | "requireRuntimes"
-        | "standing"
-        | "onChange"
-        | "onStopSession"
-        | "worktree"
-        | "noteMachine"
-        | "probe"
-        | "list"
-        | "terminal"
-        | "program"
-        | "watch"
-      >
-    | undefined;
-  /** Optional local SessionBroker client for primary-machine recovery notifications. */
-  localDaemon?: Pick<LocalDaemon, "standing" | "onChange"> | undefined;
-  /** The host's data directory. */
-  dataDir: string;
-  /** Where the worktrees and their dependency clones go: `<data dir>/worktrees` unless told otherwise. */
-  worktreesDir: string;
-  /** Copy the result to a free chat, in the executor’s name. */
-  post: (input: {
-    conversationId: string;
-    agentId: string;
-    taskId: string;
-    text: string;
-    sourceMessageId?: string | undefined;
-    sourceRevision?: number | undefined;
-  }) => void;
-  /** False, and tasks do not run: the board alone, for a test of it. */
-  runs?: boolean | undefined;
-  /** Shared live pricing catalog so task usage reflects refreshes and custom prices immediately. */
-  pricing?: PriceCatalog | undefined;
-  /** Unified in-memory conversation drafts store (shared with `product.ts`). */
-  conversationDrafts: ConversationDrafts;
-  /** Optional embedded browser engine/guardrail overrides (for tests and custom launches). */
-  browsers?:
-    | Pick<
-        TaskBrowsersDeps,
-        "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
-      >
-    | undefined;
-  /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
-  leaderReportBatch?: LeaderReportBatchConfig | undefined;
-  /** Optional Leader facts delta store so `get_task` advances read cursors on full reads. */
-  factsDelta?: Pick<LeaderFactsDelta, "markTaskRead"> | undefined;
 }
 
 export class Tasks {
@@ -426,7 +253,7 @@ export class Tasks {
     return TASK_DISPATCH_TIERS.filter((tier) => union.has(tier));
   }
 
-  #workerRuntime() {
+  #workerRuntime(): WorkerRuntime {
     return workerRuntime(
       this.#deps.bindings,
       this.#deps.agents,
@@ -452,7 +279,8 @@ export class Tasks {
     this.#messageGuard = new WorkerMessageGuard(deps.now);
     const git = deps.git ?? GIT;
     this.#isRepository =
-      deps.isRepository ?? ((path) => isRepository(path, git));
+      deps.isRepository ??
+      ((path): Promise<boolean> => isRepository(path, git));
     const tasks = new TaskStore(deps.store, deps.warn);
     const runs = new TaskRunStore(deps.store);
     this.#runs = runs;
@@ -465,7 +293,9 @@ export class Tasks {
     );
     const ssh = deps.ssh;
     // A session ended from the SSH host's page stops the run that works in it, as the user stopped it.
-    ssh?.onStopSession((sessionId) => this.#runner.sessionEnded(sessionId));
+    ssh?.onStopSession((sessionId) => {
+      this.#runner.sessionEnded(sessionId);
+    });
     this.#reviews = new BugReviews(deps.store);
     this.#resolveReview = reviewResolver(
       deps.bindings,
@@ -507,9 +337,12 @@ export class Tasks {
       projects: deps.projects,
       primaryMachineId: deps.primary.id,
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
-      executorFits: (agentId, projectId) =>
-        this.#executorOn(agentId, projectId),
-      onCompleted: (task) => this.#onTaskCompleted(task),
+      executorFits: (agentId, projectId) => {
+        this.#executorOn(agentId, projectId);
+      },
+      onCompleted: (task) => {
+        this.#onTaskCompleted(task);
+      },
       hasOpenQuestion: (taskId) => this.#questions?.waiting(taskId) !== null,
     });
     // The setting is read at each proposal, not when a session opens: turning it on or off is in
@@ -533,15 +366,21 @@ export class Tasks {
       running: (taskId) => this.#runner.active(taskId),
       // The runner is made below, and asked when a worktree is done being taken: a run it kept
       // waiting for that starts then.
-      settled: () => this.#runner.pump(),
+      settled: () => {
+        this.#runner.pump();
+      },
       hasChildren: (taskId) => tasks.hasChildren(taskId),
-      letGo: (taskId) => deps.sessions.letGoTask(taskId),
+      letGo: (taskId) => {
+        deps.sessions.letGoTask(taskId);
+      },
       clearWorktree: (...args): boolean => tasks.clearWorktree(...args),
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
       warn: deps.warn,
-      onChange: () => deps.wire.pushNow("workspaces"),
+      onChange: () => {
+        deps.wire.pushNow("workspaces");
+      },
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     // A task's workspace as its chat's panel reads it (`task-workspace.ts`): what git says of
@@ -638,8 +477,9 @@ export class Tasks {
         if (
           !source ||
           deps.projects.get(source.projectId)?.kind !== "agent_home"
-        )
+        ) {
           return false;
+        }
         // Global Leader chats receive one completion notice when a task is marked `done`,
         // not a copy on every Worker `finish_task` / follow-up reply.
         return deps.globalLeader?.()?.conversationId !== id;
@@ -665,7 +505,9 @@ export class Tasks {
               },
               standing: (machineId) => ssh.standing(machineId),
               onChange: (handler) => ssh.onChange(handler),
-              note: (machineId, line) => ssh.noteMachine(machineId, line),
+              note: (machineId, line) => {
+                ssh.noteMachine(machineId, line);
+              },
             },
           }),
       ...(deps.localDaemon === undefined
@@ -687,11 +529,16 @@ export class Tasks {
       this.#runs,
       this.#runner,
     );
-    this.#inbox = new TaskInbox(deps.store, deps.now, () =>
-      deps.wire.pushNow("inbox"),
-    );
-    this.#leaderReports = new LeaderDelivery(deps, this.board, this.#runs, () =>
-      deps.wire.pushNow("inbox"),
+    this.#inbox = new TaskInbox(deps.store, deps.now, () => {
+      deps.wire.pushNow("inbox");
+    });
+    this.#leaderReports = new LeaderDelivery(
+      deps,
+      this.board,
+      this.#runs,
+      () => {
+        deps.wire.pushNow("inbox");
+      },
     );
     // The questions tasks ask their user (`questions.ts`): the table, the rules that keep one
     // waiting, and what a page reads.
@@ -702,12 +549,17 @@ export class Tasks {
       warn: deps.warn,
       ...(deps.now === undefined ? {} : { now: deps.now }),
       onChange: (taskId) => {
-        if (taskId !== undefined)
+        if (taskId !== undefined) {
           this.#inbox.syncTask(taskId, this.board, this.#questions);
+        }
         deps.wire.pushNow("inbox");
       },
     });
-    this.#offs.push(deps.drafts.listen((event) => this.#inbox.draft(event)));
+    this.#offs.push(
+      deps.drafts.listen((event) => {
+        this.#inbox.draft(event);
+      }),
+    );
     this.#archiver = new TaskArchiver({
       board: this.board,
       questions: this.#questions,
@@ -741,18 +593,22 @@ export class Tasks {
     directoryIds: readonly string[],
   ): Promise<TaskWorkspaceMode> {
     const project = this.#deps.projects.get(projectId);
-    if (project === undefined)
+    if (project === undefined) {
       throw new Error("a project this task works in is gone");
-    if (directoryIds.length === 0)
+    }
+    if (directoryIds.length === 0) {
       throw new Error(
         `${project.name} works in no directory: add one to the project before working in it`,
       );
+    }
     for (const id of directoryIds) {
       const directory = this.#deps.projects.directory(id);
-      if (directory === undefined)
+      if (directory === undefined) {
         throw new Error("a directory this task works in is gone");
-      if ((await this.workspaceIn(project, directory)) === "local")
+      }
+      if ((await this.workspaceIn(project, directory)) === "local") {
         return "local";
+      }
     }
     return "worktree";
   }
@@ -760,7 +616,9 @@ export class Tasks {
   /** Execution machine for an agent name or id; undefined when the agent is unknown. */
   #machineForAgent(agentId: string | undefined): string | undefined {
     const resolved = resolveAssignee(agentId, this.#deps.agents);
-    if (resolved === undefined) return undefined;
+    if (resolved === undefined) {
+      return undefined;
+    }
     return this.#deps.agents.get(resolved)?.machineId ?? this.#deps.primary.id;
   }
 
@@ -781,8 +639,9 @@ export class Tasks {
     targetMachineId?: string | null,
   ): void {
     const machineId = targetMachineId ?? project?.machineId ?? null;
-    if (machineId !== null && !this.#onThisHost(machineId))
+    if (machineId !== null && !this.#onThisHost(machineId)) {
       this.#deps.ssh?.requireRuntimes(machineId);
+    }
   }
 
   /**
@@ -816,7 +675,9 @@ export class Tasks {
     const project =
       projectId === null ? undefined : this.#deps.projects.get(projectId);
     const agent = this.#deps.agents.get(agentId);
-    if (project === undefined || agent === undefined) return;
+    if (project === undefined || agent === undefined) {
+      return;
+    }
     const machineId = agent.machineId ?? this.#deps.primary.id;
     if (project.mode === "git") {
       if (targetMachineId !== undefined && machineId !== targetMachineId) {
@@ -834,8 +695,9 @@ export class Tasks {
       }
       return;
     }
-    if (machineId !== project.machineId)
+    if (machineId !== project.machineId) {
       throw agentOtherMachine(agent, machineId);
+    }
   }
 
   /**
@@ -849,7 +711,9 @@ export class Tasks {
   ): void {
     for (const entry of tasks) {
       const agentId = resolveAssignee(entry.assignee, this.#deps.agents);
-      if (agentId === undefined) continue;
+      if (agentId === undefined) {
+        continue;
+      }
       this.#agentOn(agentId, projectId, targetMachineId);
     }
   }
@@ -912,19 +776,22 @@ export class Tasks {
         // speak of goes as plain files, whatever a moment ago said of it.
         removeDead: async (path) => {
           const read = await inspectWorktree(git, { path });
-          if (read.state !== "unreadable")
+          if (read.state !== "unreadable") {
             throw new Error(
               read.state === "missing"
                 ? "there is no such directory"
                 : "git reads this worktree: it is not removed as plain files",
             );
+          }
           await removeDeadWorktree(root, path);
         },
         unmountLayer: (path) => unmountLayer(path, root),
       },
     ];
     const ssh = this.#deps.ssh;
-    if (ssh === undefined) return out;
+    if (ssh === undefined) {
+      return out;
+    }
     for (const record of ssh.list()) {
       const view = ssh.machineView(record);
       const id = view.id;
@@ -933,7 +800,7 @@ export class Tasks {
         name: view.name,
         online: view.status === "online",
         inspect: async (input) =>
-          await ssh.worktree(id, "worktree.inspect", {
+          ssh.worktree(id, "worktree.inspect", {
             path: input.path,
             ...(input.projectPath === undefined
               ? {}
@@ -955,11 +822,15 @@ export class Tasks {
           });
           // The program's words are the rule's own (`WorktreeTaking`): kept for work not committed,
           // gone, or not there. A worktree it kept is the one way of `kept`.
-          if (answer.result === "kept")
+          if (answer.result === "kept") {
             return { result: "kept", why: "uncommitted" };
-          if (answer.result === "absent") return { result: "absent" };
-          if (answer.result !== "removed")
+          }
+          if (answer.result === "absent") {
+            return { result: "absent" };
+          }
+          if (answer.result !== "removed") {
             throw new Error(`${view.name} did not take ${input.path} away`);
+          }
           return {
             result: "removed",
             branch:
@@ -979,7 +850,7 @@ export class Tasks {
           ) {
             return { outcome: "skipped", reason: "upgrade" };
           }
-          return await ssh.worktree(id, "worktree.unmountLayer", { path });
+          return ssh.worktree(id, "worktree.unmountLayer", { path });
         },
       });
     }
@@ -993,22 +864,27 @@ export class Tasks {
     targetProjectId?: string,
   ): string {
     const task = this.board.find(taskId);
-    if (task === undefined) throw new Error(`no such task: ${taskId}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${taskId}`);
+    }
     // A project-page task has no source chat. A task dispatched from the home
     // Leader or another project must not delegate into its source's workspace.
-    const source = task.conversationId
-      ? this.#deps.conversations.get(task.conversationId)
-      : undefined;
+    const source =
+      task.conversationId !== null && task.conversationId !== ""
+        ? this.#deps.conversations.get(task.conversationId)
+        : undefined;
     const conversationId =
       source && !source.archived && source.projectId === task.projectId
         ? source.id
         : this.#deps.engine.conversations.taskChatId(taskId);
-    if (!conversationId)
+    if (conversationId === undefined || conversationId === "") {
       throw new Error("This task has no conversation to hold a proposal.");
+    }
     resolveAssignee(agentId, this.#deps.agents);
     const agent = this.#deps.agents.get(agentId);
-    if (!agent || agent.systemRole !== null)
+    if (!agent || agent.systemRole !== null) {
       throw new Error("Choose an ordinary agent.");
+    }
     const { projectId, machineId } = this.board.whereTheyWork({
       parent: taskId,
       machineId: agent.machineId ?? this.#deps.primary.id,
@@ -1039,12 +915,13 @@ export class Tasks {
       string,
       { status: string; run: string; n: number }[]
     >();
-    for (const row of store.all<{
-      project_id: string | null;
-      status: string;
-      run_status: string | null;
-      n: number;
-    }>(
+    for (const row of store.readAll(
+      rowOf({
+        project_id: sqlNullableText,
+        status: sqlText,
+        run_status: sqlNullableText,
+        n: sqlNumber,
+      }),
       `SELECT t.project_id, t.status,
               (SELECT r.status FROM task_run r
                 WHERE r.task_id = t.id AND r.agent_id IS NULL
@@ -1074,30 +951,26 @@ export class Tasks {
     };
     const live =
       "i.archived = 0 AND (i.snooze_until IS NULL OR i.snooze_until <= ?)";
-    for (const row of store.all<{
-      project_id: string | null;
-      kind: string;
-      n: number;
-    }>(
+    for (const row of store.readAll(
+      rowOf({ project_id: sqlNullableText, kind: sqlText, n: sqlNumber }),
       `SELECT t.project_id, i.kind, COUNT(*) AS n
          FROM inbox_item i JOIN task t ON t.id = i.task_id
         WHERE ${live} AND i.kind IN ('question', 'review', 'blocked', 'failed')
         GROUP BY t.project_id, i.kind`,
       now,
-    ))
+    )) {
       addInbox(row.project_id, row.kind, Number(row.n));
-    for (const row of store.all<{
-      project_id: string | null;
-      kind: string;
-      n: number;
-    }>(
+    }
+    for (const row of store.readAll(
+      rowOf({ project_id: sqlNullableText, kind: sqlText, n: sqlNumber }),
       `SELECT c.project_id, i.kind, COUNT(*) AS n
          FROM inbox_item i JOIN conversation c ON c.id = i.conversation_id
         WHERE ${live} AND i.kind IN ('draft', 'schedule') AND i.task_id IS NULL AND c.deleted_at IS NULL
         GROUP BY c.project_id, i.kind`,
       now,
-    ))
+    )) {
       addInbox(row.project_id, row.kind, Number(row.n));
+    }
 
     const sum = (
       rows: { status: string; run: string; n: number }[],
@@ -1160,7 +1033,9 @@ export class Tasks {
           return n === 0 ? "" : `${n} ${n === 1 ? one : many}`;
         })
         .filter((part) => part !== "");
-      if (total === 0 && inboxSaid.length === 0) return "";
+      if (total === 0 && inboxSaid.length === 0) {
+        return "";
+      }
       const parts: string[] = [];
       if (total > 0) {
         parts.push(
@@ -1169,9 +1044,12 @@ export class Tasks {
             : `${total} open`,
         );
       }
-      if (runParts.length > 0) parts.push(runParts.join(", "));
-      if (inboxSaid.length > 0)
+      if (runParts.length > 0) {
+        parts.push(runParts.join(", "));
+      }
+      if (inboxSaid.length > 0) {
         parts.push(`in the person's inbox: ${inboxSaid.join(", ")}`);
+      }
       return parts.join("; ");
     };
     const projects = this.#deps.projects
@@ -1202,14 +1080,21 @@ export class Tasks {
     // Leader, in this turn, that it is one.
     const shown = lines.slice(0, 10);
     const bodyParts = shown.map((row) => `"${row.one.name}": ${row.said}`);
-    if (lines.length > shown.length)
+    if (lines.length > shown.length) {
       bodyParts.push(
         `and ${lines.length - shown.length} more projects with open tasks`,
       );
-    if (loose > 0) bodyParts.push(`${loose} open with no project`);
+    }
+    if (loose > 0) {
+      bodyParts.push(`${loose} open with no project`);
+    }
     const summaryParts: string[] = [];
-    if (totals > 0) summaryParts.push(`${totals} open`);
-    if (running > 0) summaryParts.push(`${running} running`);
+    if (totals > 0) {
+      summaryParts.push(`${totals} open`);
+    }
+    if (running > 0) {
+      summaryParts.push(`${running} running`);
+    }
     const inboxSummary =
       inboxTotal > 0
         ? `the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`
@@ -1249,7 +1134,9 @@ export class Tasks {
     const conversationIdOf = (): string | null =>
       scope === undefined ? conversationId : scope.chat();
     const isLeader = (): boolean => {
-      if (scope?.isLeader() === true) return true;
+      if (scope?.isLeader() === true) {
+        return true;
+      }
       const door = this.#deps.globalLeader?.();
       const cid = conversationIdOf();
       return (
@@ -1259,7 +1146,9 @@ export class Tasks {
         door.conversationId === cid
       );
     };
-    if (isLeader()) return Promise.resolve(undefined);
+    if (isLeader()) {
+      return Promise.resolve(undefined);
+    }
     const currentId = conversationIdOf();
     const conversation =
       currentId === null ? undefined : this.#deps.conversations.get(currentId);
@@ -1270,12 +1159,15 @@ export class Tasks {
             conversation,
             this.#deps.projects.get(conversation.projectId),
           );
-    if (policy?.mcpTools === "none") return Promise.resolve(undefined);
+    if (policy?.mcpTools === "none") {
+      return Promise.resolve(undefined);
+    }
     if (
       conversation === undefined &&
       (scope?.projectId === undefined || currentId !== null)
-    )
+    ) {
       return Promise.resolve(undefined);
+    }
 
     const resolveOwner = (): Owner => {
       const cid = conversationIdOf();
@@ -1299,7 +1191,9 @@ export class Tasks {
           "Browser tools are disabled for this isolated conversation",
         );
       }
-      if (chat.taskId !== undefined) return chat.taskId;
+      if (chat.taskId !== undefined) {
+        return chat.taskId;
+      }
       return { conversationId: cid };
     };
 
@@ -1326,21 +1220,27 @@ export class Tasks {
     // turn under way each time it is asked; a chat's own session is that chat's always.
     const conversationIdOf = (): string | null =>
       scope === undefined ? conversationId : scope.chat();
-    const reviewId = conversationId
-      ? this.#reviews.owner(conversationId)
-      : undefined;
-    if (reviewId && conversationId) {
+    const reviewId =
+      conversationId !== null && conversationId !== ""
+        ? this.#reviews.owner(conversationId)
+        : undefined;
+    if (
+      reviewId !== undefined &&
+      reviewId !== "" &&
+      conversationId !== null &&
+      conversationId !== ""
+    ) {
       return serveMcpTools({
         name: TOOLS_SERVER,
         tools: [
-          reviewTool((result) =>
+          reviewTool((result) => {
             this.#runner.submitBugReview(
               reviewId,
               conversationId,
               agentId,
               result,
-            ),
-          ),
+            );
+          }),
         ],
       });
     }
@@ -1354,18 +1254,24 @@ export class Tasks {
           );
     // Task-workspace free chats are isolated from task/coordination MCP tools: they must never
     // steer the running task, create new tasks, or change task status.
-    if (policy?.mcpTools === "none") return Promise.resolve(undefined);
+    if (policy?.mcpTools === "none") {
+      return Promise.resolve(undefined);
+    }
     // A turn of a project's context that speaks as no chat (`Engine.speakFor`, a project that has
     // none) is served for the project; a session of no chat and no project has nothing to act for.
     if (
       !conversation &&
       (scope?.projectId === undefined || conversationIdOf() !== null)
-    )
+    ) {
       throw new Error("The conversation is gone.");
+    }
     const taskId = conversation?.taskId;
     const toolContext = {
       agentId,
-      conversationId: scope === undefined ? conversationId : () => scope.chat(),
+      conversationId:
+        scope === undefined
+          ? conversationId
+          : (): string | null => scope.chat(),
       ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
       ...(taskId === undefined ? {} : { taskId }),
     };
@@ -1379,7 +1285,9 @@ export class Tasks {
       archivedAt?: number | null | undefined;
       executionConversationId?: string | undefined;
     }): string | undefined => {
-      if (!hasMemoryReadNow()) return undefined;
+      if (!hasMemoryReadNow()) {
+        return undefined;
+      }
       return this.#deps.executionMemorySession?.(toolContext, detail);
     };
     const shared = {
@@ -1420,91 +1328,98 @@ export class Tasks {
         ? {}
         : { globalLeader: this.#deps.globalLeader }),
     };
-    const tools = taskId
-      ? taskTools(
-          {
-            ...shared,
-            runner: this.#runner,
-            questions: this.#questions,
-            messageGuard: this.#messageGuard,
-            turnOrchestration: (id, runId) =>
-              resolveTaskTurnOrchestration(
-                {
-                  store: this.#deps.store,
-                  timeline: this.#deps.engine.timeline,
-                  runs: this.#runs,
-                  taskChatId: (tid) => this.#deps.conversations.taskChatId(tid),
-                },
-                id,
-                runId,
-              ),
-            replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
-            deliverToLeader: (input) =>
-              this.#leaderReports.enqueue({ ...input, agentId }),
-            proposalConversation: (id, agent, projectId) =>
-              this.#proposalConversation(id, agent, projectId),
-          },
-          { agentId, taskId },
-        )
-      : conversationTools(
-          {
-            ...shared,
-            schedules: this.#requireServices().schedules,
-            now: this.#deps.now,
-            runner: this.#runner,
-            sessionLocator: {
-              machineHome: (machineId) =>
-                this.#deps.store.value<string | null>(
-                  "SELECT home FROM machine WHERE id = ?",
-                  machineId,
-                ) ?? null,
-              sessionOf: (sessionId) => this.#deps.sessions.get(sessionId),
-              probeNativeFile: (sessionId) =>
-                this.#deps.sessions.probeNativeFile(sessionId),
-              tempSessionCount: (id) =>
-                Number(
-                  this.#deps.store.value(
-                    "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
-                    id,
-                  ) ?? 0,
+    const tools =
+      taskId !== undefined && taskId !== ""
+        ? taskTools(
+            {
+              ...shared,
+              runner: this.#runner,
+              questions: this.#questions,
+              messageGuard: this.#messageGuard,
+              turnOrchestration: (id, runId) =>
+                resolveTaskTurnOrchestration(
+                  {
+                    store: this.#deps.store,
+                    timeline: this.#deps.engine.timeline,
+                    runs: this.#runs,
+                    taskChatId: (tid) =>
+                      this.#deps.conversations.taskChatId(tid),
+                  },
+                  id,
+                  runId,
                 ),
+              replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
+              deliverToLeader: (input) => {
+                this.#leaderReports.enqueue({ ...input, agentId });
+              },
+              proposalConversation: (id, agent, projectId) =>
+                this.#proposalConversation(id, agent, projectId),
             },
-            assigneeFits: (conversationId, agentId, parentId, projectId) =>
-              this.#conversationAssigneeFits(
-                conversationId,
-                agentId,
-                parentId,
-                projectId,
-              ),
-            inbox: this.#inbox,
-            waitingOnUser: (taskIds) => this.waitingOnUser(taskIds),
-            ...(this.#deps.turnOf === undefined
-              ? {}
-              : { turnOf: this.#deps.turnOf }),
-            turnChainDepth: (a, c) =>
-              resolveConversationTurnChainDepth(
-                {
-                  store: this.#deps.store,
-                  timeline: this.#deps.engine.timeline,
-                  turnOf: this.#deps.turnOf,
-                },
-                a,
-                c,
-              ),
-            onLeaderReadFullTask: (detail) =>
-              this.#leaderReports.onRead(detail),
-            collab: this.#requireServices().collaboration,
-          },
-          {
-            agentId,
-            conversationId:
-              scope === undefined ? (conversationId ?? "") : () => scope.chat(),
-            ...(scope?.projectId === undefined
-              ? {}
-              : { projectId: scope.projectId }),
-            request: () => scope?.request() ?? null,
-          },
-        );
+            { agentId, taskId },
+          )
+        : conversationTools(
+            {
+              ...shared,
+              schedules: this.#requireServices().schedules,
+              now: this.#deps.now,
+              runner: this.#runner,
+              sessionLocator: {
+                machineHome: (machineId) =>
+                  this.#deps.store.readValue(
+                    sqlNullableText,
+                    "SELECT home FROM machine WHERE id = ?",
+                    machineId,
+                  ) ?? null,
+                sessionOf: (sessionId) => this.#deps.sessions.get(sessionId),
+                probeNativeFile: (sessionId) =>
+                  this.#deps.sessions.probeNativeFile(sessionId),
+                tempSessionCount: (id) =>
+                  Number(
+                    this.#deps.store.value(
+                      "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
+                      id,
+                    ) ?? 0,
+                  ),
+              },
+              assigneeFits: (conversationId, agentId, parentId, projectId) => {
+                this.#conversationAssigneeFits(
+                  conversationId,
+                  agentId,
+                  parentId,
+                  projectId,
+                );
+              },
+              inbox: this.#inbox,
+              waitingOnUser: (taskIds) => this.waitingOnUser(taskIds),
+              ...(this.#deps.turnOf === undefined
+                ? {}
+                : { turnOf: this.#deps.turnOf }),
+              turnChainDepth: (a, c) =>
+                resolveConversationTurnChainDepth(
+                  {
+                    store: this.#deps.store,
+                    timeline: this.#deps.engine.timeline,
+                    turnOf: this.#deps.turnOf,
+                  },
+                  a,
+                  c,
+                ),
+              onLeaderReadFullTask: (detail) =>
+                this.#leaderReports.onRead(detail),
+              collab: this.#requireServices().collaboration,
+            },
+            {
+              agentId,
+              conversationId:
+                scope === undefined
+                  ? (conversationId ?? "")
+                  : (): string | null => scope.chat(),
+              ...(scope?.projectId === undefined
+                ? {}
+                : { projectId: scope.projectId }),
+              request: () => scope?.request() ?? null,
+            },
+          );
     const isGlobalLeader = (): boolean =>
       leaderRole(
         {
@@ -1515,7 +1430,9 @@ export class Tasks {
         this.#deps.globalLeader?.() ?? null,
       ) === "global";
     const roundBudget =
-      !taskId && isGlobalLeader() && this.#deps.turnOf !== undefined
+      (taskId === undefined || taskId === "") &&
+      isGlobalLeader() &&
+      this.#deps.turnOf !== undefined
         ? new LeaderRoundBudget({
             turnId: () => {
               const currentId = conversationIdOf();
@@ -1543,13 +1460,19 @@ export class Tasks {
 
   /** What a machine is called in a sentence: this one, or the SSH host's own name. */
   #machineName(machineId: string | null | undefined): string {
-    if (machineId === null || machineId === undefined) return "another machine";
-    if (this.#onThisHost(machineId)) return this.#deps.primary.name;
+    if (machineId === null || machineId === undefined) {
+      return "another machine";
+    }
+    if (this.#onThisHost(machineId)) {
+      return this.#deps.primary.name;
+    }
     const record = this.#deps.ssh?.byMachine(machineId);
-    if (record === undefined) return machineId;
+    if (record === undefined) {
+      return machineId;
+    }
     return (
       record.label.trim() ||
-      this.#deps.ssh?.machineView(record).name ||
+      (this.#deps.ssh?.machineView(record).name ?? "") ||
       record.host ||
       machineId
     );
@@ -1568,8 +1491,9 @@ export class Tasks {
     projectId?: string,
   ): void {
     const conversation = this.#deps.conversations.get(conversationId);
-    if (conversation === undefined)
+    if (conversation === undefined) {
       throw new Error(`no such conversation: ${conversationId}`);
+    }
     const place = this.board.whereTheyWork({
       conversationId,
       machineId:
@@ -1598,7 +1522,9 @@ export class Tasks {
     return this.#runs
       .open()
       .filter((run) => {
-        if (!this.#runner.survivesRestart(run.machineId)) return true;
+        if (!this.#runner.survivesRestart(run.machineId)) {
+          return true;
+        }
         // On primary with local SessionBroker, only block during the brief pre-open `starting`
         // window (e.g. worktree creation) before `nativeId` is persisted in the broker.
         const onPrimary =
@@ -1689,14 +1615,19 @@ export class Tasks {
   ): Promise<{ cwd: string; machineId: string; directoryId: string }> {
     const where = await this.#workspacePanel.where(taskId, directoryId);
     const agentMachineId = agent.machineId ?? this.#deps.primary.id;
-    if (agentMachineId !== where.machineId)
+    if (agentMachineId !== where.machineId) {
       throw agentOtherMachine(agent, where.machineId);
-    if (!where.local && this.#deps.ssh?.standing(where.machineId) !== "online")
+    }
+    if (
+      !where.local &&
+      this.#deps.ssh?.standing(where.machineId) !== "online"
+    ) {
       throw new Refusal(
         "machine_offline",
         "The machine for this workspace is offline.",
         { machineId: where.machineId },
       );
+    }
     return {
       cwd: where.path,
       machineId: where.machineId,
@@ -1747,40 +1678,58 @@ export class Tasks {
     } = input;
     const where = await this.#workspacePanel.where(taskId, directoryId);
     const task = this.board.find(taskId);
-    const project = task?.projectId
-      ? this.#deps.projects.get(task.projectId)
-      : undefined;
+    const project =
+      task?.projectId !== undefined &&
+      task?.projectId !== null &&
+      task?.projectId !== ""
+        ? this.#deps.projects.get(task.projectId)
+        : undefined;
     const directory = this.#deps.projects.directory(where.directoryId);
-    if (!task || !project || !directory)
+    if (!task || !project || !directory) {
       throw new Refusal("no_workspace", "This workspace is unavailable");
-    if (!where.local && this.#deps.ssh?.standing(where.machineId) !== "online")
+    }
+    if (
+      !where.local &&
+      this.#deps.ssh?.standing(where.machineId) !== "online"
+    ) {
       throw new Refusal(
         "machine_offline",
         "The machine for this workspace is offline.",
         { machineId: where.machineId },
       );
+    }
     const fits = (agent: AgentSnapshot | undefined): agent is AgentSnapshot => {
-      if (!agent || agent.systemRole !== null) return false;
-      if ((agent.machineId ?? this.#deps.primary.id) !== where.machineId)
+      if (!agent || agent.systemRole !== null) {
         return false;
-      if (project.kind === "agent_home" && agent.id !== project.ownerAgentId)
+      }
+      if ((agent.machineId ?? this.#deps.primary.id) !== where.machineId) {
         return false;
+      }
+      if (project.kind === "agent_home" && agent.id !== project.ownerAgentId) {
+        return false;
+      }
       return true;
     };
     let agent: AgentSnapshot | undefined;
     if (requestedAgentId !== undefined) {
       const explicit = this.#deps.agents.require(requestedAgentId);
-      if (explicit.systemRole !== null)
+      if (explicit.systemRole !== null) {
         throw new Refusal("unknown_agent", "Choose a regular agent.", {
           id: explicit.id,
         });
-      if ((explicit.machineId ?? this.#deps.primary.id) !== where.machineId)
+      }
+      if ((explicit.machineId ?? this.#deps.primary.id) !== where.machineId) {
         throw agentOtherMachine(explicit, where.machineId);
-      if (project.kind === "agent_home" && explicit.id !== project.ownerAgentId)
+      }
+      if (
+        project.kind === "agent_home" &&
+        explicit.id !== project.ownerAgentId
+      ) {
         throw new Refusal(
           "not_your_home",
           "only the agent whose directory this is can be in a conversation here",
         );
+      }
       agent = explicit;
     } else {
       const preferredIds = [
@@ -1794,28 +1743,31 @@ export class Tasks {
           break;
         }
       }
-      if (!agent)
+      if (!agent) {
         throw new Refusal(
           "no_agent",
           "No available agent on this workspace's machine.",
           { machineId: where.machineId },
         );
+      }
     }
     const cleanName = requestedName?.trim();
     if (
       cleanName !== undefined &&
       (cleanName.length > 160 || cleanName.includes("\0"))
-    )
+    ) {
       throw new Refusal("invalid_name", "Use a name of up to 160 characters");
+    }
     const conversations = this.#deps.engine.conversations;
     const drafts = this.#deps.conversationDrafts;
     if (resumeId !== undefined) {
       if (
-        !/^workspace-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(
+        !/^workspace-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(
           resumeId,
         )
-      )
+      ) {
         throw new Refusal("bad_args", "Invalid workspace draft id");
+      }
       const pending = drafts.get(resumeId);
       const existing = pending?.chat ?? conversations.get(resumeId);
       if (existing) {
@@ -1824,8 +1776,9 @@ export class Tasks {
           policy.workspace.kind !== "task_workspace" ||
           policy.workspace.taskId !== task.id ||
           policy.workspace.directoryId !== directory.id
-        )
+        ) {
           throw new Refusal("no_workspace", "This workspace is unavailable");
+        }
         return { chat: existing, draft: pending !== undefined };
       }
     }
@@ -1834,7 +1787,9 @@ export class Tasks {
       project,
       directory,
       agent,
-      ...(cleanName ? { name: cleanName } : {}),
+      ...(cleanName !== undefined && cleanName !== ""
+        ? { name: cleanName }
+        : {}),
     });
     chat.id = resumeId ?? `workspace-${chat.id}`;
     drafts.register({
@@ -1868,7 +1823,9 @@ export class Tasks {
     taskId: string,
     directoryId: string | undefined,
   ): WorkspaceSessionInfo[] {
-    if (!this.board.find(taskId)) throw new Refusal("no_task", "No such task");
+    if (!this.board.find(taskId)) {
+      throw new Refusal("no_task", "No such task");
+    }
     return this.#deps.engine.conversations
       .workspaceSessions(taskId, directoryId)
       .map((chat) => this.#workspaceSessionView(chat, taskId));
@@ -1905,24 +1862,37 @@ export class Tasks {
 
   /** Safe even if product assembly failed before or halfway through registration. */
   dispose(): void {
-    if (this.#disposed) return;
+    if (this.#disposed) {
+      return;
+    }
     this.#disposed = true;
     this.#services = undefined;
-    const warn = (error: unknown) =>
+    const warn = (error: unknown): void => {
       this.#deps.warn(
         `[tasks] failed to release resource: ${messageOf(error)}`,
       );
+    };
     const close = [
-      () => this.#leaderReports.close(),
-      () => this.#deps.conversationDrafts.dispose(),
-      () => this.#terminals.dispose(),
-      () => this.#offSshBrowsers?.(),
-      () => {
+      (): void => {
+        this.#leaderReports.close();
+      },
+      (): void => {
+        this.#deps.conversationDrafts.dispose();
+      },
+      (): void => {
+        this.#terminals.dispose();
+      },
+      (): void => this.#offSshBrowsers?.(),
+      (): void => {
         void this.#browsers.dispose().catch(warn);
       },
-      () => this.#cleanup.stop(),
-      () => this.#archiver.stop(),
-      () => {
+      (): void => {
+        this.#cleanup.stop();
+      },
+      (): void => {
+        this.#archiver.stop();
+      },
+      (): void => {
         void this.detach().catch(warn);
       },
       ...this.#offs.splice(0).reverse(),
@@ -1937,13 +1907,16 @@ export class Tasks {
   }
 
   #requireServices(): TaskServices {
-    if (!this.#services) throw new Error("Tasks not registered");
+    if (!this.#services) {
+      throw new Error("Tasks not registered");
+    }
     return this.#services;
   }
 
   register(services: TaskServices): void {
-    if (this.#services || this.#disposed)
+    if (this.#services || this.#disposed) {
       throw new Error("Tasks already registered or disposed");
+    }
     this.#services = services;
     try {
       this.#register(services);
@@ -1960,10 +1933,11 @@ export class Tasks {
     // A parent's status is a copy of what its subtasks make: one the last process left stale is
     // made again now, before anything is shown.
     const corrected = board.reconcile();
-    if (corrected.length > 0)
+    if (corrected.length > 0) {
       this.#deps.warn(
         `[tasks] corrected the status of ${corrected.length} parent task(s) from their subtasks`,
       );
+    }
     // What the process before left going cannot be going: it ended with it. Said before anything
     // starts.
     this.#runner.recover();
@@ -1993,9 +1967,11 @@ export class Tasks {
             (this.#deps.now?.() ?? Date.now()) - DRAFT_ATTACHMENT_TTL;
           this.#deps.conversationDrafts.sweep(
             cutoff,
-            (id) => wire.state.watcherCount(`conversations.${id}`) > 0,
+            (id) => wire.watcherCount(`conversations.${id}`) > 0,
           );
-          if (!anyRuleOn(this.#cleanup.settings())) return;
+          if (!anyRuleOn(this.#cleanup.settings())) {
+            return;
+          }
           void this.#cleanup.run("hourly").catch((error: unknown) => {
             this.#deps.warn(
               `[workspaces] the hourly look failed: ${messageOf(error)}`,
@@ -2005,33 +1981,50 @@ export class Tasks {
         60 * 60 * 1000,
       );
       hourly.unref();
-      offs.push(() => clearInterval(hourly));
+      offs.push(() => {
+        clearInterval(hourly);
+      });
       const inboxClock = setInterval(() => {
         this.#inbox.wakeDue();
       }, 30_000);
       inboxClock.unref();
-      offs.push(() => clearInterval(inboxClock));
+      offs.push(() => {
+        clearInterval(inboxClock);
+      });
     }
 
     /** A task's page, from its creation (or the startup) until it is deleted. */
     const shown = new Map<string, () => void>();
     const reviews = new Map<string, () => void>();
     offs.push(() => {
-      for (const off of shown.values()) off();
+      for (const off of shown.values()) {
+        off();
+      }
       shown.clear();
-      for (const off of reviews.values()) off();
+      for (const off of reviews.values()) {
+        off();
+      }
       reviews.clear();
     });
-    const showReview = (id: string) => {
-      if (reviews.has(id)) return;
+    const showReview = (id: string): void => {
+      if (reviews.has(id)) {
+        return;
+      }
       const chat = this.#reviews.row(id)?.conversation_id;
-      if (chat) reviews.set(id, services.showChat(chat));
+      if (chat !== undefined && chat !== null && chat !== "") {
+        reviews.set(id, services.showChat(chat));
+      }
     };
     const show = (id: string, mode: "new" | "restore"): void => {
-      if (shown.has(id)) return;
+      if (shown.has(id)) {
+        return;
+      }
       const chatId = this.#chats.ensure(id, mode);
       showReview(id);
-      const closeChat = chatId ? services.showChat(chatId) : undefined;
+      const closeChat =
+        chatId !== undefined && chatId !== ""
+          ? services.showChat(chatId)
+          : undefined;
       // A failure publishing the task must not keep its chat subscribed.
       let closeTask: (() => void) | undefined;
       shown.set(id, () => {
@@ -2042,7 +2035,9 @@ export class Tasks {
       });
       closeTask = publish(wire, `tasks.${id}`, (compact) => ({
         task: () => board.detail(id)!,
-        ...(chatId ? {} : { timeline: () => this.#chats.snapshot(id) }),
+        ...(chatId !== undefined && chatId !== ""
+          ? {}
+          : { timeline: () => this.#chats.snapshot(id) }),
         ...(compact
           ? { runStarts: (): Record<string, number> => board.runStarts(id) }
           : { activity: (): TaskActivityView[] => board.activity(id) }),
@@ -2051,14 +2046,18 @@ export class Tasks {
       }));
     };
     // Every task has its page, archived or not.
-    for (const task of board.list({ archived: "include" }))
+    for (const task of board.list({ archived: "include" })) {
       show(task.id, "restore");
-    for (const task of board.list({ archived: "include" }))
+    }
+    for (const task of board.list({ archived: "include" })) {
       this.#inbox.syncTask(task.id, this.board, this.#questions);
+    }
     this.#inbox.scanDrafts();
 
     const outputTracker = new TaskOutputTracker({
-      emit: (event) => wire.event("tasks", TASK_OUTPUT_EVENT, event, false),
+      emit: (event) => {
+        wire.event("tasks", TASK_OUTPUT_EVENT, event, false);
+      },
       isExecutorRun: (taskId, runId) => {
         const run = this.#runs.get(runId);
         if (
@@ -2068,8 +2067,9 @@ export class Tasks {
           !isExecutingRunStatus(run.status) ||
           run.reported ||
           run.asked
-        )
+        ) {
           return false;
+        }
         const task = board.find(taskId);
         return (
           task !== undefined &&
@@ -2080,13 +2080,19 @@ export class Tasks {
     });
 
     const lastTaskStatus = new Map<string, string>();
-    offs.push(() => outputTracker.dispose());
+    offs.push(() => {
+      outputTracker.dispose();
+    });
     offs.push(
-      this.#deps.sessions.onTaskOutput((signal) => outputTracker.note(signal)),
+      this.#deps.sessions.onTaskOutput((signal) => {
+        outputTracker.note(signal);
+      }),
     );
     offs.push(
       board.onChange(({ taskId, kind }) => {
-        if (kind === "created") show(taskId, "new");
+        if (kind === "created") {
+          show(taskId, "new");
+        }
         if (kind === "removed") {
           lastTaskStatus.delete(taskId);
           outputTracker.clearTask(taskId);
@@ -2105,8 +2111,9 @@ export class Tasks {
             !isExecutingRunStatus(current.runStatus) ||
             currentRun?.reported === true ||
             currentRun?.asked === true
-          )
+          ) {
             outputTracker.clearTask(taskId);
+          }
           if (
             current !== undefined &&
             lastTaskStatus.get(taskId) !== current.status
@@ -2142,7 +2149,9 @@ export class Tasks {
         if (kind !== "removed") {
           wire.pushNow(`tasks.${taskId}`);
           const id = this.#chats.id(taskId);
-          if (id) wire.pushNow(`conversations.${id}`);
+          if (id !== undefined && id !== "") {
+            wire.pushNow(`conversations.${id}`);
+          }
         }
       }),
     );
@@ -2175,7 +2184,9 @@ export class Tasks {
     registerInboxOps(offs, this.#deps, board, this.#inbox, this.#questions);
 
     // Runs are taken once everything a run tells is there to be told.
-    if (this.#deps.runs !== false) this.#runner.attach();
+    if (this.#deps.runs !== false) {
+      this.#runner.attach();
+    }
   }
 
   /** Post one completion notice to the Global Leader chat when a task it originated is marked `done`. */
@@ -2184,8 +2195,9 @@ export class Tasks {
     if (
       originId === null ||
       this.#deps.globalLeader?.()?.conversationId !== originId
-    )
+    ) {
       return;
+    }
     const chatId = this.#chats.id(task.id);
     const parseData = (
       raw: string,
@@ -2200,73 +2212,78 @@ export class Tasks {
         return undefined;
       }
     };
-    const selected = chatId
-      ? (() => {
-          const runAgentById = new Map<string, string | null>(
-            this.#deps.store
-              .all<{ id: string; agent_id: string | null }>(
-                "SELECT id, agent_id FROM task_run WHERE task_id = ?",
-                task.id,
-              )
-              .map((run) => [run.id, run.agent_id]),
-          );
-          const rows = this.#deps.store.all<{
-            id: string;
-            seq: number;
-            revision: number;
-            kind: string;
-            author: string;
-            agent_id: string | null;
-            status: string;
-            text: string;
-            thinking: string;
-            data: string;
-          }>(
-            `SELECT id, seq, revision, kind, author, agent_id, status, text, thinking, data
+    const selected =
+      chatId !== undefined && chatId !== ""
+        ? ((): CompletionSelection | undefined => {
+            const runAgentById = new Map<string, string | null>(
+              this.#deps.store
+                .readAll(
+                  rowOf({ id: sqlText, agent_id: sqlNullableText }),
+                  "SELECT id, agent_id FROM task_run WHERE task_id = ?",
+                  task.id,
+                )
+                .map((run) => [run.id, run.agent_id]),
+            );
+            const rows = this.#deps.store.readAll(
+              rowOf({
+                id: sqlText,
+                seq: sqlNumber,
+                revision: sqlNumber,
+                kind: sqlText,
+                author: sqlText,
+                agent_id: sqlNullableText,
+                status: sqlText,
+                text: sqlText,
+                thinking: sqlText,
+                data: sqlText,
+              }),
+              `SELECT id, seq, revision, kind, author, agent_id, status, text, thinking, data
                FROM message
               WHERE conversation_id = ?
                 AND kind = 'message'
                 AND author = 'agent'
                 AND status = 'done'
               ORDER BY seq DESC`,
-            chatId,
-          );
-          const candidates: CompletionCandidate[] = [];
-          for (const row of rows) {
-            const data = parseData(row.data, row.id);
-            if (data === undefined) continue;
-            const runId = taskMessageMeta(data).taskRunId;
-            candidates.push({
-              id: row.id,
-              seq: Number(row.seq),
-              revision: Number(row.revision),
-              kind: row.kind,
-              author: row.author,
-              agentId: row.agent_id,
-              status: row.status,
-              text: row.text,
-              thinking: row.thinking,
-              data,
-              runAgentId: runId === null ? undefined : runAgentById.get(runId),
-            });
-          }
-          return selectCompletionDelivery(candidates);
-        })()
-      : undefined;
+              chatId,
+            );
+            const candidates: CompletionCandidate[] = [];
+            for (const row of rows) {
+              const data = parseData(row.data, row.id);
+              if (data === undefined) {
+                continue;
+              }
+              const runId = taskMessageMeta(data).taskRunId;
+              candidates.push({
+                id: row.id,
+                seq: Number(row.seq),
+                revision: Number(row.revision),
+                kind: row.kind,
+                author: row.author,
+                agentId: row.agent_id,
+                status: row.status,
+                text: row.text,
+                thinking: row.thinking,
+                data,
+                runAgentId:
+                  runId === null ? undefined : runAgentById.get(runId),
+              });
+            }
+            return selectCompletionDelivery(candidates);
+          })()
+        : undefined;
     const agentId =
       selected?.agentId ?? executorOf(task) ?? task.createdBy.agentId;
-    if (!agentId) return;
+    if (agentId === null || agentId === "") {
+      return;
+    }
     const summary = selected?.summary ?? "";
     deliverCompletion(
       {
         post: this.#deps.post,
         warn: this.#deps.warn,
         alreadyDelivered: (conversationId, taskId, text, source) => {
-          const lastPosted = this.#deps.store.get<{
-            id: string;
-            text: string;
-            data: string;
-          }>(
+          const lastPosted = this.#deps.store.readOne(
+            rowOf({ id: sqlText, text: sqlText, data: sqlText }),
             `SELECT id, text, data FROM message
               WHERE conversation_id = ?
                 AND ${TASK_RESULT_SQL}
@@ -2274,7 +2291,9 @@ export class Tasks {
             conversationId,
             taskId,
           );
-          if (!lastPosted) return false;
+          if (!lastPosted) {
+            return false;
+          }
           if (source !== undefined) {
             const postedData = parseData(lastPosted.data, lastPosted.id);
             const postedId =
