@@ -1,5 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
-  "include": ["src/**/*.ts"],
+  "compilerOptions": { "allowJs": true, "checkJs": true },
+  "files": ["src/line-reader.mjs"],
+  "include": ["src/**/*.ts", "src/**/*.mjs", "src/**/*.d.mts", "test/**/*.ts"],
   "exclude": ["node_modules"]
 }

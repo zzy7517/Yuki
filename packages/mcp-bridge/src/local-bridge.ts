@@ -152,7 +152,9 @@ async function listenPrivateSocket(
       chmodSync(endpoint, 0o600);
     }
   } catch (error) {
-    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
     throw error;
   }
 
@@ -160,16 +162,22 @@ async function listenPrivateSocket(
   const close = (): Promise<void> =>
     (closing ??= (async () => {
       closed = true;
-      for (const socket of sockets) socket.destroy();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
       sockets.clear();
       await new Promise<void>((resolve) => {
         if (!server.listening) {
           resolve();
           return;
         }
-        server.close(() => resolve());
+        server.close(() => {
+          resolve();
+        });
       });
-      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+      if (dir !== undefined) {
+        rmSync(dir, { recursive: true, force: true });
+      }
       await options.onClose?.();
     })());
 
@@ -229,7 +237,9 @@ async function bridgeHttpServerConfig(
       };
 
       const dispatch = (line: string): void => {
-        if (line.trim() === "" || isClosed()) return;
+        if (line.trim() === "" || isClosed()) {
+          return;
+        }
         inFlight += 1;
         void forward(line).finally(() => {
           inFlight -= 1;
@@ -296,7 +306,9 @@ async function bridgeStdioServerConfig(
 
   const terminateChild = (child: ChildProcess): void => {
     children.delete(child);
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     try {
       child.kill("SIGTERM");
     } catch {
@@ -338,7 +350,9 @@ async function bridgeStdioServerConfig(
       const reader = createBoundedLineReader({
         maxLineBytes,
         onLine: (line) => {
-          if (isClosed()) return;
+          if (isClosed()) {
+            return;
+          }
           const ids = jsonRpcIdsOf(line);
           if (spawnFailed !== null) {
             const errors = jsonRpcErrorLines(
@@ -346,11 +360,18 @@ async function bridgeStdioServerConfig(
               BRIDGE_JSONRPC_ERROR_CODE,
               spawnFailed,
             );
-            if (errors.length > 0 && !socket.destroyed && !socket.writableEnded)
+            if (
+              errors.length > 0 &&
+              !socket.destroyed &&
+              !socket.writableEnded
+            ) {
               socket.write(`${errors.join("\n")}\n`);
+            }
             return;
           }
-          for (const id of ids) pendingIds.add(id);
+          for (const id of ids) {
+            pendingIds.add(id);
+          }
           if (
             child.stdin !== null &&
             !child.stdin.destroyed &&
@@ -371,7 +392,9 @@ async function bridgeStdioServerConfig(
       const outReader = createBoundedLineReader({
         maxLineBytes,
         onLine: (line) => {
-          for (const id of jsonRpcIdsOf(line)) pendingIds.delete(id);
+          for (const id of jsonRpcIdsOf(line)) {
+            pendingIds.delete(id);
+          }
           if (!socket.destroyed && !socket.writableEnded) {
             socket.write(`${line}\n`);
           }
@@ -438,7 +461,9 @@ async function bridgeStdioServerConfig(
     },
     {
       onClose: async () => {
-        for (const child of [...children]) terminateChild(child);
+        for (const child of [...children]) {
+          terminateChild(child);
+        }
       },
     },
   );
@@ -463,7 +488,7 @@ export async function bridgeLocalTools(
   warn: (message: string) => void,
   options: LocalBridgeOptions = {},
 ): Promise<LocalBridgedToolServer> {
-  return await bridgeHttpServerConfig(
+  return bridgeHttpServerConfig(
     served.server.name,
     served.server,
     warn,

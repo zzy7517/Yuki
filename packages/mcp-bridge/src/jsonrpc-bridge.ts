@@ -5,8 +5,14 @@
  * (`ssh/runtimes.ts`, `apps/remote/src/mcp-shim.ts`).
  */
 
-/** Maximum byte length of a single newline-delimited JSON-RPC stdio line (64 MiB). */
-export const MAX_STDIO_LINE_BYTES = 64 * 1024 * 1024;
+import { isList, isRecord, parseJson } from "@yuki/json";
+
+export {
+  MAX_STDIO_LINE_BYTES,
+  createBoundedLineReader,
+  type BoundedLineReaderOptions,
+  type BoundedLineReader,
+} from "./line-reader.mjs";
 
 /** Default per-request HTTP timeout when forwarding MCP JSON-RPC to a local HTTP tool server (60s). */
 export const DEFAULT_BRIDGE_FETCH_TIMEOUT_MS = 60_000;
@@ -22,19 +28,16 @@ export const BRIDGE_JSONRPC_ERROR_CODE = -32_000;
 export function jsonRpcIdsOf(line: string): (number | string)[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(line);
+    parsed = parseJson(line);
   } catch {
     return [];
   }
   const one = (value: unknown): (number | string)[] =>
-    typeof value === "object" &&
-    value !== null &&
-    "id" in value &&
-    (typeof (value as { id: unknown }).id === "number" ||
-      typeof (value as { id: unknown }).id === "string")
-      ? [(value as { id: number | string }).id]
+    isRecord(value) &&
+    (typeof value.id === "number" || typeof value.id === "string")
+      ? [value.id]
       : [];
-  return Array.isArray(parsed) ? parsed.flatMap(one) : one(parsed);
+  return isList(parsed) ? parsed.flatMap(one) : one(parsed);
 }
 
 /**
@@ -55,153 +58,42 @@ export function jsonRpcErrorLines(
   );
 }
 
-export interface BoundedLineReaderOptions {
-  readonly maxLineBytes?: number | undefined;
-  readonly onLine: (line: string) => void;
-  readonly onOverflow: (byteLength: number) => void;
-}
-
-export interface BoundedLineReader {
-  push(chunk: Buffer): void;
-  flush(): void;
-  reset(): void;
-}
-
-/**
- * Incremental UTF-8 newline splitter that accumulates chunks in linear time
- * without quadratic `Buffer.concat` per chunk and enforces a hard maximum line
- * byte budget to prevent OOM on unbounded single-line input.
- */
-export function createBoundedLineReader(
-  options: BoundedLineReaderOptions,
-): BoundedLineReader {
-  const maxBytes =
-    options.maxLineBytes !== undefined && options.maxLineBytes > 0
-      ? options.maxLineBytes
-      : MAX_STDIO_LINE_BYTES;
-  let parts: Buffer[] = [];
-  let bufferedBytes = 0;
-  let overflowed = false;
-
-  const reset = (): void => {
-    parts = [];
-    bufferedBytes = 0;
-  };
-
-  const emitBufferLine = (buf: Buffer): boolean => {
-    const end =
-      buf.length > 0 && buf[buf.length - 1] === 0x0d
-        ? buf.length - 1
-        : buf.length;
-    if (end > maxBytes) {
-      overflowed = true;
-      reset();
-      options.onOverflow(end);
-      return false;
-    }
-    if (end === 0) return true;
-    const text = buf.subarray(0, end).toString("utf8");
-    if (text.trim() !== "") {
-      options.onLine(text);
-    }
-    return true;
-  };
-
-  return {
-    push(chunk: Buffer): void {
-      if (overflowed || chunk.length === 0) return;
-      let offset = 0;
-      while (offset < chunk.length) {
-        const nl = chunk.indexOf(0x0a, offset);
-        if (nl === -1) {
-          const tail = chunk.subarray(offset);
-          const nextBytes = bufferedBytes + tail.length;
-          if (nextBytes > maxBytes) {
-            overflowed = true;
-            reset();
-            options.onOverflow(nextBytes);
-            return;
-          }
-          parts.push(tail);
-          bufferedBytes = nextBytes;
-          return;
-        }
-        const head = chunk.subarray(offset, nl);
-        const lineByteLength = bufferedBytes + head.length;
-        const effectiveLength =
-          lineByteLength > 0 &&
-          (head.length > 0
-            ? head[head.length - 1] === 0x0d
-            : (parts.at(-1)?.at(-1) ?? 0) === 0x0d)
-            ? lineByteLength - 1
-            : lineByteLength;
-        if (effectiveLength > maxBytes) {
-          overflowed = true;
-          reset();
-          options.onOverflow(effectiveLength);
-          return;
-        }
-        const full =
-          parts.length === 0 ? head : Buffer.concat([...parts, head]);
-        reset();
-        if (!emitBufferLine(full)) return;
-        offset = nl + 1;
-      }
-    },
-
-    flush(): void {
-      if (overflowed || bufferedBytes === 0) {
-        reset();
-        return;
-      }
-      const full = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
-      reset();
-      emitBufferLine(full);
-    },
-
-    reset(): void {
-      overflowed = false;
-      reset();
-    },
-  };
-}
-
 function isJsonRpcEnvelope(value: unknown): boolean {
-  if (Array.isArray(value)) {
+  if (isList(value)) {
     return value.length > 0 && value.every((entry) => isJsonRpcEnvelope(entry));
   }
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as { jsonrpc?: unknown }).jsonrpc === "2.0"
-  );
+  return isRecord(value) && value.jsonrpc === "2.0";
 }
 
 function parseJsonRpcMessages(raw: string): string[] | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = parseJson(raw);
   } catch {
     return null;
   }
-  if (!isJsonRpcEnvelope(parsed)) return null;
-  return Array.isArray(parsed)
+  if (!isJsonRpcEnvelope(parsed)) {
+    return null;
+  }
+  return isList(parsed)
     ? parsed.map((item) => JSON.stringify(item))
     : [JSON.stringify(parsed)];
 }
 
 function extractSseDataPayloads(raw: string): string[] {
-  const blocks = raw.split(/\r?\n\r?\n/);
+  const blocks = raw.split(/\r?\n\r?\n/u);
   const payloads: string[] = [];
   for (const block of blocks) {
     const dataLines: string[] = [];
-    for (const line of block.split(/\r?\n/)) {
+    for (const line of block.split(/\r?\n/u)) {
       if (line.startsWith("data:")) {
         dataLines.push(line.slice(5).trimStart());
       }
     }
     const joined = dataLines.join("\n").trim();
-    if (joined !== "") payloads.push(joined);
+    if (joined !== "") {
+      payloads.push(joined);
+    }
   }
   return payloads;
 }
@@ -263,7 +155,9 @@ export async function forwardJsonRpcOverHttp(
       ...(signal === undefined ? {} : { signal }),
     });
     const nextSession = response.headers.get("mcp-session-id");
-    if (nextSession !== null) mcpSessionId = nextSession;
+    if (nextSession !== null) {
+      mcpSessionId = nextSession;
+    }
     if (response.status === 202) {
       return { mcpSessionId, lines: [], ok: response.ok };
     }
@@ -285,8 +179,11 @@ export async function forwardJsonRpcOverHttp(
       const out: string[] = [];
       for (const payload of ssePayloads) {
         const parsed = parseJsonRpcMessages(payload);
-        if (parsed !== null) out.push(...parsed);
-        else out.push(payload.replace(/\r?\n/g, ""));
+        if (parsed !== null) {
+          out.push(...parsed);
+        } else {
+          out.push(payload.replace(/\r?\n/gu, ""));
+        }
       }
       if (out.length === 0) {
         const warning = `the host's tool server answered ${String(response.status)} with an empty event stream`;
@@ -304,7 +201,7 @@ export async function forwardJsonRpcOverHttp(
       return { mcpSessionId, lines: parsed, ok: response.ok };
     }
     if (!response.ok) {
-      const warning = `the host's tool server answered ${String(response.status)}: ${text.replace(/\r?\n/g, " ").slice(0, 200)}`;
+      const warning = `the host's tool server answered ${String(response.status)}: ${text.replaceAll(/\r?\n/gu, " ").slice(0, 200)}`;
       return {
         mcpSessionId,
         lines: jsonRpcErrorLines(ids, errorCode, warning),
@@ -314,7 +211,7 @@ export async function forwardJsonRpcOverHttp(
     }
     return {
       mcpSessionId,
-      lines: [text.replace(/\r?\n/g, "")],
+      lines: [text.replaceAll(/\r?\n/gu, "")],
       ok: response.ok,
     };
   } catch (error) {
