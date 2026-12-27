@@ -1036,13 +1036,19 @@ export class TaskStore {
   }
 
   /**
-   * Whether anything is a subtask of this one: a task done because its subtasks are waits for its
-   * archive before its worktree goes (`tasks/cleanup.ts`).
+   * Whether anything is a regular subtask of this one: a task done because its subtasks are waits
+   * for its archive before its worktree goes (`tasks/cleanup.ts`). Excludes system-managed Bug
+   * Review subtasks, which share the parent's worktree rather than owning work of their own.
    */
   hasChildren(taskId: string): boolean {
     return (
       this.#store.get<Row>(
-        "SELECT 1 AS one FROM task WHERE parent_id = ? LIMIT 1",
+        `SELECT 1 AS one FROM task t
+          WHERE t.parent_id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM task_bug_review b WHERE b.review_task_id = t.id
+            )
+          LIMIT 1`,
         taskId,
       ) !== undefined
     );

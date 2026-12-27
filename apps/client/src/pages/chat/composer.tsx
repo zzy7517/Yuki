@@ -18,7 +18,7 @@ import {
   mentionLabel,
 } from "@yuki/client-contracts/composer-target";
 import { routeMessage } from "@yuki/client-contracts/routing";
-import { computed, effect, signal, untracked, View } from "nsh";
+import { computed, effect, type JSX, signal, untracked, View } from "nsh";
 import { focus } from "nsh/base";
 import {
   Button,
@@ -132,6 +132,8 @@ interface ComposerProps {
   onRewind?:
     | ((message: MessageView, text: string) => Promise<boolean>)
     | undefined;
+  /** Optional right-aligned status capsules rendered directly above the input card. */
+  topRightSlot?: (() => JSX.Element) | undefined;
   /** Clears the conversation's session context (used by `/clear` and `/new`). */
   onResetContext?: () => Promise<boolean>;
   /** Opens a runtime-native subagent in a read-only central tab when available. */
@@ -1047,6 +1049,7 @@ function ComposerBody(
         onClose={() => expandedDetail.set(null)}
         onOpenSubagent={props.onOpenSubagent}
       />
+      {props.topRightSlot?.()}
       <ComposerEditorCard
         editor={editor}
         suggestion={editorHost.suggestion.text()}

@@ -456,7 +456,7 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ### 附属 Bug Review
 
-[有界模型](../tools/tla-ts/models/bug-review-gate.tla.ts)与[任务执行器](../apps/host/src/tasks/bug-review-gate.ts)共用工作区互斥、轮次和结论判断。单任务两轮范围内检查工作区互斥、轮次上限、工具出口、恢复前禁止交接、人类抢占和终止后无孤儿评审六条不变量。模型将文件恢复抽象成一步，实际字节与索引由 Reposcan 测试覆盖。
+[有界模型](../tools/tla-ts/models/bug-review-gate.tla.ts)与[任务执行器](../apps/host/src/tasks/bug-review-gate.ts)共用工作区互斥、轮次和结论判断。Bug 评审以真实子任务挂在父任务下并与父任务共享同一工作区互斥域（不新建 worktree）。单任务两轮范围内检查工作区互斥、轮次上限、工具出口、恢复前禁止交接、人类抢占和终止后无孤儿评审六条不变量。模型将文件恢复抽象成一步，实际字节与索引由 Reposcan 测试覆盖。
 
 运行 `pnpm tla:ts models bug-review-gate --verbose --expect-clean`。
 

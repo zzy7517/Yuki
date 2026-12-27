@@ -98,6 +98,13 @@ export function taskTree(
   for (const node of order.reverse()) {
     const { task, parent } = node;
     const ended = task.status === "done" || task.status === "cancelled";
+    // Keep a passed Bug Review subtask visible under its active parent until the parent itself closes.
+    const keepCompletedReview =
+      task.status === "done" &&
+      Boolean(task.bugReviewTargetId) &&
+      parent !== undefined &&
+      parent.task.status !== "done" &&
+      parent.task.status !== "cancelled";
     node.children = node.children
       .filter((child) => child.visible)
       .sort((a, b) => a.task.number - b.task.number);
@@ -105,7 +112,7 @@ export function taskTree(
     node.visible =
       node.children.length > 0 ||
       (ended
-        ? options.history
+        ? options.history || keepCompletedReview
         : task.id === options.selected ||
           task.status !== "backlog" ||
           !!task.parentId ||

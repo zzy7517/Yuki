@@ -23,7 +23,7 @@ export class TaskSchedule {
       "queue" | "conversations" | "timeline"
     >,
     private readonly board: Pick<TaskBoard, "detail" | "recordMessage">,
-    private readonly reviews: Pick<BugReviews, "owner">,
+    private readonly reviews: Pick<BugReviews, "owner" | "parentOf">,
     private readonly runs: Pick<TaskRunStore, "openOf" | "isOpen" | "ofTask">,
     private readonly runner: Pick<
       TaskRunner,
@@ -73,11 +73,15 @@ export class TaskSchedule {
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined {
     const { stewardId, id: conversationId } = conversation;
-    const reviewId =
+    const legacyReviewParent =
       conversation.scope === "task" && !conversation.taskId
         ? this.reviews.owner(conversation.id)
         : undefined;
-    const taskId = conversation.taskId ?? reviewId;
+    const isReviewSubtask =
+      conversation.taskId !== undefined &&
+      this.reviews.parentOf(conversation.taskId) !== undefined;
+    const isReviewChat = legacyReviewParent !== undefined || isReviewSubtask;
+    const taskId = conversation.taskId ?? legacyReviewParent;
     if (!taskId) return;
     return {
       owner: { kind: "task", id: taskId },
@@ -90,7 +94,7 @@ export class TaskSchedule {
         return [];
       },
       record: (write) => {
-        if (reviewId)
+        if (isReviewChat)
           throw new Refusal(
             "task_executor_only",
             "Send messages to the main task.",
@@ -117,7 +121,7 @@ export class TaskSchedule {
         const interruptedIds: string[] = [];
         const open = this.runs.openOf(taskId);
         // A dependency pause preserves pending inputs without an open executor run.
-        if (!reviewId && !open.some((run) => run.agentId === null))
+        if (!isReviewChat && !open.some((run) => run.agentId === null))
           this.engine.queue.clear({ taskId, agentId: null });
         for (const run of open) {
           if (
@@ -148,7 +152,7 @@ export class TaskSchedule {
         return at >= 0 && at < runs.length - 1;
       },
       retry: (failed, source) => {
-        if (reviewId)
+        if (isReviewChat)
           throw new Refusal("task_executor_only", "Retry the main task.");
         this.#requireExecutor(taskId);
         const meta = taskMessageMeta(failed.data);

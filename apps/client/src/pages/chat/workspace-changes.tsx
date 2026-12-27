@@ -6,7 +6,15 @@ import type {
   WorkspaceComparison,
   WorkspacePullRequestView,
 } from "@yuki/client-contracts";
-import { cleanup, computed, openUrl, signal, View, windowSize } from "nsh";
+import {
+  cleanup,
+  computed,
+  type JSX,
+  openUrl,
+  signal,
+  View,
+  windowSize,
+} from "nsh";
 import {
   Button,
   colors,
@@ -39,7 +47,11 @@ import {
   ChangeCategories,
   NoMatchingChanges,
 } from "./workspace-change-categories";
-import { branchWords, pullRequestState } from "./workspace-policy";
+import {
+  branchWords,
+  pullRequestBadge,
+  type PullRequestBadgePresentation,
+} from "./workspace-policy";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
   allChanges,
@@ -85,62 +97,36 @@ const branchMenuWidth = 288;
  * Clearly distinguishes Open (green gitPullRequest), Draft (muted gitPullRequest),
  * and Merged (purple gitMerge) without pastel box clutter; omitted when no PR exists.
  */
-function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
-  const presentation = () => {
-    const pr = props.pr;
-    if (!pr) return null;
-    const meta = pullRequestState(pr.state);
-    return {
-      ...meta,
-      label:
-        pr.state === "open"
-          ? uiText("workspacePrNumber", { number: pr.number })
-          : uiText("workspacePrBadgeLabel", {
-              number: pr.number,
-              state: meta.stateText,
-            }),
-      iconTestID: `workspace-pr-${pr.state}`,
-    };
-  };
+function PullRequestBadge(props: {
+  pr: WorkspacePullRequestView | null;
+}): JSX.Element {
+  const presentation = (): PullRequestBadgePresentation | null =>
+    pullRequestBadge(props.pr, "workspace-pr");
   return (
     <If when={presentation()}>
-      {(meta) => {
-        const pr = () => props.pr!;
-        const fullLabel = () =>
-          pr().title
-            ? uiText("workspacePrBadgeTitle", {
-                number: pr().number,
-                state: meta().stateText,
-                title: pr().title!,
-              })
-            : uiText("workspacePrBadgeLabel", {
-                number: pr().number,
-                state: meta().stateText,
-              });
-        return (
-          <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
-            <Button
-              label={meta().label}
-              accessibilityLabel={fullLabel()}
-              tooltip={fullLabel()}
-              icon={meta().icon}
-              iconTestID={meta().iconTestID}
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              labelVariant="caption"
-              labelWeight={weight.medium}
-              labelTone={meta().tone}
-              onPress={() => {
-                const url = pr().url;
-                if (url.startsWith("https://") || url.startsWith("http://")) {
-                  void openUrl(url);
-                }
-              }}
-            />
-          </View>
-        );
-      }}
+      {(meta) => (
+        <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
+          <Button
+            label={meta().label}
+            accessibilityLabel={meta().fullLabel}
+            tooltip={meta().fullLabel}
+            icon={meta().icon}
+            iconTestID={meta().iconTestID}
+            tone="ghost"
+            size={control.sm}
+            iconSize={icon.sm}
+            labelVariant="caption"
+            labelWeight={weight.medium}
+            labelTone={meta().tone}
+            onPress={() => {
+              const url = meta().url;
+              if (url.startsWith("https://") || url.startsWith("http://")) {
+                void openUrl(url);
+              }
+            }}
+          />
+        </View>
+      )}
     </If>
   );
 }

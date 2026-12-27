@@ -535,7 +535,13 @@ export class Tasks {
       // waiting for that starts then.
       settled: () => this.#runner.pump(),
       hasChildren: (taskId) => tasks.hasChildren(taskId),
-      letGo: (taskId) => deps.sessions.letGoTask(taskId),
+      letGo: (taskId): void => {
+        deps.sessions.letGoTask(taskId);
+        const reviewTaskId = this.#reviews.reviewTaskOf(taskId);
+        if (reviewTaskId !== undefined) {
+          deps.sessions.letGoTask(reviewTaskId);
+        }
+      },
       clearWorktree: (...args): boolean => tasks.clearWorktree(...args),
       settings: deps.settings,
       store: deps.store,
@@ -566,6 +572,14 @@ export class Tasks {
         return agent ? (agent.machineId ?? deps.primary.id) : undefined;
       },
       tasks: () => tasks.list(),
+      resolveWorkspaceTaskId: (
+        taskId,
+      ): { taskId: string; readOnly: boolean } => {
+        const parentId = this.#reviews.parentOf(taskId);
+        return parentId !== undefined
+          ? { taskId: parentId, readOnly: true }
+          : { taskId, readOnly: false };
+      },
       projects: () => deps.projects.list(),
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
@@ -2024,12 +2038,23 @@ export class Tasks {
     });
     const showReview = (id: string) => {
       if (reviews.has(id)) return;
-      const chat = this.#reviews.row(id)?.conversation_id;
-      if (chat) reviews.set(id, services.showChat(chat));
+      const row = this.#reviews.row(id);
+      // Subtask-backed reviews own their chat through `show(review_task_id)`.
+      if (
+        row !== undefined &&
+        row.review_task_id === null &&
+        row.conversation_id !== null
+      ) {
+        reviews.set(id, services.showChat(row.conversation_id));
+      }
     };
     const show = (id: string, mode: "new" | "restore"): void => {
       if (shown.has(id)) return;
       const chatId = this.#chats.ensure(id, mode);
+      const reviewParentId = this.#reviews.parentOf(id);
+      if (reviewParentId !== undefined && chatId !== undefined) {
+        this.#reviews.setConversation(reviewParentId, chatId);
+      }
       showReview(id);
       const closeChat = chatId ? services.showChat(chatId) : undefined;
       // A failure publishing the task must not keep its chat subscribed.

@@ -310,6 +310,7 @@ const viewOf = (
   task: TaskRecord,
   graph: TaskGraph,
   hasOpenQuestion?: (taskId: string) => boolean,
+  bugReviewTargetOf?: (taskId: string) => string | undefined,
 ): BoardTaskView => {
   const waitingOn = waitingOnOf(graph, task.id);
   const downstreamBlockCount = downstreamBlockCountOf(graph, task.id);
@@ -319,11 +320,13 @@ const viewOf = (
     hasQuestion: hasOpenQuestion?.(task.id) ?? false,
     waitingOnCount: waitingOn.length,
   });
+  const bugReviewTargetId = bugReviewTargetOf?.(task.id);
   return {
     id: task.id,
     number: task.number,
     title: task.title,
     status: task.status,
+    ...(bugReviewTargetId !== undefined ? { bugReviewTargetId } : {}),
     createdBy: task.createdBy,
     assigneeAgentId: task.assigneeAgentId,
     ...(task.dispatch ? { dispatch: task.dispatch } : {}),
@@ -442,8 +445,11 @@ export class TaskBoard {
     const waits = options.timing
       ? this.#deps.tasks.waitPeriods(chosen.map((task) => task.id))
       : undefined;
+    const reviewParents = this.#deps.reviews?.reviewTaskParents();
     return chosen.map((task) => {
-      const view = viewOf(task, graph, this.#deps.hasOpenQuestion);
+      const view = viewOf(task, graph, this.#deps.hasOpenQuestion, (id) =>
+        reviewParents?.get(id),
+      );
       const periods = waits?.get(task.id);
       if (periods) view.waitPeriods = periods;
       if (this.#deps.usageBrief !== undefined && options.usage !== false) {
@@ -453,6 +459,30 @@ export class TaskBoard {
         if (withSub !== null) view.usageWithSubtasks = withSub;
       }
       return view;
+    });
+  }
+
+  /** Whether `taskId` is a system-managed Bug Review subtask. */
+  isBugReviewTask(taskId: string): boolean {
+    return this.#deps.reviews?.parentOf(taskId) !== undefined;
+  }
+
+  /** Synchronize a Bug Review subtask's status with the host review phase. */
+  syncBugReviewSubtask(parentTaskId: string, status: BoardTaskStatus): void {
+    const reviewTaskId = this.#deps.reviews?.reviewTaskOf(parentTaskId);
+    if (reviewTaskId === undefined) {
+      return;
+    }
+    const reviewTask = this.#deps.tasks.get(reviewTaskId);
+    if (
+      reviewTask === undefined ||
+      (reviewTask.archivedAt !== null && reviewTask.archivedAt !== undefined) ||
+      reviewTask.status === status
+    ) {
+      return;
+    }
+    this.#commit(reviewTaskId, "changed", () => {
+      this.#deps.tasks.update(reviewTaskId, { status }, SYSTEM);
     });
   }
 
@@ -563,6 +593,9 @@ export class TaskBoard {
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
+    if (parent !== undefined && this.isBugReviewTask(parent.id)) {
+      throw new Error("Cannot add subtasks to a Bug Review subtask.");
+    }
     const resolveForProject = (
       project: ProjectRecord,
     ): { projectId: string; directoryIds: string[]; machineId?: string } => {
@@ -745,6 +778,9 @@ export class TaskBoard {
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
+    if (parent !== undefined && this.isBugReviewTask(parent.id)) {
+      throw new Error("Cannot add subtasks to a Bug Review subtask.");
+    }
     const conversationId =
       this.#conversation(input.conversationId) ??
       parent?.conversationId ??
@@ -835,7 +871,7 @@ export class TaskBoard {
         entry.under === undefined ? [] : [entry.under],
       ),
     );
-    const made = this.#write(() => {
+    const { made, reviewTasks } = this.#write(() => {
       // Persist this with the children. A delayed draft must never turn an existing plan into a run.
       if (
         parent &&
@@ -872,17 +908,44 @@ export class TaskBoard {
       if (machineId !== undefined) {
         this.#deps.projects.touchMachineUsed(projectId, machineId);
       }
-      planned.forEach((entry, index) => {
-        const id = rows[index]!.id;
-        const above =
-          entry.under === undefined ? parent?.id : rows[entry.under]!.id;
-        if (entry.review) {
-          if (parents.has(index))
-            throw new Error("Choose an executable task for Bug Review");
-          this.#deps.reviews?.create(id, entry.review);
+      const createdReviews: TaskRecord[] = [];
+      for (const [index, entry] of planned.entries()) {
+        const parentRow = rows[index];
+        if (parentRow === undefined) {
+          continue;
         }
-        if (above !== undefined) this.#setParent(id, above, actor);
-      });
+        const id = parentRow.id;
+        const above =
+          entry.under === undefined ? parent?.id : rows[entry.under]?.id;
+        if (entry.review) {
+          if (parents.has(index)) {
+            throw new Error("Choose an executable task for Bug Review");
+          }
+          if (this.#deps.reviews) {
+            this.#deps.tasks.retainExecutor(id);
+            const reviewRow = this.#deps.tasks.create({
+              title: `Bug Review #${parentRow.number}`,
+              description: `Read-only Bug Review for #${parentRow.number} ${parentRow.title}.`,
+              status: "todo",
+              assigneeAgent: entry.review.agentId,
+              ...(input.madeBy === undefined
+                ? {}
+                : { createdByAgent: input.madeBy }),
+              conversationId,
+              projectId,
+              machineId: machineId ?? null,
+              directoryIds,
+              workspaceMode: workspace,
+            });
+            this.#setParent(reviewRow.id, id, SYSTEM);
+            this.#deps.reviews.create(id, entry.review, reviewRow.id);
+            createdReviews.push(reviewRow);
+          }
+        }
+        if (above !== undefined) {
+          this.#setParent(id, above, actor);
+        }
+      }
       planned.forEach((entry, index) => {
         const id = rows[index]!.id;
         for (const edge of entry.dependsOn)
@@ -894,14 +957,24 @@ export class TaskBoard {
       // so does the parent the batch went under.
       for (const index of parents) this.#deriveIn(rows[index]!.id);
       if (parent !== undefined) this.#deriveIn(parent.id);
-      return rows;
+      return { made: rows, reviewTasks: createdReviews };
     });
     // The new tasks first, so each has its page before anything is said of it; then every task
     // whose page reads one of them: the parent they went under, above all.
-    for (const task of made) this.#announce(task.id, "created");
-    for (const task of made) this.#tellReadersOf(task.id);
+    for (const task of made) {
+      this.#announce(task.id, "created");
+    }
+    for (const reviewTask of reviewTasks) {
+      this.#announce(reviewTask.id, "created");
+    }
+    for (const task of made) {
+      this.#tellReadersOf(task.id);
+    }
+    for (const reviewTask of reviewTasks) {
+      this.#tellReadersOf(reviewTask.id);
+    }
     if (parent !== undefined) this.#adopted(parent.id);
-    // Leaves start; a parent does not.
+    // Leaves start; a parent does not. Bug Review subtasks are orchestrated by the review gate.
     for (const [index, task] of made.entries())
       if (!parents.has(index) && workable(task.status))
         this.#runs?.start(task.id);
@@ -931,6 +1004,24 @@ export class TaskBoard {
     const fields = this.#fieldsOf(input);
     if (fields.status === "later" && actor.kind !== "user")
       throw new Error("Only the user can move a task to later.");
+    const reviewParentId = this.#deps.reviews?.parentOf(id);
+    if (
+      reviewParentId !== undefined &&
+      fields.status !== undefined &&
+      fields.status !== before.status &&
+      actor.kind !== "system"
+    ) {
+      const parentReview = this.#deps.reviews?.row(reviewParentId);
+      const allowDone =
+        fields.status === "done" &&
+        (parentReview?.phase === "escalated" ||
+          parentReview?.phase === "passed");
+      if (fields.status !== "cancelled" && !allowDone) {
+        throw new Error(
+          "Bug Review subtask status is managed automatically; cancel it to skip.",
+        );
+      }
+    }
     const graph = this.graph();
     const parent =
       fields.status !== undefined &&
@@ -977,12 +1068,60 @@ export class TaskBoard {
     // Its parent takes its status again in the same write: a parent's status is a copy of what
     // its subtasks make, and a copy written apart from them is one a crash in between leaves stale.
     // Parking a subtask in `later` never changes its parent's status.
+    const parentReviewOnDone =
+      fields.status === "done" && before.status !== "done"
+        ? this.#deps.reviews?.row(id)
+        : undefined;
+    const reviewSubtaskIdOnDone = parentReviewOnDone?.review_task_id ?? null;
+    let reviewSubtaskNextStatus: BoardTaskStatus | undefined = undefined;
+    if (reviewSubtaskIdOnDone !== null && parentReviewOnDone !== undefined) {
+      if (
+        parentReviewOnDone.phase === "idle" ||
+        parentReviewOnDone.phase === "reviewing" ||
+        parentReviewOnDone.phase === "waiting_fix"
+      ) {
+        reviewSubtaskNextStatus = "cancelled";
+      } else if (parentReviewOnDone.phase === "escalated") {
+        reviewSubtaskNextStatus = "done";
+      }
+    }
     this.#commit(
       id,
       "changed",
       () => {
         for (const below of cancelled)
           this.#deps.tasks.update(below.id, { status: "cancelled" }, actor);
+        if (fields.status === "cancelled" && before.status !== "cancelled") {
+          this.#deps.reviews?.stop(id, "cancel");
+        }
+        if (reviewParentId !== undefined && fields.status === "cancelled") {
+          const parentReview = this.#deps.reviews?.row(reviewParentId);
+          this.#deps.reviews?.stop(
+            reviewParentId,
+            parentReview?.phase === "reviewing" ? "skip" : "cancel",
+          );
+        }
+        if (
+          reviewSubtaskIdOnDone !== null &&
+          reviewSubtaskNextStatus !== undefined
+        ) {
+          if (reviewSubtaskNextStatus === "cancelled") {
+            this.#deps.reviews?.stop(id, "cancel");
+          }
+          const reviewSubtask = this.#deps.tasks.get(reviewSubtaskIdOnDone);
+          if (
+            reviewSubtask !== undefined &&
+            (reviewSubtask.archivedAt === null ||
+              reviewSubtask.archivedAt === undefined) &&
+            !finished(reviewSubtask.status)
+          ) {
+            this.#deps.tasks.update(
+              reviewSubtaskIdOnDone,
+              { status: reviewSubtaskNextStatus },
+              SYSTEM,
+            );
+          }
+        }
         // Description files are claimed (or kept) in this write, as a comment's are.
         if (
           fields.description !== undefined &&
@@ -1003,6 +1142,21 @@ export class TaskBoard {
       },
       deriveParents,
     );
+    if (reviewParentId !== undefined && fields.status === "cancelled") {
+      this.#tellOf(reviewParentId, "changed");
+    }
+    if (
+      reviewSubtaskIdOnDone !== null &&
+      reviewSubtaskNextStatus !== undefined
+    ) {
+      this.#tellOf(reviewSubtaskIdOnDone, "changed");
+      if (reviewSubtaskNextStatus === "cancelled") {
+        this.#runs?.stop(
+          reviewSubtaskIdOnDone,
+          `The task is done: #${before.number}.`,
+        );
+      }
+    }
     // A step cancelled with its parent is a change of its own: what waits for it reads it again,
     // and its runs stop.
     for (const below of cancelled) {
@@ -1024,7 +1178,8 @@ export class TaskBoard {
         workable(after.status) &&
         !workable(before.status) &&
         this.#deps.runs.ofTask(id).length === 0 &&
-        !graph.derivesStatus(id)
+        !graph.derivesStatus(id) &&
+        !this.isBugReviewTask(id)
       )
         this.#runs?.start(id);
       // What waits for this task reads it again (above), and may start, block or unblock.
@@ -1172,6 +1327,12 @@ export class TaskBoard {
     actor: TaskActor,
     write: () => MessageRecord,
   ): MessageRecord {
+    if (actor.kind !== "system" && this.isBugReviewTask(id)) {
+      throw new Refusal(
+        "task_executor_only",
+        "Send messages to the main task.",
+      );
+    }
     const before = this.#existing(id);
     let resumed = false;
     const message = this.#write(() => {
@@ -1348,7 +1509,8 @@ export class TaskBoard {
       event.reviewReplyId !== undefined &&
       task.status === "in_progress" &&
       task.archivedAt === null &&
-      !this.isPlan(taskId);
+      !this.isPlan(taskId) &&
+      !this.isBugReviewTask(taskId);
     this.#commit(
       taskId,
       "changed",
@@ -1419,6 +1581,20 @@ export class TaskBoard {
       throw new Error(
         `${running.map((t) => `#${t.number}`).join(", ")} ${running.length === 1 ? "has a run" : "have runs"} that has not ended; archiving stops ${running.length === 1 ? "it" : "them"} (stopRuns)`,
       );
+    const treeIds = new Set(tree.map((t) => t.id));
+    const notifiedParents: string[] = [];
+    // Stop review state BEFORE stopping runs so a queued bug_review run cannot settle as an error
+    // escalation and post a spurious report while the parent or review subtask is being archived.
+    this.#write(() => {
+      for (const t of tree) {
+        this.#deps.reviews?.stop(t.id, "cancel");
+        const reviewParentId = this.#deps.reviews?.parentOf(t.id);
+        if (reviewParentId !== undefined && !treeIds.has(reviewParentId)) {
+          this.#deps.reviews?.stop(reviewParentId, "skip");
+          notifiedParents.push(reviewParentId);
+        }
+      }
+    });
     const stopped = new Map<string, string[]>();
     for (const t of running) {
       stopped.set(
@@ -1432,7 +1608,6 @@ export class TaskBoard {
     this.#write(() => {
       for (const t of tree)
         this.#commit(t.id, "changed", () => {
-          this.#deps.reviews?.stop(t.id, "cancel");
           this.#deps.tasks.archive(t.id, by, actor, {
             reason: "manual",
             // A queued run ended as it was stopped; only one that was going ends later.
@@ -1443,6 +1618,9 @@ export class TaskBoard {
           });
         });
     });
+    for (const parentId of notifiedParents) {
+      this.#tellOf(parentId, "changed");
+    }
     for (const t of tree) this.#runs?.release(this.#existing(t.id));
     return this.#detailOf(this.#existing(task.id));
   }
@@ -1690,6 +1868,12 @@ export class TaskBoard {
   #setParent(taskId: string, parentId: string | null, actor: TaskActor): void {
     const graph = this.graph();
     const task = graph.task(taskId)!;
+    if (this.isBugReviewTask(taskId)) {
+      throw new Error("Bug Review subtask must stay under its parent task.");
+    }
+    if (parentId !== null && this.isBugReviewTask(parentId)) {
+      throw new Error("Cannot add subtasks to a Bug Review subtask.");
+    }
     if (parentId !== null) graph.checkParent(taskId, parentId);
     const from = task.parentId === null ? undefined : graph.task(task.parentId);
     const to = parentId === null ? undefined : graph.task(parentId);
@@ -1949,25 +2133,37 @@ export class TaskBoard {
   }
 
   #detailOf(task: TaskRecord): BoardTaskDetail {
+    const bugReviewTarget = this.#deps.reviews?.targetView(task.id);
+    const sharedParent =
+      bugReviewTarget !== undefined
+        ? this.#deps.tasks.get(bugReviewTarget.taskId)
+        : undefined;
+    const workspaceSource = sharedParent ?? task;
     const {
       description,
       descriptionAttachments,
       projectId,
-      workspaceMode,
-      worktreePath,
-      worktreeBranch,
-      workspaces,
       originConversationId,
     } = task;
+    const { workspaceMode, worktreePath, worktreeBranch, workspaces } =
+      workspaceSource;
     const graph = this.graph();
     const baseIn = (at?: string): TaskBaseBranch => {
-      const { base, baseTaskNumber: upstream } = this.baseFor(task, at);
+      const { base, baseTaskNumber: upstream } = this.baseFor(
+        workspaceSource,
+        at,
+      );
       return base ?? (upstream === undefined ? null : `#${upstream}`);
     };
     const executionConversationId = this.#deps.chats.id(task.id);
     const first = workspaces[0];
     return {
-      ...viewOf(task, graph, this.#deps.hasOpenQuestion),
+      ...viewOf(
+        task,
+        graph,
+        this.#deps.hasOpenQuestion,
+        () => bugReviewTarget?.taskId,
+      ),
       ...(executionConversationId ? { executionConversationId } : {}),
       description,
       ...(descriptionAttachments.length === 0
@@ -2006,6 +2202,7 @@ export class TaskBoard {
           }),
       artifacts: this.#deps.artifacts?.ofTask(task.id) ?? [],
       bugReview: this.#deps.reviews?.view(task.id),
+      ...(bugReviewTarget ? { bugReviewTarget } : {}),
       runs: this.#deps.runs.ofTask(task.id).map(runViewOf),
       dependents: graph
         .dependentsOf(task.id)

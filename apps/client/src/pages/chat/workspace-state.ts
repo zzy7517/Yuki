@@ -260,12 +260,21 @@ const treeViewCache = new WeakMap<
 >();
 const SNAPSHOT_CACHE_MAX = 32;
 /** Last non-blocking PR lookup per (host, origin, target, branch). */
-const prCache = new WeakMap<
+const prSignals = new WeakMap<
   object,
-  Map<string, TaskWorkspacePullRequestResult>
+  Signal<Map<string, TaskWorkspacePullRequestResult>>
+>();
+const prAskedByHost = new WeakMap<
+  object,
+  Map<string, { branch: string; at: number }>
+>();
+const observedBranchesByHost = new WeakMap<
+  object,
+  Signal<Map<string, string | null>>
 >();
 const PR_CACHE_MAX = 32;
 const PR_CLIENT_COOLDOWN_MS = 30_000;
+const PR_OPEN_DEBOUNCE_MS = 150;
 const PREFETCH_CONCURRENCY = 2;
 const AUTO_REFRESH_DEBOUNCE_MS = 200;
 
@@ -275,6 +284,255 @@ function prCacheKey(
   branch: string,
 ): string {
   return JSON.stringify([address ?? "", workspaceTargetKey(target), branch]);
+}
+
+function prTargetScopeKey(
+  address: string | undefined,
+  target: WorkspaceTarget,
+): string {
+  return JSON.stringify([address ?? "", workspaceTargetKey(target)]);
+}
+
+function prSignalOf(
+  host: object,
+): Signal<Map<string, TaskWorkspacePullRequestResult>> {
+  let sig = prSignals.get(host);
+  if (!sig) {
+    sig = signal<Map<string, TaskWorkspacePullRequestResult>>(new Map());
+    prSignals.set(host, sig);
+  }
+  return sig;
+}
+
+function prAskedOf(host: object): Map<string, { branch: string; at: number }> {
+  let map = prAskedByHost.get(host);
+  if (!map) {
+    map = new Map();
+    prAskedByHost.set(host, map);
+  }
+  return map;
+}
+
+function observedBranchSignalOf(
+  host: object,
+): Signal<Map<string, string | null>> {
+  let sig = observedBranchesByHost.get(host);
+  if (!sig) {
+    sig = signal<Map<string, string | null>>(new Map());
+    observedBranchesByHost.set(host, sig);
+  }
+  return sig;
+}
+
+function recordObservedBranch(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  branch: string | null | undefined,
+): void {
+  const key = prTargetScopeKey(address, target);
+  const trimmed = branch?.trim() ?? "";
+  const clean = trimmed.length > 0 ? trimmed : null;
+  observedBranchSignalOf(host).update((map) => {
+    if (map.has(key) && map.get(key) === clean) {
+      return map;
+    }
+    const next = new Map(map);
+    setLru(next, key, clean, SNAPSHOT_CACHE_MAX);
+    return next;
+  });
+}
+
+function clearObservedBranch(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+): void {
+  const key = prTargetScopeKey(address, target);
+  observedBranchSignalOf(host).update((map) => {
+    if (!map.has(key)) {
+      return map;
+    }
+    const next = new Map(map);
+    next.delete(key);
+    return next;
+  });
+}
+
+function setSharedPullRequestEntry(
+  host: object,
+  key: string,
+  value: TaskWorkspacePullRequestResult,
+): void {
+  prSignalOf(host).update((map) => {
+    if (map.get(key) === value) {
+      return map;
+    }
+    const next = new Map(map);
+    setLru(next, key, value, PR_CACHE_MAX);
+    return next;
+  });
+}
+
+/** Shared non-blocking PR lookup reused by both WorkspacePanel and the composer status strip. */
+async function readSharedPullRequest(
+  host: ReturnType<typeof useHost>,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  branch: string | null | undefined,
+  currentBranch: () => string | undefined,
+  isAlive: () => boolean,
+  prOptions?: { refresh?: boolean },
+): Promise<void> {
+  const scopeKey = prTargetScopeKey(address, target);
+  const cleanBranch = branch?.trim() ?? "";
+  if (
+    !isAlive() ||
+    cleanBranch.length === 0 ||
+    !host.can("taskWorkspace.pullRequest")
+  ) {
+    return;
+  }
+  const prAsked = prAskedOf(host);
+  const key = prCacheKey(address, target, cleanBranch);
+  if (prOptions?.refresh !== true) {
+    const last = prAsked.get(scopeKey);
+    if (
+      last !== undefined &&
+      last.branch === cleanBranch &&
+      Date.now() - last.at < PR_CLIENT_COOLDOWN_MS
+    ) {
+      return;
+    }
+  }
+  const request = { branch: cleanBranch, at: Date.now() };
+  prAsked.set(scopeKey, request);
+  try {
+    const answer = await host.call("taskWorkspace", "pullRequest", {
+      ...target,
+      branch: cleanBranch,
+      ...(prOptions?.refresh === true ? { refresh: true } : {}),
+    });
+    if (
+      !isAlive() ||
+      prAsked.get(scopeKey) !== request ||
+      currentBranch() !== cleanBranch
+    ) {
+      return;
+    }
+    setSharedPullRequestEntry(host, key, answer);
+  } catch {
+    if (!isAlive() || prAsked.get(scopeKey) !== request) {
+      return;
+    }
+    setSharedPullRequestEntry(host, key, { pullRequest: null });
+  }
+}
+
+/**
+ * Subscribe to the shared read-only PR state for a task workspace without duplicating `gh` RPCs.
+ * Shares cache, cooldown, and observed branch switches with `WorkspacePanel`, and refreshes once
+ * when `refreshKey` changes after mount (e.g. when a run finishes while the right panel is closed).
+ */
+export function useWorkspacePullRequest(
+  host: ReturnType<typeof useHost>,
+  target: () => WorkspaceTarget | undefined,
+  fallbackBranch: () => string | null | undefined,
+  refreshKey?: () => string | number | undefined,
+): () => WorkspacePullRequestView | null {
+  let alive = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const cancelTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  cleanup(() => {
+    alive = false;
+    cancelTimer();
+  });
+  const pullRequests = prSignalOf(host);
+  const observedBranches = observedBranchSignalOf(host);
+  const effectiveBranch = (): string | undefined => {
+    const current = target();
+    if (current === undefined) {
+      return undefined;
+    }
+    const address = hostIdentity(host.address());
+    const scopeKey = prTargetScopeKey(address, current);
+    const map = observedBranches();
+    if (map.has(scopeKey)) {
+      return map.get(scopeKey) ?? undefined;
+    }
+    const fallback = fallbackBranch()?.trim() ?? "";
+    return fallback.length > 0 ? fallback : undefined;
+  };
+  let lastRefreshKey: string | number | null = null;
+  let seenRefreshKey = false;
+  effect(() => {
+    cancelTimer();
+    const current = target();
+    const branch = effectiveBranch();
+    const nextRefreshKey = refreshKey?.() ?? null;
+    const shouldRefresh =
+      seenRefreshKey &&
+      nextRefreshKey !== null &&
+      nextRefreshKey !== lastRefreshKey;
+    if (nextRefreshKey !== null) {
+      lastRefreshKey = nextRefreshKey;
+      seenRefreshKey = true;
+    }
+    if (
+      current === undefined ||
+      branch === undefined ||
+      !host.can("taskWorkspace.pullRequest")
+    ) {
+      return;
+    }
+    const address = hostIdentity(host.address());
+    const run = (): void => {
+      timer = null;
+      untracked(() => {
+        void readSharedPullRequest(
+          host,
+          address,
+          current,
+          branch,
+          (): string | undefined => {
+            const latestTarget = target();
+            return latestTarget !== undefined &&
+              workspaceTargetKey(latestTarget) === workspaceTargetKey(current)
+              ? effectiveBranch()
+              : undefined;
+          },
+          () => alive,
+          shouldRefresh ? { refresh: true } : undefined,
+        );
+      });
+    };
+    if (shouldRefresh) {
+      run();
+    } else {
+      timer = setTimeout(run, PR_OPEN_DEBOUNCE_MS);
+    }
+  });
+  return (): WorkspacePullRequestView | null => {
+    const current = target();
+    const branch = effectiveBranch();
+    if (
+      current === undefined ||
+      branch === undefined ||
+      !host.can("taskWorkspace.pullRequest")
+    ) {
+      return null;
+    }
+    const address = hostIdentity(host.address());
+    return (
+      pullRequests().get(prCacheKey(address, current, branch))?.pullRequest ??
+      null
+    );
+  };
 }
 
 type WorkspaceMutation = { targetKey: string; seq: number; source: symbol };
@@ -431,6 +689,12 @@ export function setWorkspaceStatusSnapshot(
     view,
     SNAPSHOT_CACHE_MAX,
   );
+  recordObservedBranch(
+    host,
+    address,
+    target,
+    view.isGit === false ? null : view.branch,
+  );
 }
 
 export function clearWorkspaceStatusSnapshot(
@@ -439,6 +703,7 @@ export function clearWorkspaceStatusSnapshot(
   target: WorkspaceTarget,
 ): void {
   statusCache.get(host)?.delete(workspaceSnapshotKey(address, target));
+  clearObservedBranch(host, address, target);
 }
 
 export function getWorkspaceTreeSnapshot(
@@ -682,10 +947,7 @@ export function createWorkspaceState(
   }
   let seenQuery = "";
   const changesFilter = signal(allChanges);
-  const cachedPRs = mapOf(prCache, host);
-  const pullRequests = signal<Map<string, TaskWorkspacePullRequestResult>>(
-    new Map(),
-  );
+  const pullRequests = prSignalOf(host);
   const branchOf = (target: WorkspaceTarget) =>
     checkouts()
       .find((one) => sameTarget(one.repo.target, target))
@@ -700,7 +962,7 @@ export function createWorkspaceState(
       null
     );
   };
-  const prAsked = new Map<string, { branch: string; at: number }>();
+  const prAsked = prAskedOf(host);
   effect(() => {
     const nextQuery = query();
     if (nextQuery === seenQuery) return;
@@ -1122,69 +1384,28 @@ export function createWorkspaceState(
     notifyWorkspaceMutated(host, target, instanceId);
   }
 
-  function setPullRequestEntry(
-    key: string,
-    value: TaskWorkspacePullRequestResult,
-  ) {
-    pullRequests.update((map) => {
-      if (map.get(key) === value) return map;
-      const next = new Map(map);
-      setLru(next, key, value, PR_CACHE_MAX);
-      return next;
-    });
-  }
-
   /** Non-blocking, cached PR/MR lookup for one checkout; degrades silently on any failure. */
   async function readPullRequest(
     target: WorkspaceTarget,
     branch: string | null | undefined,
     prOptions?: { refresh?: boolean },
   ) {
-    const targetKey = workspaceTargetKey(target);
-    const cleanBranch = branch?.trim() ?? "";
-    if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest"))
-      return;
-    const key = prCacheKey(address, target, cleanBranch);
-    if (!prOptions?.refresh) {
-      const cached = getLru(cachedPRs, key);
-      if (cached) setPullRequestEntry(key, cached);
-      const last = prAsked.get(targetKey);
-      if (
-        last &&
-        last.branch === cleanBranch &&
-        Date.now() - last.at < PR_CLIENT_COOLDOWN_MS
-      )
-        return;
-    }
-    const request = { branch: cleanBranch, at: Date.now() };
-    prAsked.set(targetKey, request);
-    try {
-      const answer = await host.call("taskWorkspace", "pullRequest", {
-        ...target,
-        branch: cleanBranch,
-        ...(prOptions?.refresh ? { refresh: true } : {}),
-      });
-      if (
-        !alive ||
-        prAsked.get(targetKey) !== request ||
-        branchOf(target) !== cleanBranch
-      )
-        return;
-      const value = answer ?? { pullRequest: null };
-      setLru(cachedPRs, key, value, PR_CACHE_MAX);
-      setPullRequestEntry(key, value);
-    } catch {
-      if (!alive || prAsked.get(targetKey) !== request) return;
-      cachedPRs.delete(key);
-      setPullRequestEntry(key, { pullRequest: null });
-    }
+    await readSharedPullRequest(
+      host,
+      address,
+      target,
+      branch,
+      () => branchOf(target),
+      () => alive,
+      prOptions,
+    );
   }
 
   function refreshPullRequests(force = false) {
     if (!alive || !host.can("taskWorkspace.pullRequest")) return;
     for (const row of checkouts()) {
       if (row.answer?.isGit === false || !row.answer?.branch) {
-        prAsked.delete(workspaceTargetKey(row.repo.target));
+        prAsked.delete(prTargetScopeKey(address, row.repo.target));
         continue;
       }
       void readPullRequest(row.repo.target, row.answer.branch, {
@@ -1496,7 +1717,11 @@ export function createWorkspaceState(
     refreshPr?: boolean;
   }) {
     const requestId = requests.opened.current();
-    if (refreshOptions?.refreshPr) prAsked.clear();
+    if (refreshOptions?.refreshPr === true) {
+      for (const row of checkouts()) {
+        prAsked.delete(prTargetScopeKey(address, row.repo.target));
+      }
+    }
     const readingStatus = read();
     const shouldRefreshFiles =
       refreshOptions?.includeFiles === true ||
