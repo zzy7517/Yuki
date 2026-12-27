@@ -8,10 +8,10 @@ const { loaded, prune } = vi.hoisted(() => ({
   prune: vi.fn(),
 }));
 
-vi.mock("../src/layerfs/workspace", async (load) => {
+vi.mock("../src/layerfs/prune", async (load) => {
   loaded();
   return {
-    ...(await load<typeof import("../src/layerfs/workspace")>()),
+    ...(await load<typeof import("../src/layerfs/prune")>()),
     pruneLayerProjects: prune,
   };
 });

@@ -8,10 +8,15 @@
  * token kept by the host. Nothing may stop to ask a question nobody will see: prompts for a password
  * or a host key fail instead.
  */
-import type { CloneProgress } from "@yuki/client-contracts";
-import type { PlaceFs, PlaceRunner } from "./system";
+import {
+  type CloneProgress,
+  cloneUrlOf,
+  isCloneable,
+  isGitRemote,
+} from "@yuki/client-contracts";
+import { type PlaceFs, type PlaceRunner, PlaceError } from "./system";
 import process from "node:process";
-import { cloneUrlOf, isCloneable, isGitRemote } from "@yuki/client-contracts";
+
 import { isGuardedEnvKey } from "@simple-git/argv-parser";
 import { GitPluginError, simpleGit } from "simple-git";
 import {
@@ -20,7 +25,6 @@ import {
   NON_INTERACTIVE_SSH_COMMAND,
   sanitizeGitErrorDetail,
 } from "@yuki/reposcan/remote-git";
-import { PlaceError } from "./system";
 
 /** A clone that writes nothing for this long is stuck, and is stopped like a cancelled one. */
 const STALL_MS = 10 * 60 * 1000;
@@ -42,9 +46,10 @@ const QUIET_ENV = {
  */
 function cloneEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env))
+  for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !isGuardedEnvKey(key.toLowerCase()))
       env[key] = value;
+  }
   return { ...env, ...QUIET_ENV };
 }
 
@@ -52,15 +57,22 @@ function cloneEnv(): Record<string, string> {
 export function classifyCloneFailure(stderr: string): PlaceError {
   const text = stderr.trim();
   const detail = sanitizeGitErrorDetail(
-    text.split(/\r?\n/).filter(Boolean).slice(-3).join("\n"),
+    text.split(/\r?\n/u).filter(Boolean).slice(-3).join("\n"),
     500,
   );
-  if (/already exists and is not an empty directory/i.test(text))
+  if (/already exists and is not an empty directory/iu.test(text)) {
     return new PlaceError("exists");
+  }
   const kind = classifyRemoteGitOutput(text);
-  if (kind === "not_found") return new PlaceError("repo_not_found", detail);
-  if (kind === "auth") return new PlaceError("auth", detail);
-  if (kind === "network") return new PlaceError("network", detail);
+  if (kind === "not_found") {
+    return new PlaceError("repo_not_found", detail);
+  }
+  if (kind === "auth") {
+    return new PlaceError("auth", detail);
+  }
+  if (kind === "network") {
+    return new PlaceError("network", detail);
+  }
   return new PlaceError("other", detail === "" ? "git clone failed" : detail);
 }
 
@@ -82,10 +94,13 @@ export async function clone(input: {
 }): Promise<void> {
   const typed = input.url.trim();
   // Neither a remote git can clone nor `owner/repo` (an option dressed as a URL included).
-  if (!isCloneable(typed)) throw new PlaceError("invalid");
-  const branch = input.branch?.trim();
-  if (branch !== undefined && branch !== "" && !isValidBranchRef(branch))
+  if (!isCloneable(typed)) {
     throw new PlaceError("invalid");
+  }
+  const branch = input.branch?.trim();
+  if (branch !== undefined && branch !== "" && !isValidBranchRef(branch)) {
+    throw new PlaceError("invalid");
+  }
   const shorthand = !isGitRemote(typed);
   const viaGh = shorthand && input.protocol === undefined && input.useGh;
   let protocol = input.protocol;
@@ -118,7 +133,9 @@ export async function clone(input: {
       : {}),
     progress: ({ stage, progress }) => {
       const key = `${stage}:${progress}`;
-      if (key === last) return;
+      if (key === last) {
+        return;
+      }
       last = key;
       input.onProgress?.({ phase: stage, percent: progress });
     },
@@ -145,14 +162,21 @@ function failureOf(
   error: unknown,
   signal: AbortSignal | undefined,
 ): PlaceError {
-  if (signal?.aborted === true) return new PlaceError("cancelled");
+  if (signal?.aborted === true) {
+    return new PlaceError("cancelled");
+  }
   if (error instanceof GitPluginError) {
-    if (error.plugin === "abort") return new PlaceError("cancelled");
-    if (error.plugin === "timeout") return new PlaceError("timeout");
+    if (error.plugin === "abort") {
+      return new PlaceError("cancelled");
+    }
+    if (error.plugin === "timeout") {
+      return new PlaceError("timeout");
+    }
   }
   const message = error instanceof Error ? error.message : String(error);
   // simple-git says so when the program itself could not be started.
-  if (/\bENOENT\b/.test(message) && !/fatal:/.test(message))
+  if (/\bENOENT\b/u.test(message) && !/fatal:/u.test(message)) {
     return new PlaceError("no_git");
+  }
   return classifyCloneFailure(message);
 }

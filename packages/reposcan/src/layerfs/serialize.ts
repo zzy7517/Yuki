@@ -14,6 +14,8 @@ export async function serializeLayer<T>(
   try {
     return await result;
   } finally {
-    if (pending.get(key) === done) pending.delete(key);
+    if (pending.get(key) === done) {
+      pending.delete(key);
+    }
   }
 }

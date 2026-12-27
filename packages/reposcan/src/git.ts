@@ -13,11 +13,25 @@
  * ran again, a copy each, before both asked here.
  */
 
-import type { GitRunner } from "./worktree";
+import type { GitRunner } from "./worktree-git";
+
+/** Git reports missing identity differently with useConfigOnly and with an explicitly
+ * empty name. A hook mentioning a config key can be refusing an unrelated change. */
+const MISSING_IDENTITY = [
+  /(?:author|committer) identity unknown/iu,
+  /please tell me who you are/iu,
+  /unable to auto-detect email address/iu,
+  /no (?:email|name) was given and auto-detection is disabled/iu,
+  /empty ident name|name consists only of disallowed characters/iu,
+];
+
+export function isMissingGitIdentity(message: string): boolean {
+  return MISSING_IDENTITY.some((pattern) => pattern.test(message));
+}
 
 /** What an environment says that is not for git: another repository, or a language. */
 const NOT_FOR_GIT =
-  /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_PREFIX|LANGUAGE|LANG|LC_.*)$/;
+  /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_PREFIX|LANGUAGE|LANG|LC_.*)$/u;
 
 // Cleanup must see untracked work even when the user hides it from interactive status.
 export const CLEANUP_STATUS_ARGS = [
@@ -80,8 +94,9 @@ export const NON_INTERACTIVE_GIT_ENV = {
  */
 export function gitEnv(of: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(of))
+  for (const [name, value] of Object.entries(of)) {
     if (!NOT_FOR_GIT.test(name)) env[name] = value;
+  }
   return {
     ...env,
     ...NON_INTERACTIVE_GIT_ENV,

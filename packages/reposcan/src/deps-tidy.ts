@@ -1,6 +1,6 @@
 import { basename, dirname } from "node:path";
 import { evictStale, said } from "./deps";
-import { pruneLayerProjects } from "./layerfs/workspace";
+import { pruneLayerProjects } from "./layerfs/prune";
 
 /**
  * How long a kept tree waits for a task to ask for it. A month is longer than any branch that is

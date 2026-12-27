@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   mkdirSync,
   mkdtempSync,
@@ -39,8 +40,9 @@ function fixture() {
   };
 }
 afterEach(() => {
-  for (const home of roots.splice(0))
+  for (const home of roots.splice(0)) {
     rmSync(home, { recursive: true, force: true });
+  }
 });
 
 it("reuses a workspace across concurrent opens and reorders without mixing same-name checkouts", async () => {
@@ -57,7 +59,7 @@ it("reuses a workspace across concurrent opens and reorders without mixing same-
   const guide = join(one.cwd, "AGENTS.md");
   expect(readFileSync(guide, "utf8")).toContain("original");
   writeFileSync(guide, "user instructions");
-  const link = one.links[0]!;
+  const link = expectPresent(one.links[0]);
   writeFileSync(join(one.cwd, link.name, "state.txt"), "in progress");
   expect(readFileSync(join(link.path, "state.txt"), "utf8")).toBe(
     "in progress",
@@ -75,26 +77,27 @@ it("isolates projects and changed directory sets without repointing a live works
   expect(after.cwd).not.toBe(before.cwd);
   expect(after.links.map((link) => link.path)).not.toContain(folders[0]);
   expect((await open(folders, "other")).cwd).not.toBe(before.cwd);
-  for (const { name, path } of before.links)
+  for (const { name, path } of before.links) {
     expect(realpathSync(join(before.cwd, name))).toBe(realpathSync(path));
+  }
 });
 
 it("leaves collisions and mismatched links untouched and refuses redirected workspace roots", async () => {
   const { open, data, home } = fixture();
   const { cwd, links } = await open();
-  const entry = join(cwd, links[0]!.name);
+  const entry = join(cwd, expectPresent(links[0]).name);
   unlinkSync(entry);
   writeFileSync(entry, "local file");
   await expect(open()).rejects.toThrow("already in use");
   expect(readFileSync(entry, "utf8")).toBe("local file");
   unlinkSync(entry);
   symlinkSync(
-    links[1]!.path,
+    expectPresent(links[1]).path,
     entry,
     process.platform === "win32" ? "junction" : "dir",
   );
   await expect(open()).rejects.toThrow("already in use");
-  expect(realpathSync(entry)).toBe(realpathSync(links[1]!.path));
+  expect(realpathSync(entry)).toBe(realpathSync(expectPresent(links[1]).path));
   const sibling = join(home, "fresh");
   mkdirSync(sibling);
   symlinkSync(

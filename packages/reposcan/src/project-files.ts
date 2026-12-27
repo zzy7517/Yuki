@@ -89,8 +89,9 @@ export const workspaceFilesFs: ProjectFilesFs = {
   },
   isDirectory: async (path) => {
     const entry = await lstat(path);
-    if (!entry.isFile() && !entry.isDirectory())
+    if (!entry.isFile() && !entry.isDirectory()) {
       throw new Error("not a regular file");
+    }
     return entry.isDirectory();
   },
 };
@@ -144,7 +145,9 @@ export async function walkProjectFiles(
           continue;
         }
         for (const entry of item.entries) {
-          if (SKIPPED_PROJECT_DIRS.has(entry.name)) continue;
+          if (SKIPPED_PROJECT_DIRS.has(entry.name)) {
+            continue;
+          }
           found.push({
             path:
               item.directory === ""
@@ -162,11 +165,15 @@ export async function walkProjectFiles(
         truncated = true;
         break;
       }
-      if (entry.kind === "skip") continue;
+      if (entry.kind === "skip") {
+        continue;
+      }
       let directory: boolean;
-      if (entry.kind === "directory") directory = true;
-      else if (entry.kind === "file") directory = false;
-      else {
+      if (entry.kind === "directory") {
+        directory = true;
+      } else if (entry.kind === "file") {
+        directory = false;
+      } else {
         try {
           directory = await fs.isDirectory(join(root, entry.path));
         } catch {
@@ -174,8 +181,11 @@ export async function walkProjectFiles(
           continue;
         }
       }
-      if (directory) deeper.push(entry.path);
-      else files.push(entry.path);
+      if (directory) {
+        deeper.push(entry.path);
+      } else {
+        files.push(entry.path);
+      }
       // One past the cap says there is more without walking the rest.
       if (files.length > max) {
         truncated = true;

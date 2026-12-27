@@ -53,12 +53,22 @@ export class PlaceError extends Error {
 
 /** A filesystem error, by its errno, as a place problem. */
 export function fsFailure(error: unknown): PlaceError {
-  if (error instanceof PlaceError) return error;
+  if (error instanceof PlaceError) {
+    return error;
+  }
   const code = (error as { code?: unknown } | null)?.code;
-  if (code === "ENOENT") return new PlaceError("not_found");
-  if (code === "EACCES" || code === "EPERM") return new PlaceError("denied");
-  if (code === "ENOTDIR") return new PlaceError("not_directory");
-  if (code === "EEXIST") return new PlaceError("exists");
+  if (code === "ENOENT") {
+    return new PlaceError("not_found");
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return new PlaceError("denied");
+  }
+  if (code === "ENOTDIR") {
+    return new PlaceError("not_directory");
+  }
+  if (code === "EEXIST") {
+    return new PlaceError("exists");
+  }
   return new PlaceError(
     "other",
     error instanceof Error ? error.message : String(error),
@@ -66,9 +76,15 @@ export function fsFailure(error: unknown): PlaceError {
 }
 
 function kindOf(entry: Dirent): EntryKind | "other" {
-  if (entry.isDirectory()) return "directory";
-  if (entry.isSymbolicLink()) return "link-other";
-  if (entry.isFile()) return "file";
+  if (entry.isDirectory()) {
+    return "directory";
+  }
+  if (entry.isSymbolicLink()) {
+    return "link-other";
+  }
+  if (entry.isFile()) {
+    return "file";
+  }
   return "other";
 }
 
@@ -83,7 +99,9 @@ export const nodeFs: PlaceFs = {
     const out: FsEntry[] = [];
     for (const entry of entries) {
       const kind = kindOf(entry);
-      if (kind === "other") continue;
+      if (kind === "other") {
+        continue;
+      }
       if (kind !== "link-other") {
         out.push({ name: entry.name, kind });
         continue;
@@ -105,8 +123,9 @@ export const nodeFs: PlaceFs = {
       if (
         failure.failure.code === "not_found" ||
         failure.failure.code === "not_directory"
-      )
+      ) {
         return undefined;
+      }
       throw failure;
     }
   },

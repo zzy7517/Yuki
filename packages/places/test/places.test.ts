@@ -2,7 +2,13 @@
  * Places on a real POSIX filesystem (a temporary home), and on a Windows one kept in memory, so
  * both sets of rules are exercised wherever the tests run.
  */
-import type { PlaceRunner, RunResult } from "../src";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type PlaceRunner,
+  type RunResult,
+  Places,
+  SEARCH_LIMITS,
+} from "../src";
 import {
   mkdir,
   mkdtemp,
@@ -14,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Places, SEARCH_LIMITS } from "../src";
+
 import { fakeFs } from "./fake-fs";
 
 const ok = (stdout = ""): RunResult => ({ code: 0, stdout, stderr: "" });
@@ -31,13 +37,18 @@ function programs(
   const calls: string[][] = [];
   const run: PlaceRunner = async (command, args) => {
     calls.push([command, ...args]);
-    if (command === "git")
+    if (command === "git") {
       return options.git === false ? missing : ok("git version 2.45.0");
+    }
     if (command === "gh") {
       const gh = options.gh ?? "missing";
-      if (gh === "missing") return missing;
-      if (args[0] === "--version") return ok("gh version 2.60.0");
-      if (args[0] === "auth")
+      if (gh === "missing") {
+        return missing;
+      }
+      if (args[0] === "--version") {
+        return ok("gh version 2.60.0");
+      }
+      if (args[0] === "auth") {
         return gh === "ready"
           ? ok()
           : {
@@ -45,6 +56,7 @@ function programs(
               stdout: "",
               stderr: "You are not logged into any GitHub hosts.",
             };
+      }
       return ok(JSON.stringify(options.repos ?? []));
     }
     return missing;
@@ -54,8 +66,9 @@ function programs(
 
 const made: string[] = [];
 afterEach(async () => {
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function home(): Promise<string> {
@@ -65,7 +78,9 @@ async function home(): Promise<string> {
 }
 
 const dirs = async (root: string, paths: string[]) => {
-  for (const path of paths) await mkdir(join(root, path), { recursive: true });
+  for (const path of paths) {
+    await mkdir(join(root, path), { recursive: true });
+  }
 };
 
 describe("list", () => {
@@ -113,7 +128,7 @@ describe("list", () => {
     await expect(places.list("relative")).rejects.toMatchObject({
       failure: { code: "not_absolute" },
     });
-    await expect(places.list("C:\\Users")).rejects.toMatchObject({
+    await expect(places.list(String.raw`C:\Users`)).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
   });
@@ -122,13 +137,15 @@ describe("list", () => {
     const fs = fakeFs(
       "win32",
       [
-        "C:\\Users\\Ada\\code\\eta\\.git",
-        "C:\\Users\\Ada\\AppData\\Local",
-        "C:\\Users\\Ada\\Documents",
-        "D:\\work",
+        String.raw`C:\Users\Ada\code\eta\.git`,
+        String.raw`C:\Users\Ada\AppData\Local`,
+        String.raw`C:\Users\Ada\Documents`,
+        String.raw`D:\work`,
       ],
       {
-        links: { "C:\\Users\\Ada\\My Documents": "C:\\Users\\Ada\\Documents" },
+        links: {
+          "C:\\Users\\Ada\\My Documents": String.raw`C:\Users\Ada\Documents`,
+        },
       },
     );
     const places = new Places({
@@ -138,7 +155,7 @@ describe("list", () => {
       run: programs().run,
     });
     const listing = await places.list("~");
-    expect(listing.path).toBe("C:\\Users\\Ada");
+    expect(listing.path).toBe(String.raw`C:\Users\Ada`);
     expect(listing.display).toBe("~");
     expect(listing.drives).toEqual(["C:\\", "D:\\"]);
     expect(listing.entries.map((e) => [e.name, e.hidden])).toEqual([
@@ -224,8 +241,9 @@ describe("list", () => {
   it("with `files`, keeps to the listing's cap, the directories first and the hidden last", async () => {
     const at = await home();
     await dirs(at, ["many/a", "many/b"]);
-    for (let i = 0; i < 999; i += 1)
+    for (let i = 0; i < 999; i += 1) {
       await writeFile(join(at, "many", `f${String(i).padStart(4, "0")}`), "x");
+    }
     await writeFile(join(at, "many", ".hidden"), "x");
     const places = new Places({ home: at, os: "linux", run: programs().run });
     const listing = await places.list("~/many", true);
@@ -247,7 +265,7 @@ describe("list", () => {
       listing.entries
         .slice(2)
         .map((entry) => entry.name)
-        .every((name, i, all) => i === 0 || all[i - 1]! <= name),
+        .every((name, i, all) => i === 0 || expectPresent(all[i - 1]) <= name),
     ).toBe(true);
     // Without `files`, nothing of the files is said, and the cap is not reached.
     expect(await places.list("~/many")).toMatchObject({
@@ -258,6 +276,21 @@ describe("list", () => {
 });
 
 describe("search", () => {
+  it("reports truncation only when a typed path leaves out a match", async () => {
+    const at = await home();
+    await dirs(at, ["Developer/new-project", "Developer/new-project-copy"]);
+    const places = new Places({ home: at, os: "linux", run: programs().run });
+    expect(await places.search("~/Developer/new-p", 2)).toMatchObject({
+      truncated: false,
+    });
+    expect(await places.search("~/Developer/new-project", 1)).toMatchObject({
+      truncated: true,
+    });
+    expect(await places.search("~/Developer/new-project", 2)).toMatchObject({
+      truncated: false,
+    });
+  });
+
   it("finds directories by name under the home, the name's match first", async () => {
     const at = await home();
     await dirs(at, [
@@ -317,7 +350,7 @@ describe("search", () => {
   it("reuses a directory's listing for a moment", async () => {
     const at = await home();
     await dirs(at, ["one"]);
-    let now = 1_000;
+    let now = 1000;
     const places = new Places({
       home: at,
       os: "linux",
@@ -353,9 +386,9 @@ describe("search", () => {
 
   it("on Windows, a drive path is typed and the home is walked with backslashes", async () => {
     const fs = fakeFs("win32", [
-      "C:\\Users\\Ada\\code\\eta",
-      "C:\\Users\\Ada\\AppData\\eta-cache",
-      "D:\\eta-data",
+      String.raw`C:\Users\Ada\code\eta`,
+      String.raw`C:\Users\Ada\AppData\eta-cache`,
+      String.raw`D:\eta-data`,
     ]);
     const places = new Places({
       home: "C:\\Users\\Ada",
@@ -364,18 +397,18 @@ describe("search", () => {
       run: programs().run,
     });
     expect((await places.search("eta")).matches.map((m) => m.display)).toEqual([
-      "~\\code\\eta",
+      String.raw`~\code\eta`,
     ]);
-    expect((await places.search("D:\\et")).matches.map((m) => m.path)).toEqual([
-      "D:\\eta-data",
-    ]);
+    expect(
+      (await places.search(String.raw`D:\et`)).matches.map((m) => m.path),
+    ).toEqual([String.raw`D:\eta-data`]);
     expect((await places.search("d:/")).matches.map((m) => m.path)).toEqual([
       "d:\\",
-      "d:\\eta-data",
+      String.raw`d:\eta-data`,
     ]);
     // A POSIX path on Windows is a name to look for, not a place.
     expect((await places.search("/eta")).matches.map((m) => m.display)).toEqual(
-      ["~\\code\\eta"],
+      [String.raw`~\code\eta`],
     );
   });
 });
@@ -404,7 +437,7 @@ describe("mkdir", () => {
   });
 
   it("on Windows: a drive parent, and the names Windows refuses", async () => {
-    const fs = fakeFs("win32", ["C:\\Users\\Ada", "D:\\work"]);
+    const fs = fakeFs("win32", [String.raw`C:\Users\Ada`, String.raw`D:\work`]);
     const places = new Places({
       home: "C:\\Users\\Ada",
       os: "win32",
@@ -422,7 +455,7 @@ describe("mkdir", () => {
     await expect(places.mkdir("~", "con")).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
-    await expect(places.mkdir("~", "a\\b")).rejects.toMatchObject({
+    await expect(places.mkdir("~", String.raw`a\b`)).rejects.toMatchObject({
       failure: { code: "invalid" },
     });
   });
@@ -444,7 +477,7 @@ describe("resolve", () => {
       directory: false,
     });
     expect(await places.resolve("~/none")).toMatchObject({ exists: false });
-    const fs = fakeFs("win32", ["C:\\Users\\Ada\\code"]);
+    const fs = fakeFs("win32", [String.raw`C:\Users\Ada\code`]);
     const win = new Places({
       home: "C:\\Users\\Ada",
       os: "win32",

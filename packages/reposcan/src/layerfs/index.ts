@@ -1,6 +1,5 @@
 export {
   checkpointWorkspace,
-  GIT_BLOB_TIMEOUT_MS,
   hasLayer,
   isBrokenMount,
   isBrokenMountError,
@@ -8,10 +7,12 @@ export {
   layerfsSessionEnv,
   layerPaths,
   LayerRecoveryError,
+} from "./mount";
+export { GIT_BLOB_TIMEOUT_MS } from "./seed";
+export { pruneLayerProjects, type PruneLayerOptions } from "./prune";
+export {
   prepareLayer,
-  pruneLayerProjects,
   type LayerUnmountResult,
-  type PruneLayerOptions,
   removeDeadLayer,
   takeLayer,
   unmountLayer,

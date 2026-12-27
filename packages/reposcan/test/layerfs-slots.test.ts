@@ -51,7 +51,7 @@ const git: GitRunner = {
         ok: false,
         why: "refused",
         ...(typeof err.status === "number" ? { exitCode: err.status } : {}),
-        said: err.stderr?.trim() || "git failed",
+        said: (err.stderr?.trim() ?? "") || "git failed",
       };
     }
   },
@@ -268,7 +268,7 @@ describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
     it("verifies real layerfs 2.0.0 limit update, Busy skip, and snapshot-preserving unmount", async () => {
       vi.stubEnv(
         "YUKI_LAYERFS_BIN",
-        process.env.YUKI_NATIVE_LAYERFS_BIN || undefined,
+        (process.env.YUKI_NATIVE_LAYERFS_BIN ?? "") || undefined,
       );
       const base = tempDir("yuki-layer-native-slots-");
       const repo = join(base, "repo");
@@ -311,7 +311,9 @@ describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
 
         // 4. Process holding cwd inside mount causes Busy skip (never force-kills).
         const holder = spawn("sleep", ["3"], { cwd: wt.path, stdio: "ignore" });
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => {
+          setTimeout(r, 200);
+        });
         try {
           expect(await unmountLayer(wt.path, root)).toMatchObject({
             outcome: "skipped",
@@ -319,7 +321,9 @@ describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
           });
         } finally {
           holder.kill("SIGTERM");
-          await new Promise((r) => holder.once("close", r));
+          await new Promise((r) => {
+            holder.once("close", r);
+          });
         }
 
         // 5. Safe unmount saves snapshot, frees slot, and preserves uncommitted edits on reopen!

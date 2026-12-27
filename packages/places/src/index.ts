@@ -1,5 +1,5 @@
+export { MAX_LISTED, makePlaceListing, type ListingEntry } from "./listing";
 export {
-  MAX_LISTED,
   Places,
   type PlacesOptions,
   SEARCH_LIMITS,

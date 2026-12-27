@@ -27,7 +27,7 @@ export {
   taskNumberIn,
   worktreeDirName,
 } from "./branches";
-export { gitEnv, NON_INTERACTIVE_GIT_ENV } from "./git";
+export { gitEnv, isMissingGitIdentity, NON_INTERACTIVE_GIT_ENV } from "./git";
 export { createScheduleWorktree } from "./schedule-worktree";
 export {
   classifyRemoteGitFailure,

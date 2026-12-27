@@ -80,13 +80,13 @@ export const branchOf = (number: number): string => `${BRANCH}-${number}`;
 
 /** Read an unmarked legacy task reference. New references store the task number separately. */
 export const taskNumberIn = (base: string): number | undefined => {
-  const mentioned = /^yuki\/task-(\d+)$/.exec(base.trim());
+  const mentioned = /^yuki\/task-(\d+)$/u.exec(base.trim());
   return mentioned === null ? undefined : Number(mentioned[1]);
 };
 
 /** The task number named by a legacy Yuki task branch (`yuki/task-<N>` or `yuki/task-<N>-<mark>…`). */
 export const taskNumberFromBranch = (base: string): number | undefined => {
-  const mentioned = /^yuki\/task-(\d+)(?:-|$)/.exec(base.trim());
+  const mentioned = /^yuki\/task-(\d+)(?:-|$)/u.exec(base.trim());
   return mentioned === null ? undefined : Number(mentioned[1]);
 };
 
@@ -106,7 +106,7 @@ export const worktreeDirName = (
   primary ? `task-${number}` : `task-${number}-${projectMark(projectId)}`;
 
 /** Single canonical matcher for a Yuki task worktree directory name (`task-<N>` or `task-<N>-<mark>`). */
-const WORKTREE_DIR = /^task-(\d+)(?:-[a-zA-Z0-9]+)?$/;
+const WORKTREE_DIR = /^task-(\d+)(?:-[a-zA-Z0-9]+)?$/u;
 
 /** Parse a Yuki task worktree directory name (`task-<N>` or `task-<N>-<mark>`). */
 export const parseWorktreeDir = (
@@ -120,7 +120,7 @@ export const parseWorktreeDir = (
 export const parseLegacyWorktreeDir = (
   name: string,
 ): { number: number } | undefined => {
-  const match = /^task-(\d+)$/.exec(name);
+  const match = /^task-(\d+)$/u.exec(name);
   return match === null ? undefined : { number: Number(match[1]) };
 };
 

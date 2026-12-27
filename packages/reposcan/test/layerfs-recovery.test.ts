@@ -20,7 +20,9 @@ let readdirOnly = false;
 let onRmdir: ((target: string) => Promise<void> | void) | undefined;
 
 function brokenErrorFor(target: unknown): NodeJS.ErrnoException | undefined {
-  if (typeof target !== "string") return undefined;
+  if (typeof target !== "string") {
+    return undefined;
+  }
   const resolved = resolve(target);
   const canonicalParent = (() => {
     try {
@@ -66,7 +68,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       options?: Parameters<typeof actual.lstat>[1],
     ) => {
       const broken = brokenErrorFor(target);
-      if (!readdirOnly && broken) throw broken;
+      if (!readdirOnly && broken) {
+        throw broken;
+      }
       return actual.lstat(target, options);
     },
     stat: async (
@@ -74,7 +78,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       options?: Parameters<typeof actual.stat>[1],
     ) => {
       const broken = brokenErrorFor(target);
-      if (broken) throw broken;
+      if (broken) {
+        throw broken;
+      }
       return actual.stat(target, options);
     },
     readdir: async (
@@ -82,7 +88,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       options?: Parameters<typeof actual.readdir>[1],
     ) => {
       const broken = brokenErrorFor(target);
-      if (broken) throw broken;
+      if (broken) {
+        throw broken;
+      }
       return actual.readdir(
         target,
         options as Parameters<typeof actual.readdir>[1],
@@ -200,7 +208,9 @@ afterEach(() => {
   if (native) {
     native = false;
     console.info("Retained native LayerFS test directory", dir);
-  } else rmSync(dir, { recursive: true, force: true });
+  } else {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe.skipIf(process.platform === "win32")(
@@ -231,7 +241,7 @@ describe.skipIf(process.platform === "win32")(
         "unsaved-before-eio",
       );
       expect(git(reopened.path, "branch", "--show-current")).toBe(first.branch);
-    }, 20000);
+    }, 20_000);
 
     it("recovers when cached directory entries still work but Git metadata returns EIO", async () => {
       const first = await make(1);
@@ -240,7 +250,7 @@ describe.skipIf(process.platform === "win32")(
       const reopened = await make(1);
       expect(reopened.created).toBe(true);
       expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("unsaved");
-    }, 20000);
+    }, 20_000);
 
     it("reports broken EIO mounts as unreadable instead of missing, fails checkpoint clearly, and isolates other tasks", async () => {
       const first = await make(1);
@@ -253,11 +263,11 @@ describe.skipIf(process.platform === "win32")(
         projectPath: project(),
       });
       expect(facts.state).toBe("unreadable");
-      expect(facts.said).toMatch(/I\/O error/i);
+      expect(facts.said).toMatch(/I\/O error/iu);
 
       // checkpointWorkspace fails with a clear mount-unresponsive diagnostic.
       await expect(checkpointWorkspace(first.path, root())).rejects.toThrow(
-        /I\/O error/i,
+        /I\/O error/iu,
       );
 
       // One broken mount must not break listing healthy sibling LayerFS tasks.
@@ -270,7 +280,7 @@ describe.skipIf(process.platform === "win32")(
       expect(git(child.path, "rev-parse", "HEAD")).toBe(
         git(project(), "rev-parse", "HEAD"),
       );
-    }, 20000);
+    }, 20_000);
 
     it("refuses non-discard removal on a broken ENOTCONN mount and safely discards/retires when discardChanges is true", async () => {
       const first = await make(1);
@@ -290,7 +300,7 @@ describe.skipIf(process.platform === "win32")(
           branch: first.branch,
           deleteBranch: true,
         }),
-      ).rejects.toThrow(/I\/O error/i);
+      ).rejects.toThrow(/I\/O error/iu);
       expect(existsSync(join(root(), ".layerfs", "task-1.json"))).toBe(true);
 
       // With discardChanges: detaches broken mount, checks committed branch ancestry, preserves
@@ -307,7 +317,7 @@ describe.skipIf(process.platform === "win32")(
       // Reopening recovers the committed tip cleanly.
       const reopened = await make(1);
       expect(git(reopened.path, "rev-parse", "HEAD")).toBe(tip);
-    }, 20000);
+    }, 20_000);
 
     it("detaches a broken EIO mount in removeDeadWorktree when the source project is gone", async () => {
       const first = await make(1);
@@ -315,7 +325,7 @@ describe.skipIf(process.platform === "win32")(
 
       // While source still exists, ready:true workspace is still protected.
       await expect(removeDeadWorktree(root(), first.path)).rejects.toThrow(
-        /cannot be removed as plain files/i,
+        /cannot be removed as plain files/iu,
       );
 
       // Once source project is permanently gone, removeDeadWorktree detaches the broken mount.
@@ -323,7 +333,7 @@ describe.skipIf(process.platform === "win32")(
       await removeDeadWorktree(root(), first.path);
       expect(existsSync(first.path)).toBe(false);
       expect(existsSync(join(root(), ".layerfs", "task-1.json"))).toBe(false);
-    }, 20000);
+    }, 20_000);
 
     it.each(["fail-save", "busy", "dirty-on-unmount", "retained"])(
       "keeps the upper layer and avoids a second detach or mount on %s",
@@ -333,14 +343,15 @@ describe.skipIf(process.platform === "win32")(
         brokenMounts.set(resolve(first.path), "ENOTCONN");
         writeFileSync(join(home(), failure), "");
         await expect(make(1)).rejects.toMatchObject({
-          message: expect.stringMatching(/LayerFS.*recovery/i),
+          message: expect.stringMatching(/LayerFS.*recovery/iu),
           said: expect.stringMatching(
-            failure === "retained" ? /do not resend/ : /Busy|Dirty/,
+            failure === "retained" ? /do not resend/u : /Busy|Dirty/u,
           ),
         });
         const log = join(home(), "unmounts.log");
-        if (failure === "fail-save") expect(existsSync(log)).toBe(false);
-        else {
+        if (failure === "fail-save") {
+          expect(existsSync(log)).toBe(false);
+        } else {
           const calls = readFileSync(log, "utf8").trim().split("\n");
           expect(calls).toHaveLength(1);
           expect(JSON.parse(calls[0] ?? "")).toMatchObject({
@@ -353,7 +364,7 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(existsSync(join(root(), ".layerfs", "task-1.json"))).toBe(true);
       },
-      20000,
+      20_000,
     );
 
     it("refuses to act on another workspace's handle even with an EIO at the expected path", async () => {
@@ -364,11 +375,11 @@ describe.skipIf(process.platform === "win32")(
       writeFileSync(record, other);
       brokenMounts.set(resolve(first.path), "EIO");
       await expect(make(1)).rejects.toMatchObject({
-        message: expect.stringMatching(/LayerFS.*recovery/i),
+        message: expect.stringMatching(/LayerFS.*recovery/iu),
       });
       expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
       expect(readFileSync(join(second.path, "f"), "utf8")).toBe("base");
-    }, 20000);
+    }, 20_000);
 
     it("identifies the previous lazy detach with a retained registration instead of masking Exists as Git failure", async () => {
       const first = await make(1);
@@ -391,12 +402,12 @@ describe.skipIf(process.platform === "win32")(
         ),
       ).rejects.toMatchObject({
         message: expect.stringMatching(
-          /LayerFS.*recovery.*SSH host's Details/i,
+          /LayerFS.*recovery.*SSH host's Details/iu,
         ),
-        said: expect.stringMatching(/do not resend/),
+        said: expect.stringMatching(/do not resend/u),
       });
       expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
-    }, 20000);
+    }, 20_000);
 
     it("surfaces broken EIO LayerFS mounts in leftoverWorktrees instead of hiding them", async () => {
       const first = await make(1);
@@ -407,7 +418,7 @@ describe.skipIf(process.platform === "win32")(
       expect(leftovers).toEqual([
         { path: first.path, projectId: "", number: 1 },
       ]);
-    }, 20000);
+    }, 20_000);
 
     it("recognizes a readdir-only fault through a symlinked root at save and reopen", async () => {
       const realRoot = join(dir, "real-worktrees");
@@ -430,7 +441,7 @@ describe.skipIf(process.platform === "win32")(
       readdirOnly = true;
       await expect(
         checkpointWorkspace(canonicalPath, linkRoot),
-      ).rejects.toThrow(/I\/O error.*checkpoint.*project export/i);
+      ).rejects.toThrow(/I\/O error.*checkpoint.*project export/iu);
       const { project: savedProject, id } = JSON.parse(
         readFileSync(join(linkRoot, ".layerfs", "task-1.json"), "utf8"),
       );
@@ -451,7 +462,7 @@ describe.skipIf(process.platform === "win32")(
       });
       expect(reopened.created).toBe(true);
       expect(git(reopened.path, "branch", "--show-current")).toBe(first.branch);
-    }, 20000);
+    }, 20_000);
 
     it("protects a fresh discardChanges snapshot from concurrent pruneLayerProjects between unmount and branch fork", async () => {
       const first = await make(1);
@@ -487,7 +498,7 @@ describe.skipIf(process.platform === "win32")(
         "committed-tip",
       );
       expect(existsSync(join(reopened.path, "dirty.txt"))).toBe(false);
-    }, 20000);
+    }, 20_000);
   },
 );
 
@@ -510,5 +521,5 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
       outcome: "unmounted",
     });
   },
-  120000,
+  120_000,
 );

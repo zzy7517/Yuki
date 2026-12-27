@@ -3,7 +3,7 @@ import type {
   LayerStatus,
   LayerGuide,
 } from "@yuki/client-contracts";
-import { execFile } from "node:child_process";
+import { runCommand } from "../commands";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
@@ -19,7 +19,6 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { promisify } from "node:util";
 import {
   LayerCli,
   completeLayerBinary,
@@ -36,7 +35,6 @@ import { layerMountSnapshot } from "./slots";
 import { layerStorage } from "./storage";
 import { serializeLayer } from "./serialize";
 
-const run = promisify(execFile);
 const defaultBusy = new Set<string>();
 export type LayerGuard = Set<string>;
 export type LayerPackages = Record<string, { url: string; sha256: string }>;
@@ -49,7 +47,10 @@ export function createLayerGuard(): LayerGuard {
 // Only the primary host's distribution catalog can name downloads. Never accept
 // paths or addresses from a client, or share credentials with the execution machine.
 export function layerPackageDir(dataDir: string): string {
-  return process.env.YUKI_LAYERFS_PACKAGES || join(dataDir, "tools", "layerfs");
+  return (
+    (process.env.YUKI_LAYERFS_PACKAGES ?? "") ||
+    join(dataDir, "tools", "layerfs")
+  );
 }
 
 export async function layerPackages(
@@ -61,7 +62,9 @@ export async function layerPackages(
   // Only absence on an unconfigured host permits the shipped release pins.
   const raw = await readFile(join(directory, "packages.json"), "utf8").catch(
     (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
+      if (error.code === "ENOENT") {
+        return undefined;
+      }
       throw error;
     },
   );
@@ -73,25 +76,32 @@ export async function layerPackages(
         : release,
   );
   for (const [target, pin] of Object.entries(packages)) {
-    const archive = await stat(join(directory, pin.sha256 + ".tar.gz")).catch(
+    const archive = await stat(join(directory, `${pin.sha256}.tar.gz`)).catch(
       (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined;
+        if (error.code === "ENOENT") {
+          return undefined;
+        }
         throw error;
       },
     );
-    if (archive?.isFile()) pin.url = "";
-    else if (!pin.url) delete packages[target];
+    if (archive?.isFile() === true) {
+      pin.url = "";
+    } else if (!pin.url) {
+      delete packages[target];
+    }
   }
   return packages;
 }
 
 export function parseLayerPackages(catalog: unknown): LayerPackages {
-  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog))
+  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
     throw new Error("Invalid LayerFS catalog");
+  }
   const packages: LayerPackages = {};
   for (const [key, item] of Object.entries(catalog)) {
-    if (!/^(linux|darwin)-(arm64|x64)$/.test(key) || !valid(item))
+    if (!/^(linux|darwin)-(arm64|x64)$/u.test(key) || !valid(item)) {
       throw new Error("Invalid LayerFS package");
+    }
     packages[key] = { url: item.url, sha256: item.sha256 };
   }
   return packages;
@@ -105,10 +115,13 @@ function valid(item: unknown): item is { url: string; sha256: string } {
     typeof item.url !== "string" ||
     !("sha256" in item) ||
     typeof item.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(item.sha256)
-  )
+    !/^[a-f0-9]{64}$/u.test(item.sha256)
+  ) {
     return false;
-  if (item.url === "") return true;
+  }
+  if (item.url === "") {
+    return true;
+  }
   const url = URL.parse(item.url);
   return (
     !!url &&
@@ -138,15 +151,19 @@ async function unpack(
           redirect: "error",
         })
       : undefined;
-    if (reply && (!reply.ok || !reply.body)) return "downloadFailed";
+    if (reply && (!reply.ok || !reply.body)) {
+      return "downloadFailed";
+    }
     const hash = createHash("sha256");
     let size = 0;
     const body =
-      reply?.body ?? createReadStream(join(packageDir, pin.sha256 + ".tar.gz"));
+      reply?.body ?? createReadStream(join(packageDir, `${pin.sha256}.tar.gz`));
     async function* checked() {
       for await (const bytes of body) {
         size += bytes.byteLength;
-        if (size > 2 * 1024 ** 3) throw new Error("Oversized LayerFS package");
+        if (size > 2 * 1024 ** 3) {
+          throw new Error("Oversized LayerFS package");
+        }
         hash.update(bytes);
         yield bytes;
       }
@@ -155,34 +172,38 @@ async function unpack(
       checked(),
       createWriteStream(archive, { flags: "wx", mode: 0o600 }),
     );
-    if (hash.digest("hex") !== pin.sha256) return "checksumFailed";
+    if (hash.digest("hex") !== pin.sha256) {
+      return "checksumFailed";
+    }
     const options = {
       timeout: 180_000,
       maxBuffer: 8 * 1024 ** 2,
       env: { ...process.env, TAR_OPTIONS: "", LC_ALL: "C" },
     };
-    const listing = await run("tar", ["-tzf", archive], options);
-    const types = await run("tar", ["-tvzf", archive], options);
+    const listing = await runCommand("tar", ["-tzf", archive], options);
+    const types = await runCommand("tar", ["-tvzf", archive], options);
     if (
       listing.stdout
         .trimEnd()
         .split("\n")
         .some(
           (name) =>
-            !/^(bin\/|bundle\/|LICENSE$)/.test(name) ||
+            !/^(bin\/|bundle\/|LICENSE$)/u.test(name) ||
             name.includes("\\") ||
             name.split("/").includes(".."),
         ) ||
       types.stdout
         .trimEnd()
         .split("\n")
-        .some((line) => !/^[-d]/.test(line))
-    )
+        .some((line) => !/^[-d]/u.test(line))
+    ) {
       return "checksumFailed";
+    }
     await mkdir(build, { mode: 0o700 });
-    await run("tar", ["-xzf", archive, "-C", build], options);
-    if (!(await completeLayerBinary(join(build, "bin", "layerfs"))))
+    await runCommand("tar", ["-xzf", archive, "-C", build], options);
+    if (!(await completeLayerBinary(join(build, "bin", "layerfs")))) {
       return "checksumFailed";
+    }
     await rename(build, final);
     return undefined;
   } catch {
@@ -206,11 +227,12 @@ async function verify(root: string, bin: string): Promise<void> {
     await rm(source, { recursive: true, force: true });
   }
   const home = await cli.call("home", "get");
-  if (home.state !== "ready" || home.version !== "2.0.0")
+  if (home.state !== "ready" || home.version !== "2.0.0") {
     throw new Error("LayerFS version mismatch");
-  const name = "check" + randomUUID().replaceAll("-", "");
+  }
+  const name = `check${randomUUID().replaceAll("-", "")}`;
   const target = await realpath(await mkdtemp(join(base, "check-")));
-  const handle = "host:" + name;
+  const handle = `host:${name}`;
   let mounted;
   try {
     await cli.call("branch", "fork", project, name, "main");
@@ -231,11 +253,13 @@ async function verify(root: string, bin: string): Promise<void> {
     await cli.call("branch", "remove", project, name);
     throw error;
   }
-  if (mounted.workspace !== handle || mounted.path !== target)
+  if (mounted.workspace !== handle || mounted.path !== target) {
     throw new Error("Unexpected LayerFS mount");
+  }
   try {
-    if ((await readFile(join(target, "check"), "utf8")) !== "ready")
+    if ((await readFile(join(target, "check"), "utf8")) !== "ready") {
       throw new Error("Invalid mount");
+    }
     await writeFile(join(target, "check"), name);
     const saved = await cli.call(
       "workspace",
@@ -247,19 +271,21 @@ async function verify(root: string, bin: string): Promise<void> {
     if (
       typeof saved.commit !== "string" ||
       (await readFile(join(target, "check"), "utf8")) !== name
-    )
+    ) {
       throw new Error("Invalid save");
+    }
   } finally {
-    if ((await cli.call("workspace", "unmount", handle)).ok !== true)
+    if ((await cli.call("workspace", "unmount", handle)).ok !== true) {
       throw new Error("Unmount failed");
+    }
     await rmdir(target);
     await cli.call("branch", "remove", project, name);
   }
 }
 
-async function persist(dir: string, settings: LayerSettings) {
+async function persist(dir: string, settings: LayerSettings): Promise<void> {
   const file = join(dir, "settings.json");
-  const tmp = file + "." + randomUUID();
+  const tmp = `${file}.${randomUUID()}`;
   await writeFile(tmp, JSON.stringify(settings), { flag: "wx", mode: 0o600 });
   await rename(tmp, file);
 }
@@ -269,12 +295,17 @@ function selection(
   settings: LayerSettings | undefined,
   packages: LayerPackages,
 ): LayerStatus {
-  if (!bin)
+  if (bin === undefined || bin === "") {
     return valid(packages[process.platform + "-" + process.arch])
       ? "installable"
       : "noPackage";
-  if (settings) return settings.enabled ? "enabled" : "disabled";
-  return process.platform === "linux" || process.env.YUKI_LAYERFS_BIN
+  }
+  if (settings) {
+    return settings.enabled ? "enabled" : "disabled";
+  }
+  return process.platform === "linux" ||
+    (process.env.YUKI_LAYERFS_BIN !== undefined &&
+      process.env.YUKI_LAYERFS_BIN !== "")
     ? "automatic"
     : "available";
 }
@@ -290,10 +321,10 @@ function errorSummary(error: unknown): string | undefined {
       "stderr" in error && typeof error.stderr === "string"
         ? error.stderr.trim()
         : "";
-    const text = (stderr || error.message).replace(/\s+/g, " ").trim();
+    const text = (stderr || error.message).replaceAll(/\s+/gu, " ").trim();
     return text ? text.slice(0, 400) : undefined;
   }
-  const text = String(error).replace(/\s+/g, " ").trim();
+  const text = String(error).replaceAll(/\s+/gu, " ").trim();
   return text ? text.slice(0, 400) : undefined;
 }
 
@@ -307,8 +338,12 @@ export async function manageLayerDetailed(
 ): Promise<LayerManageResult> {
   const root = resolve(directory);
   const dir = join(root, ".layerfs");
-  if (busy.has(root)) return { status: "installing" };
-  if (action !== "status") busy.add(root);
+  if (busy.has(root)) {
+    return { status: "installing" };
+  }
+  if (action !== "status") {
+    busy.add(root);
+  }
   try {
     const settings = await layerSettings(root);
     if (action === "disable") {
@@ -316,42 +351,65 @@ export async function manageLayerDetailed(
       await persist(dir, { ...settings, enabled: false });
       return { status: "disabled" };
     }
-    if (process.env.YUKI_LAYERFS_BIN === "") return { status: "locked" };
+    if (process.env.YUKI_LAYERFS_BIN === "") {
+      return { status: "locked" };
+    }
     if (process.env.YUKI_LAYERFS_BIN === undefined) {
-      if (action === "install")
+      if (action === "install") {
         await mkdir(root, { recursive: true, mode: 0o700 });
+      }
       const issue = await requirements(root);
-      if (issue) return { status: issue };
+      if (issue) {
+        return { status: issue };
+      }
     }
     let bin = await installedLayer(root, settings);
-    if (action === "status")
+    if (action === "status") {
       return { status: selection(bin, settings, packages) };
-    if (bin && settings?.enabled) return { status: "enabled" };
-    const pkg = packages[process.platform + "-" + process.arch];
+    }
+    if (bin !== undefined && bin !== "" && settings?.enabled === true) {
+      return { status: "enabled" };
+    }
+    const pkg = packages[`${process.platform}-${process.arch}`];
     await mkdir(dir, { recursive: true, mode: 0o700 });
     let packageId = settings?.packageId;
-    if (!bin) {
-      if (!valid(pkg)) return { status: "noPackage" };
+    if (bin === undefined || bin === "") {
+      if (!valid(pkg)) {
+        return { status: "noPackage" };
+      }
       packageId = pkg.sha256;
       bin = join(packageFolder(root, packageId), "bin", "layerfs");
       if (!(await completeLayerBinary(bin))) {
         const failure = await unpack(root, packageDir, pkg);
-        if (failure) return { status: failure };
+        if (failure) {
+          return { status: failure };
+        }
       }
     }
     try {
       await verify(root, bin);
     } catch (error) {
       const detail = errorSummary(error);
-      return { status: "verifyFailed", ...(detail ? { detail } : {}) };
+      return {
+        status: "verifyFailed",
+        ...(detail !== undefined && detail !== "" ? { detail } : {}),
+      };
     }
-    await persist(dir, { enabled: true, ...(packageId ? { packageId } : {}) });
+    await persist(dir, {
+      enabled: true,
+      ...(packageId !== undefined && packageId !== "" ? { packageId } : {}),
+    });
     return { status: "enabled" };
   } catch (error) {
     const detail = errorSummary(error);
-    return { status: "failed", ...(detail ? { detail } : {}) };
+    return {
+      status: "failed",
+      ...(detail !== undefined && detail !== "" ? { detail } : {}),
+    };
   } finally {
-    if (action !== "status") busy.delete(root);
+    if (action !== "status") {
+      busy.delete(root);
+    }
   }
 }
 
@@ -384,7 +442,7 @@ export async function layerGuide(
   const root = resolve(directory);
   const installDir = managedLayerDir(root);
   const buildDir = managedLayerBuildDir(root);
-  if (busy.has(root) || process.env.YUKI_LAYERFS_BIN === "")
+  if (busy.has(root) || process.env.YUKI_LAYERFS_BIN === "") {
     return {
       status: await manageLayer(
         root,
@@ -397,6 +455,7 @@ export async function layerGuide(
       installDir,
       buildDir,
     };
+  }
   const settings = await layerSettings(root);
   const [requirements, system, bin, storage, snapshot] = await Promise.all([
     layerChecks(root),
