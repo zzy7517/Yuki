@@ -40,6 +40,11 @@ export function createElementPicker() {
   const notice = signal<"pickerCopied" | "pickerCopyFailed" | undefined>();
   let timeout: number | undefined;
   let changed = false;
+  let copyGeneration = 0;
+  const invalidateCopy = (): void => {
+    ++copyGeneration;
+    clearTimeout(timeout);
+  };
 
   void readStored(storageKey)
     .then((value) => {
@@ -50,14 +55,22 @@ export function createElementPicker() {
     .catch(() => {});
 
   async function copy(target: Target): Promise<void> {
+    if (!enabled()) {
+      return;
+    }
+    const generation = ++copyGeneration;
+    let result: "pickerCopied" | "pickerCopyFailed" = "pickerCopied";
     try {
       await Clipboard.writeText(
         `<${target.component}>\n${target.source}#${target.component}`,
       );
-      notice.set("pickerCopied");
     } catch {
-      notice.set("pickerCopyFailed");
+      result = "pickerCopyFailed";
     }
+    if (generation !== copyGeneration) {
+      return;
+    }
+    notice.set(result);
     clearTimeout(timeout);
     timeout = setTimeout(() => {
       notice.set(undefined);
@@ -80,13 +93,14 @@ export function createElementPicker() {
       })
       .catch(() => {});
     const unbind = keymap.bind("mod+c", () => void copy(target));
-    return (): void => {
+    cleanup((): void => {
       stale = true;
       unbind();
-    };
+    });
   });
   cleanup(() => {
-    clearTimeout(timeout);
+    changed = true;
+    invalidateCopy();
   });
 
   return {
@@ -97,6 +111,7 @@ export function createElementPicker() {
     copy,
     set(value: boolean): void {
       changed = true;
+      invalidateCopy();
       enabled.set(value);
       hovered.set(undefined);
       notice.set(undefined);
