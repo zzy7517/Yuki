@@ -5,24 +5,23 @@ import {
 import type { useHost } from "./host";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 
-import { Clipboard, context, signal } from "nsh";
+import { context, signal } from "nsh";
 import { startProgress } from "../components/progress-notification";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
-import { canSaveFiles, createFileSaver } from "./file-saver";
+import {
+  canSaveFiles,
+  createFileSaver,
+  completeFileSave,
+  savedFileName,
+} from "./file-saver";
 import { problemText } from "./problem-text";
-import { readOverWire, readResponseBytes } from "./downloads";
+import { attachmentSource, readOverWire, readResponseBytes } from "./downloads";
 
 // A file a message carried, saved on a press: the host's copy (`GET /attachments/<id>`, served as
 // bytes to save) into the app's storage; a browser downloads it. One at a time; the app mounts
 // `writer` once. A phone or a pad has no share sheet in nsh 0.9 (see `canSaveFiles`), so there a
 // press says saving is not available and nothing is fetched.
-
-/** A file's name as it can be saved: no path separators or control characters. */
-function savedName(name: string): string {
-  const cleaned = name.replaceAll(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
-  return cleaned.replace(/^\.+/u, "") || "file";
-}
 
 export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
   const saver = createFileSaver();
@@ -57,11 +56,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
       let bytes: Uint8Array;
       if (address.relay && host.can("attachments.readChunk")) {
         const fetched = await readOverWire(
-          {
-            attachmentId: file.id,
-            readAttachment: (args) =>
-              host.call("attachments", "readChunk", args),
-          },
+          attachmentSource(host, file.id),
           (fraction) => {
             progress.update({ progress: fraction });
           },
@@ -85,7 +80,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
       }
       await saver.save(
         bytes,
-        savedName(file.name),
+        savedFileName(file.name, "file"),
         file.contentType || "application/octet-stream",
         controller.signal,
       );
@@ -93,20 +88,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
         progress.dismiss();
         return;
       }
-      const saved = saver.savedPath();
-      progress.complete({
-        title: uiText("fileSaved", { name: file.name }),
-        detail: saved || file.name,
-        onOpen: saved
-          ? () =>
-              void Clipboard.writeText(saved)
-                .then(() => {
-                  showToast({ title: uiText("copied") });
-                })
-                .catch(() => {})
-          : undefined,
-        showWhenQuick: Boolean(saved),
-      });
+      completeFileSave(progress, file.name, saver.savedPath());
     } catch (error) {
       if (controller.signal.aborted) {
         progress.dismiss();

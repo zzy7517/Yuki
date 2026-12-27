@@ -12,14 +12,14 @@ import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 
 import { hostIdentity } from "./host-storage-key";
-import { readOverWire } from "./downloads";
+import { attachmentSource, readOverWire } from "./downloads";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
 export function attachmentIdOfSrc(src: string): string | undefined {
   try {
     const path = src.includes("://") ? new URL(src).pathname : src;
     const match = /^\/attachments\/([^/]+)$/u.exec(path);
-    return match?.[1] !== undefined && match?.[1] !== ""
+    return match?.[1] !== undefined && match[1] !== ""
       ? decodeURIComponent(match[1])
       : undefined;
   } catch {
@@ -109,11 +109,7 @@ function load(
   const request =
     address.relay && host && host.can("attachments.readChunk")
       ? readOverWire(
-          {
-            attachmentId: id,
-            readAttachment: (args) =>
-              host.call("attachments", "readChunk", args),
-          },
+          attachmentSource(host, id),
           undefined,
           AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
         ).then(({ bytes, contentType }) => {

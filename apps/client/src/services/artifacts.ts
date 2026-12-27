@@ -13,7 +13,6 @@ import {
 
 import {
   cleanup,
-  Clipboard,
   computed,
   effect,
   platform,
@@ -27,7 +26,12 @@ import { uiText } from "../i18n";
 import type { ViewedPicture } from "../components/picture-viewer";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { getLru, setLru } from "./bounded-lru";
-import { type createFileSaver, canSaveFiles } from "./file-saver";
+import {
+  type createFileSaver,
+  canSaveFiles,
+  completeFileSave,
+  savedFileName,
+} from "./file-saver";
 
 import { follow, type HostAddress, type useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
@@ -98,7 +102,10 @@ export async function readArtifactBytes(
     return readOverWire(
       {
         artifact: { artifactId, version },
-        readArtifact: (args) => host.call("artifacts", "readChunk", args),
+        readArtifact: async (args) => {
+          const chunk = await host.call("artifacts", "readChunk", args);
+          return chunk;
+        },
       },
       onProgress,
       abortSignal,
@@ -115,11 +122,6 @@ export async function readArtifactBytes(
   const contentType =
     response.headers.get("content-type") ?? "application/octet-stream";
   return { bytes, contentType, name: filename || "artifact" };
-}
-
-function savedArtifactName(name: string): string {
-  const cleaned = name.replaceAll(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
-  return cleaned.replace(/^\.+/u, "") || "artifact";
 }
 
 /**
@@ -170,7 +172,7 @@ export async function downloadArtifactFile(
     }
     await saver.save(
       fetched.bytes,
-      savedArtifactName(fetched.name || displayName),
+      savedFileName(fetched.name || displayName, "artifact"),
       (input.contentType ?? "") ||
         fetched.contentType ||
         "application/octet-stream",
@@ -180,20 +182,7 @@ export async function downloadArtifactFile(
       progress.dismiss();
       return;
     }
-    const saved = saver.savedPath();
-    progress.complete({
-      title: uiText("fileSaved", { name: displayName }),
-      detail: saved || displayName,
-      onOpen: saved
-        ? () =>
-            void Clipboard.writeText(saved)
-              .then(() => {
-                showToast({ title: uiText("copied") });
-              })
-              .catch(() => {})
-        : undefined,
-      showWhenQuick: Boolean(saved),
-    });
+    completeFileSave(progress, displayName, saver.savedPath());
   } catch (error) {
     if (controller.signal.aborted) {
       progress.dismiss();
@@ -462,13 +451,13 @@ export function useArtifactsList(
     error.set("");
     try {
       const result = await host.call("artifacts", "list", {
-        ...(scope?.taskId !== undefined && scope?.taskId !== ""
+        ...(scope?.taskId !== undefined && scope.taskId !== ""
           ? { taskId: scope.taskId }
           : {}),
-        ...(scope?.conversationId !== undefined && scope?.conversationId !== ""
+        ...(scope?.conversationId !== undefined && scope.conversationId !== ""
           ? { conversationId: scope.conversationId }
           : {}),
-        ...(scope?.projectId !== undefined && scope?.projectId !== ""
+        ...(scope?.projectId !== undefined && scope.projectId !== ""
           ? { projectId: scope.projectId }
           : {}),
         ...(options.limit !== undefined ? { limit: options.limit } : {}),

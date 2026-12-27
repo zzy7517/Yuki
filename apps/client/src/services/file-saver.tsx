@@ -2,6 +2,7 @@ import {
   type WebViewDownload,
   type WebViewRef,
   cleanup,
+  Clipboard,
   platform,
   signal,
   WebView,
@@ -18,6 +19,8 @@ import {
 } from "fs/promises";
 
 import { uiText } from "../i18n";
+import { showToast } from "../components/toast";
+import type { ProgressHandle } from "../components/progress-notification";
 
 // NSH expands this placeholder when its file APIs access app storage.
 const savedDirectory = `\${dataDir}/saved-files`;
@@ -65,7 +68,8 @@ async function finishDownload(job: Transfer, id: string): Promise<void> {
   const directory = `${downloadDirectory}/${id}`;
   const source = `${directory}/${job.name}`;
   try {
-    if ((await stat(source)).size !== job.bytes.length) {
+    const sourceInfo = await stat(source);
+    if (sourceInfo.size !== job.bytes.length) {
       throw new Error("Incomplete download.");
     }
     if (job.closed) {
@@ -174,6 +178,35 @@ function FileTransfer(props: { job: Transfer }): JSX.Element {
   );
 }
 
+/** A download can supply a name, never a path. */
+export function savedFileName(name: string, fallback: string): string {
+  const cleaned = name.replaceAll(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
+  return cleaned.replace(/^\.+/u, "") || fallback;
+}
+
+async function copySavedPath(path: string): Promise<void> {
+  try {
+    await Clipboard.writeText(path);
+    showToast({ title: uiText("copied") });
+  } catch {
+    // The download has already succeeded even if the clipboard is unavailable.
+  }
+}
+
+/** A desktop save has a local path to copy. Browsers manage the destination themselves. */
+export function completeFileSave(
+  progress: ProgressHandle,
+  name: string,
+  path: string,
+): void {
+  progress.complete({
+    title: uiText("fileSaved", { name }),
+    detail: path || name,
+    onOpen: path ? (): void => void copySavedPath(path) : undefined,
+    showWhenQuick: Boolean(path),
+  });
+}
+
 /**
  * Whether a saved file has somewhere to go: a desktop writes it into the app's storage, which the
  * user can reach, and a browser hands it to its downloads. A phone or a pad has neither — nsh 0.8
@@ -244,22 +277,20 @@ export function createFileSaver() {
       if (stopped() === true) {
         return;
       }
-      if (bytes.length <= directWriteLimit) {
-        await writeFile(path, bytes);
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          job = {
-            bytes,
-            name,
-            mime,
-            destination: path,
-            closed: false,
-            resolve,
-            reject,
-          };
-          transfer.set(job);
-        });
-      }
+      await (bytes.length <= directWriteLimit
+        ? writeFile(path, bytes)
+        : new Promise<void>((resolve, reject) => {
+            job = {
+              bytes,
+              name,
+              mime,
+              destination: path,
+              closed: false,
+              resolve,
+              reject,
+            };
+            transfer.set(job);
+          }));
       transfer.set(undefined);
       if (stopped() === true) {
         return;

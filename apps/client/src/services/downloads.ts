@@ -1,3 +1,4 @@
+import type { useHost } from "./host";
 import type {
   ArtifactArgs,
   ArtifactReadChunkResult,
@@ -25,6 +26,20 @@ interface Download {
   contentType: string;
   name: string;
   bytes: Uint8Array;
+}
+
+/** File saves and inline pictures use the same attachment identity and chunk operation. */
+export function attachmentSource(
+  host: Pick<ReturnType<typeof useHost>, "call">,
+  attachmentId: string,
+): Source {
+  return {
+    attachmentId,
+    readAttachment: async (args) => {
+      const chunk = await host.call("attachments", "readChunk", args);
+      return chunk;
+    },
+  };
 }
 
 function join(chunks: readonly Uint8Array[], size: number): Uint8Array {
