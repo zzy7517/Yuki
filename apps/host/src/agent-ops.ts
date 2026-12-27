@@ -26,6 +26,7 @@ import { type LeaderMemory } from "./memory";
 import { type SshHosts } from "./ssh/hosts";
 import { newId } from "@yuki/host-core/store";
 import { type Wire } from "@yuki/host-core/pipe/wire-service";
+
 export interface AgentPlacementsHook {
   changed(agentId: string): void;
   projectDeleted?(project: ProjectRecord): Promise<void> | void;
@@ -136,14 +137,14 @@ export function registerAgentOps({
           if (machineId !== project.machineId) {
             throw agentOtherMachine(agent, machineId);
           }
-        } else {
-          if (projects.checkoutsOnMachine(project.id, machineId).length === 0) {
-            throw machineCheckoutMissing(
-              project,
-              machineId,
-              project.repos.map((one) => one.id),
-            );
-          }
+        } else if (
+          projects.checkoutsOnMachine(project.id, machineId).length === 0
+        ) {
+          throw machineCheckoutMissing(
+            project,
+            machineId,
+            project.repos.map((one) => one.id),
+          );
         }
         machines.add(machineId);
       }

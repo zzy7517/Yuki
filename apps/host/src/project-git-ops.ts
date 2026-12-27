@@ -7,7 +7,6 @@ import type {
   ProjectView,
   RustAccelerationMode,
 } from "@yuki/client-contracts";
-import type { Agents } from "./agents";
 import {
   inspectCheckout,
   listMachineRemoteBranches,
@@ -16,28 +15,10 @@ import {
   REMOTE_BRANCHES_TIMEOUT_MS,
   type ClassifiedRemoteBranchFailure,
 } from "./git-remotes";
-import type { MachineOf } from "./machine-work";
-import type { MachineRecord } from "./machines";
-import type { Wire } from "@yuki/host-core/pipe/wire-service";
-import type { Places } from "./places";
-import {
-  agentOtherMachine,
-  type Projects,
-  type ProjectCheckoutRecord,
-} from "./projects";
-import type { SshHosts } from "./ssh/hosts";
+import { agentOtherMachine, type ProjectCheckoutRecord } from "./projects";
 import { op, Refusal } from "@yuki/host-core/wire";
 
-export interface ProjectGitOpsDeps {
-  readonly wire: Wire;
-  readonly projects: Projects;
-  readonly agents: Agents;
-  readonly places: Places;
-  readonly ssh: SshHosts;
-  readonly primary: MachineRecord;
-  readonly machineOf: MachineOf;
-  readonly projectMoved: (directoryChange?: string) => void;
-}
+import type { ProjectGitOpsDeps } from "./project-git-context";
 
 /**
  * Add or reuse a cross-machine Git project (`projects.add` with `asGit: true`).
@@ -426,8 +407,7 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
             `Bound machine (${offlineBoundNames.join(", ")}) is offline and remote branches could not be fetched from available machines.`,
             {
               machines: offlineBoundNames.join(", "),
-              ...(bestFailure?.detail !== undefined &&
-              bestFailure?.detail !== ""
+              ...(bestFailure?.detail !== undefined && bestFailure.detail !== ""
                 ? { detail: bestFailure.detail }
                 : {}),
             },
@@ -760,7 +740,7 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
   ];
 
   return () => {
-    for (const off of offs.reverse()) {
+    for (const off of offs.toReversed()) {
       off();
     }
   };

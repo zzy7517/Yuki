@@ -212,13 +212,11 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
       "ordinary chat reply working",
       20_000,
     );
-    const chatReplyId = String(
-      expectPresent(
-        c1
-          .timeline(chat.id)
-          .find((row) => row.author === "agent" && row.status === "working"),
-      ).id,
-    );
+    const chatReplyId = expectPresent(
+      c1
+        .timeline(chat.id)
+        .find((row) => row.author === "agent" && row.status === "working"),
+    ).id;
     await until(
       () =>
         host1.store.readValue(
@@ -701,13 +699,11 @@ process.exit(1);
       "chat1 reply working",
       20_000,
     );
-    const chat1ReplyId = String(
-      expectPresent(
-        c1
-          .timeline(chat1.id)
-          .find((row) => row.author === "agent" && row.status === "working"),
-      ).id,
-    );
+    const chat1ReplyId = expectPresent(
+      c1
+        .timeline(chat1.id)
+        .find((row) => row.author === "agent" && row.status === "working"),
+    ).id;
     await until(
       () =>
         host1.store.readValue(

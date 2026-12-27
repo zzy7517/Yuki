@@ -120,37 +120,21 @@ describe("runtime account profiles", () => {
         source: "cli",
         account: {
           email:
-            opts?.env?.CLAUDE_CONFIG_DIR !== undefined &&
-            opts?.env?.CLAUDE_CONFIG_DIR !== null &&
-            opts?.env?.CLAUDE_CONFIG_DIR !== ""
+            (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== ""
               ? "work@example.invalid"
               : "default@example.invalid",
-          plan:
-            opts?.env?.CLAUDE_CONFIG_DIR !== undefined &&
-            opts?.env?.CLAUDE_CONFIG_DIR !== null &&
-            opts?.env?.CLAUDE_CONFIG_DIR !== ""
-              ? "max"
-              : "pro",
+          plan: (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? "max" : "pro",
         },
       }),
       accountUsage: async (_found, opts) => ({
         kind: "available",
         rateLimited: false,
-        plan:
-          opts?.env?.CLAUDE_CONFIG_DIR !== undefined &&
-          opts?.env?.CLAUDE_CONFIG_DIR !== null &&
-          opts?.env?.CLAUDE_CONFIG_DIR !== ""
-            ? "max"
-            : "pro",
+        plan: (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? "max" : "pro",
         windows: [
           {
             label: "5h",
             usedRatio:
-              opts?.env?.CLAUDE_CONFIG_DIR !== undefined &&
-              opts?.env?.CLAUDE_CONFIG_DIR !== null &&
-              opts?.env?.CLAUDE_CONFIG_DIR !== ""
-                ? 0.72
-                : 0.15,
+              (opts?.env?.CLAUDE_CONFIG_DIR ?? "") !== "" ? 0.72 : 0.15,
             durationMs: 18_000_000,
           },
         ],
@@ -167,7 +151,7 @@ describe("runtime account profiles", () => {
           ...session,
           dispose: async () => {
             disposedSessions += 1;
-            origDispose();
+            await origDispose();
           },
         };
       },
@@ -190,12 +174,7 @@ describe("runtime account profiles", () => {
         windows: [
           {
             label: "5h",
-            usedRatio:
-              opts?.env?.CODEX_HOME !== undefined &&
-              opts?.env?.CODEX_HOME !== null &&
-              opts?.env?.CODEX_HOME !== ""
-                ? 0.44
-                : 0.08,
+            usedRatio: (opts?.env?.CODEX_HOME ?? "") !== "" ? 0.44 : 0.08,
             durationMs: 18_000_000,
           },
         ],

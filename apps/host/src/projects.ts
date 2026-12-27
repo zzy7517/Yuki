@@ -410,7 +410,11 @@ export class Projects {
     this.#now = options.now ?? Date.now;
     const git = options.git ?? "git";
     this.#probe =
-      options.probe ?? ((path): Promise<Repository> => inspect(path, git));
+      options.probe ??
+      (async (path): Promise<Repository> => {
+        const repository = await inspect(path, git);
+        return repository;
+      });
   }
 
   /* ---------------------------------------------------------------- projects */
@@ -1304,7 +1308,7 @@ export class Projects {
         if (!kept) {
           continue;
         }
-      } else if (one.git !== true) {
+      } else if (!one.git) {
         continue;
       }
       return this.directory(one.id) ?? one;
@@ -1688,7 +1692,7 @@ export class Projects {
       }
       seen.add(repo.canonicalKey);
     }
-    const projectName = (input.name?.trim() ?? "") || parsed[0]!.name;
+    const projectName = (input.name?.trim() ?? "") || (parsed[0]?.name ?? "");
     if (projectName === "") {
       throw new Refusal("name_required", "A project needs a name.");
     }
@@ -2252,7 +2256,7 @@ export class Projects {
   }
 
   #activeTasksInDirectory(projectId: string, directoryId: string): number {
-    const tasks = Number(
+    const tasks =
       this.#store.readValue(
         sqlNumber,
         `SELECT COUNT(*) FROM task_workspace w
@@ -2263,17 +2267,15 @@ export class Projects {
             AND t.status NOT IN ('done', 'cancelled')`,
         projectId,
         directoryId,
-      ) ?? 0,
-    );
-    const schedules = Number(
+      ) ?? 0;
+    const schedules =
       this.#store.readValue(
         sqlNumber,
         `SELECT COUNT(*) FROM schedule
           WHERE project_id = ? AND directory_id = ? AND status = 'active'`,
         projectId,
         directoryId,
-      ) ?? 0,
-    );
+      ) ?? 0;
     return tasks + schedules;
   }
 
@@ -2397,7 +2399,7 @@ export class Projects {
     directoryId: string,
   ): { conversations: number; tasks: number; schedules: number } {
     return {
-      conversations: Number(
+      conversations:
         this.#store.readValue(
           sqlNumber,
           `SELECT COUNT(*) FROM conversation_directory link
@@ -2406,8 +2408,7 @@ export class Projects {
           projectId,
           directoryId,
         ) ?? 0,
-      ),
-      tasks: Number(
+      tasks:
         this.#store.readValue(
           sqlNumber,
           `SELECT COUNT(*) FROM task_workspace workspace
@@ -2416,8 +2417,7 @@ export class Projects {
           projectId,
           directoryId,
         ) ?? 0,
-      ),
-      schedules: Number(
+      schedules:
         this.#store.readValue(
           sqlNumber,
           `SELECT COUNT(*) FROM schedule
@@ -2425,7 +2425,6 @@ export class Projects {
           projectId,
           directoryId,
         ) ?? 0,
-      ),
     };
   }
 
@@ -2568,13 +2567,12 @@ export class Projects {
 
   /** Link a directory to a project, last. */
   #link(projectId: string, directoryId: string): void {
-    const position = Number(
+    const position =
       this.#store.readValue(
         sqlNumber,
         "SELECT COALESCE(MAX(position), -1) + 1 FROM project_directory WHERE project_id = ?",
         projectId,
-      ) ?? 0,
-    );
+      ) ?? 0;
     this.#store.run(
       "INSERT OR IGNORE INTO project_directory (project_id, directory_id, position) VALUES (?, ?, ?)",
       projectId,

@@ -227,7 +227,7 @@ export class RemoteScheduleChanges {
       }
       throw unavailable(checking);
     } finally {
-      await Promise.all(prepared.map(async (part) => this.#release(part)));
+      await Promise.all(prepared.map(this.#release.bind(this)));
       const pending: Promise<void>[] = [];
       for (const { machineId } of parts) {
         const flush = this.#held.get(machineId)?.resync === true;

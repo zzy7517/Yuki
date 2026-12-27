@@ -60,10 +60,10 @@ export class RemoteSchedules {
     this.#changes = new RemoteScheduleChanges({
       primaryMachineId: deps.primaryMachineId,
       warn: deps.warn,
-      program: (machineId) =>
+      program: (machineId): ScheduleProgram | null =>
         this.#stopped ? null : deps.ssh.program(machineId),
-      bind: (program, machineId) => this.#bind(program, machineId),
-      sync: (machineId) => this.syncMachine(machineId),
+      bind: this.#bind.bind(this),
+      sync: this.syncMachine.bind(this),
     });
   }
 
@@ -327,8 +327,9 @@ export class RemoteSchedules {
     return this.#write(record, program);
   }
 
-  protect<T>(change: ScheduleChange, commit: () => T): Promise<T> {
-    return this.#changes.protect(change, commit);
+  async protect<T>(change: ScheduleChange, commit: () => T): Promise<T> {
+    const result = await this.#changes.protect(change, commit);
+    return result;
   }
 
   #current(machineId: string, program: ScheduleProgram): boolean {

@@ -1,6 +1,7 @@
 /*
  * Agent MCP schedule tools (`list_schedules` + `manage_schedule`) backed directly by `HostSchedules`.
  */
+import { scheduleGuardReply } from "./schedule-guard-fixture";
 import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,15 +155,7 @@ function setup(opts?: {
       }
       if (method === "schedules.guard") {
         sshRequests.push(`guard.${String(params.phase)}`);
-        return {
-          token: params.token,
-          status:
-            params.phase === "prepare"
-              ? "ready"
-              : params.phase === "apply"
-                ? "applied"
-                : "released",
-        };
+        return scheduleGuardReply(params);
       }
       return method === "schedules.pullRuns"
         ? { runs: [], schedules: [] }
@@ -446,9 +439,8 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       });
 
       for (const action of ["pause", "delete"]) {
-        expect(
-          (await call(tools, "manage_schedule", { action, id })).isError,
-        ).toBe(true);
+        const refused = await call(tools, "manage_schedule", { action, id });
+        expect(refused.isError).toBe(true);
         expect(h.schedules.getView(id)?.status).toBe("active");
       }
       h.setSsh(true);

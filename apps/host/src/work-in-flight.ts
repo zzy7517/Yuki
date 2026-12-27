@@ -62,7 +62,8 @@ export async function protectProfileRemoval<T>(
     }
     return commit();
   }
-  return reader.protectProfile(profile, commit);
+  const result = await reader.protectProfile(profile, commit);
+  return result;
 }
 
 /** Enforce the same proof at the final synchronous write. Internal callers

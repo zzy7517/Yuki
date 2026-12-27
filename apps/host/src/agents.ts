@@ -27,7 +27,6 @@ import type { RefusedSessionOptions } from "@botiverse/oar";
 import { leaderRefusal } from "@yuki/runtimes";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { MachineRecord } from "./machines";
 import type { ProjectRecord, Projects } from "./projects";
 import {
   type Row,
@@ -102,7 +101,7 @@ export function scopedModel(
   agent: AgentSnapshot,
   value: string | null | undefined,
 ): string | undefined {
-  if (value == null) {
+  if (value === null || value === undefined) {
     return;
   }
   if (!isModelOf(agent.runtime, value)) {
@@ -127,7 +126,7 @@ function isModelOf(runtime: string, model: string): boolean {
 export class Agents {
   readonly #store: Store;
   readonly #projects: Projects;
-  readonly #primary: MachineRecord;
+  readonly #primaryId: string;
   readonly #home: string;
   readonly #installed: (runtime: string) => boolean;
   /**
@@ -160,7 +159,7 @@ export class Agents {
     store: Store,
     projects: Projects,
     deps: {
-      primary: MachineRecord;
+      primary: { readonly id: string };
       /** Where the agents' own directories are made. */
       home: string;
       /** Whether a runtime is one this machine has (through oar). */
@@ -197,7 +196,7 @@ export class Agents {
   ) {
     this.#store = store;
     this.#projects = projects;
-    this.#primary = deps.primary;
+    this.#primaryId = deps.primary.id;
     this.#home = deps.home;
     this.#installed = deps.installed;
     this.#refused = deps.refused;
@@ -335,8 +334,8 @@ export class Agents {
       return existing;
     }
     const agent = this.require(agentId);
-    const machineId = agent.machineId ?? this.#primary.id;
-    if (machineId !== this.#primary.id) {
+    const machineId = agent.machineId ?? this.#primaryId;
+    if (machineId !== this.#primaryId) {
       throw new Refusal(
         "unknown_project",
         `${agent.name} has no home directory on its machine`,
@@ -370,7 +369,7 @@ export class Agents {
     return (
       leaderRefusal(
         record.runtime,
-        this.#refused(record.runtime, record.machineId ?? this.#primary.id),
+        this.#refused(record.runtime, record.machineId ?? this.#primaryId),
       ) === undefined
     );
   }
@@ -609,23 +608,23 @@ export class Agents {
     // Where it runs: this machine, the primary, or an SSH host of this host's. The machine is
     // settled first (and has to be linked: `machine_offline`), then what it has.
     const machineId =
-      had(fields.machineId, current?.machineId ?? this.#primary.id) ??
-      this.#primary.id;
+      had(fields.machineId, current?.machineId ?? this.#primaryId) ??
+      this.#primaryId;
     // An agent's machine never changes: its directory and its chats are there.
     if (
       current !== undefined &&
-      machineId !== (current.machineId ?? this.#primary.id)
+      machineId !== (current.machineId ?? this.#primaryId)
     ) {
       throw new Refusal(
         "machine_fixed",
         "an agent's machine does not change: its directory, its chats and its sessions are there. Make another agent on that machine instead",
         {
           agentId: current.id,
-          machineId: current.machineId ?? this.#primary.id,
+          machineId: current.machineId ?? this.#primaryId,
         },
       );
     }
-    if (machineId !== this.#primary.id) {
+    if (machineId !== this.#primaryId) {
       if (this.#ssh === undefined || !this.#ssh.isMachine(machineId)) {
         throw new Refusal(
           "unknown_machine",
@@ -638,7 +637,7 @@ export class Agents {
       this.#ssh.requireRuntimes(machineId);
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
-    if (machineId === this.#primary.id) {
+    if (machineId === this.#primaryId) {
       if (
         !this.#installed(runtime) ||
         (!isAgentRuntime(runtime) && !this.#hasBrokerRuntime(runtime))

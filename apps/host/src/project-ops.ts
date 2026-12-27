@@ -511,7 +511,7 @@ export function registerProjectOps({
             { projectId: record.id, directoryId: directory.id },
           );
         }
-        return machineOf(record.machineId!).files(
+        return machineOf(record.machineId).files(
           directory.path,
           args.optionalInteger("limit"),
         );

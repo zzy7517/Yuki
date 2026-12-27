@@ -75,22 +75,23 @@ export interface RuntimeProfilesDeps {
   readonly now?: (() => number) | undefined;
 }
 
-class KeyedLock {
-  readonly #chains = new Map<string, Promise<unknown>>();
-
-  run<T>(key: string, task: () => Promise<T>): Promise<T> {
-    const prev = this.#chains.get(key) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(task);
-    this.#chains.set(key, next);
-    void next
-      .finally(() => {
-        if (this.#chains.get(key) === next) {
-          this.#chains.delete(key);
-        }
-      })
-      .catch(() => undefined);
-    return next;
-  }
+/** Each release unblocks the next waiter, including after a failed update. */
+function profileLock(): <T>(key: string, task: () => Promise<T>) => Promise<T> {
+  const chains = new Map<string, Promise<void>>();
+  return async <T>(key: string, task: () => Promise<T>): Promise<T> => {
+    const previous = chains.get(key) ?? Promise.resolve();
+    const release = Promise.withResolvers<void>();
+    chains.set(key, release.promise);
+    try {
+      await previous;
+      return await task();
+    } finally {
+      release.resolve();
+      if (chains.get(key) === release.promise) {
+        chains.delete(key);
+      }
+    }
+  };
 }
 
 export class RuntimeProfiles {
@@ -100,7 +101,7 @@ export class RuntimeProfiles {
   readonly #runtimes: Offering | undefined;
   readonly #ssh: RuntimeProfilesDeps["ssh"];
   readonly #now: () => number;
-  readonly #lock = new KeyedLock();
+  readonly #lock = profileLock();
 
   constructor(store: Store, deps: RuntimeProfilesDeps) {
     this.#store = store;
@@ -330,7 +331,7 @@ export class RuntimeProfiles {
     const machineId = input.machineId ?? this.#primary.id;
     const sharedHostAssets = input.sharedHostAssets === true;
 
-    return this.#lock.run(`create:${machineId}:${runtime}`, async () => {
+    return this.#lock(`create:${machineId}:${runtime}`, async () => {
       const label = this.#assertLabel(input.label, machineId, runtime);
       const id = newId();
 
@@ -416,7 +417,7 @@ export class RuntimeProfiles {
     readonly label?: string;
     readonly sharedHostAssets?: boolean;
   }): Promise<RuntimeProfileView> {
-    return this.#lock.run(`profile:${input.profileId}`, async () => {
+    return this.#lock(`profile:${input.profileId}`, async () => {
       const current = this.require(input.profileId);
       const label =
         input.label === undefined
@@ -503,7 +504,7 @@ export class RuntimeProfiles {
     readonly credentialsCleared: boolean;
     readonly cleanupStatus: RuntimeProfileCleanupStatus;
   }> {
-    return this.#lock.run(`profile:${profileId}`, async () => {
+    return this.#lock(`profile:${profileId}`, async () => {
       const record = this.#getLiving(profileId);
       if (record === undefined) {
         // Delegate to `require` so removed vs unknown error semantics stay consistent.

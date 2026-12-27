@@ -710,15 +710,12 @@ describe("what a project says of itself and of its tasks", () => {
         "unknown_project",
       );
       const chat = await world.conversation(project.id, [agent.id]);
-      const inChat = expectPresent(
-        (
-          await make(world, {
-            projectId: project.id,
-            conversationId: chat.id,
-            tasks: [{ title: "In the chat", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const inChatResult = await make(world, {
+        projectId: project.id,
+        conversationId: chat.id,
+        tasks: [{ title: "In the chat", assignee: agent.id }],
+      });
+      const inChat = expectPresent(inChatResult.tasks[0]);
       await counted(2, 0);
       const set = (taskId: string, status: string) =>
         world.call("tasks", "update", { taskId, status });
@@ -732,15 +729,12 @@ describe("what a project says of itself and of its tasks", () => {
       const last = Math.max(...board.map((one) => one.updatedAt));
       expect(shown.lastActivityAt).toBe(Math.max(shown.updatedAt, last));
 
-      const more = expectPresent(
-        (
-          await make(world, {
-            projectId: project.id,
-            status: "backlog",
-            tasks: [{ title: "More", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const moreResult = await make(world, {
+        projectId: project.id,
+        status: "backlog",
+        tasks: [{ title: "More", assignee: agent.id }],
+      });
+      const more = expectPresent(moreResult.tasks[0]);
       await counted(2, 1);
       // Archived tasks are not counted; their change is still the project's last one.
       const before = Date.now();
@@ -752,24 +746,18 @@ describe("what a project says of itself and of its tasks", () => {
       const elsewhere = join(dir, "other");
       mkdirSync(elsewhere);
       const other = (await add(elsewhere)).project;
-      const parentTask = expectPresent(
-        (
-          await make(world, {
-            projectId: project.id,
-            status: "backlog",
-            tasks: [{ title: "The parent", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
-      const child = expectPresent(
-        (
-          await make(world, {
-            projectId: other.id,
-            parent: parentTask.id,
-            tasks: [{ title: "Under it", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const parentTaskResult = await make(world, {
+        projectId: project.id,
+        status: "backlog",
+        tasks: [{ title: "The parent", assignee: agent.id }],
+      });
+      const parentTask = expectPresent(parentTaskResult.tasks[0]);
+      const childResult = await make(world, {
+        projectId: other.id,
+        parent: parentTask.id,
+        tasks: [{ title: "Under it", assignee: agent.id }],
+      });
+      const child = expectPresent(childResult.tasks[0]);
       expect(child).toMatchObject({
         parentId: parentTask.id,
         projectId: project.id,

@@ -1020,7 +1020,7 @@ describe("a reply whose turn cannot be set up", () => {
     await world.settled(main, expectPresent(sent.replies.at(-1)).id, "failed");
     sessions.ensure = ensure;
     expect(broke).toBe(1);
-    const reply = await world.row(main, expectPresent(sent.replies.at(-1)).id);
+    const reply = world.row(main, expectPresent(sent.replies.at(-1)).id);
     expect(reply?.status).toBe("failed");
     expect(reply?.text).toBe(
       "The reply could not be started. Retry, and if it repeats, look at the host's log.",

@@ -85,8 +85,7 @@ export class HostSchedules implements SchedulePlans {
     this.#remote = new RemoteSchedules(context, this.#results);
     this.#unwatch = watchScheduleWork(deps.store, {
       read: () => [...this.#local.work(), ...this.#remote.running()],
-      protectProfile: (profile, commit) =>
-        this.#protectProfile(profile, commit),
+      protectProfile: this.#protectProfile.bind(this),
       covers: (id, action) =>
         this.#verified?.operation === action && this.#verified.plans.has(id),
     });
@@ -487,38 +486,46 @@ export class HostSchedules implements SchedulePlans {
     return deleted;
   }
 
-  #protectPlan<T>(
+  async #protectPlan<T>(
     id: string,
     operation: ScheduleChange["operation"],
     commit: () => T,
   ): Promise<T> {
-    return this.#remote.protect(
+    const changed = await this.#remote.protect(
       { operation, records: () => [this.#require(id)] },
       () => this.#db.transaction(commit),
     );
+    return changed;
+  }
+
+  #withVerified<T>(
+    records: readonly ScheduleRecord[],
+    operation: ScheduleChange["operation"],
+    commit: () => T,
+  ): T {
+    const previous = this.#verified;
+    this.#verified = {
+      plans: new Set(records.map((plan) => plan.id)),
+      operation,
+    };
+    try {
+      return commit();
+    } finally {
+      this.#verified = previous;
+    }
   }
 
   /** A merged owner change cannot expose a deleted agent/project with live plans.
    * Re-select following every remote check, without awaiting inside SQLite. */
-  #changeOwner<T>(
+  async #changeOwner<T>(
     change: ScheduleChange,
     commit: () => T,
     reason?: string,
   ): Promise<T> {
-    return this.#remote.protect(change, () =>
+    const changed = await this.#remote.protect(change, () =>
       this.#db.transaction(() => {
         const records = change.records();
-        const previous = this.#verified;
-        this.#verified = {
-          plans: new Set(records.map((plan) => plan.id)),
-          operation: change.operation,
-        };
-        let result: T;
-        try {
-          result = commit();
-        } finally {
-          this.#verified = previous;
-        }
+        const result = this.#withVerified(records, change.operation, commit);
         const now = this.#deps.now();
         for (const record of records) {
           if (record.status === "active") {
@@ -533,15 +540,16 @@ export class HostSchedules implements SchedulePlans {
         return result;
       }),
     );
+    return changed;
   }
 
-  changeProjects<T>(
+  async changeProjects<T>(
     projectIds: readonly string[],
     operation: "archive" | "delete",
     commit: () => T,
   ): Promise<T> {
     const projects = new Set(projectIds.map((id) => id.trim()));
-    return this.#changeOwner(
+    const changed = await this.#changeOwner(
       {
         operation,
         busyCode: "project_in_use",
@@ -550,10 +558,11 @@ export class HostSchedules implements SchedulePlans {
       },
       commit,
     );
+    return changed;
   }
 
-  deleteAgent<T>(agentId: string, commit: () => T): Promise<T> {
-    return this.#changeOwner(
+  async deleteAgent<T>(agentId: string, commit: () => T): Promise<T> {
+    const changed = await this.#changeOwner(
       {
         operation: "delete",
         busyCode: "agent_in_use",
@@ -563,9 +572,13 @@ export class HostSchedules implements SchedulePlans {
       commit,
       "Assigned agent was deleted",
     );
+    return changed;
   }
 
-  #protectProfile<T>(profile: ScheduleAccount, commit: () => T): Promise<T> {
+  async #protectProfile<T>(
+    profile: ScheduleAccount,
+    commit: () => T,
+  ): Promise<T> {
     const plans = (): ScheduleRecord[] =>
       this.store.listByMachine(profile.machineId);
     // The agent may have changed both runtime and account since publication.
@@ -576,7 +589,7 @@ export class HostSchedules implements SchedulePlans {
         plan.runtimeId === null ||
         plan.runtimeId === profile.runtime,
     );
-    return this.#changeOwner(
+    const changed = await this.#changeOwner(
       {
         operation: "delete",
         busyCode: "profile_in_use",
@@ -590,5 +603,6 @@ export class HostSchedules implements SchedulePlans {
       commit,
       "Assigned account was deleted",
     );
+    return changed;
   }
 }

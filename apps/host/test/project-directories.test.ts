@@ -76,6 +76,11 @@ const conversationsOf = (world: World): ConversationSummary[] =>
 const projectOf = (world: World, id: string): ProjectView | undefined =>
   projectsOf(world).find((one) => one.id === id);
 
+function projectDirectoryIds(world: World, projectId: string): string[] {
+  const project = expectPresent(projectOf(world, projectId));
+  return expectPresent(project.directories).map((directory) => directory.id);
+}
+
 /** The rows a task's worktrees are kept in, in the project's order. */
 const workspacesOf = (world: World, taskId: string) =>
   world.host.store.readAll(
@@ -249,11 +254,7 @@ describe("a project's directories", () => {
       expect(
         expectPresent(gone.project.directories).map((one) => one.id),
       ).toEqual([appDirectoryId]);
-      expect(
-        expectPresent(
-          expectPresent(projectOf(world, sdkProject.id)).directories,
-        ).map((one) => one.id),
-      ).toEqual([sdk.id]);
+      expect(projectDirectoryIds(world, sdkProject.id)).toEqual([sdk.id]);
       expect(
         world.host.store.readValue(
           sqlNumber,
@@ -350,16 +351,11 @@ describe("a project's directories", () => {
         () => projectOf(world, sdkProject.id)?.archived === true,
         "the project to read as archived",
       );
-      expect(
-        expectPresent(
-          expectPresent(projectOf(world, sdkProject.id)).directories,
-        ).map((one) => one.id),
-      ).toEqual([sdk.id]);
-      expect(
-        expectPresent(expectPresent(projectOf(world, app.id)).directories).map(
-          (one) => one.id,
-        ),
-      ).toEqual([appDirectoryId, sdk.id]);
+      expect(projectDirectoryIds(world, sdkProject.id)).toEqual([sdk.id]);
+      expect(projectDirectoryIds(world, app.id)).toEqual([
+        appDirectoryId,
+        sdk.id,
+      ]);
       expect(existsSync(join(world.dataDir, "sdk"))).toBe(true);
       // A directory the chat works in is refused while it does, with what uses it.
       await expect(
@@ -609,18 +605,11 @@ describe("a project's directories", () => {
       await world.follow("projects");
       // The project, its order and its directories are as they were; the task still works where
       // it did, and the chat still works in both.
-      const project = projectOf(world, appId);
-      expect(
-        expectPresent(expectPresent(project).directories).map(
-          (one) => one.position,
-        ),
-      ).toEqual([0, 1]);
-      const sdk = expectPresent(
-        expectPresent(expectPresent(project).directories)[1],
-      );
-      expect(expectPresent(project).primaryDirectoryId).toBe(
-        expectPresent(expectPresent(expectPresent(project).directories)[0]).id,
-      );
+      const project = expectPresent(projectOf(world, appId));
+      const directories = expectPresent(project.directories);
+      expect(directories.map((one) => one.position)).toEqual([0, 1]);
+      const sdk = expectPresent(directories[1]);
+      expect(project.primaryDirectoryId).toBe(expectPresent(directories[0]).id);
       expect(expectPresent(taskOf(world, taskId)).directoryIds).toEqual([
         sdk.id,
       ]);
@@ -766,11 +755,10 @@ describe("a project's directories", () => {
         ).directory.name,
       ).toBe("elsewhere");
       // Nothing of all this is a row of the project's.
-      expect(
-        expectPresent(expectPresent(projectOf(world, app.id)).directories).map(
-          (one) => one.id,
-        ),
-      ).toEqual([appDirectoryId, sdk.id]);
+      expect(projectDirectoryIds(world, app.id)).toEqual([
+        appDirectoryId,
+        sdk.id,
+      ]);
     } finally {
       await world.stop();
     }
@@ -813,11 +801,10 @@ describe("a project's directories", () => {
       });
       // The second project's directory is one of the first project's now, so the chat's own list
       // stays a selection of its project's directories; the second project is a project still.
-      expect(
-        expectPresent(
-          expectPresent(projectOf(world, first.id)).directories,
-        ).map((one) => one.id),
-      ).toEqual([first.primaryDirectoryId, second.primaryDirectoryId]);
+      expect(projectDirectoryIds(world, first.id)).toEqual([
+        first.primaryDirectoryId,
+        second.primaryDirectoryId,
+      ]);
       expect(second.primaryDirectoryId).toBeDefined();
       const documents = expectPresent(
         projectsOf(world).find((one) => one.id === second.id),

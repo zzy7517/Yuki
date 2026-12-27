@@ -2,6 +2,7 @@
  * Host schedules (`schedules/`): recurring independent sessions that never appear on the task
  * board and always deliver their report to the Inbox, plus idempotent SSH remote run ingestion.
  */
+import { scheduleGuardReply } from "./schedule-guard-fixture";
 import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
@@ -254,9 +255,7 @@ describe("host schedules", () => {
 
       // Standalone conversation exists, archived per archiveOnFinish, with prompt + reply.
       const chat = expectPresent(
-        h.engine.conversations.get(
-          expectPresent(expectPresent(runs[0]).conversationId),
-        ),
+        h.engine.conversations.get(expectPresent(runs[0]?.conversationId)),
       );
       expect(chat.taskId).toBeUndefined();
       expect(chat.ownContext).toBe(true);
@@ -300,15 +299,7 @@ describe("host schedules", () => {
             return { bound: true, endpoint: "original" };
           }
           if (method === "schedules.guard") {
-            return {
-              token: params.token,
-              status:
-                params.phase === "prepare"
-                  ? "ready"
-                  : params.phase === "apply"
-                    ? "applied"
-                    : "released",
-            };
+            return scheduleGuardReply(params);
           }
           return { synced: true };
         },
@@ -588,9 +579,7 @@ describe("host schedules", () => {
       const runs = h.schedules.store.listRuns(sched.id);
       expect(runs[0]?.status).toBe("failed");
       const chat = expectPresent(
-        h.engine.conversations.get(
-          expectPresent(expectPresent(runs[0]).conversationId),
-        ),
+        h.engine.conversations.get(expectPresent(runs[0]?.conversationId)),
       );
       expect(chat.archived).toBe(false);
       expect(chat.taskId).toBeUndefined();
@@ -1442,15 +1431,7 @@ describe("host schedules", () => {
           return { bound: true, endpoint: "remote-root" };
         }
         if (method === "schedules.guard") {
-          return {
-            token: params.token,
-            status:
-              params.phase === "prepare"
-                ? "ready"
-                : params.phase === "apply"
-                  ? "applied"
-                  : "released",
-          };
+          return scheduleGuardReply(params);
         }
         if (method === "schedules.runNow") {
           return { run: manual };
@@ -1929,9 +1910,13 @@ describe("host schedules", () => {
               .map(({ params }) => params.phase),
           ).toEqual(["prepare", "apply", "release"]);
         } else {
-          await expect(deleting).rejects.toMatchObject({
-            problem: { code: expect.any(String) },
-          });
+          let code = "machine_offline";
+          if (scenario === "busy") {
+            code = "busy";
+          } else if (scenario === "changed") {
+            code = "version_conflict";
+          }
+          await expect(deleting).rejects.toMatchObject({ problem: { code } });
           expect(h.schedules.store.get(id)?.prompt).toBe(
             scenario === "changed" ? "new" : schedule.prompt,
           );

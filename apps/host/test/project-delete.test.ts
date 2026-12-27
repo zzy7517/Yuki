@@ -15,14 +15,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { MemoryLogStore } from "../src/plugins/memory-log/store";
-import { MemoryLogSource } from "../src/memory/log-source";
-import { Projects } from "../src/projects";
-import { formatProjectsList, resolveCodeProject } from "../src/tasks/discovery";
-import { section } from "./client";
-import { CLAUDE, World, registryOf } from "./world";
+import { projectHistory } from "./project-delete-history";
+import { section, CLAUDE, World, registryOf } from "./world";
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const git = (cwd: string, ...args: string[]): string =>
@@ -134,18 +129,10 @@ describe("soft-deleting archived projects", () => {
     );
 
     // Sync into memory-log before deletion
-    const memoryLogPath = join(world.dataDir, "memory-log.db");
-    const memoryLog = new MemoryLogStore(memoryLogPath);
-    const source = new MemoryLogSource(store.db);
-    const projectsModel = new Projects(store);
+    const history = projectHistory(world);
     try {
-      memoryLog.syncFromHost(source, {
-        conversationScope: (c) => `project:${c.projectId}`,
-        taskScope: (t) => (t.projectId ? `project:${t.projectId}` : undefined),
-      });
-      expect(
-        memoryLog.history.listSessions([`project:${project.id}`]).length,
-      ).toBeGreaterThanOrEqual(1);
+      history.sync();
+      expect(history.sessions(project.id).length).toBeGreaterThanOrEqual(1);
 
       // Archive then soft-delete
       await world.call("projects", "update", {
@@ -168,18 +155,7 @@ describe("soft-deleting archived projects", () => {
           mode: "local",
         }),
       ]);
-      expect(projectsModel.get(project.id)).toBeUndefined();
-      expect(projectsModel.nameOf(project.id)).toBe("LegacyApp");
-      expect(
-        formatProjectsList({
-          projects: projectsModel,
-          machineName: () => "This machine",
-          isMachineOnline: () => true,
-        }),
-      ).not.toContain("LegacyApp");
-      expect(() => resolveCodeProject(projectsModel, project.id)).toThrow(
-        /no project is/u,
-      );
+      history.expectHidden(project.id);
 
       // Historical DB rows survive intact with deleted_at stamped
       expect(
@@ -227,35 +203,11 @@ describe("soft-deleting archived projects", () => {
       expect(existsSync(markerFile)).toBe(true);
       expect(readFileSync(markerFile, "utf8")).toBe("never delete disk files");
 
-      // memory-log sync marks conversations and tasks of deleted project as deleted
-      memoryLog.syncFromHost(source, {
-        conversationScope: (c) => `project:${c.projectId}`,
-        taskScope: (t) => (t.projectId ? `project:${t.projectId}` : undefined),
-      });
-      expect(memoryLog.history.listSessions([`project:${project.id}`])).toEqual(
-        [],
-      );
-      const memDb = new DatabaseSync(memoryLogPath, { readOnly: true });
-      try {
-        const memRows = memDb
-          .prepare(
-            "SELECT id, deleted FROM sessions WHERE id IN (?, ?) ORDER BY id",
-          )
-          .all(`conv:${directChat.id}`, "task:task-proj-hist") as {
-          id: string;
-          deleted: number;
-        }[];
-        expect(memRows).toEqual(
-          expect.arrayContaining([
-            { id: `conv:${directChat.id}`, deleted: 1 },
-            { id: "task:task-proj-hist", deleted: 1 },
-          ]),
-        );
-      } finally {
-        memDb.close();
-      }
+      history.sync();
+      expect(history.sessions(project.id)).toEqual([]);
+      history.expectRemoved(directChat.id);
     } finally {
-      memoryLog.close();
+      history.close();
     }
   });
 

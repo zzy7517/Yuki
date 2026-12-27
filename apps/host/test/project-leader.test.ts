@@ -1328,7 +1328,9 @@ describe("independent concurrent project chats", () => {
           }
           turn.say("so far");
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       ),
