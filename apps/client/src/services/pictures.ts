@@ -1,21 +1,27 @@
-import type { AttachmentView } from "@yuki/client-contracts";
-import type { Signal } from "nsh";
+import {
+  type AttachmentView,
+  attachmentPicturePath,
+  isPictureType,
+} from "@yuki/client-contracts";
+import { type Signal, platform, signal } from "nsh";
 import type { ViewedPicture } from "../components/picture-viewer";
-import type { HostAddress } from "./host";
-import { attachmentPicturePath, isPictureType } from "@yuki/client-contracts";
+import { type HostAddress, useHost } from "./host";
+
 import { fileSize } from "@yuki/client-contracts/composer-draft";
-import { platform, signal } from "nsh";
+
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
-import { useHost } from "./host";
+
 import { hostIdentity } from "./host-storage-key";
-import { readAttachmentOverWire } from "./relay-transport";
+import { readOverWire } from "./downloads";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
 export function attachmentIdOfSrc(src: string): string | undefined {
   try {
     const path = src.includes("://") ? new URL(src).pathname : src;
-    const match = /^\/attachments\/([^/]+)$/.exec(path);
-    return match?.[1] ? decodeURIComponent(match[1]) : undefined;
+    const match = /^\/attachments\/([^/]+)$/u.exec(path);
+    return match?.[1] !== undefined && match?.[1] !== ""
+      ? decodeURIComponent(match[1])
+      : undefined;
   } catch {
     return undefined;
   }
@@ -36,7 +42,7 @@ interface Entry {
 
 const entries = new Map<string, Entry>();
 
-const keyOf = (origin: string, id: string) => `${origin} ${id}`;
+const keyOf = (origin: string, id: string): string => `${origin} ${id}`;
 
 function entryOf(key: string): Entry {
   let entry = entries.get(key);
@@ -48,8 +54,9 @@ function entryOf(key: string): Entry {
 }
 
 function pictureUrl(bytes: Uint8Array, type: string): string {
-  if (platform.os === "web")
+  if (platform.os === "web") {
     return URL.createObjectURL(new Blob([bytes], { type }));
+  }
   return `data:${type};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
@@ -62,8 +69,10 @@ export function rememberPicture(
   id: string,
   bytes: Uint8Array,
   type: string | undefined,
-) {
-  if (!isPictureType(type)) return;
+): void {
+  if (!isPictureType(type)) {
+    return;
+  }
   forgetPicture(origin, id);
   const entry = entryOf(keyOf(origin, id));
   const src = pictureUrl(bytes, type!);
@@ -72,12 +81,14 @@ export function rememberPicture(
 }
 
 /** The attachment was taken out of the draft: its picture goes with it. */
-export function forgetPicture(origin: string, id: string) {
+export function forgetPicture(origin: string, id: string): void {
   const key = keyOf(origin, id);
   const entry = entries.get(key);
   entries.delete(key);
   const src = entry?.state().src;
-  if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+  if (src?.startsWith("blob:") === true) {
+    URL.revokeObjectURL(src);
+  }
 }
 
 /**
@@ -88,29 +99,40 @@ function load(
   address: HostAddress,
   id: string,
   host?: ReturnType<typeof useHost>,
-) {
+): void {
   const key = keyOf(hostIdentity(address) ?? address.origin, id);
   const entry = entryOf(key);
-  if (entry.request) return;
+  if (entry.request) {
+    return;
+  }
   const path = attachmentPicturePath(id);
   const request =
     address.relay && host && host.can("attachments.readChunk")
-      ? readAttachmentOverWire(
-          (args) => host.call("attachments", "readChunk", args),
-          id,
+      ? readOverWire(
+          {
+            attachmentId: id,
+            readAttachment: (args) =>
+              host.call("attachments", "readChunk", args),
+          },
           undefined,
           AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
         ).then(({ bytes, contentType }) => {
           const type = contentType.split(";")[0];
-          if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
+          if (!isPictureType(type)) {
+            throw new Error(`${path}: not a picture`);
+          }
           return pictureUrl(bytes, type!);
         })
       : authedGet(address, path, {
           signal: AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
         }).then(async (response) => {
-          if (!response.ok) throw new Error(`${path}: ${response.status}`);
+          if (!response.ok) {
+            throw new Error(`${path}: ${response.status}`);
+          }
           const type = response.headers.get("content-type")?.split(";")[0];
-          if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
+          if (!isPictureType(type)) {
+            throw new Error(`${path}: not a picture`);
+          }
           return pictureUrl(
             new Uint8Array(await response.arrayBuffer()),
             type!,
@@ -120,8 +142,11 @@ function load(
   entry.state.set({});
   request.then(
     (src) => {
-      if (entries.get(key) === entry) entry.state.set({ src });
-      else if (src.startsWith("blob:")) URL.revokeObjectURL(src);
+      if (entries.get(key) === entry) {
+        entry.state.set({ src });
+      } else if (src.startsWith("blob:")) {
+        URL.revokeObjectURL(src);
+      }
     },
     () => {
       entry.request = undefined;
@@ -131,7 +156,7 @@ function load(
 }
 
 /** Whether an attachment is one the host shows back as a picture. */
-export const isPicture = (file: Pick<AttachmentView, "contentType">) =>
+export const isPicture = (file: Pick<AttachmentView, "contentType">): boolean =>
   isPictureType(file.contentType);
 
 /**
@@ -145,7 +170,7 @@ export function useAttachmentPictures() {
   return (
     file: Pick<AttachmentView, "id" | "name" | "size">,
   ): ViewedPicture & { load: () => void } => {
-    const state = () => {
+    const state = (): { src?: string; failed?: boolean } => {
       const address = host.address();
       return address
         ? entryOf(
@@ -160,7 +185,9 @@ export function useAttachmentPictures() {
       failed: () => state().failed === true,
       load: () => {
         const address = host.address();
-        if (address) load(address, file.id, host);
+        if (address) {
+          load(address, file.id, host);
+        }
       },
     };
   };

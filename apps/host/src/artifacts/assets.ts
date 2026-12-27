@@ -13,8 +13,14 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, rm } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { storedName } from "../attachments";
-import { newId, type Store } from "../store";
-import { Refusal } from "../wire";
+import {
+  newId,
+  type Store,
+  sqlText,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { sanitizeArtifactSvg } from "./svg";
 
 const mime = new Map([
@@ -109,16 +115,20 @@ function checkedAsset(contentType: string, encoded: string): Buffer {
       ? MAX_TEXT_ARTIFACT_BYTES
       : MAX_BINARY_ARTIFACT_BYTES;
   const bytes = decodeArtifactBase64(encoded, limit);
-  if (bytes.length === 0) throw new Refusal("bad_asset", "empty asset");
+  if (bytes.length === 0) {
+    throw new Refusal("bad_asset", "empty asset");
+  }
   if (contentType === "image/svg+xml") {
     const cleaned = sanitizeArtifactSvg(bytes);
-    if (cleaned.length > limit)
+    if (cleaned.length > limit) {
       throw new Refusal("artifact_too_large", "SVG exceeds size limit");
+    }
     return cleaned;
   }
   if (text) {
-    if (!isUtf8(bytes) || bytes.includes(0))
+    if (!isUtf8(bytes) || bytes.includes(0)) {
       throw new Refusal("bad_asset", "expected UTF-8 text");
+    }
     if (contentType === "application/json") {
       try {
         JSON.parse(bytes.toString("utf8"));
@@ -143,34 +153,53 @@ export async function readAssetBytes(
   id: string,
   offset: number,
   limit: number,
-) {
-  if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id))
+): Promise<{
+  asset: ArtifactAsset & Record<string, unknown>;
+  bytes: Buffer<ArrayBuffer>;
+}> {
+  if (typeof id !== "string" || !/^[a-f0-9]{32}$/u.test(id)) {
     throw new Refusal("bad_asset", "invalid asset id");
-  const asset = store.get<ArtifactAsset & Record<string, unknown>>(
-    ASSET_SQL + " AND id = ?",
+  }
+  const asset = store.readOne(
+    rowOf({
+      id: sqlText,
+      artifactId: sqlText,
+      filename: sqlText,
+      contentType: sqlText,
+      size: sqlNumber,
+      sha256: sqlText,
+      createdAt: sqlNumber,
+    }),
+    `${ASSET_SQL} AND id = ?`,
     artifactId,
     id,
   );
-  if (!asset) throw new Refusal("not_found", "no such asset");
+  if (!asset) {
+    throw new Refusal("not_found", "no such asset");
+  }
   const dir = join(root, "assets");
-  if (!(await lstat(root)).isDirectory())
+  if (!(await lstat(root)).isDirectory()) {
     throw new Refusal("unreadable", "invalid artifact directory");
+  }
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > asset.size) {
     throw new Refusal("bad_args", "invalid asset offset");
   }
-  if (!(await lstat(dir)).isDirectory())
+  if (!(await lstat(dir)).isDirectory()) {
     throw new Refusal("unreadable", "invalid asset directory");
+  }
   const path = join(dir, asset.id);
-  if (!(await lstat(path)).isFile())
+  if (!(await lstat(path)).isFile()) {
     throw new Refusal("unreadable", "invalid asset file");
+  }
   const file = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size !== asset.size)
+    if (!info.isFile() || info.size !== asset.size) {
       throw new Refusal("unreadable", "asset changed");
+    }
     const data = Buffer.alloc(Math.min(asset.size - offset, limit));
     let cursor = 0;
     while (cursor < data.length) {
@@ -180,7 +209,9 @@ export async function readAssetBytes(
         data.length - cursor,
         offset + cursor,
       );
-      if (bytesRead === 0) throw new Refusal("unreadable", "incomplete asset");
+      if (bytesRead === 0) {
+        throw new Refusal("unreadable", "incomplete asset");
+      }
       cursor += bytesRead;
     }
     return { asset, bytes: data };
@@ -200,8 +231,17 @@ export async function handleAsset(
   const dir = join(root, "assets");
   if (request.action === "list") {
     return {
-      assets: store.all<ArtifactAsset & Record<string, unknown>>(
-        ASSET_SQL + " ORDER BY created_at, id",
+      assets: store.readAll(
+        rowOf({
+          id: sqlText,
+          artifactId: sqlText,
+          filename: sqlText,
+          contentType: sqlText,
+          size: sqlNumber,
+          sha256: sqlText,
+          createdAt: sqlNumber,
+        }),
+        `${ASSET_SQL} ORDER BY created_at, id`,
         artifactId,
       ),
     };
@@ -230,12 +270,14 @@ export async function handleAsset(
       },
     };
   }
-  if (!(await lstat(root)).isDirectory())
+  if (!(await lstat(root)).isDirectory()) {
     throw new Refusal("unreadable", "invalid artifact directory");
+  }
   if (request.action === "put") {
     const { contentType, filename, contentBase64 } = request;
-    if (typeof filename !== "string" || filename.trim() === "")
+    if (typeof filename !== "string" || filename.trim() === "") {
       throw new Refusal("bad_asset", "expected a filename");
+    }
     const bytes = checkedAsset(contentType, contentBase64);
     const id = newId().replaceAll("-", "");
     const asset: ArtifactAsset = {
@@ -248,8 +290,9 @@ export async function handleAsset(
       createdAt: now,
     };
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    if (!(await lstat(dir)).isDirectory())
+    if (!(await lstat(dir)).isDirectory()) {
       throw new Refusal("unreadable", "invalid asset directory");
+    }
     const path = join(dir, id);
     // Publish the index only after a complete, exclusive write. Re-check soft deletion at commit.
     const file = await open(path, "wx", 0o600);
@@ -261,14 +304,18 @@ export async function handleAsset(
       }
       store.transaction(() => {
         if (
-          !store.value<number>(
-            "SELECT 1 FROM artifact WHERE id = ? AND deleted_at IS NULL",
-            artifactId,
+          !Boolean(
+            store.readValue(
+              sqlNumber,
+              "SELECT 1 FROM artifact WHERE id = ? AND deleted_at IS NULL",
+              artifactId,
+            ),
           )
         ) {
           throw new Refusal("not_found", "no such artifact");
         }
-        const usage = store.get<{ entries: number; bytes: number }>(
+        const usage = store.readOne(
+          rowOf({ entries: sqlNumber, bytes: sqlNumber }),
           "SELECT count(*) AS entries, coalesce(sum(size), 0) AS bytes FROM artifact_asset WHERE artifact_id = ?",
           artifactId,
         );
@@ -304,18 +351,24 @@ export async function handleAsset(
     throw new Refusal("bad_args", "invalid asset action");
   }
   const id = request.id;
-  if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id))
+  if (typeof id !== "string" || !/^[a-f0-9]{32}$/u.test(id)) {
     throw new Refusal("bad_asset", "invalid asset id");
+  }
   if (
-    !store.value<number>(
-      "SELECT 1 FROM artifact_asset WHERE artifact_id=? AND id=?",
-      artifactId,
-      id,
+    !Boolean(
+      store.readValue(
+        sqlNumber,
+        "SELECT 1 FROM artifact_asset WHERE artifact_id=? AND id=?",
+        artifactId,
+        id,
+      ),
     )
-  )
+  ) {
     return { deleted: false };
-  if (!(await lstat(dir)).isDirectory())
+  }
+  if (!(await lstat(dir)).isDirectory()) {
     throw new Refusal("unreadable", "invalid asset directory");
+  }
   store.run(
     "DELETE FROM artifact_asset WHERE artifact_id = ? AND id = ?",
     artifactId,

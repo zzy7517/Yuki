@@ -2,13 +2,15 @@
  * Client-side artifact transport (direct HTTP or Relay chunked wire reads), export/download
  * helpers, image URL caching, and in-memory annotation draft tracking for auto-upgrade safety.
  */
-import type {
-  ArtifactDetail,
-  ArtifactKind,
-  ArtifactReadChunkResult,
-  ArtifactSummary,
+import { readResponseBytes, readOverWire } from "./downloads";
+import {
+  type ArtifactDetail,
+  type ArtifactKind,
+  type ArtifactSummary,
+  isPictureType,
+  stateTargets,
 } from "@yuki/client-contracts";
-import { isPictureType, stateTargets } from "@yuki/client-contracts";
+
 import {
   cleanup,
   Clipboard,
@@ -25,7 +27,8 @@ import { uiText } from "../i18n";
 import type { ViewedPicture } from "../components/picture-viewer";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { getLru, setLru } from "./bounded-lru";
-import { canSaveFiles, createFileSaver } from "./file-saver";
+import { type createFileSaver, canSaveFiles } from "./file-saver";
+
 import { follow, type HostAddress, type useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
 import { fileSize } from "./pictures";
@@ -71,133 +74,6 @@ export function artifactKindLabel(kind: ArtifactKind): string {
   }
 }
 
-function createAbortError(abortSignal: AbortSignal): Error {
-  const reason: unknown = abortSignal.reason;
-  if (reason instanceof Error) return reason;
-  const err = new Error(
-    typeof reason === "string" && reason !== "" ? reason : "Aborted",
-  );
-  err.name = "AbortError";
-  return err;
-}
-
-function awaitWithAbort<T>(
-  work: Promise<T>,
-  abortSignal?: AbortSignal,
-): Promise<T> {
-  if (abortSignal === undefined) return work;
-  if (abortSignal.aborted) return Promise.reject(createAbortError(abortSignal));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(createAbortError(abortSignal));
-    abortSignal.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (value) => {
-        abortSignal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        abortSignal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-async function readResponseBytes(
-  response: Response,
-  onProgress?: (fraction: number) => void,
-): Promise<Uint8Array> {
-  const lengthHeader = response.headers.get("content-length");
-  const total = lengthHeader ? Number(lengthHeader) : 0;
-  const reader =
-    total > 0 && Number.isFinite(total) && response.body?.getReader
-      ? response.body.getReader()
-      : undefined;
-  if (!reader) return new Uint8Array(await response.arrayBuffer());
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  onProgress?.(0);
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      received += value.byteLength;
-      onProgress?.(Math.min(1, received / total));
-    }
-  }
-  const bytes = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-
-/**
- * Fetch an artifact version over the encrypted Wire channel via chunked `artifacts.readChunk`
- * calls (384 KiB chunks), mirroring `readAttachmentOverWire`.
- */
-export async function readArtifactOverWire(
-  readChunk: (args: {
-    artifactId: string;
-    version?: number;
-    offset?: number;
-  }) => Promise<ArtifactReadChunkResult>,
-  input: { artifactId: string; version?: number },
-  onProgress?: (fraction: number) => void,
-  abortSignal?: AbortSignal,
-): Promise<{ contentType: string; name: string; bytes: Uint8Array }> {
-  const chunks: Uint8Array[] = [];
-  let offset = 0;
-  let totalSize = 0;
-  let contentType = "application/octet-stream";
-  let name = "artifact";
-
-  for (;;) {
-    if (abortSignal?.aborted) throw createAbortError(abortSignal);
-    const part = await awaitWithAbort(
-      readChunk({
-        artifactId: input.artifactId,
-        ...(input.version !== undefined ? { version: input.version } : {}),
-        offset,
-      }),
-      abortSignal,
-    );
-    if (abortSignal?.aborted) throw createAbortError(abortSignal);
-    contentType = part.contentType;
-    name = part.name;
-    totalSize = part.size;
-    if (part.data.length > 0) {
-      const binary = atob(part.data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      chunks.push(bytes);
-      offset += bytes.byteLength;
-    }
-    if (totalSize > 0) {
-      onProgress?.(Math.min(1, offset / totalSize));
-    }
-    if (part.done) break;
-    if (part.data.length === 0) {
-      throw new Error(
-        `Unexpected empty chunk for artifact ${input.artifactId} at offset ${offset}`,
-      );
-    }
-  }
-
-  const combined = new Uint8Array(offset);
-  let pos = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, pos);
-    pos += chunk.byteLength;
-  }
-  return { contentType, name, bytes: combined };
-}
-
 /**
  * Read raw bytes for an artifact version:
  * - Over Relay: chunked Wire RPC (`artifacts.readChunk`), failing fast if unsupported.
@@ -219,9 +95,11 @@ export async function readArtifactBytes(
     if (!host.can("artifacts.readChunk")) {
       throw new Error("Relay artifact reads require artifacts.readChunk");
     }
-    return readArtifactOverWire(
-      (args) => host.call("artifacts", "readChunk", args),
-      { artifactId, version },
+    return readOverWire(
+      {
+        artifact: { artifactId, version },
+        readArtifact: (args) => host.call("artifacts", "readChunk", args),
+      },
       onProgress,
       abortSignal,
     );
@@ -240,8 +118,8 @@ export async function readArtifactBytes(
 }
 
 function savedArtifactName(name: string): string {
-  const cleaned = name.replace(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
-  return cleaned.replace(/^\.+/, "") || "artifact";
+  const cleaned = name.replaceAll(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
+  return cleaned.replace(/^\.+/u, "") || "artifact";
 }
 
 /**
@@ -262,17 +140,18 @@ export async function downloadArtifactFile(
     return;
   }
   const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    AUTHED_GET_TIMEOUTS.attachment,
-  );
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, AUTHED_GET_TIMEOUTS.attachment);
   const displayName = input.filename || `artifact-v${input.version}`;
   const progress = startProgress({
     id: `artifact-${input.artifactId}-v${input.version}`,
     icon: "download",
     title: uiText("download"),
     detail: displayName,
-    onCancel: () => controller.abort(),
+    onCancel: () => {
+      controller.abort();
+    },
   });
   try {
     const fetched = await readArtifactBytes(
@@ -281,7 +160,9 @@ export async function downloadArtifactFile(
       input.version,
       displayName,
       controller.signal,
-      (fraction) => progress.update({ progress: fraction }),
+      (fraction) => {
+        progress.update({ progress: fraction });
+      },
     );
     if (controller.signal.aborted) {
       progress.dismiss();
@@ -290,7 +171,9 @@ export async function downloadArtifactFile(
     await saver.save(
       fetched.bytes,
       savedArtifactName(fetched.name || displayName),
-      input.contentType || fetched.contentType || "application/octet-stream",
+      (input.contentType ?? "") ||
+        fetched.contentType ||
+        "application/octet-stream",
       controller.signal,
     );
     if (controller.signal.aborted) {
@@ -304,7 +187,9 @@ export async function downloadArtifactFile(
       onOpen: saved
         ? () =>
             void Clipboard.writeText(saved)
-              .then(() => showToast({ title: uiText("copied") }))
+              .then(() => {
+                showToast({ title: uiText("copied") });
+              })
               .catch(() => {})
         : undefined,
       showWhenQuick: Boolean(saved),
@@ -404,7 +289,9 @@ export function isArtifactDeleted(
       targetName,
       "meta",
     );
-    if (subscribedMeta === null) return true;
+    if (subscribedMeta === null) {
+      return true;
+    }
     if (subscribedMeta !== undefined) {
       return subscribedMeta.archivedAt !== null;
     }
@@ -443,17 +330,37 @@ function matchesArtifactScope(
   item: ArtifactSummary,
   scope: ArtifactsListScope | undefined,
 ): boolean {
-  if (!scope) return true;
-  if (scope.taskId && item.taskId !== scope.taskId) return false;
-  if (scope.conversationId && item.conversationId !== scope.conversationId) {
+  if (!scope) {
+    return true;
+  }
+  if (
+    scope.taskId !== undefined &&
+    scope.taskId !== "" &&
+    item.taskId !== scope.taskId
+  ) {
     return false;
   }
-  if (scope.projectId && item.projectId !== scope.projectId) return false;
+  if (
+    scope.conversationId !== undefined &&
+    scope.conversationId !== "" &&
+    item.conversationId !== scope.conversationId
+  ) {
+    return false;
+  }
+  if (
+    scope.projectId !== undefined &&
+    scope.projectId !== "" &&
+    item.projectId !== scope.projectId
+  ) {
+    return false;
+  }
   return true;
 }
 
 function hasArtifactScope(scope: ArtifactsListScope | undefined): boolean {
-  return Boolean(scope?.taskId || scope?.conversationId || scope?.projectId);
+  return Boolean(
+    (scope?.taskId ?? "") || (scope?.conversationId ?? "") || scope?.projectId,
+  );
 }
 
 /**
@@ -465,9 +372,13 @@ export function countScopedArtifacts(
   host: Pick<ClientHost, "can" | "section">,
   scope: ArtifactsListScope,
 ): number {
-  if (!host.can("artifacts.list")) return 0;
+  if (!host.can("artifacts.list")) {
+    return 0;
+  }
   const list = host.section<ArtifactSummary[]>("artifacts", "list");
-  if (list === undefined) return 0;
+  if (list === undefined) {
+    return 0;
+  }
   let count = 0;
   for (const item of list) {
     if (item.archivedAt === null && matchesArtifactScope(item, scope)) {
@@ -495,7 +406,7 @@ export function useArtifactsList(
     follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
   }
 
-  const fetched = signal<ArtifactSummary[] | undefined>(undefined);
+  const fetched = signal<ArtifactSummary[] | undefined>();
   const loading = signal(false);
   const error = signal("");
   let alive = true;
@@ -506,13 +417,18 @@ export function useArtifactsList(
 
   const seenLiveIds = new Set<string>();
   const removedLiveIds = signal<Set<string>>(new Set());
-  const liveList = () => host.section<ArtifactSummary[]>("artifacts", "list");
-  const isLiveSubscribed = () => hasLiveArtifactsList(host);
+  const liveList = (): ArtifactSummary[] | undefined =>
+    host.section<ArtifactSummary[]>("artifacts", "list");
+  const isLiveSubscribed = (): boolean => hasLiveArtifactsList(host);
 
   effect(() => {
-    if (!isLiveSubscribed()) return;
+    if (!isLiveSubscribed()) {
+      return;
+    }
     const live = liveList();
-    if (live === undefined) return;
+    if (live === undefined) {
+      return;
+    }
     const currentIds = new Set(
       live.filter((item) => item.archivedAt === null).map((item) => item.id),
     );
@@ -527,24 +443,34 @@ export function useArtifactsList(
     }
     for (const id of currentIds) {
       seenLiveIds.add(id);
-      if (nextRemoved.delete(id)) changed = true;
+      if (nextRemoved.delete(id)) {
+        changed = true;
+      }
     }
-    if (changed) removedLiveIds.set(nextRemoved);
+    if (changed) {
+      removedLiveIds.set(nextRemoved);
+    }
   });
 
   async function refresh(): Promise<void> {
-    if (!host.can("artifacts.list")) return;
+    if (!host.can("artifacts.list")) {
+      return;
+    }
     const scope = options.scope?.();
     const mine = ++requestSeq;
     loading.set(true);
     error.set("");
     try {
       const result = await host.call("artifacts", "list", {
-        ...(scope?.taskId ? { taskId: scope.taskId } : {}),
-        ...(scope?.conversationId
+        ...(scope?.taskId !== undefined && scope?.taskId !== ""
+          ? { taskId: scope.taskId }
+          : {}),
+        ...(scope?.conversationId !== undefined && scope?.conversationId !== ""
           ? { conversationId: scope.conversationId }
           : {}),
-        ...(scope?.projectId ? { projectId: scope.projectId } : {}),
+        ...(scope?.projectId !== undefined && scope?.projectId !== ""
+          ? { projectId: scope.projectId }
+          : {}),
         ...(options.limit !== undefined ? { limit: options.limit } : {}),
       });
       if (alive && mine === requestSeq) {
@@ -565,17 +491,27 @@ export function useArtifactsList(
    * list is present (not a stale `hello` snapshot), and never permanently locks out future
    * fetches when an earlier fetch returned empty. */
   function request(): void {
-    if (!host.can("artifacts.list")) return;
-    if (untracked(() => isLiveSubscribed() && liveList() !== undefined)) return;
-    if (untracked(() => loading())) return;
+    if (!host.can("artifacts.list")) {
+      return;
+    }
+    if (untracked(() => isLiveSubscribed() && liveList() !== undefined)) {
+      return;
+    }
+    if (untracked(() => loading())) {
+      return;
+    }
     const existing = untracked(() => fetched());
-    if (existing !== undefined && existing.length > 0) return;
+    if (existing !== undefined && existing.length > 0) {
+      return;
+    }
     void refresh();
   }
 
   if (eager) {
     effect(() => {
-      if (!host.can("artifacts.list")) return;
+      if (!host.can("artifacts.list")) {
+        return;
+      }
       const scope = options.scope?.();
       const scoped = hasArtifactScope(scope);
       const live = untracked(() => liveList());
@@ -602,10 +538,14 @@ export function useArtifactsList(
       const removed = removedLiveIds();
       const byId = new Map<string, ArtifactSummary>();
       for (const item of fetched() ?? []) {
-        if (!removed.has(item.id)) byId.set(item.id, item);
+        if (!removed.has(item.id)) {
+          byId.set(item.id, item);
+        }
       }
       for (const item of live) {
-        if (matchesArtifactScope(item, scope)) byId.set(item.id, item);
+        if (matchesArtifactScope(item, scope)) {
+          byId.set(item.id, item);
+        }
       }
       list = [...byId.values()];
     } else {
@@ -634,9 +574,11 @@ interface PictureCacheEntry {
 const MAX_PICTURE_ENTRIES = 24;
 const pictureEntries = new Map<string, PictureCacheEntry>();
 
-function revokePictureEntry(entry: PictureCacheEntry) {
+function revokePictureEntry(entry: PictureCacheEntry): void {
   const src = untracked(() => entry.state().src);
-  if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+  if (src?.startsWith("blob:") === true) {
+    URL.revokeObjectURL(src);
+  }
 }
 
 function pictureKeyOf(
@@ -677,19 +619,25 @@ export function artifactPictureOf(
     contentType?: string;
   },
 ): ViewedPicture & { load: () => void } {
-  const getState = () => {
+  const getState = (): { src?: string; failed?: boolean } => {
     const address = host.address();
-    if (!address) return {};
+    if (!address) {
+      return {};
+    }
     return pictureEntryOf(
       pictureKeyOf(address, input.artifactId, input.version),
     ).state();
   };
-  const load = () => {
+  const load = (): void => {
     const address = host.address();
-    if (!address) return;
+    if (!address) {
+      return;
+    }
     const key = pictureKeyOf(address, input.artifactId, input.version);
     const entry = pictureEntryOf(key);
-    if (entry.request) return;
+    if (entry.request) {
+      return;
+    }
     entry.state.set({});
     const work = readArtifactBytes(
       host,
@@ -698,9 +646,11 @@ export function artifactPictureOf(
       input.filename,
       AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
     ).then(({ bytes, contentType }) => {
-      const mime = (contentType || input.contentType || "image/png").split(
-        ";",
-      )[0];
+      const mime = (
+        contentType ||
+        (input.contentType ?? "") ||
+        "image/png"
+      ).split(";")[0];
       if (!isPictureType(mime)) {
         throw new Error(`${input.filename}: not a picture`);
       }
@@ -709,8 +659,11 @@ export function artifactPictureOf(
     entry.request = work;
     work.then(
       (src) => {
-        if (pictureEntries.get(key) === entry) entry.state.set({ src });
-        else if (src.startsWith("blob:")) URL.revokeObjectURL(src);
+        if (pictureEntries.get(key) === entry) {
+          entry.state.set({ src });
+        } else if (src.startsWith("blob:")) {
+          URL.revokeObjectURL(src);
+        }
       },
       () => {
         entry.request = undefined;
@@ -779,7 +732,9 @@ export function hasArtifactDrafts(host: object): boolean {
   const store = draftStoreOf(host);
   store.version();
   for (const isDirty of store.entries.values()) {
-    if (isDirty()) return true;
+    if (isDirty()) {
+      return true;
+    }
   }
   return false;
 }

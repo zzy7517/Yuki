@@ -12,8 +12,8 @@ export function manifest(title: string, home: string): string {
     display: "standalone",
     background_color: "#ffffff",
     icons: sizes.map((size) => ({
-      src: home + "icon-" + size + ".png",
-      sizes: size + "x" + size,
+      src: `${home}icon-${size}.png`,
+      sizes: `${size}x${size}`,
       type: "image/png",
     })),
   });
@@ -32,7 +32,7 @@ self.addEventListener("fetch", event => {
   )));
 });`;
 
-function chunk(type: string, data: Buffer) {
+function chunk(type: string, data: Buffer): Buffer<ArrayBuffer> {
   const output = Buffer.alloc(data.length + 12);
   output.writeUInt32BE(data.length);
   output.write(type, 4, "ascii");
@@ -45,10 +45,14 @@ function chunk(type: string, data: Buffer) {
 const icons = new Map<number, Buffer>();
 
 export function appIcon(name: string): Buffer | undefined {
-  const size = sizes.find((s) => name === "icon-" + s + ".png");
-  if (!size) return;
+  const size = sizes.find((s) => name === `icon-${s}.png`);
+  if (size === undefined || !Boolean(size)) {
+    return;
+  }
   const hit = icons.get(size);
-  if (hit) return hit;
+  if (hit) {
+    return hit;
+  }
   const header = Buffer.alloc(13);
   header.writeUInt32BE(size);
   header.writeUInt32BE(size, 4);

@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 // sax does not ship declarations. Keep the subset used for strict, streaming XML parsing here.
 interface SvgParser {
@@ -117,17 +117,19 @@ const refs = new Set([
 
 function allowed(name: string, value: string): boolean {
   // Only simple paint values and same-document fragments, never arbitrary CSS or IRI values.
-  if (name === "href") return /^#[\w.-]+$/.test(value);
+  if (name === "href") {
+    return /^#[\w.-]+$/u.test(value);
+  }
   if (refs.has(name) || paints.has(name)) {
     return (
-      /^url\(#[\w.-]+\)$/.test(value) ||
+      /^url\(#[\w.-]+\)$/u.test(value) ||
       (paints.has(name) &&
-        /^(?:#[a-f\d]{3,8}|[a-z]+|(?:rgb|hsl)a?\([\d.,% +\/-]+\))$/i.test(
+        /^(?:#[a-f\d]{3,8}|[a-z]+|(?:rgb|hsl)a?\([\d.,% +\/-]+\))$/iu.test(
           value,
         ))
     );
   }
-  return attributes.has(name) && !/[:\\/]|url\s*\(/i.test(value);
+  return attributes.has(name) && !/[:\\/]|url\s*\(/iu.test(value);
 }
 
 function escapeXml(value: string): string {
@@ -151,33 +153,47 @@ export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
   const output: string[] = [];
   parser.onerror = invalid;
   parser.ondoctype = invalid;
-  parser.onopentag = ({ name, attributes }) => {
+  parser.onopentag = ({ name, attributes }): void => {
     if (depth++ === 0) {
-      if (seenRoot || name !== "svg") invalid();
+      if (seenRoot || name !== "svg") {
+        invalid();
+      }
       seenRoot = true;
     }
-    if (depth > 128) invalid();
+    if (depth > 128) {
+      invalid();
+    }
     if (skip > 0 || !elements.has(name)) {
       skip++;
       return;
     }
     output.push("<", name);
-    if (depth === 1) output.push(' xmlns="http://www.w3.org/2000/svg"');
+    if (depth === 1) {
+      output.push(' xmlns="http://www.w3.org/2000/svg"');
+    }
     for (const [key, value] of Object.entries(attributes)) {
-      if (key === "xlink:href" && Object.hasOwn(attributes, "href")) continue;
+      if (key === "xlink:href" && Object.hasOwn(attributes, "href")) {
+        continue;
+      }
       const attr = key === "xlink:href" ? "href" : key;
-      if (allowed(attr, value))
+      if (allowed(attr, value)) {
         output.push(" ", attr, '="', escapeXml(value), '"');
+      }
     }
     output.push(">");
   };
-  parser.onclosetag = (name) => {
+  parser.onclosetag = (name): void => {
     depth--;
-    if (skip > 0) skip--;
-    else output.push("</", name, ">");
+    if (skip > 0) {
+      skip--;
+    } else {
+      output.push("</", name, ">");
+    }
   };
-  parser.ontext = parser.oncdata = (value) => {
-    if (skip === 0 && depth > 0) output.push(escapeXml(value));
+  parser.ontext = parser.oncdata = (value): void => {
+    if (skip === 0 && depth > 0) {
+      output.push(escapeXml(value));
+    }
   };
   try {
     parser
@@ -186,6 +202,8 @@ export function sanitizeArtifactSvg(bytes: Buffer): Buffer {
   } catch {
     invalid();
   }
-  if (!seenRoot || depth !== 0) invalid();
+  if (!seenRoot || depth !== 0) {
+    invalid();
+  }
   return Buffer.from(output.join(""));
 }

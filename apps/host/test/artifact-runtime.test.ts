@@ -15,7 +15,7 @@ import { Artifacts } from "../src/artifacts";
 import { artifactData } from "../src/artifacts/db";
 import { artifactRuntime } from "../src/artifacts/runtime";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const entry = {
   title: "Demo",
@@ -79,9 +79,10 @@ it("checks paths, quota and patches, rolls back invalid batches and rejects stal
     "../outside",
     "a//b",
     "x/../../meta",
-    "jobs/a\\b",
-  ])
+    String.raw`jobs/a\b`,
+  ]) {
     await expect(data({ ...doc, path })).rejects.toThrow();
+  }
   await expect(
     data({ ...doc, data: { large: "x".repeat(256 * 1024) } }),
   ).rejects.toThrow("256 KiB");
@@ -183,12 +184,14 @@ function sandbox(more: Record<string, unknown> = {}) {
     setTimeout,
     clearTimeout,
     TextEncoder,
-    requestAnimationFrame: (f: () => void) => f(),
+    requestAnimationFrame: (f: () => void) => {
+      f();
+    },
     ...more,
   });
   return (code: string): Promise<unknown> =>
     runInContext(
-      "(async()=>{const install=" + artifactRuntime + ";" + code + "})()",
+      `(async()=>{const install=${artifactRuntime};${code}})()`,
       script,
     );
 }
@@ -286,7 +289,7 @@ it("rejects oversized page uploads before base64 encoding or bridge calls", asyn
     'return (await window.claude.use("assets")).upload(blob)',
   ]) {
     await expect(
-      sandbox({ call, blob })('install(call,["artifact","assets"]);' + action),
+      sandbox({ call, blob })(`install(call,["artifact","assets"]);${action}`),
     ).rejects.toThrow("source_path");
   }
   expect(call).not.toHaveBeenCalled();

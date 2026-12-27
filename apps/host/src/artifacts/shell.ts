@@ -76,7 +76,7 @@ export function viewerShell(
   page: string,
   lan: boolean,
   zh: boolean,
-) {
+): { html: string; policy: string } {
   const nonce = randomBytes(18).toString("base64");
   const safe = title
     .replaceAll("&", "&amp;")
@@ -87,9 +87,9 @@ export function viewerShell(
     "base-uri 'none'",
     "frame-ancestors 'none'",
     "form-action 'none'",
-    "script-src 'nonce-" + nonce + "'",
-    "style-src 'nonce-" + nonce + "'",
-    "frame-src " + page,
+    `script-src 'nonce-${nonce}'`,
+    `style-src 'nonce-${nonce}'`,
+    `frame-src ${page}`,
     ...(lan
       ? ["connect-src 'self'"]
       : ["img-src 'self'", "manifest-src 'self'", "worker-src 'self'"]),

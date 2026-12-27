@@ -9,7 +9,9 @@
 (function (root) {
   "use strict";
   var marked = root && root.marked;
-  if (!marked || !marked.Renderer || !marked.Tokenizer) return;
+  if (!marked || !marked.Renderer || !marked.Tokenizer) {
+    return;
+  }
   var R = marked.Renderer.prototype,
     T = marked.Tokenizer.prototype;
   var link = R.link,
@@ -18,16 +20,16 @@
 
   function esc(s) {
     return String(s)
-      .replace(/&(?!(?:#\d{1,7}|#x[\da-f]{1,6}|\w+);)/gi, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+      .replaceAll(/&(?!(?:#\d{1,7}|#x[\da-f]{1,6}|\w+);)/giu, "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
   }
 
   // A tag with no attributes can carry nothing.
   var bare =
-    /&lt;(\/?(?:b|br|code|del|details|em|hr|i|ins|kbd|mark|p|s|small|strong|sub|summary|sup|u))\s*\/?&gt;/gi;
+    /&lt;(\/?(?:b|br|code|del|details|em|hr|i|ins|kbd|mark|p|s|small|strong|sub|summary|sup|u))\s*\/?&gt;/giu;
 
   // Is href, as written into an attribute, a web address, one relative to the
   // page, or (for an image) a picture? What comes before the first / ? or #
@@ -35,15 +37,21 @@
   // ("javascript&colon;", "java&#115;cript:"), so one there is refused.
   function safe(href, picture) {
     href = String(href == null ? "" : href);
-    var head = href.split(/[\/?#]/)[0].replace(/&amp;/gi, "");
-    if (/&(\w+;|$)/.test(head)) return false;
-    if (head.indexOf(":") < 0) return true;
-    if (picture && /^(?:blob:|data:image\/)/i.test(href)) return true;
-    return /^(?:https?|mailto|tel):/i.test(head);
+    var head = href.split(/[\/?#]/u)[0].replaceAll(/&amp;/giu, "");
+    if (/&(\w+;|$)/u.test(head)) {
+      return false;
+    }
+    if (head.indexOf(":") < 0) {
+      return true;
+    }
+    if (picture && /^(?:blob:|data:image\/)/iu.test(href)) {
+      return true;
+    }
+    return /^(?:https?|mailto|tel):/iu.test(head);
   }
 
   R.html = function (token) {
-    return esc(String(token.text).replace(/<!--[\s\S]*?-->/g, "")).replace(
+    return esc(String(token.text).replaceAll(/<!--[\s\S]*?-->/gu, "")).replace(
       bare,
       "<$1>",
     );
@@ -67,7 +75,9 @@
   // would have written; here that tag is text itself, or bare.
   T.inlineText = function (src) {
     var token = inlineText.call(this, src);
-    if (token) token.escaped = false;
+    if (token) {
+      token.escaped = false;
+    }
     return token;
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

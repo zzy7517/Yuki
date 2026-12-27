@@ -29,15 +29,34 @@ import {
   writeWorkspaceArtifact,
   writeWorkspaceArtifactBytes,
 } from "@yuki/reposcan/workspace-artifact";
-import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
-import type { Machine } from "../machine-work";
-import { Refusal } from "../wire";
+import {
+  validWorkspacePath,
+  type WorkspaceOp,
+  type WorkspaceReply,
+} from "@yuki/reposcan/workspace-file";
+import { Refusal } from "@yuki/host-core/wire";
+
+/** The only machine operations needed to import or export a workspace file. */
+export interface ArtifactWorkspace {
+  workspace?(op: WorkspaceOp): Promise<WorkspaceReply>;
+  artifactReadLocal?(root: string, path: string): Promise<Buffer>;
+  artifactPullChunk?(
+    req: ArtifactPullChunkRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactPullChunkReply | undefined>;
+  artifactWriteWorkspace?(
+    req: ArtifactWriteWorkspaceRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactWriteWorkspaceReply>;
+}
 
 /** Total deadline for pulling a workspace file over SSH (leaves 15s margin under 60s MCP bridge timeout). */
 export const ARTIFACT_PULL_TIMEOUT_MS = 45_000;
 
 function toRefusal(error: unknown): never {
-  if (error instanceof Refusal) throw error;
+  if (error instanceof Refusal) {
+    throw error;
+  }
   if (error instanceof WorkspaceArtifactError) {
     throw new Refusal(error.code, error.message);
   }
@@ -106,7 +125,7 @@ export async function writeLocalArtifact(
   }
 }
 
-/** Local Base64 wrapper matching `Machine.artifactWriteWorkspace` with pre-decode byte bound. */
+/** Local Base64 wrapper matching `ArtifactWorkspace.artifactWriteWorkspace` with pre-decode byte bound. */
 export async function writeLocalArtifactBase64(
   req: ArtifactWriteWorkspaceRequest,
 ): Promise<ArtifactWriteWorkspaceReply> {
@@ -135,7 +154,7 @@ function validStat(stat: ArtifactFileStat | undefined, size: number): boolean {
  */
 export async function pullArtifactFromMachine(
   machine: Pick<
-    Machine,
+    ArtifactWorkspace,
     "artifactReadLocal" | "artifactPullChunk" | "workspace"
   >,
   root: string,
@@ -150,7 +169,7 @@ export async function pullArtifactFromMachine(
   }
 
   if (machine.artifactReadLocal !== undefined) {
-    return await machine.artifactReadLocal(root, relPath);
+    return machine.artifactReadLocal(root, relPath);
   }
 
   const deadline = Date.now() + (options.timeoutMs ?? ARTIFACT_PULL_TIMEOUT_MS);

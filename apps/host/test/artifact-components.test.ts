@@ -7,7 +7,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { Artifacts } from "../src/artifacts";
 import { artifactResource } from "../src/artifacts/preview";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const actor = { kind: "user", agentId: null } as const;
 const entry = { actor, kind: "html", title: "Dashboard" } as const;

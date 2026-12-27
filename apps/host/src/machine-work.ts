@@ -11,22 +11,13 @@
  * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
  * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
  */
-import type {
-  ArtifactPullChunkReply,
-  ArtifactPullChunkRequest,
-  ArtifactWriteWorkspaceReply,
-  ArtifactWriteWorkspaceRequest,
-} from "@yuki/remote-protocol";
 import {
+  type ArtifactWorkspace,
   pullLocalArtifactChunk,
   readLocalArtifact,
   writeLocalArtifactBase64,
 } from "./artifacts/workspace-io";
-import {
-  workspaceFile,
-  type WorkspaceOp,
-  type WorkspaceReply,
-} from "@yuki/reposcan/workspace-file";
+import { workspaceFile } from "@yuki/reposcan/workspace-file";
 import {
   workspaceDiff,
   workspaceDiffBatch,
@@ -45,9 +36,9 @@ import {
   type WorkspaceStatusReply,
   type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
-import type { MachinePlaceOp } from "@yuki/client-contracts";
+import type { MachinePlaceOp, NestedScan } from "@yuki/client-contracts";
 import type { PathRules } from "@yuki/places";
-import type { NestedScan } from "@yuki/client-contracts";
+
 import {
   captureSnapshot,
   verifyAndRestoreIfMutated,
@@ -72,7 +63,7 @@ import type { ProjectRecord, Projects } from "./projects";
 import type { SshHostRecord, SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { gitHere, prepareWorktree } from "./tasks/workspace";
-import { Refusal } from "./wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /** A task's worktree, as a machine makes it: what `@yuki/reposcan`'s rules are asked of it. */
 export interface WorktreeWanted {
@@ -105,8 +96,7 @@ export interface DepsWanted {
 }
 
 /** One machine, as the rules that work on it ask of it. */
-export interface Machine {
-  workspace?(op: WorkspaceOp): Promise<WorkspaceReply>;
+export interface Machine extends ArtifactWorkspace {
   workspaceStatus?(
     req: WorkspaceStatusRequest,
   ): Promise<WorkspaceStatusReply | undefined>;
@@ -122,15 +112,6 @@ export interface Machine {
   workspacePullRequestDetails?(
     req: WorkspacePullRequestDetailsRequest,
   ): Promise<WorkspacePullRequestDetailsReply | undefined>;
-  artifactReadLocal?(root: string, path: string): Promise<Buffer>;
-  artifactPullChunk?(
-    req: ArtifactPullChunkRequest,
-    timeoutMs?: number,
-  ): Promise<ArtifactPullChunkReply | undefined>;
-  artifactWriteWorkspace?(
-    req: ArtifactWriteWorkspaceRequest,
-    timeoutMs?: number,
-  ): Promise<ArtifactWriteWorkspaceReply>;
   /** Its rules for its paths and its folders' names (`~`, a drive). */
   rules(): Promise<PathRules>;
   /**
@@ -212,11 +193,14 @@ export interface MachineDeps {
  * neither is refused as `unknown_machine`, as everywhere a machine is named.
  */
 export function machineAt(machineId: string, deps: MachineDeps): Machine {
-  if (machineId === deps.primary.id) return here(deps);
-  if (deps.ssh === undefined)
+  if (machineId === deps.primary.id) {
+    return here(deps);
+  }
+  if (deps.ssh === undefined) {
     throw new Refusal("unknown_machine", "this host has one machine", {
       machineId,
     });
+  }
   return there(deps.ssh, deps.ssh.requireMachine(machineId), deps);
 }
 
@@ -248,7 +232,7 @@ function here(deps: MachineDeps): Machine {
     projectAt: (path) =>
       deps.projects.projectAtSpellings(deps.primary.id, path),
     addProject: async (input) =>
-      await deps.projects.add({
+      deps.projects.add({
         machineId: deps.primary.id,
         // The directory as this machine spells it, read as its own path rules read it.
         path: await deps.places.directory(input.path),
@@ -266,12 +250,11 @@ function here(deps: MachineDeps): Machine {
     artifactWriteWorkspace: (req) => writeLocalArtifactBase64(req),
     files: (path, limit, confined) =>
       walkProjectFiles(
-        confined ? workspaceFilesFs : nodeProjectFilesFs,
+        confined === true ? workspaceFilesFs : nodeProjectFilesFs,
         path,
         limit,
       ),
-    scanNested: async (path) =>
-      await scanNested(await deps.places.directory(path)),
+    scanNested: async (path) => scanNested(await deps.places.directory(path)),
     agentHome: async (id) => {
       const home = join(deps.agentsHome, id);
       await mkdir(home, { recursive: true });
@@ -310,19 +293,23 @@ function there(
     place: (op) => deps.places.place(machineId, op),
     git: async (args, cwd, what, limitMs) => {
       const answer = await ssh.git(machineId, args, cwd, limitMs);
-      if (answer.tooMuch)
+      if (answer.tooMuch === true) {
         return {
           ok: false,
           why: "refused",
           said: what + ": Git output exceeds the remote limit",
         };
-      if (answer.missing)
+      }
+      if (answer.missing) {
         return {
           ok: false,
           why: "missing",
           said: `${what}: git is not installed on the host`,
         };
-      if (answer.code === 0) return { ok: true, stdout: answer.stdout };
+      }
+      if (answer.code === 0) {
+        return { ok: true, stdout: answer.stdout };
+      }
       const said = answer.stderr.trim();
       return {
         ok: false,
@@ -374,17 +361,19 @@ function there(
     scanNested: async (path) => {
       ssh.requireProgram(machineId);
       const there = await ssh.resolve(machineId, path);
-      if (!there.exists)
+      if (!there.exists) {
         throw new Refusal(
           "not_found",
           "there is nothing at that path on the host",
           { path: there.path },
         );
-      if (!there.directory)
+      }
+      if (!there.directory) {
         throw new Refusal("not_directory", `${there.path} is not a directory`, {
           path: there.path,
         });
-      return await ssh.scanNested(machineId, there.path);
+      }
+      return ssh.scanNested(machineId, there.path);
     },
     agentHome: async (id) => ({
       id,
@@ -405,8 +394,9 @@ function there(
         !ssh
           .requireProgram(machineId)
           .hello.capabilities.includes("worktree.checkpoint")
-      )
+      ) {
         return;
+      }
       await ssh.worktree(machineId, "worktree.checkpoint", { path });
     },
     worktree: (wanted) =>
@@ -425,7 +415,9 @@ function there(
           : {}),
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
         ...(wanted.base == null ? {} : { base: wanted.base }),
-        ...(wanted.remoteName ? { remoteName: wanted.remoteName } : {}),
+        ...(wanted.remoteName !== undefined && wanted.remoteName !== ""
+          ? { remoteName: wanted.remoteName }
+          : {}),
         ...(wanted.defaultBranch == null
           ? {}
           : { defaultBranch: wanted.defaultBranch }),

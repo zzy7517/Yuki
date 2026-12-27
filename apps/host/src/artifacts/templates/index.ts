@@ -4,7 +4,7 @@ import {
   type ArtifactTemplate,
 } from "@yuki/client-contracts";
 import { readFile } from "node:fs/promises";
-import { Refusal } from "../../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 const starters: Record<ArtifactTemplate, [string, string]> = {
   docs: [
@@ -35,20 +35,21 @@ export async function artifactTemplate(
   html: string;
   capabilities: ArtifactCapability[];
 }> {
-  if (!ARTIFACT_TEMPLATES.includes(type))
+  if (!ARTIFACT_TEMPLATES.includes(type)) {
     throw new Refusal("bad_args", "Unknown artifact template");
+  }
   const [name, description] = starters[type];
-  const title = requestedTitle?.trim() || name;
+  const title = (requestedTitle?.trim() ?? "") || name;
   const raw = await readFile(
     new URL(`./${type}.html`, import.meta.url),
     "utf8",
   );
-  const html = raw.replace(
-    /\{\{(TITLE|DESC)(_JS)?\}\}/g,
+  const html = raw.replaceAll(
+    /\{\{(TITLE|DESC)(_JS)?\}\}/gu,
     (_match, key: string, script?: string) => {
       const text = key === "TITLE" ? title : description;
-      return script
-        ? JSON.stringify(text).replaceAll("<", "\\u003c")
+      return script !== undefined && script !== ""
+        ? JSON.stringify(text).replaceAll("<", String.raw`\u003c`)
         : text
             .replaceAll("&", "&amp;")
             .replaceAll("<", "&lt;")

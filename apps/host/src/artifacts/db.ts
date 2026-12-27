@@ -8,8 +8,8 @@ import type {
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Store } from "../store";
-import { Refusal } from "../wire";
+import { Store, sqlText, sqlNumber } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import type { Artifacts } from "./index";
 
 const MAX_DOCUMENT_BYTES = 256 * 1024;
@@ -35,14 +35,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function checkPath(path: string, document: boolean): void {
-  if (typeof path !== "string" || path.length > 1000)
+  if (typeof path !== "string" || path.length > 1000) {
     invalid("Invalid document path");
+  }
   const parts = path.split("/");
   if (
     parts.length > 16 ||
     (parts.length % 2 === 0) !== document ||
     parts.some(
-      (s) => !/^[-A-Za-z0-9_.~:@+]{1,200}$/.test(s) || s === "." || s === "..",
+      (s) => !/^[-A-Za-z0-9_.~:@+]{1,200}$/u.test(s) || s === "." || s === "..",
     )
   ) {
     invalid(
@@ -54,9 +55,13 @@ function checkPath(path: string, document: boolean): void {
 }
 
 function checkDepth(value: unknown, depth = 0): void {
-  if (depth > 32) invalid("Document exceeds maximum depth");
+  if (depth > 32) {
+    invalid("Document exceeds maximum depth");
+  }
   if (value !== null && typeof value === "object") {
-    for (const child of Object.values(value)) checkDepth(child, depth + 1);
+    for (const child of Object.values(value)) {
+      checkDepth(child, depth + 1);
+    }
   } else if (
     value !== null &&
     typeof value !== "string" &&
@@ -86,8 +91,9 @@ function merge(
 }
 
 function write(db: Store, entry: ArtifactDbWrite, revision: number): void {
-  if (!entry || !["set", "delete", "update"].includes(entry.action))
+  if (!entry || !["set", "delete", "update"].includes(entry.action)) {
     invalid("Unknown document operation");
+  }
   checkPath(entry.path, true);
   const { action, path } = entry;
   if (action === "delete") {
@@ -97,23 +103,29 @@ function write(db: Store, entry: ArtifactDbWrite, revision: number): void {
   if (
     !isObject(entry.data) ||
     (entry.merge !== undefined && typeof entry.merge !== "boolean")
-  )
+  ) {
     invalid("Expected a JSON object");
+  }
   let data = entry.data;
-  if (action === "update" || entry.merge) {
-    const prev = db.value<string>(
+  if (action === "update" || entry.merge === true) {
+    const prev = db.readValue(
+      sqlText,
       "SELECT body FROM documents WHERE path=?",
       path,
     );
-    if (prev === undefined && action === "update")
+    if (prev === undefined && action === "update") {
       throw new Refusal("not_found", "No such document");
-    if (prev !== undefined) data = merge(JSON.parse(prev), data);
+    }
+    if (prev !== undefined) {
+      data = merge(JSON.parse(prev), data);
+    }
   }
   checkDepth(data);
   const text = JSON.stringify(data);
   const size = Buffer.byteLength(text);
-  if (size > MAX_DOCUMENT_BYTES)
+  if (size > MAX_DOCUMENT_BYTES) {
     throw new Refusal("quota_exceeded", "Document exceeds 256 KiB");
+  }
   db.run(
     "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?)",
     path,
@@ -128,11 +140,12 @@ function fieldPath(field: string): string {
   if (
     typeof field !== "string" ||
     field.length > 256 ||
-    !/^[\w-]+(?:\.[\w-]+)*$/.test(field)
-  )
+    !/^[\w-]+(?:\.[\w-]+)*$/u.test(field)
+  ) {
     invalid("Invalid query field");
+  }
   // Only the validated identifier segments become part of the query. Values are bound separately.
-  return "'$." + field + "'";
+  return `'$.${field}'`;
 }
 
 const comparisons = new Map([
@@ -143,7 +156,11 @@ const comparisons = new Map([
   [">=", ">="],
   ["<=", "<="],
 ]);
-function queryParts(query: ArtifactDbQuery) {
+function queryParts(query: ArtifactDbQuery): {
+  where: string;
+  params: string[];
+  order: string[];
+} {
   const { where = [], orderBy = [] } = query;
   checkPath(query.path, false);
   if (
@@ -151,54 +168,60 @@ function queryParts(query: ArtifactDbQuery) {
     where.length > 10 ||
     !Array.isArray(orderBy) ||
     orderBy.length > 4
-  )
+  ) {
     invalid("Invalid query constraints");
+  }
   const filters = ["collection = ?"];
   const order: string[] = [];
   const params: string[] = [query.path];
   for (const filter of where) {
-    if (!filter || filter.value === undefined) invalid("Missing query value");
+    if (!filter || filter.value === undefined) {
+      invalid("Missing query value");
+    }
     const { op, value } = filter;
     const path = fieldPath(filter.field);
-    const field = "json_extract(body," + path + ")";
-    const type = "json_type(body," + path + ")";
+    const field = `json_extract(body,${path})`;
+    const type = `json_type(body,${path})`;
     checkDepth(value);
     const argument = JSON.stringify(value);
-    if (Buffer.byteLength(argument) > 8192) invalid("Query value too large");
+    if (Buffer.byteLength(argument) > 8192) {
+      invalid("Query value too large");
+    }
     params.push(argument);
     const scalar = comparisons.get(op);
-    filters.push(type + " IS NOT NULL");
+    filters.push(`${type} IS NOT NULL`);
     // The JSON -> operator distinguishes false, zero, null and strings.
     if (op === "in" || op === "not-in") {
-      if (!Array.isArray(value) || !value.length || value.length > 30)
+      if (!Array.isArray(value) || !value.length || value.length > 30) {
         invalid("Expected 1 to 30 query values");
+      }
       filters.push(
-        "(body -> " +
-          path +
-          ") " +
-          (op === "in" ? "IN" : "NOT IN") +
-          " (SELECT j.json -> j.fullkey FROM json_each(?) j)",
+        `(body -> ${path}) ${
+          op === "in" ? "IN" : "NOT IN"
+        } (SELECT j.json -> j.fullkey FROM json_each(?) j)`,
       );
     } else if (op === "array-contains") {
       // Read each element once. Looking it up again by array index would scan it quadratically.
       params.push(argument);
       filters.push(
-        type +
-          "='array' AND EXISTS (SELECT 1 FROM json_each(body," +
-          path +
-          ") j WHERE j.type=json_type(?) AND j.value IS json_extract(?,'$'))",
+        `${type}='array' AND EXISTS (SELECT 1 FROM json_each(body,${
+          path
+        }) j WHERE j.type=json_type(?) AND j.value IS json_extract(?,'$'))`,
       );
     } else if (op === "==" || op === "!=") {
-      filters.push("(body -> " + path + ") " + scalar + " ?");
-    } else if (scalar) {
-      if (typeof value !== "number" && typeof value !== "string")
+      filters.push(`(body -> ${path}) ${scalar} ?`);
+    } else if (scalar !== undefined && scalar !== "") {
+      if (typeof value !== "number" && typeof value !== "string") {
         invalid("Ordered filters compare numbers or strings");
+      }
       filters.push(
         type +
           (typeof value === "string" ? "='text'" : " IN ('real','integer')"),
       );
-      filters.push(field + " " + scalar + " json_extract(?, '$')");
-    } else invalid("Unknown query operator");
+      filters.push(`${field} ${scalar} json_extract(?, '$')`);
+    } else {
+      invalid("Unknown query operator");
+    }
   }
   for (const item of orderBy) {
     if (
@@ -206,18 +229,18 @@ function queryParts(query: ArtifactDbQuery) {
       (item.direction !== undefined &&
         item.direction !== "asc" &&
         item.direction !== "desc")
-    )
+    ) {
       invalid("Invalid order");
+    }
     const path = fieldPath(item.field);
-    filters.push("json_type(body," + path + ") IS NOT NULL");
+    filters.push(`json_type(body,${path}) IS NOT NULL`);
     order.push(
-      "json_extract(body," +
-        path +
-        ") " +
-        (item.direction === "desc" ? "DESC" : "ASC"),
+      `json_extract(body,${path}) ${
+        item.direction === "desc" ? "DESC" : "ASC"
+      }`,
     );
   }
-  return { where: " WHERE " + filters.join(" AND "), params, order };
+  return { where: ` WHERE ${filters.join(" AND ")}`, params, order };
 }
 
 function select(
@@ -244,22 +267,26 @@ function select(
     !Number.isInteger(offset) ||
     offset < 0 ||
     offset > MAX_DOCUMENTS
-  )
+  ) {
     invalid("Invalid pagination");
+  }
   order.push("path");
   const documents: ArtifactDocument[] = [];
   const count =
-    db.value<number>("SELECT count(*) FROM documents" + where, ...params) ?? 0;
-  const sql =
-    "SELECT path,body,revision,size FROM documents" +
-    where +
-    " ORDER BY " +
-    order.join(",") +
-    " LIMIT ? OFFSET ?";
+    db.readValue(
+      sqlNumber,
+      `SELECT count(*) FROM documents${where}`,
+      ...params,
+    ) ?? 0;
+  const sql = `SELECT path,body,revision,size FROM documents${
+    where
+  } ORDER BY ${order.join(",")} LIMIT ? OFFSET ?`;
   let bytes = 0;
   for (const row of db.iterate(sql, ...params, limit, offset)) {
     bytes += Number(row.size);
-    if (bytes > MAX_RESULT_BYTES) break;
+    if (bytes > MAX_RESULT_BYTES) {
+      break;
+    }
     documents.push({
       path: String(row.path),
       data: JSON.parse(String(row.body)),
@@ -275,20 +302,25 @@ function change(
   revision: number,
 ): ArtifactDbResult {
   if (req.action === "watch") {
-    if (!Number.isSafeInteger(req.revision) || req.revision < 0)
+    if (!Number.isSafeInteger(req.revision) || req.revision < 0) {
       invalid("Invalid watch revision");
+    }
     return { revision };
   }
-  if (req.action === "list" || req.action === "get" || req.action === "query")
+  if (req.action === "list" || req.action === "get" || req.action === "query") {
     return select(db, req, revision);
+  }
   if (req.action !== "stats") {
-    if (req.action === "clear") db.run("DELETE FROM documents");
-    else {
-      if (req.action !== "batch" && !("path" in req))
+    if (req.action === "clear") {
+      db.run("DELETE FROM documents");
+    } else {
+      if (req.action !== "batch" && !("path" in req)) {
         invalid("Unknown document operation");
+      }
       const writes = req.action === "batch" ? req.writes : [req];
-      if (!Array.isArray(writes) || writes.length > MAX_WRITE_COUNT)
+      if (!Array.isArray(writes) || writes.length > MAX_WRITE_COUNT) {
         invalid("Invalid batch");
+      }
       if (
         req.action === "batch" &&
         req.expectedRevision !== undefined &&
@@ -296,34 +328,42 @@ function change(
       ) {
         throw new Refusal("conflict", "Document revision conflict");
       }
-      if (writes.length === 0) return { revision };
-      for (const entry of writes) write(db, entry, revision + 1);
+      if (writes.length === 0) {
+        return { revision };
+      }
+      for (const entry of writes) {
+        write(db, entry, revision + 1);
+      }
     }
     revision++;
     db.run("UPDATE metadata SET revision=?", revision);
   }
-  const count = db.value<number>("SELECT count(*) FROM documents") ?? 0;
+  const count = db.readValue(sqlNumber, "SELECT count(*) FROM documents") ?? 0;
   const bytes =
-    db.value<number>("SELECT coalesce(sum(size),0) FROM documents") ?? 0;
-  if (count > MAX_DOCUMENTS || bytes > MAX_DATA_BYTES)
+    db.readValue(sqlNumber, "SELECT coalesce(sum(size),0) FROM documents") ?? 0;
+  if (count > MAX_DOCUMENTS || bytes > MAX_DATA_BYTES) {
     throw new Refusal("quota_exceeded", "Document store quota exceeded");
+  }
   return { revision, count, bytes };
 }
 
 const listeners = new Map<string, Set<(revision: number) => void>>();
 function watch(path: string, revision: number): Promise<ArtifactDbResult> {
   const entries = listeners.get(path) ?? new Set();
-  if (entries.size >= 32)
+  if (entries.size >= 32) {
     throw new Refusal("rate_limited", "Too many subscriptions");
+  }
   listeners.set(path, entries);
   return new Promise((resolve) => {
-    function finish(current: number) {
+    function finish(current: number): void {
       clearTimeout(timer);
       entries.delete(finish);
-      if (!entries.size) listeners.delete(path);
+      if (!entries.size) {
+        listeners.delete(path);
+      }
       resolve({ revision: current });
     }
-    const timer = setTimeout(finish, 4_000, revision).unref();
+    const timer = setTimeout(finish, 4000, revision).unref();
     entries.add(finish);
   });
 }
@@ -334,9 +374,12 @@ export async function artifactData(
   id: string,
   request: ArtifactDbRequest,
 ): Promise<ArtifactDbResult> {
-  if (artifacts.get(id)?.kind !== "html")
+  if (artifacts.get(id)?.kind !== "html") {
     throw new Refusal("not_found", "Missing HTML artifact");
-  if (!request || typeof request !== "object") invalid("Invalid database call");
+  }
+  if (!request || typeof request !== "object") {
+    invalid("Invalid database call");
+  }
   const root = artifacts.artifactDir(id);
   const path = join(root, "data.db");
   const editing = ["set", "update", "delete", "batch", "clear"].includes(
@@ -345,11 +388,13 @@ export async function artifactData(
   let result: ArtifactDbResult;
   let before = 0;
   try {
-    if (!lstatSync(root).isDirectory())
+    if (!lstatSync(root).isDirectory()) {
       throw new Refusal("bad_path", "Invalid artifact folder");
+    }
     const file = lstatSync(path, { throwIfNoEntry: false });
-    if (file && (!file.isFile() || file.nlink !== 1))
+    if (file && (!file.isFile() || file.nlink !== 1)) {
       throw new Refusal("bad_path", "Invalid data file");
+    }
     const db = new Store(
       new DatabaseSync(file || editing ? path : ":memory:", {
         readOnly: !!file && !editing,
@@ -357,11 +402,19 @@ export async function artifactData(
     );
     try {
       db.db.exec("PRAGMA trusted_schema=OFF");
-      if (!file) db.transaction(() => db.db.exec(schema));
+      if (!file) {
+        db.transaction(() => {
+          db.db.exec(schema);
+        });
+      }
       result = db.transaction(() => {
-        const current = db.value<number>("SELECT revision FROM metadata");
-        if (current === undefined)
+        const current = db.readValue(
+          sqlNumber,
+          "SELECT revision FROM metadata",
+        );
+        if (current === undefined) {
           throw new Refusal("unreadable", "Missing data revision");
+        }
         before = current;
         return change(db, request, current);
       });
@@ -369,12 +422,18 @@ export async function artifactData(
       db.db.close();
     }
   } catch (error) {
-    if (error instanceof Refusal) throw error;
+    if (error instanceof Refusal) {
+      throw error;
+    }
     throw new Refusal("unreadable", "Artifact data is unavailable");
   }
-  if (request.action === "watch" && request.revision === before)
+  if (request.action === "watch" && request.revision === before) {
     return watch(path, before);
-  if (result.revision !== before)
-    listeners.get(path)?.forEach((listener) => listener(result.revision));
+  }
+  if (result.revision !== before) {
+    listeners.get(path)?.forEach((listener) => {
+      listener(result.revision);
+    });
+  }
   return result;
 }

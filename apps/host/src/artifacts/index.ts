@@ -55,8 +55,15 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileSize, storedName } from "../attachments";
-import { newId, type Row, type Store } from "../store";
-import { Refusal } from "../wire";
+import {
+  newId,
+  type Row,
+  type Store,
+  sqlNumber,
+  rowOf,
+  sqlText,
+} from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   artifactAssetMime,
   decodeArtifactBase64,
@@ -70,14 +77,16 @@ import {
   wrappedComponentPath,
 } from "./jsx";
 
-const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const STAGING_TTL_MS = 24 * 60 * 60 * 1_000;
-const DELETED_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
+const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
+const DELETED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const TEXT_NUL_PROBE_BYTES = 8 * 1024;
 
 /** Trim any incomplete trailing UTF-8 multi-byte codepoint so slicing never emits U+FFFD. */
 export function trimIncompleteUtf8(buf: Buffer): Buffer {
-  if (buf.length === 0) return buf;
+  if (buf.length === 0) {
+    return buf;
+  }
   let i = buf.length - 1;
   let continuations = 0;
   while (i > 0 && continuations < 3 && (buf[i]! & 0xc0) === 0x80) {
@@ -86,15 +95,22 @@ export function trimIncompleteUtf8(buf: Buffer): Buffer {
   }
   const lead = buf[i]!;
   let expected = 1;
-  if ((lead & 0x80) === 0) expected = 1;
-  else if ((lead & 0xe0) === 0xc0) expected = 2;
-  else if ((lead & 0xf0) === 0xe0) expected = 3;
-  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  if ((lead & 0x80) === 0) {
+    expected = 1;
+  } else if ((lead & 0xe0) === 0xc0) {
+    expected = 2;
+  } else if ((lead & 0xf0) === 0xe0) {
+    expected = 3;
+  } else if ((lead & 0xf8) === 0xf0) {
+    expected = 4;
+  }
   return buf.length - i < expected ? buf.subarray(0, i) : buf;
 }
 
 function isForeignKeyError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
+  if (!(error instanceof Error)) {
+    return false;
+  }
   const rec = error as { errcode?: unknown; code?: unknown };
   return (
     rec.errcode === 787 ||
@@ -119,10 +135,14 @@ function deriveFilename(
   filename?: string,
 ): string {
   const raw = filename?.trim();
-  if (raw !== undefined && raw !== "") return storedName(raw);
+  if (raw !== undefined && raw !== "") {
+    return storedName(raw);
+  }
   const ext = defaultArtifactExtension(kind);
   const base = storedName(title || "artifact");
-  if (base.toLowerCase().endsWith(ext)) return base;
+  if (base.toLowerCase().endsWith(ext)) {
+    return base;
+  }
   return storedName(`${base}${ext}`);
 }
 
@@ -259,7 +279,7 @@ function validatePartPath(path: string): void {
     typeof path !== "string" ||
     Buffer.byteLength(path) > 512 ||
     /[\p{Cc}<>:"\\|?*#%\p{Cs}]/u.test(path) ||
-    /^(?:_api|_blob|_libs|(?:artifacts|a)\/(?:_libs|_blob))(?:\/|$)/i.test(
+    /^(?:_api|_blob|_libs|(?:artifacts|a)\/(?:_libs|_blob))(?:\/|$)/iu.test(
       path,
     ) ||
     path
@@ -271,7 +291,7 @@ function validatePartPath(path: string): void {
           part.trim() !== part ||
           part.endsWith(".") ||
           Buffer.byteLength(part) > 255 ||
-          /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
+          /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part),
       )
   ) {
     throw new Refusal("bad_path", "expected a safe relative artifact path");
@@ -279,11 +299,15 @@ function validatePartPath(path: string): void {
 }
 
 function partMime(path: string): string {
-  if (/\.(?:[cm]?js|jsx|tsx?|mts|cts)$/i.test(path))
+  if (/\.(?:[cm]?js|jsx|tsx?|mts|cts)$/iu.test(path)) {
     return "text/javascript; charset=utf-8";
-  if (/\.css$/i.test(path)) return "text/css; charset=utf-8";
-  if (/\.woff2?$/i.test(path))
+  }
+  if (/\.css$/iu.test(path)) {
+    return "text/css; charset=utf-8";
+  }
+  if (/\.woff2?$/iu.test(path)) {
     return path.toLowerCase().endsWith("2") ? "font/woff2" : "font/woff";
+  }
   return artifactAssetMime(path) ?? defaultArtifactContentType("file", path);
 }
 
@@ -291,21 +315,25 @@ function validateLayout(entry: string, files: ArtifactFile[]): void {
   if (files.length > MAX_COMPANIONS) {
     throw new Refusal("artifact_too_large", "at most 255 companion files");
   }
-  for (const file of files) validatePartPath(file.path);
+  for (const file of files) {
+    validatePartPath(file.path);
+  }
   const names = new Set<string>();
   const folders = new Set<string>();
   for (const path of [entry, ...files.map((file) => file.path)]) {
     const name = path.normalize("NFC").toLowerCase();
-    if (names.has(name) || folders.has(name))
+    if (names.has(name) || folders.has(name)) {
       throw new Refusal("bad_path", "conflicting artifact paths");
+    }
     for (
       let index = name.indexOf("/");
       index >= 0;
       index = name.indexOf("/", index + 1)
     ) {
       const prefix = name.slice(0, index);
-      if (names.has(prefix))
+      if (names.has(prefix)) {
         throw new Refusal("bad_path", "a file cannot be a folder");
+      }
       folders.add(prefix);
     }
     names.add(name);
@@ -317,16 +345,19 @@ function fileBytes(
   limit: number,
 ): Buffer | undefined {
   const { content, contentBase64, delete: remove } = change;
-  if (remove === true && content === undefined && contentBase64 === undefined)
+  if (remove === true && content === undefined && contentBase64 === undefined) {
     return undefined;
+  }
   if (remove === undefined || remove === false) {
     if (typeof content === "string" && contentBase64 === undefined) {
-      if (Buffer.byteLength(content) > limit)
+      if (Buffer.byteLength(content) > limit) {
         throw new Refusal("artifact_too_large", "file exceeds size limit");
+      }
       return Buffer.from(content);
     }
-    if (typeof contentBase64 === "string" && content === undefined)
+    if (typeof contentBase64 === "string" && content === undefined) {
       return decodeArtifactBase64(contentBase64, limit);
+    }
   }
   throw new Refusal(
     "bad_args",
@@ -357,8 +388,9 @@ async function packageOf(
       "files and supported capabilities require an HTML artifact",
     );
   }
-  if (changes.length > MAX_COMPANIONS + 1)
+  if (changes.length > MAX_COMPANIONS + 1) {
     throw new Refusal("artifact_too_large", "at most 256 file changes");
+  }
   const capabilities = [...new Set(declared)].sort();
   let filename = deriveFilename(
     title,
@@ -385,33 +417,41 @@ async function packageOf(
   let supplied = 0;
   function setFile(path: string, data: Buffer, contentType: string): void {
     supplied += data.length;
-    if (supplied > MAX_VERSION_BYTES)
+    if (supplied > MAX_VERSION_BYTES) {
       throw new Refusal("artifact_too_large", "package exceeds 64 MiB");
+    }
     if (
       (contentType.startsWith("text/") ||
         contentType === "image/svg+xml" ||
         contentType === "application/json") &&
       (!isUtf8(data) || data.includes(0))
-    )
+    ) {
       throw new Refusal("bad_args", "expected UTF-8 text");
+    }
     const sha256 = digest(data);
-    if (files.get(path)?.sha256 !== sha256) changed.set(path, data);
+    if (files.get(path)?.sha256 !== sha256) {
+      changed.set(path, data);
+    }
     files.set(path, { path, contentType, size: data.length, sha256 });
   }
   for (const change of changes) {
-    if (!change || typeof change !== "object")
+    if (!change || typeof change !== "object") {
       throw new Refusal("bad_args", "invalid file change");
+    }
     const path = change.path;
     validatePartPath(path);
-    if (touched.has(path))
+    if (touched.has(path)) {
       throw new Refusal("bad_args", "duplicate artifact path");
+    }
     touched.add(path);
     if (path === filename) {
-      if (bytes !== undefined)
+      if (bytes !== undefined) {
         throw new Refusal("bad_args", "entry was supplied twice");
+      }
       bytes = fileBytes(change, limit);
-      if (!bytes)
+      if (!bytes) {
         throw new Refusal("bad_args", "cannot delete the artifact entry");
+      }
       continue;
     }
     const type = partMime(path);
@@ -425,8 +465,11 @@ async function packageOf(
         ? MAX_TEXT_ARTIFACT_BYTES
         : MAX_BINARY_ARTIFACT_BYTES,
     );
-    if (data === undefined) files.delete(path);
-    else setFile(path, data, type);
+    if (data === undefined) {
+      files.delete(path);
+    } else {
+      setFile(path, data, type);
+    }
   }
   const script = /\.[cm]?[jt]sx?$/iu;
   const scriptEntry =
@@ -502,14 +545,17 @@ async function packageOf(
     throw new Refusal("artifact_too_large", "package exceeds 64 MiB");
   }
   const sha256 = bytes === undefined ? base?.sha256 : digest(bytes);
-  if (sha256 === undefined)
+  if (sha256 === undefined) {
     throw new Refusal("bad_args", "missing artifact entry");
+  }
   const contentType =
-    (scriptEntry ? undefined : input.contentType?.trim()) ||
+    ((scriptEntry ? undefined : input.contentType?.trim()) ?? "") ||
     (filename === base?.filename
       ? base.contentType
       : defaultArtifactContentType(kind, filename));
-  if (bytes !== undefined) changed.set(filename, bytes);
+  if (bytes !== undefined) {
+    changed.set(filename, bytes);
+  }
   return {
     filename,
     contentType,
@@ -560,11 +606,15 @@ export class Artifacts {
 
   onChange(listener: (event: ArtifactChangeEvent) => void): () => void {
     this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
   }
 
   #emit(event: ArtifactChangeEvent): void {
-    for (const listener of this.#listeners) listener(event);
+    for (const listener of this.#listeners) {
+      listener(event);
+    }
   }
 
   #validateId(id: string): string {
@@ -603,7 +653,7 @@ export class Artifacts {
 
   /** Latest version projection for `BoardTaskDetail.artifacts`. */
   ofTask(taskId: string): TaskArtifactRef[] {
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `${SUMMARY_SQL}
        WHERE a.task_id = ? AND a.deleted_at IS NULL
        ORDER BY a.pinned DESC, a.updated_at DESC`,
@@ -685,12 +735,14 @@ export class Artifacts {
         allow.push(`a.task_id IN (${taskIds.map(() => "?").join(", ")})`);
         params.push(...taskIds);
       }
-      if (allow.length === 0) return [];
+      if (allow.length === 0) {
+        return [];
+      }
       where.push(`(${allow.join(" OR ")})`);
     }
     const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
     params.push(limit);
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `${SUMMARY_SQL}
        WHERE ${where.join(" AND ")}
        ORDER BY a.pinned DESC, a.updated_at DESC
@@ -706,11 +758,13 @@ export class Artifacts {
   ): ArtifactDetail | undefined {
     const id = this.#validateId(artifactId);
     const includeDeleted = options?.includeDeleted === true;
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `${SUMMARY_SQL} WHERE a.id = ?${includeDeleted ? "" : " AND a.deleted_at IS NULL"}`,
       id,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return {
       ...summaryViewOf(row),
       versions: this.versions(id, { includeDeleted }),
@@ -722,7 +776,7 @@ export class Artifacts {
     options?: { includeDeleted?: boolean | undefined },
   ): ArtifactVersionView[] {
     const id = this.#validateId(artifactId);
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `SELECT v.*
        FROM artifact_version v
        JOIN artifact a ON a.id = v.artifact_id
@@ -746,12 +800,11 @@ export class Artifacts {
   }> {
     const requestedId = input.artifactId?.trim();
     if (requestedId !== undefined && requestedId !== "") {
-      return await this.#withLock(
-        `write:${this.#validateId(requestedId)}`,
-        () => this.#writeUnlocked(input),
+      return this.#withLock(`write:${this.#validateId(requestedId)}`, () =>
+        this.#writeUnlocked(input),
       );
     }
-    return await this.#writeUnlocked(input);
+    return this.#writeUnlocked(input);
   }
 
   async #writeUnlocked(
@@ -789,7 +842,7 @@ export class Artifacts {
       );
     }
 
-    const requestedTitle = input.title?.trim() || null;
+    const requestedTitle = (input.title?.trim() ?? "") || null;
     const title = requestedTitle ?? existing?.title ?? "";
     if (title === "") {
       throw new Refusal("bad_title", "an artifact needs a non-empty title");
@@ -865,7 +918,8 @@ export class Artifacts {
       }
     }
 
-    const id = existing?.id ?? `art_${newId().replace(/-/g, "").slice(0, 20)}`;
+    const id =
+      existing?.id ?? `art_${newId().replaceAll("-", "").slice(0, 20)}`;
     const nextVersion =
       existing === undefined ? 1 : existing.currentVersion + 1;
     const stagingDir = join(this.#dir, ".staging");
@@ -878,8 +932,9 @@ export class Artifacts {
     try {
       const root = this.artifactDir(id);
       await mkdir(root, { recursive: true, mode: 0o700 });
-      if (!(await lstat(root)).isDirectory())
+      if (!(await lstat(root)).isDirectory()) {
         throw new Refusal("bad_path", "invalid artifact directory");
+      }
       for (const file of [{ path: filename, size, sha256 }, ...manifest]) {
         const target = join(partPath, file.path);
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -926,7 +981,8 @@ export class Artifacts {
           );
         } else {
           // Re-check optimistic lock inside SQLite transaction to serialize concurrent writes.
-          const row = this.#store.get<{ current_version: number }>(
+          const row = this.#store.readOne(
+            rowOf({ current_version: sqlNumber }),
             "SELECT current_version FROM artifact WHERE id = ? AND deleted_at IS NULL",
             id,
           );
@@ -1019,18 +1075,22 @@ export class Artifacts {
     let parent = dir;
     for (const part of ["", ...file.path.split("/").slice(0, -1)]) {
       parent = join(parent, part);
-      if (!(await lstat(parent)).isDirectory())
+      if (!(await lstat(parent)).isDirectory()) {
         throw new Refusal("bad_path", "invalid package folder");
+      }
     }
     const source = join(dir, file.path);
     const before = await lstat(source);
-    if (!before.isFile() || before.size !== file.size)
+    if (!before.isFile() || before.size !== file.size) {
       throw new Refusal("unreadable", "invalid package file");
+    }
     try {
       await link(source, target);
     } catch (error) {
       // Some filesystems disallow hard links, or limit how many may share one inode.
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw error;
+      }
       const { bytes } = await this.#checkedPart(
         base.artifactId,
         base.version,
@@ -1062,11 +1122,14 @@ export class Artifacts {
         file.size,
       );
       const { bytes } = result;
-      if (bytes.length !== file.size || digest(bytes) !== file.sha256)
+      if (bytes.length !== file.size || digest(bytes) !== file.sha256) {
         throw new Refusal("unreadable", "package file changed");
+      }
       return result;
     } catch (error) {
-      if (error instanceof Refusal) throw error;
+      if (error instanceof Refusal) {
+        throw error;
+      }
       throw new Refusal("unreadable", "could not read artifact file");
     }
   }
@@ -1076,27 +1139,31 @@ export class Artifacts {
     version: number,
     kind?: ArtifactKind,
   ): ArtifactVersionView {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT v.*, a.kind FROM artifact_version v JOIN artifact a ON v.artifact_id = a.id
        WHERE v.artifact_id = ? AND v.version = ? AND a.deleted_at IS NULL`,
       this.#validateId(id),
       version,
     );
-    if (!row || (kind !== undefined && row.kind !== kind))
+    if (!row || (kind !== undefined && row.kind !== kind)) {
       throw new Refusal("not_found", "no such artifact version");
+    }
     return versionViewOf(row);
   }
 
   #part(view: ArtifactVersionView, path: string): ArtifactFile {
-    if (path === view.filename)
+    if (path === view.filename) {
       return {
         path,
         contentType: view.contentType,
         size: view.size,
         sha256: view.sha256,
       };
+    }
     const file = view.files?.find((item) => item.path === path);
-    if (!file) throw new Refusal("not_found", "no such package file");
+    if (!file) {
+      throw new Refusal("not_found", "no such package file");
+    }
     validatePartPath(path);
     return file;
   }
@@ -1120,10 +1187,12 @@ export class Artifacts {
   ): Promise<ArtifactReadChunkResult> {
     const file = this.#part(this.version(id, version, "html"), path);
     const relative = `${id}/v${version}/${path}`;
-    const key = file.sha256 + ":" + relative;
+    const key = `${file.sha256}:${relative}`;
     const expectedStat = this.#verifiedParts.get(key);
     const { size, contentType } = file;
-    if (offset > size) throw new Refusal("bad_args", "Invalid resource offset");
+    if (offset > size) {
+      throw new Refusal("bad_args", "Invalid resource offset");
+    }
     const nextOffset = Math.min(size, offset + ARTIFACT_CHUNK_BYTES);
     const meta = {
       name: path,
@@ -1145,16 +1214,18 @@ export class Artifacts {
           },
           size,
         );
-        if (chunk.nextOffset !== nextOffset)
+        if (chunk.nextOffset !== nextOffset) {
           throw new Refusal("unreadable", "incomplete package file");
+        }
         return { ...meta, data: chunk.dataBase64 };
       } catch (error) {
         // A new version may have linked the same inode, changing ctime but not the content.
         if (
           !(error instanceof WorkspaceArtifactError) ||
           error.code !== "file_changed"
-        )
+        ) {
           throw new Refusal("unreadable", "could not read artifact file");
+        }
       }
     }
     const { bytes, stat } = await this.#checkedPart(id, version, file);
@@ -1162,7 +1233,9 @@ export class Artifacts {
       this.#verifiedParts.set(key, stat);
       if (this.#verifiedParts.size > 256) {
         const oldest = this.#verifiedParts.keys().next().value;
-        if (oldest !== undefined) this.#verifiedParts.delete(oldest);
+        if (oldest !== undefined) {
+          this.#verifiedParts.delete(oldest);
+        }
       }
     }
     return { ...meta, data: bytes.toString("base64", offset, nextOffset) };
@@ -1196,17 +1269,28 @@ export class Artifacts {
   }
 
   assetOwner(assetId: string): string | undefined {
-    return this.#store.value<string>(
+    return this.#store.readValue(
+      sqlText,
       "SELECT b.artifact_id FROM artifact_asset b JOIN artifact a ON b.artifact_id = a.id WHERE b.id = ? AND a.deleted_at IS NULL",
       assetId,
     );
   }
 
-  async blob(artifactId: string, assetId: string, headOnly = false) {
+  async blob(
+    artifactId: string,
+    assetId: string,
+    headOnly = false,
+  ): Promise<{
+    bytes: Buffer<ArrayBuffer>;
+    size: number;
+    name: string;
+    contentType: string;
+  }> {
     const id = this.#validateId(artifactId);
     return this.#withLock(`write:${id}`, async () => {
-      if (this.assetOwner(assetId) !== id)
+      if (this.assetOwner(assetId) !== id) {
         throw new Refusal("not_found", "no such asset");
+      }
       const { asset, bytes } = await readAssetBytes(
         this.#store,
         this.artifactDir(id),
@@ -1225,12 +1309,14 @@ export class Artifacts {
   }
 
   #checkVersion(id: string, expectedVersion?: number): void {
-    const currentVersion = this.#store.value<number>(
+    const currentVersion = this.#store.readValue(
+      sqlNumber,
       "SELECT current_version FROM artifact WHERE id = ? AND deleted_at IS NULL",
       id,
     );
-    if (currentVersion === undefined)
+    if (currentVersion === undefined) {
       throw new Refusal("not_found", "no such artifact");
+    }
     if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
       throw new Refusal("version_conflict", "the artifact has changed", {
         artifactId: id,
@@ -1246,10 +1332,11 @@ export class Artifacts {
     expectedVersion?: number,
   ): Promise<ArtifactAssetResult> {
     const id = this.#validateId(artifactId);
-    return await this.#withLock(`write:${id}`, async () => {
+    return this.#withLock(`write:${id}`, async () => {
       this.#checkVersion(id, expectedVersion);
-      if (!request || typeof request !== "object")
+      if (!request || typeof request !== "object") {
         throw new Refusal("bad_args", "invalid asset request");
+      }
       try {
         return await handleAsset(
           this.#store,
@@ -1259,7 +1346,9 @@ export class Artifacts {
           this.#now(),
         );
       } catch (error) {
-        if (error instanceof Refusal) throw error;
+        if (error instanceof Refusal) {
+          throw error;
+        }
         throw new Refusal("asset_io", "could not access asset storage");
       }
     });
@@ -1274,15 +1363,21 @@ export class Artifacts {
   > {
     const id = this.#validateId(artifactId);
     const detail = this.get(id);
-    if (detail === undefined) return undefined;
+    if (detail === undefined) {
+      return undefined;
+    }
     const targetVer = version ?? detail.currentVersion;
     const ver = detail.versions.find((entry) => entry.version === targetVer);
-    if (ver === undefined) return undefined;
+    if (ver === undefined) {
+      return undefined;
+    }
     const path = this.filePathOf(id, ver.version, ver.filename);
     try {
       await stat(path);
     } catch (error) {
-      if (noneThere(error)) return undefined;
+      if (noneThere(error)) {
+        return undefined;
+      }
       throw whyNotRead(error);
     }
     return { kind: detail.kind, version: ver, path };
@@ -1336,7 +1431,9 @@ export class Artifacts {
           firstLen - firstRead,
           firstRead,
         );
-        if (bytesRead <= 0) break;
+        if (bytesRead <= 0) {
+          break;
+        }
         firstRead += bytesRead;
       }
       const head = firstBuf.subarray(0, firstRead);
@@ -1358,7 +1455,9 @@ export class Artifacts {
               targetLen - readTotal,
               readTotal,
             );
-            if (bytesRead <= 0) break;
+            if (bytesRead <= 0) {
+              break;
+            }
             readTotal += bytesRead;
           }
           slice = full.subarray(0, readTotal);
@@ -1437,7 +1536,9 @@ export class Artifacts {
           toRead - readTotal,
           safeOffset + readTotal,
         );
-        if (bytesRead <= 0) break;
+        if (bytesRead <= 0) {
+          break;
+        }
         readTotal += bytesRead;
       }
       const nextOffset = safeOffset + readTotal;
@@ -1547,15 +1648,17 @@ export class Artifacts {
       throw new Refusal("not_found", `no such artifact: ${artifactId}`);
     }
     const source = existing.versions.find((row) => row.version === version);
-    if (!source) throw new Refusal("not_found", "no such artifact version");
-    return await this.#withLock(`write:${existing.id}`, () =>
+    if (!source) {
+      throw new Refusal("not_found", "no such artifact version");
+    }
+    return this.#withLock(`write:${existing.id}`, () =>
       this.#writeUnlocked(
         {
           artifactId: existing.id,
           expectedVersion: existing.currentVersion,
           filename: source.filename,
           contentType: source.contentType,
-          summary: summary?.trim() || `Restored from v${version}`,
+          summary: (summary?.trim() ?? "") || `Restored from v${version}`,
           actor,
           conversationId: existing.conversationId,
           taskId: existing.taskId,
@@ -1568,7 +1671,9 @@ export class Artifacts {
 
   softDelete(artifactId: string): boolean {
     const existing = this.get(artifactId);
-    if (existing === undefined) return false;
+    if (existing === undefined) {
+      return false;
+    }
     const now = this.#now();
     this.#store.run(
       "UPDATE artifact SET deleted_at = ?, updated_at = ? WHERE id = ?",
@@ -1616,8 +1721,12 @@ export class Artifacts {
       }
       return parsed as Record<string, unknown>;
     } catch (error) {
-      if (noneThere(error)) return {};
-      if (error instanceof Refusal) throw error;
+      if (noneThere(error)) {
+        return {};
+      }
+      if (error instanceof Refusal) {
+        throw error;
+      }
       throw new Refusal("unreadable", "artifact state file could not be read");
     }
   }
@@ -1677,7 +1786,9 @@ export class Artifacts {
   async kvGet(artifactId: string, key: string): Promise<ArtifactKvGetResult> {
     const checked = this.#checkKvKey(key);
     const entries = await this.#readKvMap(artifactId);
-    if (!Object.hasOwn(entries, checked)) return { found: false };
+    if (!Object.hasOwn(entries, checked)) {
+      return { found: false };
+    }
     return { found: true, value: entries[checked] };
   }
 
@@ -1699,7 +1810,7 @@ export class Artifacts {
         `KV value exceeds ${fileSize(MAX_ARTIFACT_KV_VALUE_BYTES)}`,
       );
     }
-    return await this.#withLock(`write:${id}`, async () => {
+    return this.#withLock(`write:${id}`, async () => {
       const entries = await this.#readKvMap(id, expectedVersion);
       entries[checked] = JSON.parse(serialized) as unknown;
       const kvBytes = await this.#writeKvMap(id, entries);
@@ -1714,7 +1825,7 @@ export class Artifacts {
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
-    return await this.#withLock(`write:${id}`, async () => {
+    return this.#withLock(`write:${id}`, async () => {
       const entries = await this.#readKvMap(id, expectedVersion);
       if (Object.hasOwn(entries, checked)) {
         delete entries[checked];
@@ -1729,7 +1840,7 @@ export class Artifacts {
     expectedVersion?: number,
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
-    return await this.#withLock(`write:${id}`, async () => {
+    return this.#withLock(`write:${id}`, async () => {
       this.#checkVersion(id, expectedVersion);
       const kvBytes = await this.#writeKvMap(id, {});
       return { kvBytes };
@@ -1761,7 +1872,8 @@ export class Artifacts {
     const deletedCut = now - (options.deletedTtlMs ?? DELETED_TTL_MS);
     let cleaned = 0;
 
-    const expired = this.#store.all<{ id: string }>(
+    const expired = this.#store.readAll(
+      rowOf({ id: sqlText }),
       "SELECT id FROM artifact WHERE deleted_at IS NOT NULL AND deleted_at < ?",
       deletedCut,
     );

@@ -42,58 +42,75 @@ export function verifyArtifactHtml(
     message: string,
     severity: ArtifactIssue["severity"] = "warning",
   ): void {
-    if (issues.length >= MAX_ISSUES) return;
+    if (issues.length >= MAX_ISSUES) {
+      return;
+    }
     const detail = message.slice(0, MAX_DETAIL);
-    if (seen.has(detail)) return;
+    if (seen.has(detail)) {
+      return;
+    }
     seen.add(detail);
     issues.push({ code, message: detail, severity });
   }
-  if (!html.trim()) report("empty_page", "HTML is empty", "error");
+  if (!html.trim()) {
+    report("empty_page", "HTML is empty", "error");
+  }
   const paths = new Set([
     version.filename,
     ...(version.files ?? []).map((file) => file.path),
   ]);
   const assets = new Set(assetIds);
   const caps = new Set<string>(version.capabilities);
-  if (caps.has("self")) caps.add("artifact");
-  if (caps.has("artifact")) caps.add("self");
+  if (caps.has("self")) {
+    caps.add("artifact");
+  }
+  if (caps.has("artifact")) {
+    caps.add("self");
+  }
   function checkRef(ref: string): void {
-    if (!ref || /^(?:[?#]|data:|blob:|mailto:|tel:)/i.test(ref)) return;
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(ref)) {
+    if (!ref || /^(?:[?#]|data:|blob:|mailto:|tel:)/iu.test(ref)) {
+      return;
+    }
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/iu.test(ref)) {
       if (
-        !/^https:\/\/(?:cdnjs\.cloudflare\.com\/|cdn\.jsdelivr\.net\/npm\/)/i.test(
+        !/^https:\/\/(?:cdnjs\.cloudflare\.com\/|cdn\.jsdelivr\.net\/npm\/)/iu.test(
           ref,
         )
       ) {
         report(
           "external_url",
-          "External URL outside the sandbox allowlist: " + ref,
+          `External URL outside the sandbox allowlist: ${ref}`,
         );
       }
       return;
     }
-    let path = ref.split(/[?#]/, 1)[0] ?? "";
+    let path = ref.split(/[?#]/u, 1)[0] ?? "";
     try {
       path = decodeURIComponent(path);
     } catch {
-      report("invalid_url", "Malformed URL: " + ref);
+      report("invalid_url", `Malformed URL: ${ref}`);
       return;
     }
-    path = path.replace(/^(?:\.\/|\/)/, "");
-    const local = path.replace(/^(?:a|artifacts)\//, "");
+    path = path.replace(/^(?:\.\/|\/)/u, "");
+    const local = path.replace(/^(?:a|artifacts)\//u, "");
     if (local.startsWith("_blob/")) {
-      if (!assets.has(local.slice(6)))
+      if (!assets.has(local.slice(6))) {
         report("missing_asset", "Missing asset: " + path, "error");
+      }
     } else if (local.startsWith("_libs/")) {
-      if (!artifactLibraryNames.includes(local.slice(6)))
+      if (!artifactLibraryNames.includes(local.slice(6))) {
         report("missing_library", "Unknown offline library: " + path, "error");
-    } else if (!paths.has(path))
+      }
+    } else if (!paths.has(path)) {
       report("missing_file", "Missing file: " + path, "error");
+    }
   }
   const stack: string[] = [];
-  const tag = /<!--|<(\/?)([a-z][\w:-]*)(?=[\s/>])/gi;
+  const tag = /<!--|<(\/?)([a-z][\w:-]*)(?=[\s/>])/giu;
   for (let match = tag.exec(html); match !== null; match = tag.exec(html)) {
-    if (issues.length >= MAX_ISSUES) break;
+    if (issues.length >= MAX_ISSUES) {
+      break;
+    }
     if (match[0] === "<!--") {
       const end = html.indexOf("-->", tag.lastIndex);
       if (end < 0) {
@@ -104,12 +121,16 @@ export function verifyArtifactHtml(
       continue;
     }
     const name = match[2]?.toLowerCase();
-    if (name === undefined) continue;
+    if (name === undefined) {
+      continue;
+    }
     const start = tag.lastIndex;
     let end = start;
     for (; end < html.length; end++) {
       const char = html[end];
-      if (char === ">") break;
+      if (char === ">") {
+        break;
+      }
       if (char === '"' || char === "'") {
         const quote = html.indexOf(char, end + 1);
         if (quote < 0) {
@@ -120,46 +141,56 @@ export function verifyArtifactHtml(
       }
     }
     if (end >= html.length) {
-      report("unclosed_tag", "Unterminated tag: " + name, "error");
+      report("unclosed_tag", `Unterminated tag: ${name}`, "error");
       break;
     }
     tag.lastIndex = end + 1;
-    if (match[1]) {
+    if (match[1] !== undefined && match[1] !== "") {
       while (
         stack.length &&
         stack.at(-1) !== name &&
         OPTIONAL.has(stack.at(-1) ?? "")
-      )
+      ) {
         stack.pop();
-      if (stack.pop() !== name)
+      }
+      if (stack.pop() !== name) {
         report("unbalanced_tag", "Unexpected closing tag: " + name, "error");
+      }
       continue;
     }
     const attrs = html.slice(start, end);
     let type = "";
     for (const attr of attrs.matchAll(
-      /(?:^|\s)([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g,
+      /(?:^|\s)([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gu,
     )) {
       const key = attr[1]?.toLowerCase();
       const value = (attr[2] ?? attr[3] ?? attr[4] ?? "").trim();
-      if (key === "type") type = value.toLowerCase();
-      if (key === "src" || key === "href" || key === "poster") checkRef(value);
+      if (key === "type") {
+        type = value.toLowerCase();
+      }
+      if (key === "src" || key === "href" || key === "poster") {
+        checkRef(value);
+      }
     }
-    if (VOID.has(name) || /\/$/.test(attrs)) continue;
+    if (VOID.has(name) || /\/$/u.test(attrs)) {
+      continue;
+    }
     if (!RAW.has(name)) {
       stack.push(name);
       continue;
     }
-    const close = new RegExp("</" + name + "\\s*>", "ig");
+    const close = new RegExp(`</${name}\\s*>`, "ig");
     close.lastIndex = tag.lastIndex;
     const closing = close.exec(html);
     if (!closing) {
-      report("unbalanced_tag", "Unclosed tag: " + name, "error");
+      report("unbalanced_tag", `Unclosed tag: ${name}`, "error");
       break;
     }
     const body = html.slice(tag.lastIndex, closing.index);
     tag.lastIndex = close.lastIndex;
-    if (name !== "script") continue;
+    if (name !== "script") {
+      continue;
+    }
     if (
       type === "application/json" ||
       type === "application/ld+json" ||
@@ -170,26 +201,28 @@ export function verifyArtifactHtml(
       } catch {
         report(
           "invalid_json_script",
-          "Invalid JSON script at offset " + start,
+          `Invalid JSON script at offset ${start}`,
           "error",
         );
       }
     } else {
       for (const use of body.matchAll(
-        /\bclaude\s*\.\s*use\s*\(\s*["']([\w-]+)["']/g,
+        /\bclaude\s*\.\s*use\s*\(\s*["']([\w-]+)["']/gu,
       )) {
         const cap = use[1] ?? "";
-        if (!caps.has(cap))
+        if (!caps.has(cap)) {
           report(
             "undeclared_capability",
             "Undeclared claude.use capability: " + cap,
           );
+        }
       }
     }
   }
   for (const name of stack) {
-    if (!OPTIONAL.has(name))
+    if (!OPTIONAL.has(name)) {
       report("unbalanced_tag", "Unclosed tag: " + name, "error");
+    }
   }
   return issues;
 }
@@ -202,7 +235,7 @@ export async function verifyArtifact(
     version.artifactId,
     version.version,
   );
-  if (binary || truncated)
+  if (binary || truncated) {
     return [
       {
         severity: "error",
@@ -210,6 +243,7 @@ export async function verifyArtifact(
         message: "Expected a complete UTF-8 page",
       },
     ];
+  }
   const list = text.includes("_blob")
     ? await artifacts.asset(version.artifactId, { action: "list" })
     : undefined;
@@ -231,8 +265,9 @@ interface ViewportReport {
 }
 
 function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return {};
+  }
   return value as Record<string, unknown>;
 }
 
@@ -266,8 +301,9 @@ async function previewViewport(
     targetId,
     flatten: true,
   });
-  if (typeof sessionId !== "string")
+  if (typeof sessionId !== "string") {
     throw new Error("Cannot attach preview guard");
+  }
   const guard = new CdpSession(cdp, sessionId);
   try {
     const compact = (text: string): string =>
@@ -288,10 +324,13 @@ async function previewViewport(
             : destination.startsWith(url));
         if (resourceType === "Document") {
           initial = false;
-          if (!allowed) navigationBlocked = true;
+          if (!allowed) {
+            navigationBlocked = true;
+          }
         }
-        if (!allowed && blocked.length < 16)
+        if (!allowed && blocked.length < 16) {
           blocked.push("Blocked: " + compact(String(destination)));
+        }
         const reply = allowed
           ? guard.sendBypass("Fetch.continueRequest", { requestId })
           : guard.sendBypass("Fetch.failRequest", {
@@ -306,9 +345,14 @@ async function previewViewport(
     await guard.send("Fetch.enable", {
       patterns: [{ urlPattern: "*", requestStage: "Request" }],
     });
-    const result = await tab.navigate(url, { timeoutMs: 8_000 });
-    if (result.effects.loadError || result.url !== url || initial)
+    const result = await tab.navigate(url, { timeoutMs: 8000 });
+    if (
+      (result.effects.loadError !== null && result.effects.loadError !== "") ||
+      result.url !== url ||
+      initial
+    ) {
       throw new Error("Failed to load the restricted preview");
+    }
     await delay(wait, undefined, { signal });
     const { frameTree } = await guard.send("Page.getFrameTree");
     const frame = record(record(frameTree).frame);
@@ -324,8 +368,9 @@ async function previewViewport(
       "Page.createIsolatedWorld",
       { frameId: frame.id, worldName: "artifact-inspection" },
     );
-    if (typeof executionContextId !== "number")
+    if (typeof executionContextId !== "number") {
       throw new Error("Cannot inspect preview frame");
+    }
     const inspection = await guard.send("Runtime.evaluate", {
       expression: INSPECT,
       contextId: executionContextId,
@@ -336,14 +381,15 @@ async function previewViewport(
     if (
       !Array.isArray(info.brokenImages) ||
       typeof info.horizontalOverflow !== "boolean"
-    )
+    ) {
       throw new Error("Cannot inspect preview layout");
+    }
     const png = screenshot
       ? await tab.screenshot({ format: "png" })
       : undefined;
     const errors = tab.console({ level: "error", limit: 32 });
     const failed = (await tab.network()).filter(
-      (entry) => entry.failed || (entry.status ?? 0) >= 400,
+      (entry) => (entry.failed ?? false) || (entry.status ?? 0) >= 400,
     );
     return {
       width,
@@ -358,7 +404,7 @@ async function previewViewport(
         ...failed
           .slice(0, 16)
           .map(
-            (e) => compact(e.url) + " " + (e.status ?? e.errorText ?? "failed"),
+            (e) => `${compact(e.url)} ${e.status ?? e.errorText ?? "failed"}`,
           ),
       ],
       brokenImages: info.brokenImages.map((s: unknown) => compact(String(s))),
@@ -382,7 +428,9 @@ export async function previewArtifact(
   screenshot: boolean,
   signal?: AbortSignal,
 ): Promise<ViewportReport[]> {
-  if (previewBusy) throw new Error("Another preview is running, retry shortly");
+  if (previewBusy) {
+    throw new Error("Another preview is running, retry shortly");
+  }
   previewBusy = true;
   const deadline = AbortSignal.timeout(40_000);
   const abort = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -410,14 +458,16 @@ export async function previewArtifact(
           "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         ],
       },
-      cdpCommandTimeoutMs: 8_000,
-      onEvent(event) {
-        if (event.type === "browserStarted") wsUrl = event.wsUrl;
+      cdpCommandTimeoutMs: 8000,
+      onEvent(event): void {
+        if (event.type === "browserStarted") {
+          wsUrl = event.wsUrl;
+        }
       },
     });
     abort.addEventListener("abort", stop, { once: true });
     await engine.start();
-    cdp = await CdpConnection.connect(wsUrl, { defaultTimeoutMs: 5_000 });
+    cdp = await CdpConnection.connect(wsUrl, { defaultTimeoutMs: 5000 });
     const reports: ViewportReport[] = [];
     for (const width of widths) {
       abort.throwIfAborted();
@@ -450,8 +500,9 @@ export async function previewArtifact(
       await engine?.close();
     } finally {
       previewBusy = false;
-      if (dataDir)
+      if (dataDir !== undefined && dataDir !== "") {
         await rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+      }
     }
   }
 }
