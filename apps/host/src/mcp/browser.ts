@@ -30,7 +30,7 @@ import {
 import { YUKI_BROWSER_MCP_NAME } from "@yuki/runtimes";
 import { toBrowserRefusal, type TaskBrowsers } from "../tasks/browser";
 import type { Owner } from "../tasks/task-workspace";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 export const BROWSER_MCP_SERVER = YUKI_BROWSER_MCP_NAME;
 

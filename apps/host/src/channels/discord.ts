@@ -11,10 +11,15 @@
 import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
-import type { InboundFile } from "./parse";
+import {
+  type InboundFile,
+  ChannelAuthError,
+  ChannelError,
+  discordInbound,
+} from "./parse";
 import type { ChannelRecord } from "./store";
 import { platformBytes, platformFetch } from "./http";
-import { ChannelAuthError, ChannelError, discordInbound } from "./parse";
+
 import { connectSocket, pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
@@ -38,7 +43,7 @@ export async function sendDiscord(
   outbound: Outbound,
   signal: AbortSignal,
 ): Promise<void> {
-  for (const piece of outbound.pieces)
+  for (const piece of outbound.pieces) {
     await post(
       channel,
       outbound.replyTo,
@@ -48,7 +53,10 @@ export async function sendDiscord(
       },
       signal,
     );
-  if (outbound.files.length === 0) return;
+  }
+  if (outbound.files.length === 0) {
+    return;
+  }
   const form = new FormData();
   form.append(
     "payload_json",
@@ -94,14 +102,19 @@ export async function pullDiscord(
   file: InboundFile,
   signal: AbortSignal,
 ): Promise<OutboundFile | undefined> {
-  if (!file.ref.startsWith("https://")) return undefined;
-  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+  if (!file.ref.startsWith("https://")) {
     return undefined;
+  }
+  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES) {
+    return undefined;
+  }
   const headers = { authorization: `Bot ${channel.token}` };
   const bytes =
     (await platformBytes(file.ref, { signal }, MAX_ATTACHMENT_BYTES)) ??
     (await platformBytes(file.ref, { headers, signal }, MAX_ATTACHMENT_BYTES));
-  if (bytes === undefined) return undefined;
+  if (bytes === undefined) {
+    return undefined;
+  }
   return {
     name: file.name,
     contentType: file.contentType ?? "application/octet-stream",
@@ -158,8 +171,9 @@ async function connect(
     token,
   );
   const url = (gateway as { url?: unknown }).url;
-  if (typeof url !== "string")
+  if (typeof url !== "string") {
     throw new ChannelError("Discord did not give a gateway");
+  }
   let sequence: number | null = null;
   return connectSocket({
     url: `${url}?v=10&encoding=json`,
@@ -180,13 +194,17 @@ async function connect(
         s?: number | null;
         d?: unknown;
       };
-      if (typeof frame.s === "number") sequence = frame.s;
+      if (typeof frame.s === "number") {
+        sequence = frame.s;
+      }
       if (frame.op === 10) {
         const interval = (frame.d as { heartbeat_interval?: unknown })
           ?.heartbeat_interval;
         if (typeof interval === "number") {
           // Greeted again, the heartbeat it asks for takes the last one's place.
-          ctx.heartbeat(interval, () => ctx.send({ op: 1, d: sequence }));
+          ctx.heartbeat(interval, () => {
+            ctx.send({ op: 1, d: sequence });
+          });
         }
         ctx.send({
           op: 2,
@@ -212,10 +230,13 @@ async function connect(
         ctx.ready(account);
         return;
       }
-      if (frame.op === 0) onFrame(frame);
+      if (frame.op === 0) {
+        onFrame(frame);
+      }
       // Invalid Session is transient: reconnect. A refused token is close code 4004.
-      if (frame.op === 9)
+      if (frame.op === 9) {
         ctx.fail(new ChannelError("Discord's session was invalidated"));
+      }
     },
   });
 }

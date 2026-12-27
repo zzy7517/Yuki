@@ -5,6 +5,7 @@
  * - For a subtask of an open Worker (Task A -> Task B), routes to parent Task A (`queue`, waking A)
  *   without disturbing the Global Leader, and falls back to the Global Leader once Task A closes.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
@@ -28,7 +29,7 @@ function initGitRepo(dir: string): void {
     ["init", "--quiet", "-b", "main"],
     ["add", "."],
     ["commit", "--quiet", "-m", "Initial"],
-  ])
+  ]) {
     execFileSync(
       "git",
       [
@@ -42,6 +43,7 @@ function initGitRepo(dir: string): void {
       ],
       { encoding: "utf8" },
     );
+  }
 }
 
 const taskDetail = (
@@ -66,16 +68,17 @@ async function waitRun(
         current !== undefined &&
         status === "completed" &&
         current.status === "failed"
-      )
+      ) {
         throw new Error(
           `run #${index} of ${taskId} failed unexpectedly: ${current.error ?? "unknown error"}`,
         );
+      }
       return current?.status === status;
     },
     `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
     20_000,
   );
-  return taskRuns(world, taskId)[index]!;
+  return expectPresent(taskRuns(world, taskId)[index]);
 }
 
 describe("Worker report_to_leader and ask_leader MCP tools", () => {
@@ -95,15 +98,16 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       inputs.push(said.input);
       if (inputs.length === 1) {
         await tools.call("comment_task", { body: "Ordinary progress" });
-        for (const body of ["API verified", "Migration ready"])
+        for (const body of ["API verified", "Migration ready"]) {
           await tools.call("report_to_leader", { body });
+        }
         await Promise.race([
           held,
-          new Promise<void>((resolve) =>
+          new Promise<void>((resolve) => {
             said.signal.addEventListener("abort", () => resolve(), {
               once: true,
-            }),
-          ),
+            });
+          }),
         ]);
       }
       await tools.call("finish_task", { summary: `Delivery ${inputs.length}` });
@@ -224,7 +228,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
     let workerTurnCount = 0;
 
     const turn = async (said: ScriptedTurn) => {
-      const tools = (await toolsOf(said))!;
+      const tools = expectPresent(await toolsOf(said));
       const names = (await tools.names()).sort();
 
       // Task executor turn
@@ -299,7 +303,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
 
       leaderPrompts.push(said.input);
       if (said.input.includes("Keep v1 fallback or drop it?")) {
-        const match = /Worker #(\d+)/.exec(said.input);
+        const match = /Worker #(\d+)/u.exec(said.input);
         await tools.call("comment_task", {
           task: `#${match?.[1] ?? "3"}`,
           body: "Keep v1 fallback for now.",
@@ -321,42 +325,46 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       const worker = await world.agent("Worker", "claude");
 
       // 1. Before configuring Global Leader, Worker calls fail cleanly.
-      const noLeaderTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "No leader task",
-              description: "NO_LEADER_TEST",
-              assignee: worker.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const noLeaderTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "No leader task",
+                description: "NO_LEADER_TEST",
+                assignee: worker.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await world.follow(`tasks.${noLeaderTask.id}`);
       await waitRun(world, noLeaderTask.id, "completed", 0);
       expect(workerResults.noLeaderReport?.refused).toBe(true);
-      expect(workerResults.noLeaderReport?.text).toMatch(/No global Leader/i);
+      expect(workerResults.noLeaderReport?.text).toMatch(/No global Leader/iu);
       expect(workerResults.noLeaderAsk?.refused).toBe(true);
-      expect(workerResults.noLeaderAsk?.text).toMatch(/No global Leader/i);
+      expect(workerResults.noLeaderAsk?.text).toMatch(/No global Leader/iu);
 
       // 2. Check reviewer visibility (free chat + reactToResults).
       await world.call("tasks", "setSettings", { reactToResults: true });
       const { agent: reviewer, conversation: freeChat } =
         await world.freeChat("Reviewer");
-      const reviewTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: freeChat.id,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Review visibility",
-              description: "NO_LEADER_TEST",
-              assignee: worker.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const reviewTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: freeChat.id,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Review visibility",
+                description: "NO_LEADER_TEST",
+                assignee: worker.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       // Make reviewer the creator of reviewTask so reactToResults wakes reviewer.
       world.host.store.run(
         "UPDATE task SET created_by_agent = ? WHERE id = ?",
@@ -392,7 +400,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         conversationId: doorId,
         text: "LIST_LEADER_TOOLS",
       });
-      await world.settled(doorId, sentLeaderTools.replies[0]!.id, "done");
+      await world.settled(
+        doorId,
+        expectPresent(sentLeaderTools.replies[0]).id,
+        "done",
+      );
       expect(toolSnapshots.globalLeader).not.toContain("report_to_leader");
       expect(toolSnapshots.globalLeader).not.toContain("ask_leader");
 
@@ -403,7 +415,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       });
       await world.settled(
         projectChat.id,
-        sentProjectTools.replies[0]!.id,
+        expectPresent(sentProjectTools.replies[0]).id,
         "done",
       );
       expect(toolSnapshots.projectChat).not.toContain("report_to_leader");
@@ -411,19 +423,21 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
 
       // 4. Create a normal task (no parent) and verify report_to_leader + ask_leader wake Global Leader.
       workerTurnCount = 0;
-      const mainTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Payments migration",
-              description: "Check payments schema.",
-              assignee: worker.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const mainTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Payments migration",
+                description: "Check payments schema.",
+                assignee: worker.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       // Fix task number in Leader reply handler by matching actual number dynamically? No: mainTask is #3.
       await world.follow(`tasks.${mainTask.id}`);
       await waitRun(world, mainTask.id, "completed", 0);
@@ -502,7 +516,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
     let childTurns = 0;
 
     const parentTurn = async (said: ScriptedTurn) => {
-      const tools = (await toolsOf(said))!;
+      const tools = expectPresent(await toolsOf(said));
       parentTurns += 1;
       parentInputs.push(said.input);
       if (parentTurns === 1) {
@@ -521,7 +535,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
     };
 
     const childTurn = async (said: ScriptedTurn) => {
-      const tools = (await toolsOf(said))!;
+      const tools = expectPresent(await toolsOf(said));
       childTurns += 1;
       if (childTurns === 1) {
         childResults.reportToParent = await tools.call("report_to_leader", {
@@ -588,19 +602,21 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const parentTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Parent task",
-              description: "Create a subtask and supervise it.",
-              assignee: parentWorker.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const parentTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Parent task",
+                description: "Create a subtask and supervise it.",
+                assignee: parentWorker.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await world.follow(`tasks.${parentTask.id}`);
       await waitRun(world, parentTask.id, "completed", 0);
 
@@ -613,7 +629,9 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       );
       const allTasks =
         section<BoardTaskDetail[]>(world.client, "tasks", "list") ?? [];
-      const childTask = allTasks.find((t) => t.id !== parentTask.id)!;
+      const childTask = expectPresent(
+        allTasks.find((t) => t.id !== parentTask.id),
+      );
       expect(childTask.parentId).toBe(parentTask.id);
       await world.follow(`tasks.${childTask.id}`);
       await waitRun(world, childTask.id, "completed", 0);
@@ -726,11 +744,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
           leaderBusyStarted();
           await Promise.race([
             leaderGate,
-            new Promise<void>((resolve) =>
+            new Promise<void>((resolve) => {
               said.signal.addEventListener("abort", () => resolve(), {
                 once: true,
-              }),
-            ),
+              });
+            }),
           ]);
           said.say("Leader finished busy turn.");
           return;
@@ -741,48 +759,60 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       }
 
       if (said.input.includes("MULTI_A")) {
-        await tools!.call("report_to_leader", { body: "Alpha done." });
-        await tools!.call("finish_task", { summary: "Alpha finished." });
+        await expectPresent(tools).call("report_to_leader", {
+          body: "Alpha done.",
+        });
+        await expectPresent(tools).call("finish_task", {
+          summary: "Alpha finished.",
+        });
         said.say("Alpha done.");
         return;
       }
       if (said.input.includes("MULTI_B")) {
-        await tools!.call("report_to_leader", { body: "Beta done." });
-        await tools!.call("finish_task", { summary: "Beta finished." });
+        await expectPresent(tools).call("report_to_leader", {
+          body: "Beta done.",
+        });
+        await expectPresent(tools).call("finish_task", {
+          summary: "Beta finished.",
+        });
         said.say("Beta done.");
         return;
       }
       if (said.input.includes("SECOND_ROUND_PROMPT")) {
-        await tools!.call("finish_task", { summary: "Round 2 finished." });
+        await expectPresent(tools).call("finish_task", {
+          summary: "Round 2 finished.",
+        });
         said.say("Round 2 done.");
         return;
       }
       if (said.input.includes("STALE_RERUN")) {
-        await tools!.call("report_to_leader", {
+        await expectPresent(tools).call("report_to_leader", {
           body: "Stale round-1 report.",
         });
         said.say("Round 1 done.");
         return;
       }
       if (said.input.includes("WILL_CANCEL")) {
-        await tools!.call("report_to_leader", {
+        await expectPresent(tools).call("report_to_leader", {
           body: "Cancelled task report.",
         });
         said.say("Reported before cancel.");
         return;
       }
       if (said.input.includes("WILL_ARCHIVE")) {
-        await tools!.call("report_to_leader", {
+        await expectPresent(tools).call("report_to_leader", {
           body: "Archived task report.",
         });
         said.say("Reported before archive.");
         return;
       }
       if (said.input.includes("SURVIVOR_WHILE_BUSY")) {
-        await tools!.call("report_to_leader", {
+        await expectPresent(tools).call("report_to_leader", {
           body: "Fresh report while busy.",
         });
-        await tools!.call("finish_task", { summary: "Survivor finished." });
+        await expectPresent(tools).call("finish_task", {
+          summary: "Survivor finished.",
+        });
         said.say("Survivor done.");
       }
     };
@@ -791,7 +821,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       runtimes: registryOf(runtimeOf("claude", turn)),
       leaderReportBatch: {
         batchWindowMs: 250,
-        rateLimitWindowMs: 1_000,
+        rateLimitWindowMs: 1000,
         rateLimitMax: 3,
       },
     });
@@ -906,7 +936,9 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       }
 
       // Wait past the batch window while Leader is still busy: nothing should be delivered yet.
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 400);
+      });
       expect(leaderPrompts).toHaveLength(1);
 
       // Trigger a newer run on staleTask, cancel cancelTask, and archive archiveTask while held.
@@ -920,7 +952,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
 
       // Release busy Leader: once settled, only Survivor's fresh report is delivered!
       releaseLeader();
-      await world.settled(doorId, busySend.replies[0]!.id, "done");
+      await world.settled(
+        doorId,
+        expectPresent(busySend.replies[0]).id,
+        "done",
+      );
       await until(
         () => leaderPrompts.length === 2,
         "held report flushes after busy Leader settles",
@@ -960,17 +996,19 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         said.say("Leader noted.");
         return;
       }
-      await tools!.call("report_to_leader", {
+      await expectPresent(tools).call("report_to_leader", {
         body: "Pending report during shutdown.",
       });
-      await tools!.call("finish_task", { summary: "Done before stop." });
+      await expectPresent(tools).call("finish_task", {
+        summary: "Done before stop.",
+      });
       said.say("Done.");
     };
 
     const world = await World.start({
       runtimes: registryOf(runtimeOf("claude", turn)),
       leaderReportBatch: {
-        batchWindowMs: 5_000,
+        batchWindowMs: 5000,
         rateLimitWindowMs: 60_000,
         rateLimitMax: 3,
       },
@@ -1001,7 +1039,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       await world.follow(`tasks.${task.id}`);
       await waitRun(world, task.id, "completed", 0);
 
@@ -1010,7 +1048,9 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       stopped = true;
       expect(leaderPrompts).toHaveLength(0);
     } finally {
-      if (!stopped) await world.stop();
+      if (!stopped) {
+        await world.stop();
+      }
     }
   }, 20_000);
 
@@ -1033,7 +1073,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
     let mode: "solo" | "mixed" = "solo";
 
     const turn = async (said: ScriptedTurn) => {
-      const tools = (await toolsOf(said))!;
+      const tools = expectPresent(await toolsOf(said));
       const names = await tools.names();
       if (!names.includes("finish_task")) {
         const lastLine = said.input.trimEnd().split("\n").at(-1) ?? "";
@@ -1041,11 +1081,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
           busyTurnStarted();
           await Promise.race([
             busyTurnGate,
-            new Promise<void>((resolve) =>
+            new Promise<void>((resolve) => {
               said.signal.addEventListener("abort", () => resolve(), {
                 once: true,
-              }),
-            ),
+              });
+            }),
           ]);
           if (mode === "solo") {
             const read = await tools.call("get_task", {
@@ -1115,7 +1155,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       runtimes: registryOf(runtimeOf("claude", turn)),
       leaderReportBatch: {
         batchWindowMs: 100,
-        rateLimitWindowMs: 1_000,
+        rateLimitWindowMs: 1000,
         rateLimitMax: 5,
       },
     });
@@ -1149,18 +1189,26 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
           { title: "Alpha", description: "TASK_A_SOLO", assignee: workerA.id },
         ],
       });
-      const taskA = madeA.tasks[0]!;
+      const taskA = expectPresent(madeA.tasks[0]);
       taskANum = taskA.number;
       await world.follow(`tasks.${taskA.id}`);
       await waitRun(world, taskA.id, "completed", 0);
 
       // Let batch window expire while Leader is still busy so the report is queued waiting for settle.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       releaseBusyTurn();
-      await world.settled(doorId, busy1.replies.at(-1)!.id, "done");
+      await world.settled(
+        doorId,
+        expectPresent(busy1.replies.at(-1)).id,
+        "done",
+      );
 
       // Wait briefly past batch window: NO redundant wakeup for #A should fire!
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 350);
+      });
       expect(fullReadA).toContain("Alpha solo final report.");
       expect(fullReadA).toContain("Alpha solo notice.");
       expect(leaderAutoWakePrompts).toHaveLength(0);
@@ -1170,7 +1218,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         conversationId: doorId,
         text: "REREAD_HISTORY_A",
       });
-      await world.settled(doorId, reread.replies.at(-1)!.id, "done");
+      await world.settled(
+        doorId,
+        expectPresent(reread.replies.at(-1)).id,
+        "done",
+      );
       expect(rereadHistoryA).toContain("Alpha solo final report.");
 
       // Scenario 2 (mixed): Leader is busy -> A (round 2), B (report), C (question) enqueue ->
@@ -1195,7 +1247,9 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         status: "in_progress",
       });
       await world.send({
-        conversationId: taskDetail(world, taskA.id)!.executionConversationId!,
+        conversationId: expectPresent(
+          expectPresent(taskDetail(world, taskA.id)).executionConversationId,
+        ),
         text: "TASK_A_ROUND_2",
       });
       const madeBC = await world.call<TaskResults["create"]>(
@@ -1227,9 +1281,15 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       await waitRun(world, taskB.id, "completed", 0);
       await waitRun(world, taskC.id, "completed", 0);
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       releaseBusyTurn();
-      await world.settled(doorId, busy2.replies.at(-1)!.id, "done");
+      await world.settled(
+        doorId,
+        expectPresent(busy2.replies.at(-1)).id,
+        "done",
+      );
 
       await until(
         () => leaderAutoWakePrompts.length === 1,

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { MessageView } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { messageHandoff, projectHandoff } from "../src/conversations/handoff";
@@ -33,8 +34,8 @@ const nameOf = (message: MessageView): string =>
 
 describe("handing a conversation to the agent who just took the seat", () => {
   it("bounds cold-start history to 80 rows and 100k chars while stripping thinking and raw tool payloads", () => {
-    const long = "y".repeat(5_000);
-    const output = "z".repeat(3_000);
+    const long = "y".repeat(5000);
+    const output = "z".repeat(3000);
     const rows = Array.from({ length: 120 }, (_, at) =>
       row({ id: `m${at}`, seq: at + 1, text: `message ${at}` }),
     );
@@ -71,20 +72,22 @@ describe("handing a conversation to the agent who just took the seat", () => {
       nameOf,
     });
     expect(told).toBeDefined();
-    expect(told!.text).toContain("[Earlier chat history omitted]");
-    expect(told!.text).not.toContain("message 0");
-    expect(told!.text).not.toContain("message 39");
-    expect(told!.text).toContain("message 40");
-    expect(told!.text).toContain("message 119");
-    expect(told!.text).toContain("visible progress");
-    expect(told!.text).toContain(long);
-    expect(told!.text).toContain("[Bash] src/index.ts");
-    expect(told!.text).not.toContain("let me look");
-    expect(told!.text).not.toContain("secret top-level thinking");
-    expect(told!.text).not.toContain('{"command":"ls"');
-    expect(told!.text).not.toContain(output);
-    expect(told!.text).toContain("your turn");
-    expect(told!.seen).toBe(121);
+    expect(expectPresent(told).text).toContain(
+      "[Earlier chat history omitted]",
+    );
+    expect(expectPresent(told).text).not.toContain("message 0");
+    expect(expectPresent(told).text).not.toContain("message 39");
+    expect(expectPresent(told).text).toContain("message 40");
+    expect(expectPresent(told).text).toContain("message 119");
+    expect(expectPresent(told).text).toContain("visible progress");
+    expect(expectPresent(told).text).toContain(long);
+    expect(expectPresent(told).text).toContain("[Bash] src/index.ts");
+    expect(expectPresent(told).text).not.toContain("let me look");
+    expect(expectPresent(told).text).not.toContain("secret top-level thinking");
+    expect(expectPresent(told).text).not.toContain('{"command":"ls"');
+    expect(expectPresent(told).text).not.toContain(output);
+    expect(expectPresent(told).text).toContain("your turn");
+    expect(expectPresent(told).seen).toBe(121);
 
     // Character budget caps giant single/multi-row transcripts under 100k chars.
     const hugeTrigger = row({ id: "t-huge", seq: 3, text: "continue" });
@@ -93,17 +96,19 @@ describe("handing a conversation to the agent who just took the seat", () => {
       meName: "Bob",
       rows: [
         row({ id: "h1", seq: 1, text: "a".repeat(60_000) }),
-        row({ id: "h2", seq: 2, text: "start" + "b".repeat(120_000) + "end" }),
+        row({ id: "h2", seq: 2, text: `start${"b".repeat(120_000)}end` }),
         hugeTrigger,
       ],
       trigger: hugeTrigger,
       nameOf,
     });
     expect(huge).toBeDefined();
-    expect(huge!.text.length).toBeLessThanOrEqual(100_000);
-    expect(huge!.text).toContain("[Earlier chat history omitted]");
-    expect(huge!.text).toContain("[Message truncated]");
-    expect(huge!.text).toContain("continue");
+    expect(expectPresent(huge).text.length).toBeLessThanOrEqual(100_000);
+    expect(expectPresent(huge).text).toContain(
+      "[Earlier chat history omitted]",
+    );
+    expect(expectPresent(huge).text).toContain("[Message truncated]");
+    expect(expectPresent(huge).text).toContain("continue");
   });
 
   it("leaves out messages from before a context clear", () => {
@@ -133,9 +138,9 @@ describe("handing a conversation to the agent who just took the seat", () => {
       trigger,
       nameOf,
     });
-    expect(told!.text).toContain("after");
-    expect(told!.text).toContain("fresh");
-    expect(told!.text).not.toContain("old secret");
+    expect(expectPresent(told).text).toContain("after");
+    expect(expectPresent(told).text).toContain("fresh");
+    expect(expectPresent(told).text).not.toContain("old secret");
   });
 
   it("is absent when the new message is the whole conversation", () => {
@@ -181,10 +186,10 @@ it("bounds switch history, omits private tool details, and honors a clear by the
   ];
   const text = projectHandoff(history, true, nameOf);
   expect(text).toContain("Ada: reading\n[Read] alpha.ts\nvisible");
-  expect(text).not.toMatch(/secret|hidden|omitted/);
+  expect(text).not.toMatch(/secret|hidden|omitted/u);
   const long = projectHandoff(
     [
-      row({ id: "a", seq: 1, text: "start" + "a".repeat(120000) + "end" }),
+      row({ id: "a", seq: 1, text: `start${"a".repeat(120000)}end` }),
       row({
         id: "b",
         seq: 2,
@@ -196,6 +201,6 @@ it("bounds switch history, omits private tool details, and honors a clear by the
     false,
     nameOf,
   );
-  expect(long.length).toBeLessThanOrEqual(100000);
-  expect(long).toMatch(/start.*\n.*truncated.*\n.*end/);
+  expect(long.length).toBeLessThanOrEqual(100_000);
+  expect(long).toMatch(/start.*\n.*truncated.*\n.*end/u);
 });

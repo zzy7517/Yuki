@@ -3,6 +3,7 @@
  * opens; Slack's HTTP 200 failures must surface, and a Discord invalid session must reconnect
  * instead of retiring the token.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDiscord } from "../src/channels/discord";
@@ -66,9 +67,9 @@ class FakeSocket extends EventTarget {
   }
   /** What Discord's gateway says first: the heartbeat it wants. */
   hello(): void {
-    queueMicrotask(() =>
-      this.deliver({ op: 10, d: { heartbeat_interval: 60_000 } }),
-    );
+    queueMicrotask(() => {
+      this.deliver({ op: 10, d: { heartbeat_interval: 60_000 } });
+    });
   }
   send(_data: string) {
     this.sends += 1;
@@ -138,7 +139,9 @@ describe("Slack's Web API", () => {
   it("treats ok:false as a failure, and a bad token as auth", async () => {
     const seen: AbortSignal[] = [];
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
-      if (init.signal) seen.push(init.signal);
+      if (init.signal) {
+        seen.push(init.signal);
+      }
       const error = String(_url).includes("connections.open")
         ? "token_revoked"
         : "channel_not_found";
@@ -173,9 +176,9 @@ describe("Slack's Web API", () => {
       "fetch",
       (_url: string, init: RequestInit) =>
         new Promise((_resolve, reject) => {
-          init.signal?.addEventListener("abort", () =>
-            reject(new DOMException("aborted", "AbortError")),
-          );
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
         }),
     );
     const pending = openSlack(channel("slack"), controller.signal);
@@ -195,9 +198,9 @@ describe("Discord's gateway", () => {
     });
     const pending = openDiscord(channel("discord"), controller.signal);
     await until(() => sockets.length === 1);
-    sockets[0]!.hello();
+    expectPresent(sockets[0]).hello();
     const session = await pending;
-    sockets[0]!.deliver({ op: 9, d: false });
+    expectPresent(sockets[0]).deliver({ op: 9, d: false });
     await expect(session.poll("", controller.signal)).rejects.toMatchObject({
       name: "ChannelError",
       message: "Discord's session was invalidated",
@@ -215,12 +218,12 @@ describe("Discord's gateway", () => {
       const controller = new AbortController();
       const pending = openDiscord(channel("discord"), controller.signal);
       await until(() => sockets.length === 1);
-      sockets[0]!.hello();
+      expectPresent(sockets[0]).hello();
       const session = await pending;
       // Greeted a second time, the heartbeat it asks for takes the first one's place.
-      sockets[0]!.hello();
+      expectPresent(sockets[0]).hello();
       // Each greeting is answered, so the second has been had once two were sent.
-      await until(() => sockets[0]!.sends === 2);
+      await until(() => expectPresent(sockets[0]).sends === 2);
       expect(vi.getTimerCount()).toBe(1);
       session.close();
       expect(vi.getTimerCount()).toBe(0);
@@ -239,9 +242,9 @@ describe("DingTalk's stream", () => {
       (_url: string, init: RequestInit) =>
         new Promise((_resolve, reject) => {
           seen = init.signal ?? undefined;
-          init.signal?.addEventListener("abort", () =>
-            reject(new DOMException("aborted", "AbortError")),
-          );
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
         }),
     );
     const pending = openDingtalk(channel("dingtalk"), controller.signal);
@@ -288,7 +291,7 @@ describe("the abort listener a socket leaves on the channel's signal", () => {
       const controller = listen(name);
       const pending = platforms[name].open(channel(name), controller.signal);
       await until(() => sockets.length === 1);
-      sockets[0]!.fire("close");
+      expectPresent(sockets[0]).fire("close");
       await expect(pending).rejects.toBeInstanceOf(ChannelError);
       expect(getEventListeners(controller.signal, "abort")).toEqual([]);
     },
@@ -302,11 +305,14 @@ describe("the abort listener a socket leaves on the channel's signal", () => {
       await until(() => sockets.length === 1);
       // What opens each one: Discord's gateway once greeted (it says READY to what is sent),
       // and the others' sockets saying they are open.
-      if (name === "discord") sockets[0]!.hello();
-      else sockets[0]!.fire("open");
+      if (name === "discord") {
+        expectPresent(sockets[0]).hello();
+      } else {
+        expectPresent(sockets[0]).fire("open");
+      }
       const session = await pending;
       expect(getEventListeners(controller.signal, "abort").length).toBe(1);
-      sockets[0]!.fire("close");
+      expectPresent(sockets[0]).fire("close");
       await expect(session.poll("", controller.signal)).rejects.toBeInstanceOf(
         ChannelError,
       );
@@ -319,9 +325,15 @@ describe("the abort listener a socket leaves on the channel's signal", () => {
 function until(ready: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
     const look = (left: number): void => {
-      if (ready()) resolve();
-      else if (left === 0) reject(new Error("it did not happen"));
-      else void Promise.resolve().then(() => look(left - 1));
+      if (ready()) {
+        resolve();
+      } else if (left === 0) {
+        reject(new Error("it did not happen"));
+      } else {
+        void Promise.resolve().then(() => {
+          look(left - 1);
+        });
+      }
     };
     look(2000);
   });

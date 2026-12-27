@@ -7,6 +7,7 @@
  * Mistral Vibe stands for a runtime no Leader can be opened on: vibe-acp takes no launch
  * argument and offers no way to confine it to the host's tools, so its declaration refuses them.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   defaultRuntimes,
   type Runtime,
@@ -25,7 +26,7 @@ import { Agents, type AgentRecord } from "../src/agents";
 import { applyMigrations, loadMigrations } from "../src/db";
 import { Machines } from "../src/machines";
 import { Projects } from "../src/projects";
-import { Store } from "../src/store";
+import { Store, sqlText, rowOf } from "@yuki/host-core/store";
 import { World, registryOf, runtimeOf } from "./world";
 
 /** A model that says one thing and stops, keeping what it was asked. */
@@ -63,8 +64,9 @@ describe("an agent says whether it can be a Leader", () => {
         pi.runtime,
       ),
     });
-    for (const runtime of ["claude", "codex", "vibe", "pi"])
+    for (const runtime of ["claude", "codex", "vibe", "pi"]) {
       await world.agent(runtime.toUpperCase(), runtime);
+    }
     // A runtime configuration is made for a Worker as for anyone: it says the same.
     const bound = await world.call<{ agent: AgentView }>(
       "agents",
@@ -77,7 +79,7 @@ describe("an agent says whether it can be a Leader", () => {
     expect(
       world
         .agents()
-        .filter((agent) => !agent.runtimeOnly)
+        .filter((agent) => agent.runtimeOnly !== true)
         .map((agent) => [agent.runtime, agent.canLead]),
     ).toEqual([
       ["claude", true],
@@ -114,7 +116,11 @@ describe("an agent says whether it can be a Leader", () => {
     const { project } = await world.project();
     const chat = await world.workerChat(project.id, agent.id);
     const said = await world.send({ conversationId: chat.id, text: "hello" });
-    const reply = await world.settled(chat.id, said.replies[0]!.id, "done");
+    const reply = await world.settled(
+      chat.id,
+      expectPresent(said.replies[0]).id,
+      "done",
+    );
     expect(reply.text).toBe("vibe answers");
     expect(vibe.prompts).toHaveLength(1);
 
@@ -123,14 +129,14 @@ describe("an agent says whether it can be a Leader", () => {
     const { globalLeader } = await world.call<{
       globalLeader: { conversationId: string };
     }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
-    await world.follow("conversations." + globalLeader.conversationId);
+    await world.follow(`conversations.${globalLeader.conversationId}`);
     const toLeader = await world.send({
       conversationId: globalLeader.conversationId,
       text: "hello",
     });
     const refused = await world.settled(
       globalLeader.conversationId,
-      toLeader.replies[0]!.id,
+      expectPresent(toLeader.replies[0]).id,
       "failed",
     );
     expect(refused.text).toBe(
@@ -145,7 +151,7 @@ describe("an agent says whether it can be a Leader", () => {
     });
     const projectReply = await world.settled(
       chat.id,
-      inProject.replies[0]!.id,
+      expectPresent(inProject.replies[0]).id,
       "done",
     );
     expect(projectReply.text).toBe("vibe answers");
@@ -181,7 +187,11 @@ describe("an agent says whether it can be a Leader", () => {
     const { project } = await world.project();
     const chat = await world.workerChat(project.id, worker.id);
     const said = await world.send({ conversationId: chat.id, text: "hello" });
-    const reply = await world.settled(chat.id, said.replies[0]!.id, "done");
+    const reply = await world.settled(
+      chat.id,
+      expectPresent(said.replies[0]).id,
+      "done",
+    );
     expect(reply.text).toBe("vibe answers");
 
     // The default agent, with Claude Code beside it: still nobody's, and not Claude Code's
@@ -337,7 +347,7 @@ describe("an agent says whether it can be a Leader", () => {
           child.stdin.end();
         });
         const lines = reply
-          .split(/\r?\n/)
+          .split(/\r?\n/u)
           .filter(Boolean)
           .map(
             (line) =>
@@ -360,7 +370,7 @@ describe("an agent says whether it can be a Leader", () => {
       }),
       session: async (installation, options, context) => {
         opened.push(options);
-        return await base.session(installation, options, context);
+        return base.session(installation, options, context);
       },
     };
     const httpOnlyCredRefused: Runtime = {
@@ -416,7 +426,7 @@ describe("an agent says whether it can be a Leader", () => {
     });
     const reply = await world.settled(
       globalLeader.conversationId,
-      sent.replies[0]!.id,
+      expectPresent(sent.replies[0]).id,
       "done",
     );
     expect(reply.text).toContain(project.name);
@@ -436,9 +446,11 @@ describe("an agent says whether it can be a Leader", () => {
     }
 
     // Restricted oneshot on Antigravity carries the Leader env marker and no MCP servers.
-    const agentRecord = world.host.store.get<{
-      id: string;
-    }>("SELECT id FROM agent WHERE id = ?", agent.id);
+    const agentRecord = world.host.store.readOne(
+      rowOf({ id: sqlText }),
+      "SELECT id FROM agent WHERE id = ?",
+      agent.id,
+    );
     expect(agentRecord?.id).toBe(agent.id);
     const oneshot = await sessions.oneshot(
       {

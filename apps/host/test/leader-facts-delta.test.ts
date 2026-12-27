@@ -9,6 +9,7 @@
  * - Never advances cursors until `commit()` runs (runtime accepted the turn), stops cursors
  *   ahead of in-flight Worker replies, survives host restarts, and advances on full `get_task`.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type { BoardTaskDetail, TaskResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
@@ -18,7 +19,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { LeaderFactsDelta } from "../src/tasks/leader-facts-delta";
 import { fileURLToPath } from "node:url";
 import { toolsOf } from "./tools";
@@ -153,7 +154,7 @@ describe("LeaderFactsDelta unit behavior", () => {
           id: `t${i}`,
           title: `Task ${i} implementation detail`,
           status: "in_review",
-          updatedAt: now + i * 1_000,
+          updatedAt: now + i * 1000,
         });
         store.run(
           `INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
@@ -162,8 +163,8 @@ describe("LeaderFactsDelta unit behavior", () => {
           chatId,
           `Completed report for task ${i}: ${"summary ".repeat(20)}`,
           JSON.stringify({ taskRole: "executor", taskReport: true }),
-          now + i * 1_000,
-          now + i * 1_000,
+          now + i * 1000,
+          now + i * 1000,
         );
       }
 
@@ -177,13 +178,21 @@ describe("LeaderFactsDelta unit behavior", () => {
       // Turn 1: returns Top-2 newest (#5, #4), defers #3, #2, #1, stays strictly within char budget.
       const first = delta.for({ conversationId: "c-door" });
       expect(first).toBeDefined();
-      expect(first!.count).toBe(2);
-      expect(first!.deferredCount).toBe(3);
-      expect(first!.text.length).toBeLessThanOrEqual(960);
-      expect(first!.text).toContain('title="Task 5 implementation detail"');
-      expect(first!.text).toContain('title="Task 4 implementation detail"');
-      expect(first!.text).not.toContain('title="Task 3 implementation detail"');
-      expect(first!.text).toContain("3 more updated tasks deferred");
+      expect(expectPresent(first).count).toBe(2);
+      expect(expectPresent(first).deferredCount).toBe(3);
+      expect(expectPresent(first).text.length).toBeLessThanOrEqual(960);
+      expect(expectPresent(first).text).toContain(
+        'title="Task 5 implementation detail"',
+      );
+      expect(expectPresent(first).text).toContain(
+        'title="Task 4 implementation detail"',
+      );
+      expect(expectPresent(first).text).not.toContain(
+        'title="Task 3 implementation detail"',
+      );
+      expect(expectPresent(first).text).toContain(
+        "3 more updated tasks deferred",
+      );
 
       // Tight character budget (with higher maxTasks) truncates by chars and keeps deferred cursors unadvanced.
       const tight = new LeaderFactsDelta({
@@ -193,11 +202,15 @@ describe("LeaderFactsDelta unit behavior", () => {
         maxChars: 650,
       }).for({ conversationId: "c-door" });
       expect(tight).toBeDefined();
-      expect(tight!.count).toBe(1);
-      expect(tight!.deferredCount).toBe(4);
-      expect(tight!.text.length).toBeLessThanOrEqual(650);
-      expect(tight!.text).toContain('title="Task 5 implementation detail"');
-      expect(tight!.text).not.toContain('title="Task 4 implementation detail"');
+      expect(expectPresent(tight).count).toBe(1);
+      expect(expectPresent(tight).deferredCount).toBe(4);
+      expect(expectPresent(tight).text.length).toBeLessThanOrEqual(650);
+      expect(expectPresent(tight).text).toContain(
+        'title="Task 5 implementation detail"',
+      );
+      expect(expectPresent(tight).text).not.toContain(
+        'title="Task 4 implementation detail"',
+      );
 
       // Without calling commit() (simulating a failed/aborted turn), nothing advanced.
       const retry = delta.for({ conversationId: "c-door" });
@@ -205,30 +218,36 @@ describe("LeaderFactsDelta unit behavior", () => {
       expect(retry?.text).toContain('title="Task 5 implementation detail"');
 
       // Commit Turn 1 -> Turn 2 picks up #3 and #2 without repeating #5 or #4.
-      first!.commit();
+      expectPresent(first).commit();
       const second = delta.for({ conversationId: "c-door" });
       expect(second).toBeDefined();
-      expect(second!.count).toBe(2);
-      expect(second!.deferredCount).toBe(1);
-      expect(second!.text).toContain('title="Task 3 implementation detail"');
-      expect(second!.text).toContain('title="Task 2 implementation detail"');
-      expect(second!.text).not.toContain(
+      expect(expectPresent(second).count).toBe(2);
+      expect(expectPresent(second).deferredCount).toBe(1);
+      expect(expectPresent(second).text).toContain(
+        'title="Task 3 implementation detail"',
+      );
+      expect(expectPresent(second).text).toContain(
+        'title="Task 2 implementation detail"',
+      );
+      expect(expectPresent(second).text).not.toContain(
         'title="Task 5 implementation detail"',
       );
-      expect(second!.text).not.toContain(
+      expect(expectPresent(second).text).not.toContain(
         'title="Task 4 implementation detail"',
       );
 
       // Commit Turn 2 -> Turn 3 catches up the final deferred task #1.
-      second!.commit();
+      expectPresent(second).commit();
       const third = delta.for({ conversationId: "c-door" });
       expect(third).toBeDefined();
-      expect(third!.count).toBe(1);
-      expect(third!.deferredCount).toBe(0);
-      expect(third!.text).toContain('title="Task 1 implementation detail"');
+      expect(expectPresent(third).count).toBe(1);
+      expect(expectPresent(third).deferredCount).toBe(0);
+      expect(expectPresent(third).text).toContain(
+        'title="Task 1 implementation detail"',
+      );
 
       // Commit Turn 3 -> Turn 4 has nothing left.
-      third!.commit();
+      expectPresent(third).commit();
       expect(delta.for({ conversationId: "c-door" })).toBeUndefined();
     } finally {
       cleanup();
@@ -247,7 +266,7 @@ describe("LeaderFactsDelta unit behavior", () => {
         updatedAt: now,
       });
 
-      const delta = new LeaderFactsDelta({ store, now: () => now + 5_000 });
+      const delta = new LeaderFactsDelta({ store, now: () => now + 5000 });
 
       // Seed baseline on turn 1 (quiet in_progress task produces no text, only baseline cursor).
       const base = delta.for({ conversationId: "c-door" });
@@ -259,15 +278,15 @@ describe("LeaderFactsDelta unit behavior", () => {
         `INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at)
          VALUES ('m2', ?, 2, 'message', 'user', 'Please switch cache to SQLite', 'done', '{}', ?, ?)`,
         chatId,
-        now + 1_000,
-        now + 1_000,
+        now + 1000,
+        now + 1000,
       );
       store.run(
         `INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
          VALUES ('m3', ?, 3, 'message', 'agent', 'a-worker', '', 'working', '{}', ?, ?)`,
         chatId,
-        now + 1_500,
-        now + 1_500,
+        now + 1500,
+        now + 1500,
       );
 
       // Leader turn while seq=3 is still working: surfaces seq=2 user message, cursor stops at seq=2.
@@ -280,7 +299,7 @@ describe("LeaderFactsDelta unit behavior", () => {
       // Now seq=3 finishes streaming -> next Leader turn MUST surface the settled Worker reply!
       store.run(
         `UPDATE message SET status = 'done', text = 'Switched cache to SQLite and verified.', updated_at = ? WHERE id = 'm3'`,
-        now + 2_000,
+        now + 2000,
       );
       const afterDone = delta.for({ conversationId: "c-door" });
       expect(afterDone?.text).toContain(
@@ -293,8 +312,8 @@ describe("LeaderFactsDelta unit behavior", () => {
         `INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
          VALUES ('m4', ?, 4, 'message', 'agent', 'a-leader', 'Looks good, carry on', 'done', '{"taskRole":"leader"}', ?, ?)`,
         chatId,
-        now + 3_000,
-        now + 3_000,
+        now + 3000,
+        now + 3000,
       );
       const leaderOwnComment = delta.for({ conversationId: "c-door" });
       expect(leaderOwnComment?.text ?? "").toBe("");
@@ -303,7 +322,7 @@ describe("LeaderFactsDelta unit behavior", () => {
       // markTaskRead advances cursor so a fresh change read via get_task is not repeated on next turn.
       store.run(
         "UPDATE task SET status = 'blocked', updated_at = ? WHERE id = 't-live'",
-        now + 4_000,
+        now + 4000,
       );
       delta.markTaskRead("c-door", "t-live");
       expect(delta.for({ conversationId: "c-door" })).toBeUndefined();
@@ -311,11 +330,11 @@ describe("LeaderFactsDelta unit behavior", () => {
       // Archiving the entire project excludes even previously-tracked tasks from Global Leader delta.
       store.run(
         "UPDATE project SET archived = 1, updated_at = ? WHERE id = 'p-code'",
-        now + 5_000,
+        now + 5000,
       );
       store.run(
         "UPDATE task SET status = 'done', updated_at = ? WHERE id = 't-live'",
-        now + 5_000,
+        now + 5000,
       );
       expect(delta.for({ conversationId: "c-door" })).toBeUndefined();
     } finally {
@@ -338,7 +357,7 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
       const names = tools ? await tools.names() : [];
       if (names.includes("finish_task")) {
         if (said.input.includes("DIRECT_USER_INSTRUCTION")) {
-          await tools!.call("finish_task", {
+          await expectPresent(tools).call("finish_task", {
             summary: "Applied exponential backoff per direct user guidance.",
             status: "in_review",
           });
@@ -346,7 +365,7 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
           return;
         }
         if (said.input.includes("BLOCKED_FOLLOWUP")) {
-          await tools!.call("finish_task", {
+          await expectPresent(tools).call("finish_task", {
             summary: "Blocked waiting for production API key.",
             status: "blocked",
           });
@@ -368,7 +387,7 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
 
     const askLeader = async (w: World, doorId: string, text: string) => {
       const sent = await w.send({ conversationId: doorId, text });
-      const reply = sent.replies.at(-1)!;
+      const reply = expectPresent(sent.replies.at(-1));
       await w.settled(doorId, reply.id, "done");
       return w.timeline(doorId).find((row) => row.id === reply.id)?.text ?? "";
     };
@@ -398,8 +417,8 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
         },
       ],
     });
-    const taskId = created.tasks[0]!.id;
-    const taskNumber = created.tasks[0]!.number;
+    const taskId = expectPresent(created.tasks[0]).id;
+    const taskNumber = expectPresent(created.tasks[0]).number;
     await world.follow(`tasks.${taskId}`);
     // Consecutive replies can leave the same task status. Wait for the specific run.
     const waitForRun = async (
@@ -428,11 +447,15 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
     const leaderTurnsBeforeDirect = leaderInputs.length;
 
     // User directly opens the Worker's execution chat and gives a new instruction!
-    const execChatId = section<BoardTaskDetail | undefined>(
-      world.client,
-      `tasks.${taskId}`,
-      "task",
-    )!.executionConversationId!;
+    const execChatId = expectPresent(
+      expectPresent(
+        section<BoardTaskDetail | undefined>(
+          world.client,
+          `tasks.${taskId}`,
+          "task",
+        ),
+      ).executionConversationId,
+    );
     await world.send({
       conversationId: execChatId,
       text: "DIRECT_USER_INSTRUCTION: Use exponential backoff instead of fixed delay",

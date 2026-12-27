@@ -4,6 +4,8 @@
  * delivery, machine mismatch refusals, offline SSH host queuing -> reconnect startup, and
  * cross-repository `derivedBase` protection.
  */
+import { sqlText, rowOf, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
@@ -53,7 +55,7 @@ function initGitRepo(dir: string, fileName = "README.md"): void {
     ["init", "--quiet", "-b", "main"],
     ["add", "."],
     ["commit", "--quiet", "-m", "Initial"],
-  ])
+  ]) {
     execFileSync(
       "git",
       [
@@ -67,6 +69,7 @@ function initGitRepo(dir: string, fileName = "README.md"): void {
       ],
       { encoding: "utf8" },
     );
+  }
 }
 
 const taskDetail = (
@@ -87,7 +90,7 @@ async function followTask(
   taskId: string,
 ): Promise<BoardTaskDetail> {
   await world.follow(`tasks.${taskId}`);
-  return taskDetail(world, taskId)!;
+  return expectPresent(taskDetail(world, taskId));
 }
 
 async function waitRun(
@@ -101,7 +104,7 @@ async function waitRun(
     `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
     20_000,
   );
-  return taskRuns(world, taskId)[index]!;
+  return expectPresent(taskRuns(world, taskId)[index]);
 }
 
 /* ---------------------------------------------------------------- unit: guardrails & graph */
@@ -115,7 +118,7 @@ describe("WorkerMessageGuard", () => {
     const rollback = guard.claim("task-a", "task-b", "Check  API   schema", 2);
     expect(() =>
       guard.claim("task-a", "task-b", "Check API schema", 2),
-    ).toThrow(/Duplicate message/);
+    ).toThrow(/Duplicate message/u);
 
     // Rollback releases quota so a failed post does not burn a slot.
     rollback();
@@ -127,7 +130,7 @@ describe("WorkerMessageGuard", () => {
     }
     expect(() =>
       guard.claim("task-a", "task-b", "One too many to B", 2),
-    ).toThrow(/Rate limit reached: too many messages sent to #2/);
+    ).toThrow(/Rate limit reached: too many messages sent to #2/u);
 
     // 3. Per-sender total burst limit across targets.
     for (
@@ -139,7 +142,7 @@ describe("WorkerMessageGuard", () => {
     }
     expect(() =>
       guard.claim("task-a", "task-other-99", "Over sender quota", 99),
-    ).toThrow(/Rate limit reached: too many Worker messages/);
+    ).toThrow(/Rate limit reached: too many Worker messages/u);
 
     // 4. Advance past burst window (but still inside pair window) to test ping-pong pair limit.
     clock += WORKER_MESSAGE_BURST_WINDOW_MS + 1;
@@ -149,10 +152,10 @@ describe("WorkerMessageGuard", () => {
     guard.claim("task-y", "task-x", "Pong 2", 10);
     expect(WORKER_MESSAGE_MAX_PAIR_EXCHANGES).toBe(4);
     expect(() => guard.claim("task-x", "task-y", "Ping 3", 20)).toThrow(
-      /Ping-pong limit reached/,
+      /Ping-pong limit reached/u,
     );
     expect(() => guard.claim("task-y", "task-x", "Pong 3", 10)).toThrow(
-      /Ping-pong limit reached/,
+      /Ping-pong limit reached/u,
     );
 
     // 5. Advance past pair window: pair can exchange messages again.
@@ -171,7 +174,7 @@ describe("WorkerMessageGuard", () => {
     guard.claim("sender-1", "target-1", "Second message", 10);
     expect(() =>
       guard.claim("sender-1", "target-1", "  First   message  ", 10),
-    ).toThrow(/Duplicate message/);
+    ).toThrow(/Duplicate message/u);
 
     // Oversized body (> 16 KiB) is refused immediately.
     expect(() =>
@@ -181,7 +184,7 @@ describe("WorkerMessageGuard", () => {
         "x".repeat(WORKER_MESSAGE_MAX_BODY_BYTES + 1),
         20,
       ),
-    ).toThrow(/too long/i);
+    ).toThrow(/too long/iu);
 
     // Per-target inbound rate limit across distinct senders.
     for (let i = 0; i < WORKER_MESSAGE_MAX_INBOUND_PER_TARGET; i += 1) {
@@ -189,7 +192,7 @@ describe("WorkerMessageGuard", () => {
     }
     expect(() =>
       guard.claim("flood-sender-extra", "victim-target", "One more", 42),
-    ).toThrow(/#42 has received too many messages/);
+    ).toThrow(/#42 has received too many messages/u);
   });
 });
 
@@ -236,7 +239,7 @@ describe("workerRuntime cross-project machine check", () => {
 
     await expect(
       resolve({}, "remote-proj", "local-proposer", "cross_project"),
-    ).rejects.toThrow(/Choose a runtime on the project's machine/);
+    ).rejects.toThrow(/Choose a runtime on the project's machine/u);
   });
 });
 
@@ -487,28 +490,30 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         },
       );
       const [doneT, cancelT, backlogT, archT, planT] = createdHelpers.tasks;
-      doneTaskNumber = doneT!.number;
-      cancelledTaskNumber = cancelT!.number;
-      backlogTaskNumber = backlogT!.number;
-      archivedTaskNumber = archT!.number;
-      planTaskNumber = planT!.number;
+      doneTaskNumber = expectPresent(doneT).number;
+      cancelledTaskNumber = expectPresent(cancelT).number;
+      backlogTaskNumber = expectPresent(backlogT).number;
+      archivedTaskNumber = expectPresent(archT).number;
+      planTaskNumber = expectPresent(planT).number;
       await world.call("tasks", "update", {
-        taskId: doneT!.id,
+        taskId: expectPresent(doneT).id,
         status: "done",
       });
       await world.call("tasks", "update", {
-        taskId: cancelT!.id,
+        taskId: expectPresent(cancelT).id,
         status: "cancelled",
       });
-      await world.call("tasks", "archive", { taskId: archT!.id });
+      await world.call("tasks", "archive", { taskId: expectPresent(archT).id });
 
-      const archProjTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projArchived.id,
-          status: "backlog",
-          tasks: [{ title: "Archived project work", assignee: lin.id }],
-        })
-      ).tasks[0]!;
+      const archProjTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projArchived.id,
+            status: "backlog",
+            tasks: [{ title: "Archived project work", assignee: lin.id }],
+          })
+        ).tasks[0],
+      );
       archivedProjectTaskNumber = archProjTask.number;
       await world.call("projects", "update", {
         projectId: projArchived.id,
@@ -516,35 +521,39 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       });
 
       // Start P2 Worker and hold it mid-turn.
-      const p2Task = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projB.id,
-          tasks: [
-            {
-              title: "Build Beta API",
-              description: "TARGET-P2-WORKER",
-              assignee: lin.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const p2Task = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projB.id,
+            tasks: [
+              {
+                title: "Build Beta API",
+                description: "TARGET-P2-WORKER",
+                assignee: lin.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       p2TaskNumber = p2Task.number;
       await followTask(world, p2Task.id);
       await p2TurnStarted.wait;
 
       // Start P1 Worker while P2 Worker is actively running.
-      const p1Task = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projA.id,
-          tasks: [
-            {
-              title: "Integrate Alpha UI",
-              description: "SOURCE-P1-WORKER",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const p1Task = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projA.id,
+            tasks: [
+              {
+                title: "Integrate Alpha UI",
+                description: "SOURCE-P1-WORKER",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       p1TaskNumber = p1Task.number;
       await followTask(world, p1Task.id);
       await waitRun(world, p1Task.id, "completed", 0);
@@ -552,7 +561,8 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       // Verify P2 was NOT steered/interrupted while running and message is recorded as queued.
       expect(taskRuns(world, p2Task.id)[0]?.status).toBe("running");
       expect(p2Prompts).toHaveLength(1);
-      const queuedMsgRow = world.host.store.get<{ data: string }>(
+      const queuedMsgRow = world.host.store.readOne(
+        rowOf({ data: sqlText }),
         `SELECT m.data FROM message m
            JOIN conversation c ON c.id = m.conversation_id
           WHERE c.task_id = ? AND m.text LIKE '%Need API contract from P2%'
@@ -560,7 +570,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         p2Task.id,
       );
       expect(queuedMsgRow).toBeDefined();
-      const queuedData = JSON.parse(queuedMsgRow!.data) as Record<
+      const queuedData = JSON.parse(expectPresent(queuedMsgRow).data) as Record<
         string,
         unknown
       >;
@@ -575,7 +585,9 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
 
       // Human messages clear reverse-sender block; rolling 5-minute pair cap (4 exchanges) still blocks the 5th exchange.
       const sendHumanToTask = async (taskId: string, text: string) => {
-        const chatId = taskDetail(world, taskId)!.executionConversationId!;
+        const chatId = expectPresent(
+          expectPresent(taskDetail(world, taskId)).executionConversationId,
+        );
         await world.send({ conversationId: chatId, text });
       };
       await world.call("tasks", "update", {
@@ -669,14 +681,14 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(replies.planMsg?.refused).toBe(true);
       expect(replies.archivedProjectGet?.refused).toBe(true);
       expect(replies.dup?.refused).toBe(true);
-      expect(replies.dup?.text).toMatch(/Duplicate message/);
+      expect(replies.dup?.text).toMatch(/Duplicate message/u);
       expect(replies.reverseBlocked?.refused).toBe(true);
-      expect(replies.reverseBlocked?.text).toMatch(/Reverse message_worker/);
+      expect(replies.reverseBlocked?.text).toMatch(/Reverse message_worker/u);
       expect(replies.pong1?.refused).toBe(false);
       expect(replies.ping2?.refused).toBe(false);
       expect(replies.pong2?.refused).toBe(false);
       expect(replies.ping3Blocked?.refused).toBe(true);
-      expect(replies.ping3Blocked?.text).toMatch(/Ping-pong limit reached/);
+      expect(replies.ping3Blocked?.text).toMatch(/Ping-pong limit reached/u);
     } finally {
       p2TurnHolding.open();
       await world.stop();
@@ -737,7 +749,10 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         "createGit",
         { repos: [{ remoteUrl, defaultBranch: "main" }] },
       );
-      const binding = { projectId: project.id, repoId: project.repos![0]!.id };
+      const binding = {
+        projectId: project.id,
+        repoId: expectPresent(expectPresent(project.repos)[0]).id,
+      };
       const local = await world.call<ProjectResults["bindCheckout"]>(
         "projects",
         "bindCheckout",
@@ -761,13 +776,15 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         assignee: string,
         status: "todo" | "backlog",
       ) =>
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            status,
-            tasks: [{ title, assignee }],
-          })
-        ).tasks[0]!;
+        expectPresent(
+          (
+            await world.call<TaskResults["create"]>("tasks", "create", {
+              projectId: project.id,
+              status,
+              tasks: [{ title, assignee }],
+            })
+          ).tasks[0],
+        );
       const parent = await create("Plan", ada.id, "todo");
       await followTask(world, parent.id);
       await until(
@@ -784,8 +801,9 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       ready.open();
       await waitRun(world, parent.id, "completed");
       expect(replies.map((reply) => reply.refused)).toEqual([true, false]);
-      const conversationId = taskDetail(world, parent.id)!
-        .executionConversationId!;
+      const conversationId = expectPresent(
+        expectPresent(taskDetail(world, parent.id)).executionConversationId,
+      );
       await world.follow(`conversations.${conversationId}`);
       const drafts = world
         .timeline(conversationId)
@@ -794,7 +812,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const { task } = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId, messageId: drafts[0]!.id },
+        { conversationId, messageId: expectPresent(drafts[0]).id },
       );
       expect(task).toMatchObject({
         parentId: parent.id,
@@ -805,7 +823,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       ready.open();
       await lab.close();
     }
-  }, 30000);
+  }, 30_000);
 
   it("supports cross-project create_subtask and draft_task in both draft and direct modes without inheriting parent projectId or branch", async () => {
     const toolResults: Record<string, ToolReply> = {};
@@ -867,18 +885,20 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       await world.call("conversations", "setSettings", { adhdMode: true });
       // 1. Direct mode (`createTasksDirectly: true`).
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const parentDirect = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projA.id,
-          tasks: [
-            {
-              title: "Alpha parent direct",
-              description: "DELEGATE-DIRECT",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const parentDirect = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projA.id,
+            tasks: [
+              {
+                title: "Alpha parent direct",
+                description: "DELEGATE-DIRECT",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await followTask(world, parentDirect.id);
       await waitRun(world, parentDirect.id, "completed");
       expect(toolResults.directSub?.refused).toBe(false);
@@ -888,10 +908,12 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(above.children).toHaveLength(1);
       const childDirectInitial = await followTask(
         world,
-        above.children![0]!.taskId,
+        expectPresent(expectPresent(above.children)[0]).taskId,
       );
       await waitRun(world, childDirectInitial.id, "completed");
-      const childDirect = taskDetail(world, childDirectInitial.id)!;
+      const childDirect = expectPresent(
+        taskDetail(world, childDirectInitial.id),
+      );
 
       expect(childPrompt).toContain("i-have-adhd");
       expect(childDirect.parentId).toBe(parentDirect.id);
@@ -902,46 +924,50 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       );
       expect(childDirect.workspace.base).toBeNull();
       // Child worktree lives in beta-repo (has beta.txt, NOT alpha.txt).
-      expect(existsSync(join(childDirect.workspace.path!, "beta.txt"))).toBe(
-        true,
-      );
-      expect(existsSync(join(childDirect.workspace.path!, "alpha.txt"))).toBe(
-        false,
-      );
+      expect(
+        existsSync(join(expectPresent(childDirect.workspace.path), "beta.txt")),
+      ).toBe(true);
+      expect(
+        existsSync(
+          join(expectPresent(childDirect.workspace.path), "alpha.txt"),
+        ),
+      ).toBe(false);
 
       // 2. Draft mode (`createTasksDirectly: false`).
       await world.call("tasks", "setSettings", { createTasksDirectly: false });
-      const parentDraft = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projA.id,
-          tasks: [
-            {
-              title: "Alpha parent draft",
-              description: "DELEGATE-DRAFT",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const parentDraft = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projA.id,
+            tasks: [
+              {
+                title: "Alpha parent draft",
+                description: "DELEGATE-DRAFT",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const parentDraftPage = await followTask(world, parentDraft.id);
       await waitRun(world, parentDraft.id, "completed");
       expect(toolResults.draftSub?.refused).toBe(false);
       expect(toolResults.draftFollowUp?.refused).toBe(false);
 
-      const execChatId = parentDraftPage.executionConversationId!;
+      const execChatId = expectPresent(parentDraftPage.executionConversationId);
       await world.follow(`conversations.${execChatId}`);
       const drafts = world
         .timeline(execChatId)
         .filter((row) => row.kind === "task_draft");
       expect(drafts).toHaveLength(2);
-      expect(drafts[0]!.data).toMatchObject({
+      expect(expectPresent(drafts[0]).data).toMatchObject({
         title: "Backend draft subtask",
         projectId: projB.id,
         parentId: parentDraft.id,
         delegated: true,
         assignee: lin.id,
       });
-      expect(drafts[1]!.data).toMatchObject({
+      expect(expectPresent(drafts[1]).data).toMatchObject({
         title: "Backend follow-up task",
         projectId: projB.id,
         assignee: lin.id,
@@ -952,7 +978,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const confirmedSub = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: execChatId, messageId: drafts[0]!.id },
+        { conversationId: execChatId, messageId: expectPresent(drafts[0]).id },
       );
       expect(confirmedSub.task).toMatchObject({
         parentId: parentDraft.id,
@@ -970,7 +996,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const confirmedFollowUp = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: execChatId, messageId: drafts[1]!.id },
+        { conversationId: execChatId, messageId: expectPresent(drafts[1]).id },
       );
       expect(confirmedFollowUp.task).toMatchObject({
         parentId: parentDraft.id,
@@ -1108,18 +1134,20 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       captainName = captain.name;
 
       // Prepare ask_user blocked task in projB.
-      const askTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projB.id,
-          tasks: [
-            {
-              title: "Waiting on user",
-              description: "ASK-USER-TARGET",
-              assignee: lin.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const askTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projB.id,
+            tasks: [
+              {
+                title: "Waiting on user",
+                description: "ASK-USER-TARGET",
+                assignee: lin.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       askBlockedTaskNum = askTask.number;
       await followTask(world, askTask.id);
       await waitRun(world, askTask.id, "completed", 0);
@@ -1130,13 +1158,15 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       );
 
       // Prepare task whose executor is deleted.
-      const ghostTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projB.id,
-          status: "backlog",
-          tasks: [{ title: "Orphan executor task", assignee: ghost.id }],
-        })
-      ).tasks[0]!;
+      const ghostTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projB.id,
+            status: "backlog",
+            tasks: [{ title: "Orphan executor task", assignee: ghost.id }],
+          })
+        ).tasks[0],
+      );
       deletedExecTaskNum = ghostTask.number;
       await world.call("tasks", "update", {
         taskId: ghostTask.id,
@@ -1145,35 +1175,37 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       world.host.store.run("DELETE FROM agent WHERE id = ?", ghost.id);
 
       // Run main guardrail checker task in projA.
-      const mainTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projA.id,
-          tasks: [
-            {
-              title: "Guardrail checker",
-              description: "CHECK-GUARDRAILS",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const mainTask = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projA.id,
+            tasks: [
+              {
+                title: "Guardrail checker",
+                description: "CHECK-GUARDRAILS",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       projATaskNum = mainTask.number;
       await followTask(world, mainTask.id);
       await waitRun(world, mainTask.id, "completed", 0);
 
       expect(replies.ambiguousAssignee?.refused).toBe(true);
-      expect(replies.ambiguousAssignee?.text).toMatch(/more than one agent/i);
+      expect(replies.ambiguousAssignee?.text).toMatch(/more than one agent/iu);
       if (captainName !== "") {
         expect(replies.systemRoleAssignee?.refused).toBe(true);
-        expect(replies.systemRoleAssignee?.text).toMatch(/ordinary agent/i);
+        expect(replies.systemRoleAssignee?.text).toMatch(/ordinary agent/iu);
       }
       expect(replies.crossProjectBase?.refused).toBe(true);
-      expect(replies.crossProjectBase?.text).toMatch(/different project/i);
+      expect(replies.crossProjectBase?.text).toMatch(/different project/iu);
       expect(replies.oversizedBody?.refused).toBe(true);
-      expect(replies.oversizedBody?.text).toMatch(/too long/i);
+      expect(replies.oversizedBody?.text).toMatch(/too long/iu);
       expect(replies.deletedExecMsg?.refused).toBe(true);
       expect(replies.deletedExecMsg?.text).toMatch(
-        /Choose an open task with a Worker/,
+        /Choose an open task with a Worker/u,
       );
       expect(replies.msgAskBlocked?.refused).toBe(false);
 
@@ -1194,7 +1226,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
             },
           ],
         }),
-      ).rejects.toThrow(/different project/i);
+      ).rejects.toThrow(/different project/iu);
 
       // Depth limit: build a 4-ancestor chain (depth 0 -> 1 -> 2 -> 3 -> 4), then depth 4 tries cross-project create_subtask.
       const chain = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -1213,39 +1245,43 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           },
         ],
       });
-      const d4 = chain.tasks[4]!;
+      const d4 = expectPresent(chain.tasks[4]);
       await world.call("tasks", "update", { taskId: d4.id, status: "todo" });
       await followTask(world, d4.id);
       await waitRun(world, d4.id, "completed", 0);
       expect(replies.depthExceeded?.refused).toBe(true);
-      expect(replies.depthExceeded?.text).toMatch(/depth limit/i);
+      expect(replies.depthExceeded?.text).toMatch(/depth limit/iu);
 
       // Same-project archived check: archive projC while a task runs in it (or before reading a peer).
-      const peerC = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projC.id,
-          status: "backlog",
-          tasks: [{ title: "Peer in C", assignee: ada.id }],
-        })
-      ).tasks[0]!;
+      const peerC = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projC.id,
+            status: "backlog",
+            tasks: [{ title: "Peer in C", assignee: ada.id }],
+          })
+        ).tasks[0],
+      );
       archivedSameProjPeerNum = peerC.number;
       await world.call("tasks", "update", {
         taskId: peerC.id,
         status: "blocked",
       });
-      const runnerC = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: projC.id,
-          status: "backlog",
-          tasks: [
-            {
-              title: "Runner in C",
-              description: "ARCHIVED-SAME-PROJECT",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const runnerC = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: projC.id,
+            status: "backlog",
+            tasks: [
+              {
+                title: "Runner in C",
+                description: "ARCHIVED-SAME-PROJECT",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await world.call("projects", "update", {
         projectId: projC.id,
         archived: true,
@@ -1380,42 +1416,46 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       remoteAgentName = far.name;
 
       // Start an open Worker on SSH Host B first so Host A can discover and message it.
-      const remoteExisting = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: remoteProject.id,
-          tasks: [
-            {
-              title: "Remote service daemon",
-              description: "Run on SSH host.",
-              assignee: far.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const remoteExisting = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: remoteProject.id,
+            tasks: [
+              {
+                title: "Remote service daemon",
+                description: "Run on SSH host.",
+                assignee: far.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       remoteTaskNumber = remoteExisting.number;
       await sshRunIs(world, remoteExisting.id, "completed");
 
       // Direct mode: Host A Worker discovers, messages, hits mismatch guardrails, and delegates subtask to Host B.
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const localParent = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: localProject.id,
-          tasks: [
-            {
-              title: "Local coordinator",
-              description: "SSH-COORDINATE-DIRECT",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const localParent = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: localProject.id,
+            tasks: [
+              {
+                title: "Local coordinator",
+                description: "SSH-COORDINATE-DIRECT",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await followTask(world, localParent.id);
       await waitRun(world, localParent.id, "completed");
 
       // 1. Cross-host discovery assertions.
       expect(replies.projects?.refused).toBe(false);
       expect(replies.projects?.text).toMatch(
-        /remote-svc, .*, on gpu-box \(online\)/,
+        /remote-svc, .*, on gpu-box \(online\)/u,
       );
       expect(replies.projects?.text).not.toContain("Worker runtimes:");
       expect(replies.projects?.text).not.toContain("default runtime");
@@ -1447,7 +1487,8 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       await until(
         () =>
           world.host.store
-            .all<{ text: string }>(
+            .readAll(
+              rowOf({ text: sqlText }),
               "SELECT m.text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.task_id = ?",
               remoteExisting.id,
             )
@@ -1477,7 +1518,9 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       const localParentDetail = await followTask(world, localParent.id);
       expect(localParentDetail.runsWithChildren).toBe(true);
       expect(localParentDetail.children).toHaveLength(1);
-      const remoteChildId = localParentDetail.children![0]!.taskId;
+      const remoteChildId = expectPresent(
+        expectPresent(localParentDetail.children)[0],
+      ).taskId;
       const remoteChildRun = await sshRunIs(world, remoteChildId, "completed");
       expect(remoteChildRun).toMatchObject({ error: null, reported: 1 });
       const remoteChildDetail = await followTask(world, remoteChildId);
@@ -1487,22 +1530,26 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       expect(remoteChildDetail.workspace.path).toContain(
         join(lab.home, ".yuki-remote", "worktrees"),
       );
-      expect(existsSync(remoteChildDetail.workspace.path!)).toBe(true);
+      expect(existsSync(expectPresent(remoteChildDetail.workspace.path))).toBe(
+        true,
+      );
 
       // 5. Draft mode (`createTasksDirectly: false`) across SSH hosts.
       await world.call("tasks", "setSettings", { createTasksDirectly: false });
-      const draftParent = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: localProject.id,
-          tasks: [
-            {
-              title: "Local drafter",
-              description: "SSH-DRAFT-CHECK",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const draftParent = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: localProject.id,
+            tasks: [
+              {
+                title: "Local drafter",
+                description: "SSH-DRAFT-CHECK",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const draftParentPage = await followTask(world, draftParent.id);
       await waitRun(world, draftParent.id, "completed");
       expect(replies.remoteImplicitRefused?.refused).toBe(true);
@@ -1511,13 +1558,13 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       );
       expect(replies.remoteDraft?.refused).toBe(false);
 
-      const execChatId = draftParentPage.executionConversationId!;
+      const execChatId = expectPresent(draftParentPage.executionConversationId);
       await world.follow(`conversations.${execChatId}`);
       const draftRow = world
         .timeline(execChatId)
         .find((row) => row.kind === "task_draft");
       expect(draftRow).toBeDefined();
-      expect(draftRow!.data).toMatchObject({
+      expect(expectPresent(draftRow).data).toMatchObject({
         title: "Remote draft via remote agent",
         projectId: remoteProject.id,
         assignee: far.id,
@@ -1527,7 +1574,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       await refused(
         world.call("tasks", "confirmDraft", {
           conversationId: execChatId,
-          messageId: draftRow!.id,
+          messageId: expectPresent(draftRow).id,
           edits: { assignee: ada.id },
         }),
         "agent_other_machine",
@@ -1537,7 +1584,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: execChatId, messageId: draftRow!.id },
+        { conversationId: execChatId, messageId: expectPresent(draftRow).id },
       );
       expect(confirmed.task.projectId).toBe(remoteProject.id);
       expect(confirmed.task.assigneeAgentId).toBe(far.id);
@@ -1594,22 +1641,26 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       remoteAgentName = far.name;
 
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const parent = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: localProject.id,
-          tasks: [
-            {
-              title: "Local parent",
-              description: "Create backlog child on remote.",
-              assignee: ada.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const parent = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: localProject.id,
+            tasks: [
+              {
+                title: "Local parent",
+                description: "Create backlog child on remote.",
+                assignee: ada.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await followTask(world, parent.id);
       await waitRun(world, parent.id, "completed");
       const parentDetail = await followTask(world, parent.id);
-      const childId = parentDetail.children![0]!.taskId;
+      const childId = expectPresent(
+        expectPresent(parentDetail.children)[0],
+      ).taskId;
       const childPage = await followTask(world, childId);
       expect(childPage).toMatchObject({
         parentId: parent.id,
@@ -1624,7 +1675,8 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
 
       await until(
         () =>
-          world.host.store.value<string | null>(
+          world.host.store.readValue(
+            sqlNullableText,
             "SELECT queue_reason FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
             childId,
           ) === "machine_offline",
@@ -1641,7 +1693,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       expect(after.workspace.path).toContain(
         join(lab.home, ".yuki-remote", "worktrees"),
       );
-      expect(existsSync(after.workspace.path!)).toBe(true);
+      expect(existsSync(expectPresent(after.workspace.path))).toBe(true);
     } finally {
       await close();
     }

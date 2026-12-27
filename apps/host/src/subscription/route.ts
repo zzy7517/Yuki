@@ -38,7 +38,9 @@ export function subscriptionRoute({
       ),
     magpie: {
       enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
-      set: (id, on) => settings.set(`subscription.magpie.${id}`, on),
+      set: (id, on) => {
+        settings.set(`subscription.magpie.${id}`, on);
+      },
       read: async (id, enabled) =>
         id === primaryId
           ? magpieCards(enabled)
@@ -54,7 +56,9 @@ export function subscriptionRoute({
       if (machineId !== primaryId) {
         try {
           const remote = ssh.requireRuntimes(machineId);
-          if (!remote.get(source)) return { kind: "no_reader" };
+          if (!remote.get(source)) {
+            return { kind: "no_reader" };
+          }
           if (
             profile !== undefined &&
             !remote.hasCapability("runtime.profilePrepare")
@@ -81,7 +85,7 @@ export function subscriptionRoute({
                     },
                   }),
             },
-            timeoutMs + 5_000,
+            timeoutMs + 5000,
           );
         } catch {
           // Never fall back to local credentials for a remote account.
@@ -89,19 +93,21 @@ export function subscriptionRoute({
         }
       }
       const runtime = runtimes.seats.get(source)?.runtime;
-      if (runtime === undefined) return { kind: "no_reader" };
+      if (runtime === undefined) {
+        return { kind: "no_reader" };
+      }
       if (profile !== undefined) {
         const prepared = await runtimeProfiles.prepareLocal(profile, {
           syncSharedAssets: false,
           scrubProcessInjection: true,
         });
-        return await accountUsageOf(runtime, {
+        return accountUsageOf(runtime, {
           timeoutMs,
           env: prepared.env,
           isolatedProfile: true,
         });
       }
-      return await accountUsageOf(runtime, { timeoutMs });
+      return accountUsageOf(runtime, { timeoutMs });
     },
   };
 }

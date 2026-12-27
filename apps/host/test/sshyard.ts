@@ -14,6 +14,7 @@
  * this machine's under the scratch home, started by the scripts as on any machine. `close` ends
  * it after the host is stopped, so that nothing of a test's is left running.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ProjectResults,
   SshConnection,
@@ -38,8 +39,14 @@ import { fileURLToPath } from "node:url";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { type NodeOptions, sha256Of } from "../src/ssh/node-runtime";
 import type { Timings } from "../src/ssh/connection";
-import { section, until, type WorldOptions } from "./world";
-import { CLAUDE, registryOf, World } from "./world";
+import {
+  section,
+  until,
+  type WorldOptions,
+  CLAUDE,
+  registryOf,
+  World,
+} from "./world";
 
 /**
  * Another build of the program, as a later one of the host's is sent: the build of this checkout
@@ -67,13 +74,15 @@ export async function anotherBuild() {
     another,
     /** What a connection is given to put there: the first build once, the other ever after. */
     bundle: async (): Promise<RemoteBundle> => (sent++ === 0 ? first : another),
-    close: () => rmSync(dir, { recursive: true, force: true }),
+    close: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
 
 /** A path as a regular expression matches it literally. */
 export const escapeRegExp = (text: string): string =>
-  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
 
 /** What an ssh was told of asking, through its environment. */
 export interface Told {
@@ -134,7 +143,7 @@ export const SHORT: Timings = {
   stableMs: 150,
   askMs: 400,
   pollMs: 10,
-  readyMs: 2_000,
+  readyMs: 2000,
 };
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
@@ -344,8 +353,12 @@ await main();
       let most = 0;
       try {
         for (const line of readFileSync(times, "utf8").split("\n")) {
-          if (line.startsWith("s ")) now += 1;
-          if (line.startsWith("e ")) now -= 1;
+          if (line.startsWith("s ")) {
+            now += 1;
+          }
+          if (line.startsWith("e ")) {
+            now -= 1;
+          }
           most = Math.max(most, now);
         }
       } catch {
@@ -375,8 +388,12 @@ await main();
       }
     },
     /** Have every master that is up end as a dropped connection does. */
-    drop: (stderr = "Connection to lab closed by remote host.\n", code = 255) =>
-      writeFileSync(dropFile, JSON.stringify({ stderr, code })),
+    drop: (
+      stderr = "Connection to lab closed by remote host.\n",
+      code = 255,
+    ) => {
+      writeFileSync(dropFile, JSON.stringify({ stderr, code }));
+    },
     /** What the fake does from now on. */
     plan(next: Plan): void {
       writeFileSync(plan, JSON.stringify(next));
@@ -468,7 +485,7 @@ export async function yard(
       // no `known_hosts` at all.
       args: ["-F", join(ssh.configDir, "config")],
       configDir: ssh.configDir,
-      runMs: options.runMs ?? 1_500,
+      runMs: options.runMs ?? 1500,
       ...(options.resolveMs === undefined
         ? {}
         : { resolveMs: options.resolveMs }),
@@ -479,7 +496,7 @@ export async function yard(
       remote: {
         daemonArgs: [
           "--no-login-shell",
-          ...(options.retainBytes
+          ...(options.retainBytes !== undefined && Boolean(options.retainBytes)
             ? ["--retain-bytes", String(options.retainBytes)]
             : []),
           "--idle-ms",
@@ -505,9 +522,9 @@ export async function yard(
         pollMs: 20,
         startMs: 15_000,
         remote: {
-          sentinelMs: 5_000,
+          sentinelMs: 5000,
           keepaliveMs: 200,
-          timeoutMs: 3_000,
+          timeoutMs: 3000,
           requestMs: 10_000,
         },
         ...(options.node === undefined ? {} : { node: options.node }),
@@ -576,27 +593,34 @@ export async function yard(
       () => connection(hostId)?.status === status,
       `the connection to be ${status} (it reads ${connection(hostId)?.status})`,
     );
-    return connection(hostId)!;
+    return expectPresent(connection(hostId));
   };
   /** The remote program put on the "host" by a connection, if a test left it running: ended, as a daemon ends. */
   const stopDaemon = async (): Promise<void> => {
     const pidFile = join(home, ".yuki-remote", "run", "agent-1.pid");
     // Nothing was ever put there: no daemon to stop. Something was, and no pid file is there
     // yet: a daemon the host was starting as the test ended writes one a moment after it is up.
-    if (!existsSync(join(home, ".yuki-remote"))) return;
+    if (!existsSync(join(home, ".yuki-remote"))) {
+      return;
+    }
     for (
-      const end = Date.now() + 3_000;
+      const end = Date.now() + 3000;
       !existsSync(pidFile) && Date.now() < end;
-    )
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    if (!existsSync(pidFile)) return;
+    ) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    }
+    if (!existsSync(pidFile)) {
+      return;
+    }
     const pid = Number(readFileSync(pidFile, "utf8").split(" ")[0]);
     try {
       process.kill(pid, "SIGTERM");
     } catch {
       return;
     }
-    const end = Date.now() + 5_000;
+    const end = Date.now() + 5000;
     while (Date.now() < end) {
       let living = true;
       try {
@@ -604,8 +628,12 @@ export async function yard(
       } catch {
         living = false;
       }
-      if (!living) return;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (!living) {
+        return;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
     }
     try {
       process.kill(pid, "SIGKILL");
@@ -616,7 +644,9 @@ export async function yard(
   const close = async () => {
     // Every host started here, the one a test moved to with `again` too: its connection to the
     // "host" would else outlive the test.
-    for (const one of worlds) await one.stop();
+    for (const one of worlds) {
+      await one.stop();
+    }
     await stopDaemon();
     rmSync(dir, { recursive: true, force: true });
   };

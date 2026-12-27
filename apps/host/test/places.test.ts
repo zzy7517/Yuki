@@ -4,6 +4,7 @@
  * progress is published until it is done. The repository cloned is real git, in a temporary
  * directory.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   CloneView,
   MachinePlaceResults,
@@ -221,7 +222,7 @@ describe("places", () => {
       await expect(
         world.call("places", "resolve", { path: `/${"a".repeat(300)}` }),
       ).rejects.toMatchObject({
-        message: expect.stringMatching(/^places: other: ENAMETOOLONG/),
+        message: expect.stringMatching(/^places: other: ENAMETOOLONG/u),
         problem: {
           code: "other",
           params: { detail: expect.stringContaining("ENAMETOOLONG") },
@@ -284,7 +285,9 @@ describe("places", () => {
           ),
         "the clone to end",
       );
-      const ended = clones().find((one) => one.id === started.clone.id)!;
+      const ended = expectPresent(
+        clones().find((one) => one.id === started.clone.id),
+      );
       expect(ended.status).toBe("done");
       expect(ended.failure).toBeNull();
       expect(existsSync(join(parent, "toolkit", "README.md"))).toBe(true);
@@ -307,7 +310,7 @@ describe("places", () => {
       const parent = join(world.dataDir, "clones");
       mkdirSync(parent, { recursive: true });
       // The name asked for is one folder inside the parent: never a way out of it.
-      for (const name of ["../out", "a/b", "a\\b", "..", "."])
+      for (const name of ["../out", "a/b", String.raw`a\b`, "..", "."]) {
         await refused(
           world.call("places", "clone", {
             url: "https://example.com/a/toolkit.git",
@@ -316,6 +319,7 @@ describe("places", () => {
           }),
           "invalid",
         );
+      }
       expect(existsSync(join(world.dataDir, "out"))).toBe(false);
       // A remote helper is no repository: git would be told to run a program.
       await refused(
@@ -353,16 +357,20 @@ describe("places", () => {
       await world.call("places", "remember", { path: a });
       await world.call("places", "remember", { path: b });
       // Using `a` again puts it first.
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5);
+      });
       await world.call("places", "remember", { path: a });
       const kept = recent();
       expect(kept.map((one) => one.path)).toEqual([a, b]);
       expect(kept[0]).toMatchObject({
         projectId: project.id,
-        machineId: kept[0]!.machineId,
+        machineId: expectPresent(kept[0]).machineId,
       });
-      expect(kept[0]!.parent?.path).toBe(world.dataDir);
-      expect(kept[0]!.usedAt).toBeGreaterThanOrEqual(kept[1]!.usedAt);
+      expect(expectPresent(kept[0]).parent?.path).toBe(world.dataDir);
+      expect(expectPresent(kept[0]).usedAt).toBeGreaterThanOrEqual(
+        expectPresent(kept[1]).usedAt,
+      );
       // A project made but never used here still counts, from when it was made.
       const { project: later } = await world.project(join(world.dataDir, "c"));
       expect(recent().map((one) => one.path)).toContain(

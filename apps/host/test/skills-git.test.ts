@@ -3,6 +3,7 @@
  * repository, bringing in what it has now, and every way an address is refused before anything
  * is fetched from it. The repository is a real one made with git, reached by a `file://` address.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   lstatSync,
@@ -17,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAddress } from "@yuki/machine-library/skills/git-source";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   agent,
   file,
@@ -104,7 +105,7 @@ function redescribe(repo: string, description: string, subPath = ""): void {
   writeFileSync(
     file,
     readFileSync(file, "utf8").replace(
-      /^description: .*$/m,
+      /^description: .*$/mu,
       `description: ${description}`,
     ),
   );
@@ -209,7 +210,9 @@ describe("an address", () => {
       try {
         parseAddress(address, base, given);
       } catch (error) {
-        if (error instanceof Refusal) return error.problem;
+        if (error instanceof Refusal) {
+          return error.problem;
+        }
         throw error;
       }
       throw new Error(`${address} was taken for an address`);
@@ -226,22 +229,26 @@ describe("an address", () => {
       "fd::3",
       "file::/x",
       "git::x",
-    ])
+    ]) {
       expect(why(address), address).toMatchObject({
         code: "gitAddress",
-        params: { detail: expect.stringMatching(/transports?|runs a command/) },
+        params: {
+          detail: expect.stringMatching(/transports?|runs a command/u),
+        },
       });
+    }
     // A password, in either way of writing one.
     for (const address of [
       "https://user:secret@github.com/o/r",
       "ssh://user:secret@github.com/o/r",
       "https://user:secret@github.com/o/r/tree/main/x",
       "user:secret@github.com:o/r",
-    ])
+    ]) {
       expect(why(address), address).toMatchObject({
         code: "gitAddress",
         params: { detail: expect.stringContaining("password") },
       });
+    }
     expect(why("   ")).toMatchObject({
       code: "gitAddress",
       params: { detail: expect.any(String) },
@@ -375,7 +382,7 @@ describe("a skill fetched from git", () => {
             code: "noSkill",
             params: {
               path: `${local(repo)}/skills`,
-              detail: expect.stringMatching(/\bone\b.*\btwo\/deep\b/),
+              detail: expect.stringMatching(/\bone\b.*\btwo\/deep\b/u),
             },
           });
           const none = await refused(
@@ -385,7 +392,7 @@ describe("a skill fetched from git", () => {
             code: "noSkill",
             params: {
               path: "owner/collection",
-              detail: expect.stringMatching(/skills\/one/),
+              detail: expect.stringMatching(/skills\/one/u),
             },
           });
           expect(w.list().map((one) => one.name)).toEqual([
@@ -435,7 +442,7 @@ describe("a skill fetched from git", () => {
         code: "gitFailed",
         params: {
           detail: expect.stringMatching(
-            /does not appear to be a git repository/,
+            /does not appear to be a git repository/u,
           ),
         },
       });
@@ -454,7 +461,7 @@ describe("a skill fetched from git", () => {
       expect(missing).toMatchObject({
         code: "gitFailed",
         detail: expect.stringMatching(
-          /couldn't find remote ref|no such|not found/,
+          /couldn't find remote ref|no such|not found/u,
         ),
       });
       expect(w.list()).toEqual([]);
@@ -481,14 +488,14 @@ describe("a skill fetched from git", () => {
       const transport = await refused(
         client.call("add", { source: "git", url: "ext::sh -c id" }),
       );
-      expect(transport.detail).toMatch(/run a command/);
+      expect(transport.detail).toMatch(/run a command/u);
       const password = await refused(
         client.call("add", {
           source: "git",
           url: "https://user:secret@github.com/o/r",
         }),
       );
-      expect(password.detail).toMatch(/password/);
+      expect(password.detail).toMatch(/password/u);
       expect(password.message).not.toContain("secret");
       // Nothing was asked of git for any of them: no folder was made to fetch into.
       expect(fetchesLeft(w)).toEqual([]);
@@ -592,7 +599,7 @@ describe("a look at the repository", () => {
           .skill.update,
       ).toEqual({
         state: "failed",
-        note: expect.stringMatching(/does not appear to be a git repository/),
+        note: expect.stringMatching(/does not appear to be a git repository/u),
       });
       const fromFolder = await client.call<{ skill: Skill }>("add", {
         source: "folder",
@@ -697,11 +704,16 @@ describe("an update brought in", () => {
         edited: false,
       });
       expect(w.backups()).toEqual([
-        expect.stringMatching(/-library-from-git$/),
+        expect.stringMatching(/-library-from-git$/u),
       ]);
       expect(
         readFileSync(
-          join(w.dataDir, "skill-backups", w.backups()[0]!, "SKILL.md"),
+          join(
+            w.dataDir,
+            "skill-backups",
+            expectPresent(w.backups()[0]),
+            "SKILL.md",
+          ),
           "utf8",
         ),
       ).toBe(mine);
@@ -730,11 +742,16 @@ describe("an update brought in", () => {
         ).toEqual({ id: skill.id });
         // The copy that was there is kept, as every copy taken away is.
         expect(w.backups()).toEqual([
-          expect.stringMatching(/-claude-from-git$/),
+          expect.stringMatching(/-claude-from-git$/u),
         ]);
         expect(
           readFileSync(
-            join(w.dataDir, "skill-backups", w.backups()[0]!, "SKILL.md"),
+            join(
+              w.dataDir,
+              "skill-backups",
+              expectPresent(w.backups()[0]),
+              "SKILL.md",
+            ),
             "utf8",
           ),
         ).toContain("description: came from git");

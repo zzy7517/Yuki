@@ -1,10 +1,11 @@
+import { clientHello, type ServerFrame } from "@yuki/client-wire-proto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ServerFrame } from "@yuki/client-wire-proto";
-import { workspaceFile } from "@yuki/remote/workspace-file";
+
+import { workspaceFile } from "@yuki/reposcan/workspace-file";
 import {
   DIFF_LINES_MAX,
   diffBatchKey,
@@ -13,13 +14,13 @@ import {
   workspaceDiffBatch,
   workspaceStatus,
   type WorkspaceOpsDeps,
-} from "@yuki/remote/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 import type { Machine } from "../src/machine-work";
 import { createConnection } from "../src/pipe/connection";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
 import { gitHere } from "../src/tasks/workspace";
-import { op } from "../src/wire";
+import { op } from "@yuki/host-core/wire";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -91,7 +92,11 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     };
     return {
       workspace: (opReq: Parameters<typeof workspaceFile>[0]) => {
-        rpcLog.push(opReq.path ? "workspace.file" : "workspace.root");
+        rpcLog.push(
+          opReq.path !== undefined && opReq.path !== ""
+            ? "workspace.file"
+            : "workspace.root",
+        );
         return workspaceFile(opReq);
       },
       workspaceStatus: (req: Parameters<typeof workspaceStatus>[0]) => {
@@ -107,7 +112,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
         return workspaceDiffBatch(req, opsDeps);
       },
       git: async (args: readonly string[], cwd: string, what: string) => {
-        rpcLog.push("git.run:" + args.join(" "));
+        rpcLog.push(`git.run:${args.join(" ")}`);
         return localGit(args, cwd, what);
       },
     } as unknown as Machine;
@@ -200,7 +205,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     git(work, "add", "binary.bin");
     writeFileSync(
       join(work, "a.ts"),
-      "x".repeat(LINE_CHARS_MAX + 1) + "\n" + "y\n".repeat(DIFF_LINES_MAX),
+      `${"x".repeat(LINE_CHARS_MAX + 1)}\n${"y\n".repeat(DIFF_LINES_MAX)}`,
     );
     // Three index stages represent an unresolved merge, without relying on a merge driver.
     const blobs = [
@@ -301,9 +306,15 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
 
     const replies: ServerFrame[] = [];
     const conn = createConnection(
-      { id: 1, send: (frame) => replies.push(frame) },
+      {
+        id: 1,
+        send: (frame) => {
+          replies.push(frame);
+        },
+      },
       { wire, mounted: () => [] },
     );
+    await conn.handle(clientHello());
 
     // Fire slow status first, then fast file on the same socket.
     const slowStatus = conn.handle(
@@ -504,9 +515,15 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
 
     const replies: ServerFrame[] = [];
     const conn = createConnection(
-      { id: 1, send: (frame) => replies.push(frame) },
+      {
+        id: 1,
+        send: (frame) => {
+          replies.push(frame);
+        },
+      },
       { wire, mounted: () => [] },
     );
+    await conn.handle(clientHello());
 
     const slowPr = conn.handle(
       JSON.stringify({

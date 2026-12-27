@@ -47,9 +47,9 @@ export interface OpenPty {
 }
 
 /** How long a killed program is given to die on the hangup before it is killed outright. */
-const KILL_MS = 1_000;
+const KILL_MS = 1000;
 /** How long this process waits for the helper itself before killing it. */
-const HELPER_KILL_MS = KILL_MS + 1_500;
+const HELPER_KILL_MS = KILL_MS + 1500;
 
 /** `node-pty`'s `spawn`, the one thing used of it. */
 type NodePtySpawn = (
@@ -74,7 +74,9 @@ let nodePty: NodePtySpawn | null | undefined;
 
 /** `node-pty`'s spawn, null when it cannot be loaded, undefined when not asked yet. */
 function loadNodePty(): NodePtySpawn | null {
-  if (nodePty !== undefined) return nodePty;
+  if (nodePty !== undefined) {
+    return nodePty;
+  }
   try {
     nodePty = (
       createRequire(import.meta.url)("node-pty") as { spawn: NodePtySpawn }
@@ -93,7 +95,9 @@ let python: string | null | undefined;
  * cached: a host asks it at startup and again at most on the first terminal.
  */
 export function findPython(): string | null {
-  if (python !== undefined) return python;
+  if (python !== undefined) {
+    return python;
+  }
   python = null;
   for (const candidate of ["python3", "python"]) {
     const probe = spawnSync(
@@ -121,7 +125,9 @@ export function ptyBackend(): boolean {
 
 export function openPty(input: OpenPty): LivePty {
   const spawn1 = loadNodePty();
-  if (spawn1 !== null) return openNodePty(input, spawn1);
+  if (spawn1 !== null) {
+    return openNodePty(input, spawn1);
+  }
   const interpreter = findPython();
   if (interpreter !== null && process.platform !== "win32") {
     return openPythonPty(input, interpreter);
@@ -141,20 +147,28 @@ function openNodePty(input: OpenPty, spawn1: NodePtySpawn): LivePty {
     env: input.env,
   });
   pty.onData((data) => {
-    if (data !== "") input.onData(data);
+    if (data !== "") {
+      input.onData(data);
+    }
   });
   pty.onExit(({ exitCode }) => {
     input.onExit(typeof exitCode === "number" ? exitCode : null);
   });
   return {
     write(data) {
-      if (!killed) pty.write(data);
+      if (!killed) {
+        pty.write(data);
+      }
     },
     resize(cols, rows) {
-      if (!killed) pty.resize(cols, rows);
+      if (!killed) {
+        pty.resize(cols, rows);
+      }
     },
     kill() {
-      if (killed) return;
+      if (killed) {
+        return;
+      }
       killed = true;
       pty.kill();
     },
@@ -429,18 +443,26 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
   });
   stdout.on("data", (chunk: Buffer) => {
     const text = decoder.decode(chunk, { stream: true });
-    if (text !== "") input.onData(text);
+    if (text !== "") {
+      input.onData(text);
+    }
   });
   let code: number | null = null;
   let stdoutEnded = false;
   let delivered = false;
   const deliver = (): void => {
     // Once: the error, end and exit handlers can each arrive, and only the last may deliver.
-    if (delivered || !exited || !stdoutEnded) return;
+    if (delivered || !exited || !stdoutEnded) {
+      return;
+    }
     delivered = true;
     const rest = decoder.decode();
-    if (rest !== "") input.onData(rest);
-    if (helperSaid !== "") input.onData(helperSaid);
+    if (rest !== "") {
+      input.onData(rest);
+    }
+    if (helperSaid !== "") {
+      input.onData(helperSaid);
+    }
     input.onExit(code);
   };
   stdout.on("end", () => {
@@ -459,23 +481,29 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
   });
   child.on("error", () => {
     // The interpreter itself could not be started: say the program is gone.
-    if (exited) return;
+    if (exited) {
+      return;
+    }
     exited = true;
     stdoutEnded = true;
     code = null;
     deliver();
   });
   const send = (message: unknown): void => {
-    if (killed) return;
+    if (killed) {
+      return;
+    }
     try {
-      control.write(JSON.stringify(message) + "\n");
+      control.write(`${JSON.stringify(message)}\n`);
     } catch {
       // Gone.
     }
   };
   return {
     write(data) {
-      if (killed || data === "") return;
+      if (killed || data === "") {
+        return;
+      }
       try {
         stdin.write(data);
       } catch {
@@ -486,7 +514,9 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
       send({ resize: [cols, rows] });
     },
     kill() {
-      if (killed) return;
+      if (killed) {
+        return;
+      }
       // Ask the helper to hang up before the flag goes up: `send` answers nothing once
       // `killed` is set, so the close message must go first. The helper closes the master
       // (SIGHUP to the program), waits `KILL_MS`, then kills the program's group. This process
@@ -501,7 +531,9 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
       }
       const timer = setTimeout(() => {
         try {
-          if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+          if (child.pid !== undefined) {
+            process.kill(-child.pid, "SIGKILL");
+          }
         } catch {
           try {
             child.kill("SIGKILL");
@@ -511,7 +543,9 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
         }
       }, HELPER_KILL_MS);
       timer.unref();
-      child.once("exit", () => clearTimeout(timer));
+      child.once("exit", () => {
+        clearTimeout(timer);
+      });
     },
   };
 }

@@ -14,8 +14,8 @@ import {
 } from "@yuki/client-contracts";
 import { filesOfRow } from "../conversations/briefing";
 import type { ConversationRecord, MessageRecord } from "../conversations/store";
-import { messageOf } from "../store";
-import { Refusal } from "../wire";
+import { messageOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { Cap, has } from "./capability";
 import { inboundText, channelMark, type ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
@@ -29,12 +29,13 @@ import {
 import { platforms } from "./platforms";
 import { splitMarkdown } from "./split";
 import {
-  ChannelsStore,
+  type ChannelsStore,
   isPlatform,
   sendersOf,
   viewOf,
   type ChannelRecord,
 } from "./store";
+
 import type { ChannelSession } from "./telegram";
 
 interface ChannelEngine {
@@ -137,10 +138,13 @@ export class ChannelService {
 
   #view(record: ChannelRecord): ChannelView {
     const view = viewOf(record);
-    if (!record.agentId) return view;
+    if (record.agentId === undefined || record.agentId === "") {
+      return view;
+    }
     const pairing = this.#pairings.get(record.id);
-    if (pairing && pairing.expiresAt > this.#now())
+    if (pairing && pairing.expiresAt > this.#now()) {
       view.pairing = { ...pairing };
+    }
     view.chats = this.#store.chats(record.id).map((chat) => {
       const found = this.#engine.conversation(chat.conversationId);
       return {
@@ -149,12 +153,13 @@ export class ChannelService {
           !found || found.archived || found.stewardId !== record.agentId,
       };
     });
-    if (record.enabled && !this.#engine.hasAgent?.(record.agentId))
+    if (record.enabled && this.#engine.hasAgent?.(record.agentId) !== true) {
       view.status = "target_unavailable";
+    }
     return view;
   }
 
-  #forget(id: string) {
+  #forget(id: string): void {
     clearTimeout(this.#expiry.get(id));
     this.#expiry.delete(id);
     this.#pairings.delete(id);
@@ -163,14 +168,16 @@ export class ChannelService {
   pair(id: string): ChannelView {
     const channel = this.#require(id);
     if (
-      !channel.agentId ||
+      channel.agentId === undefined ||
+      channel.agentId === "" ||
       channel.status !== "connected" ||
-      !this.#engine.hasAgent?.(channel.agentId)
-    )
+      this.#engine.hasAgent?.(channel.agentId) !== true
+    ) {
       throw new Refusal(
         "unavailable",
         "Connect the account to an available agent first.",
       );
+    }
     this.#forget(id);
     const ttl = 15 * 60_000;
     this.#expiry.set(
@@ -181,7 +188,7 @@ export class ChannelService {
       }, ttl).unref(),
     );
     this.#pairings.set(id, {
-      code: "YUKI-" + randomBytes(5).toString("hex").toUpperCase(),
+      code: `YUKI-${randomBytes(5).toString("hex").toUpperCase()}`,
       expiresAt: this.#now() + ttl,
     });
     this.#changed();
@@ -201,30 +208,38 @@ export class ChannelService {
       pair.senderId !== senderId ||
       pair.expiresAt <= this.#now() ||
       channel.status !== "connected" ||
-      !channel.agentId ||
-      !this.#engine.hasAgent?.(channel.agentId)
-    )
+      channel.agentId === undefined ||
+      channel.agentId === "" ||
+      this.#engine.hasAgent?.(channel.agentId) !== true
+    ) {
       throw new Refusal(
         "expired",
         "Start pairing again and send the new code.",
       );
-    if (decision === "allow")
+    }
+    if (decision === "allow") {
       this.#store.update(id, {
         allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
       });
+    }
     this.#forget(id);
     this.#changed();
     return this.#view(this.#require(id));
   }
 
   start(): void {
-    for (const channel of this.#store.list())
+    for (const channel of this.#store.list()) {
       if (channel.enabled) this.#arm(channel.id);
+    }
   }
 
   stop(): void {
-    for (const id of this.#pairings.keys()) this.#forget(id);
-    for (const id of [...this.#lives.keys()]) this.#retire(id);
+    for (const id of this.#pairings.keys()) {
+      this.#forget(id);
+    }
+    for (const id of [...this.#lives.keys()]) {
+      this.#retire(id);
+    }
   }
 
   add(input: {
@@ -238,42 +253,58 @@ export class ChannelService {
     mirror?: boolean | undefined;
     enabled?: boolean | undefined;
   }): ChannelView {
-    if (!isPlatform(input.platform))
+    if (!isPlatform(input.platform)) {
       throw new Refusal(
         "bad_platform",
         "this chat platform is not one of the ones this host speaks",
       );
+    }
     const name = input.name.trim();
-    if (name === "") throw new Refusal("bad_name", "a channel needs a name");
+    if (name === "") {
+      throw new Refusal("bad_name", "a channel needs a name");
+    }
     if (input.agentId !== undefined) {
       if (
         input.conversationId !== undefined ||
-        !this.#engine.hasAgent?.(input.agentId) ||
+        this.#engine.hasAgent?.(input.agentId) !== true ||
         input.agentId !== this.#engine.defaultAgent?.()
-      )
+      ) {
         throw new Refusal(
           "default_agent",
           "Choose the current default agent and try again.",
         );
-    } else this.#conversation(input.conversationId ?? "");
+      }
+    } else {
+      this.#conversation(input.conversationId ?? "");
+    }
     const token = input.token.trim();
-    if (token === "")
+    if (token === "") {
       throw new Refusal("bad_token", "a channel needs its token");
-    const appKey = input.appKey?.trim() || null;
-    if (NEEDS_APP_KEY.has(input.platform) && (appKey === null || appKey === ""))
+    }
+    const appKey = (input.appKey?.trim() ?? "") || null;
+    if (
+      NEEDS_APP_KEY.has(input.platform) &&
+      (appKey === null || appKey === "")
+    ) {
       throw new Refusal(
         "bad_app_key",
         input.platform === "dingtalk"
           ? "DingTalk needs an app key as well as the app secret"
           : "Slack needs an app-level token as well as the bot token",
       );
+    }
     const allowedSenders = sendersOf(input.allowedSenders);
     const enabled = input.enabled ?? false;
-    if (!input.agentId && enabled && allowedSenders.length === 0)
+    if (
+      (input.agentId === undefined || input.agentId === "") &&
+      enabled &&
+      allowedSenders.length === 0
+    ) {
       throw new Refusal(
         "no_senders",
         "a channel that is on needs at least one sender it will hear",
       );
+    }
     const record = this.#store.add({
       platform: input.platform,
       name,
@@ -286,7 +317,9 @@ export class ChannelService {
       mirror: input.mirror ?? true,
       status: enabled ? "connecting" : "disabled",
     });
-    if (enabled) this.#arm(record.id);
+    if (enabled) {
+      this.#arm(record.id);
+    }
     this.#changed();
     return this.#view(record);
   }
@@ -304,45 +337,54 @@ export class ChannelService {
   }): ChannelView {
     const current = this.#require(input.channelId);
     if (input.conversationId !== undefined) {
-      if (current.agentId)
+      if (current.agentId !== undefined && current.agentId !== "") {
         throw new Refusal("binding", "This account uses private chats.");
+      }
       this.#conversation(input.conversationId);
     }
     if (
       input.agentId !== undefined &&
-      (!current.agentId ||
-        !this.#engine.hasAgent?.(input.agentId) ||
+      (current.agentId === undefined ||
+        current.agentId === "" ||
+        this.#engine.hasAgent?.(input.agentId) !== true ||
         (current.agentId !== input.agentId &&
           this.#engine.defaultAgent?.() !== input.agentId))
-    )
+    ) {
       throw new Refusal(
         "binding",
         "Choose the current default agent to repair this account.",
       );
+    }
     const allowedSenders =
       input.allowedSenders === undefined
         ? current.allowedSenders
         : sendersOf(input.allowedSenders);
     const enabled = input.enabled ?? current.enabled;
-    if (!current.agentId && enabled && allowedSenders.length === 0)
+    if (
+      (current.agentId === undefined || current.agentId === "") &&
+      enabled &&
+      allowedSenders.length === 0
+    ) {
       throw new Refusal(
         "no_senders",
         "a channel that is on needs at least one sender it will hear",
       );
+    }
     const token = input.token?.trim();
     const appKey = input.appKey?.trim();
     const nextKey = appKey === undefined ? current.appKey : appKey || null;
     if (
       NEEDS_APP_KEY.has(current.platform) &&
       (nextKey === null || nextKey === "")
-    )
+    ) {
       throw new Refusal(
         "bad_app_key",
         current.platform === "dingtalk"
           ? "DingTalk needs an app key as well as the app secret"
           : "Slack needs an app-level token as well as the bot token",
       );
-    if (input.agentId) {
+    }
+    if (input.agentId !== undefined && input.agentId !== "") {
       const invalid =
         this.#view(current).chats?.filter(
           (chat) => chat.unavailable || input.agentId !== current.agentId,
@@ -373,8 +415,11 @@ export class ChannelService {
     });
     // Off: the loop with what else is on its way. On: the loop again, and what is on its way
     // goes on.
-    if (enabled) this.#arm(current.id);
-    else this.#retire(current.id);
+    if (enabled) {
+      this.#arm(current.id);
+    } else {
+      this.#retire(current.id);
+    }
     this.#changed();
     return this.#view(this.#require(current.id));
   }
@@ -393,16 +438,23 @@ export class ChannelService {
 
   /** An agent's reply, sent back to the person whose message it answers. */
   deliver(reply: MessageRecord, conversation: ConversationRecord): void {
-    if (reply.status !== "done" || reply.author !== "agent") return;
+    if (reply.status !== "done" || reply.author !== "agent") {
+      return;
+    }
     const text = reply.text.trim();
     const files = filesOfRow(reply);
-    if ((text === "" && files.length === 0) || reply.rootMessageId === null)
+    if ((text === "" && files.length === 0) || reply.rootMessageId === null) {
       return;
+    }
     const root = this.#engine.message(reply.rootMessageId);
     const mark = root === undefined ? undefined : channelMark(root.data);
-    if (mark === undefined || root?.conversationId !== conversation.id) return;
+    if (mark === undefined || root?.conversationId !== conversation.id) {
+      return;
+    }
     const channel = this.#destination(mark, conversation.id);
-    if (!channel) return;
+    if (!channel) {
+      return;
+    }
     void this.#send(
       channel,
       mark,
@@ -412,7 +464,9 @@ export class ChannelService {
       this.#life(channel.id),
     ).catch((error) => {
       // Called off with the channel, which was stopped: the platform was not asked to the end.
-      if (isAbort(error)) return;
+      if (isAbort(error)) {
+        return;
+      }
       const said = scrub(messageOf(error), channel.token, channel.appKey);
       this.#warn(`[channels] ${channel.id} could not answer: ${said}`);
       this.#store.delivery(channel.id, said);
@@ -426,17 +480,22 @@ export class ChannelService {
    */
   working(reply: MessageRecord, conversation: ConversationRecord): void {
     const found = this.#marked(reply, conversation.id);
-    if (found === undefined) return;
+    if (found === undefined) {
+      return;
+    }
     const { channel, mark, platform } = found;
     if (
       platform.typing === undefined ||
       !has(platform.capabilities, Cap.typing)
-    )
+    ) {
       return;
+    }
     void platform
       .typing(channel, mark, this.#life(channel.id))
       .catch((error: unknown) => {
-        if (isAbort(error)) return;
+        if (isAbort(error)) {
+          return;
+        }
         this.#warn(
           `[channels] ${channel.name} could not show typing: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
         );
@@ -445,22 +504,30 @@ export class ChannelService {
 
   /** The turn ended. A signal that stays up until then (Slack's reaction) comes down. */
   done(reply: MessageRecord): void {
-    if (reply.rootMessageId === null) return;
+    if (reply.rootMessageId === null) {
+      return;
+    }
     const root = this.#engine.message(reply.rootMessageId);
     const mark = root === undefined ? undefined : channelMark(root.data);
-    if (mark === undefined || root?.conversationId !== reply.conversationId)
+    if (mark === undefined || root?.conversationId !== reply.conversationId) {
       return;
+    }
     const channel = this.#destination(mark, reply.conversationId);
-    if (!channel) return;
+    if (!channel) {
+      return;
+    }
     const clear = platforms[channel.platform].clearTyping;
-    if (clear === undefined) return;
+    if (clear === undefined) {
+      return;
+    }
     void clear(channel, mark, this.#life(channel.id)).catch(() => undefined);
   }
 
   #require(id: string): ChannelRecord {
     const channel = this.#store.get(id);
-    if (channel === undefined)
+    if (channel === undefined) {
       throw new Refusal("no_channel", "there is no channel with that id");
+    }
     return channel;
   }
 
@@ -474,11 +541,12 @@ export class ChannelService {
         (conversation.taskId === undefined &&
           conversation.workspaceTaskId === undefined)
       )
-    )
+    ) {
       throw new Refusal(
         "no_conversation",
         "that conversation is not there, or cannot be bound to a channel",
       );
+    }
   }
 
   #arm(id: string): void {
@@ -507,15 +575,19 @@ export class ChannelService {
   }
 
   async #loop(id: string, signal: AbortSignal): Promise<void> {
-    let delay = 2_000;
+    let delay = 2000;
     while (!signal.aborted) {
       const channel = this.#store.get(id);
-      if (channel === undefined || !channel.enabled) return;
+      if (channel === undefined || !channel.enabled) {
+        return;
+      }
       try {
         await this.#read(channel, signal);
         return; // Aborted or refused by the identity check. Only transient errors retry.
       } catch (error) {
-        if (signal.aborted || isAbort(error)) return;
+        if (signal.aborted || isAbort(error)) {
+          return;
+        }
         if (error instanceof ChannelAuthError) {
           this.#store.update(id, {
             status: "needs_reauth",
@@ -552,8 +624,10 @@ export class ChannelService {
     }
     try {
       if (
-        channel.agentId &&
-        (!session.account ||
+        channel.agentId !== undefined &&
+        channel.agentId !== "" &&
+        (session.account === undefined ||
+          session.account === "" ||
           !this.#store.verify(
             channel.id,
             createHash("sha256").update(session.account).digest("hex"),
@@ -573,9 +647,13 @@ export class ChannelService {
       while (!signal.aborted) {
         const polled = await session.poll(cursor, signal);
         for (const message of polled.messages) {
-          if (signal.aborted) return;
+          if (signal.aborted) {
+            return;
+          }
           await this.#accept(channel.id, message, signal);
-          if (signal.aborted) return;
+          if (signal.aborted) {
+            return;
+          }
           cursor = message.cursor;
           this.#store.setCursor(channel.id, cursor);
         }
@@ -599,38 +677,54 @@ export class ChannelService {
     signal: AbortSignal,
   ): Promise<void> {
     const channel = this.#store.get(channelId);
-    if (channel === undefined || !channel.enabled) return;
+    if (channel === undefined || !channel.enabled) {
+      return;
+    }
     const key = createHash("sha256")
       .update(JSON.stringify([message.senderId, message.id]))
       .digest("hex");
-    const client = clientId(channelId, channel.agentId ? key : message.id);
-    if (this.#store.rejected(channelId, key) || this.#engine.message(client))
+    const client = clientId(
+      channelId,
+      channel.agentId !== undefined && channel.agentId !== ""
+        ? key
+        : message.id,
+    );
+    if (this.#store.rejected(channelId, key) || this.#engine.message(client)) {
       return;
+    }
     const code = message.text.trim().toUpperCase();
     if (
       !channel.allowedSenders.includes(message.senderId) ||
-      (channel.agentId && /^YUKI-[0-9A-F]{10}$/.test(code))
+      (channel.agentId !== undefined &&
+        channel.agentId !== "" &&
+        /^YUKI-[0-9A-F]{10}$/u.test(code))
     ) {
       const pending = this.#pairings.get(channelId);
       if (
         pending &&
-        !pending.senderId &&
+        (pending.senderId === undefined || pending.senderId === "") &&
         pending.expiresAt > this.#now() &&
         code === pending.code
-      )
+      ) {
         pending.senderId = message.senderId;
+      }
       this.#store.dropped(channelId, key, pending?.code === code);
       this.#changed();
       return;
     }
     let target = channel.conversationId;
-    if (channel.agentId) {
+    if (channel.agentId !== undefined && channel.agentId !== "") {
       const agent = channel.agentId;
-      if (!this.#engine.hasAgent?.(agent) || !this.#engine.createDirect)
+      if (
+        this.#engine.hasAgent?.(agent) !== true ||
+        !this.#engine.createDirect
+      ) {
         throw new TargetUnavailable();
+      }
       const chat = this.#store.chat(channelId, message.senderId);
-      if (chat) target = chat;
-      else {
+      if (chat !== undefined && chat !== "") {
+        target = chat;
+      } else {
         target = this.#engine.createDirect(
           agent,
           `${channel.name} · ${message.senderId}`,
@@ -643,9 +737,13 @@ export class ChannelService {
     if (
       !conversation ||
       conversation.archived ||
-      (channel.agentId && conversation.stewardId !== channel.agentId)
+      (channel.agentId !== undefined &&
+        channel.agentId !== "" &&
+        conversation.stewardId !== channel.agentId)
     ) {
-      if (!channel.agentId) throw new TargetUnavailable();
+      if (channel.agentId === undefined || channel.agentId === "") {
+        throw new TargetUnavailable();
+      }
       // A stale sender binding must not prevent other senders from getting their messages.
       this.#store.dropped(channelId, key);
       this.#changed();
@@ -660,19 +758,26 @@ export class ChannelService {
     const notes: string[] = [];
     const attachmentIds: string[] = [];
     for (const file of message.files ?? []) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        return;
+      }
       const kept = await this.#keep(
         { ...channel, conversationId: target },
         file,
         signal,
       );
-      if (kept === undefined) notes.push(fileNote(file));
-      else attachmentIds.push(kept);
+      if (kept === undefined) {
+        notes.push(fileNote(file));
+      } else {
+        attachmentIds.push(kept);
+      }
     }
     const body = [message.text.trim(), ...notes]
       .filter((line) => line !== "")
       .join("\n");
-    if (body === "" && attachmentIds.length === 0) return;
+    if (body === "" && attachmentIds.length === 0) {
+      return;
+    }
     const mark: ChannelMark = {
       channelId,
       platform: channel.platform,
@@ -681,9 +786,12 @@ export class ChannelService {
       replyTo: message.replyTo,
       ...(message.quoteId === undefined ? {} : { messageId: message.quoteId }),
     };
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      return;
+    }
     if (
-      channel.agentId &&
+      channel.agentId !== undefined &&
+      channel.agentId !== "" &&
       this.#engine.conversation(target)?.stewardId !== channel.agentId
     ) {
       this.#store.dropped(channelId, key);
@@ -699,7 +807,9 @@ export class ChannelService {
         ...(attachmentIds.length === 0 ? {} : { attachments: attachmentIds }),
       });
     } catch (error) {
-      if (!notTaken(error)) throw error;
+      if (!notTaken(error)) {
+        throw error;
+      }
       // The chat's agent is working in another of its project's chats, or a message that names
       // nobody has no configured agent to go to (ADR-0004): waiting here mends neither soon, and
       // keeping the message to try again would queue it behind that turn without the person
@@ -729,13 +839,17 @@ export class ChannelService {
     signal: AbortSignal,
   ): Promise<string> {
     const lookup = platforms[channel.platform].senderName;
-    if (lookup === undefined) return fallback;
+    if (lookup === undefined) {
+      return fallback;
+    }
     try {
       const named = await lookup(channel, senderId, signal);
       return named === undefined || named === "" ? fallback : named;
     } catch (error) {
       // Called off: the channel is stopping, and nothing is the matter with the platform.
-      if (isAbort(error)) return fallback;
+      if (isAbort(error)) {
+        return fallback;
+      }
       this.#warn(
         `[channels] ${channel.name} could not read a sender's name: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
       );
@@ -749,23 +863,34 @@ export class ChannelService {
     file: InboundFile,
     signal: AbortSignal,
   ): Promise<string | undefined> {
-    if (this.#files === undefined) return undefined;
-    if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+    if (this.#files === undefined) {
       return undefined;
+    }
+    if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES) {
+      return undefined;
+    }
     const pull = this.#pull ?? platforms[channel.platform].pull;
-    if (pull === undefined) return undefined;
+    if (pull === undefined) {
+      return undefined;
+    }
     let got: OutboundFile | undefined;
     try {
       got = await pull(channel, file, signal);
     } catch (error) {
-      if (isAbort(error)) return undefined;
+      if (isAbort(error)) {
+        return undefined;
+      }
       this.#warn(
         `[channels] ${channel.name} could not fetch a file: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
       );
       return undefined;
     }
-    if (got === undefined || got.bytes.byteLength === 0) return undefined;
-    if (got.bytes.byteLength > MAX_ATTACHMENT_BYTES) return undefined;
+    if (got === undefined || got.bytes.byteLength === 0) {
+      return undefined;
+    }
+    if (got.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      return undefined;
+    }
     try {
       const saved = await this.#files.save(channel.conversationId, {
         name: got.name === "" ? file.name : got.name,
@@ -789,8 +914,13 @@ export class ChannelService {
     conversationId: string,
     signal: AbortSignal,
   ): Promise<void> {
-    if (channel.agentId && channel.status !== "connected")
+    if (
+      channel.agentId !== undefined &&
+      channel.agentId !== "" &&
+      channel.status !== "connected"
+    ) {
       throw new Error("Account disconnected before delivery");
+    }
     const platform = platforms[channel.platform];
     const chunks =
       text === "" ? [] : splitMarkdown(text, platform.limit, platform.render);
@@ -799,13 +929,13 @@ export class ChannelService {
       body: platform.render(source),
     }));
     const outboundFiles: OutboundFile[] = [];
-    if (files.length > 0 && !has(platform.capabilities, Cap.attachment))
+    if (files.length > 0 && !has(platform.capabilities, Cap.attachment)) {
       this.#warn(
         text === ""
           ? `[channels] ${channel.name}: this platform cannot take a file, and there was no text to send`
           : `[channels] ${channel.name}: this platform cannot take a file, so only the text was sent`,
       );
-    else if (this.#files !== undefined) {
+    } else if (this.#files !== undefined) {
       for (const file of files) {
         const read = await this.#files.read(file.id);
         if (read === undefined) {
@@ -817,8 +947,9 @@ export class ChannelService {
         outboundFiles.push(read);
       }
     }
-    if (pieces.length === 0 && outboundFiles.length === 0)
+    if (pieces.length === 0 && outboundFiles.length === 0) {
       throw new Error("No attachment could be sent");
+    }
     const outbound: Outbound = {
       replyTo: mark.replyTo,
       ...(has(platform.capabilities, Cap.quote) && mark.messageId !== undefined
@@ -832,10 +963,16 @@ export class ChannelService {
       !current ||
       current.token !== channel.token ||
       current.appKey !== channel.appKey
-    )
+    ) {
       return;
-    if (current.agentId && current.status !== "connected")
+    }
+    if (
+      current.agentId !== undefined &&
+      current.agentId !== "" &&
+      current.status !== "connected"
+    ) {
       throw new Error("Account disconnected before delivery");
+    }
     await this.#sendBack(channel, outbound, signal);
     this.#store.delivery(
       channel.id,
@@ -846,21 +983,28 @@ export class ChannelService {
     this.#changed();
   }
 
-  #destination(mark: ChannelMark, conversationId: string) {
+  #destination(
+    mark: ChannelMark,
+    conversationId: string,
+  ): ChannelRecord | undefined {
     const channel = this.#store.get(mark.channelId);
     if (
-      !channel?.enabled ||
+      channel?.enabled !== true ||
       !channel.mirror ||
       !channel.allowedSenders.includes(mark.senderId)
-    )
+    ) {
       return;
-    if (channel.agentId) {
+    }
+    if (channel.agentId !== undefined && channel.agentId !== "") {
       if (
         this.#store.chat(channel.id, mark.senderId) !== conversationId ||
         this.#engine.conversation(conversationId)?.stewardId !== channel.agentId
-      )
+      ) {
         return;
-    } else if (channel.conversationId !== conversationId) return;
+      }
+    } else if (channel.conversationId !== conversationId) {
+      return;
+    }
     return channel;
   }
 
@@ -874,14 +1018,18 @@ export class ChannelService {
         platform: (typeof platforms)[ChannelPlatform];
       }
     | undefined {
-    if (reply.author !== "agent" || reply.rootMessageId === null)
+    if (reply.author !== "agent" || reply.rootMessageId === null) {
       return undefined;
+    }
     const root = this.#engine.message(reply.rootMessageId);
     const mark = root === undefined ? undefined : channelMark(root.data);
-    if (mark === undefined || root?.conversationId !== conversationId)
+    if (mark === undefined || root?.conversationId !== conversationId) {
       return undefined;
+    }
     const channel = this.#destination(mark, conversationId);
-    if (!channel) return undefined;
+    if (!channel) {
+      return undefined;
+    }
     return { channel, mark, platform: platforms[channel.platform] };
   }
 }
@@ -903,20 +1051,23 @@ function sendOf(
 
 function clientId(channelId: string, messageId: string): string {
   const raw = `ch:${channelId}:${messageId}`;
-  if (raw.length <= 128) return raw;
+  if (raw.length <= 128) {
+    return raw;
+  }
   return `ch:${createHash("sha256").update(raw).digest("hex").slice(0, 40)}`;
 }
 
 function scrub(text: string, token: string, appKey: string | null): string {
   let out = text;
-  for (const secret of [token, appKey])
-    if (secret) {
+  for (const secret of [token, appKey]) {
+    if (secret !== null && secret !== "") {
       out = out
         .split(encodeURIComponent(secret))
         .join("…")
         .split(secret)
         .join("…");
     }
+  }
   return out;
 }
 
@@ -925,7 +1076,9 @@ function isAbort(error: unknown): boolean {
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     // The signal lives as long as the channel, and every retry waits on it again: the listener
     // comes off whichever way this wait ends.

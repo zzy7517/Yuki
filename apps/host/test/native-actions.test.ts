@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { readFileSync, statSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
@@ -21,14 +22,18 @@ async function runningChat(runtime: Runtime) {
       conversationId: conversation.id,
       text: "First message",
     });
-    await world.settled(conversation.id, first.replies[0]!.id, "done");
+    await world.settled(
+      conversation.id,
+      expectPresent(first.replies[0]).id,
+      "done",
+    );
     const session = await world.session(conversation.id, agent.id);
     return {
       world,
       session,
       conversation,
       agent,
-      firstId: first.replies[0]!.id,
+      firstId: expectPresent(first.replies[0]).id,
     };
   } catch (error) {
     await world.stop();
@@ -38,22 +43,26 @@ async function runningChat(runtime: Runtime) {
 
 describe("native actions on a chat member", () => {
   it("forks through the selected reply and refuses a missing reply instead of copying later turns", async () => {
-    const branch = runtimeOf("codex", (t) => t.say("ok"));
+    const branch = runtimeOf("codex", (t) => {
+      t.say("ok");
+    });
     const source = puppet("codex");
     let turn = 0;
-    source.play((emit) =>
+    source.play((emit) => {
       emit({
         kind: "turn_ended",
         outcome: { kind: "completed" },
-        forkAnchor: "t-" + ++turn,
-      }),
-    );
+        forkAnchor: `t-${++turn}`,
+      });
+    });
     const opened: SessionOptions[] = [];
     const { world, session, conversation, firstId } = await runningChat({
       ...source.runtime,
       refusedSessionOptions: {},
       session: async (installation, options, context) => {
-        if (!options.fork) return source.session;
+        if (!options.fork) {
+          return source.session;
+        }
         opened.push(options);
         const { fork, resume, ...fresh } = options;
         return branch.session(installation, fresh, context);
@@ -64,7 +73,11 @@ describe("native actions on a chat member", () => {
         conversationId: conversation.id,
         text: "Second",
       });
-      await world.settled(conversation.id, next.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(next.replies[0]).id,
+        "done",
+      );
       const fork = (messageId: string) =>
         world.call<{ conversationId: string; draft?: true }>(
           "sessions",
@@ -84,12 +97,16 @@ describe("native actions on a chat member", () => {
       ).toBeUndefined();
       expect(opened).toHaveLength(0);
       await expect(fork("missing")).rejects.toThrow();
-      world.client.wire.subscribe("conversations." + forked.conversationId);
+      world.client.wire.subscribe(`conversations.${forked.conversationId}`);
       const sent = await world.send({
         conversationId: forked.conversationId,
         text: "Continue from first",
       });
-      await world.settled(forked.conversationId, sent.replies[0]!.id, "done");
+      await world.settled(
+        forked.conversationId,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       expect(opened).toHaveLength(1);
       expect(opened[0]?.fork).toEqual({ through: "t-1" });
     } finally {
@@ -98,7 +115,9 @@ describe("native actions on a chat member", () => {
   });
 
   it("continues on the native fork while the source keeps its own session", async () => {
-    const original = runtimeOf("claude", (turn) => turn.say("done"));
+    const original = runtimeOf("claude", (turn) => {
+      turn.say("done");
+    });
     const opened: SessionOptions[] = [];
     const { world, session, conversation, agent } = await runningChat({
       ...original,
@@ -121,12 +140,16 @@ describe("native actions on a chat member", () => {
       expect(
         world.host.product.engine.conversations.get(child.conversationId),
       ).toBeUndefined();
-      world.client.wire.subscribe("conversations." + child.conversationId);
+      world.client.wire.subscribe(`conversations.${child.conversationId}`);
       const sent = await world.send({
         conversationId: child.conversationId,
         text: "Continue",
       });
-      await world.settled(child.conversationId, sent.replies[0]!.id, "done");
+      await world.settled(
+        child.conversationId,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       expect(opened.find((o) => o.fork)).toMatchObject({
         cwd: source.cwd,
         resume: source.nativeId,
@@ -149,7 +172,9 @@ describe("native actions on a chat member", () => {
 
   it("rejects an unsupported fork without leaving a chat and refuses retired sources", async () => {
     const { world, session, conversation } = await runningChat(
-      runtimeOf("claude", (turn) => turn.say("done")),
+      runtimeOf("claude", (turn) => {
+        turn.say("done");
+      }),
     );
     try {
       const count = () => world.host.product.engine.conversations.list().length;
@@ -177,14 +202,16 @@ describe("native actions on a chat member", () => {
   });
 
   it("passes the schema into a separate session and checks a native structured result", async () => {
-    const plain = runtimeOf("claude", (turn) => turn.say("done"));
+    const plain = runtimeOf("claude", (turn) => {
+      turn.say("done");
+    });
     const structured = puppet("claude");
-    structured.play((emit) =>
+    structured.play((emit) => {
       emit({
         kind: "turn_ended",
         outcome: { kind: "completed", structuredOutput: { value: "native" } },
-      }),
-    );
+      });
+    });
     const { world, session } = await runningChat({
       ...plain,
       session: async (installation, options, context) => {
@@ -210,9 +237,9 @@ describe("native actions on a chat member", () => {
 
   it("supports Codex's JSON text and rejects malformed or mismatched output", async () => {
     const { world, session } = await runningChat(
-      runtimeOf("codex", (turn) =>
-        turn.say(turn.input === "bad" ? "{}" : '{"value":"text"}'),
-      ),
+      runtimeOf("codex", (turn) => {
+        turn.say(turn.input === "bad" ? "{}" : '{"value":"text"}');
+      }),
     );
     try {
       const reply = await world.call<{ json: string }>(
@@ -265,7 +292,9 @@ describe("native actions on a chat member", () => {
 
 it("saves a private, opt-in snapshot of retained OAR records under the host directory", async () => {
   const { world, session } = await runningChat(
-    runtimeOf("claude", (turn) => turn.say("done")),
+    runtimeOf("claude", (turn) => {
+      turn.say("done");
+    }),
   );
   try {
     const dir = join(world.dataDir, "voyages");
@@ -281,8 +310,9 @@ it("saves a private, opt-in snapshot of retained OAR records under the host dire
       });
     const { path, count } = await save();
     expect(path.startsWith(join(dir, "capture-"))).toBe(true);
-    if (process.platform !== "win32")
+    if (process.platform !== "win32") {
       expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
     const lines = readFileSync(path, "utf8")
       .trim()
       .split("\n")
@@ -291,7 +321,8 @@ it("saves a private, opt-in snapshot of retained OAR records under the host dire
       kind: "header",
       format: "oar-voyage/3",
       runtime: "claude",
-      sessionId: world.host.product.sessions.live(session)!.session.id,
+      sessionId: expectPresent(world.host.product.sessions.live(session))
+        .session.id,
     });
     expect(count).toBeGreaterThan(0);
     expect(lines).toHaveLength(count + 2);

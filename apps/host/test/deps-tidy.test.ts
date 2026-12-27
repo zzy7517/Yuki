@@ -11,8 +11,9 @@ import {
   rmSync,
   utimesSync,
   writeFileSync,
+  existsSync,
 } from "node:fs";
-import { existsSync } from "node:fs";
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -28,8 +29,9 @@ function somewhere(name: string): string {
 }
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const warnings: string[] = [];
@@ -49,14 +51,18 @@ describe("the board's tidy", () => {
       questions: { prune: () => 0 },
       keptDeps: new DepsTidy({
         root,
-        warn: (message) => warnings.push(message),
+        warn: (message) => {
+          warnings.push(message);
+        },
       }),
       settings: { get: () => null },
       timer: false,
     });
     archiver.sweep();
     // The sweep does not wait on the tidy: it is about the board.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
     expect(existsSync(old)).toBe(false);
     archiver.stop();
   });

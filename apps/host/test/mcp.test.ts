@@ -2,6 +2,7 @@
  * The host's MCP catalog: which agents receive a server, one process for one command, tools past
  * ten given on demand, and a sign-in that never leaves the host.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { CallFrame } from "@yuki/client-wire-proto";
 import type { McpServer } from "@botiverse/oar";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,18 +16,22 @@ import {
   BackendPool,
   type Clock,
   type McpChild,
-  McpFailure,
   type SpawnSpec,
   type Spawner,
+  type RemoteTool,
+  type McpFailure,
 } from "@yuki/machine-library/mcp/backend";
 import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
 import { Catalog } from "@yuki/machine-library/mcp/catalog";
 import { OAuth } from "@yuki/machine-library/mcp/oauth";
 import { IDLE_MS, startMcp } from "@yuki/machine-library/mcp";
 import { mergeMcpServers } from "@yuki/machine-library/mcp/session";
-import type { RemoteTool } from "@yuki/machine-library/mcp/backend";
-import { createWire, type Wire } from "../src/pipe/wire-service";
-import { Store } from "../src/store";
+
+import {
+  createWire,
+  type WireTransport,
+} from "@yuki/host-core/pipe/wire-service";
+import { Store } from "@yuki/host-core/store";
 
 const migrations = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -51,8 +56,12 @@ class ManualClock implements Clock {
     const due = this.#timers.filter(
       (timer) => !timer.dead && timer.at <= this.now,
     );
-    for (const timer of due) timer.dead = true;
-    for (const timer of due) timer.fn();
+    for (const timer of due) {
+      timer.dead = true;
+    }
+    for (const timer of due) {
+      timer.fn();
+    }
   }
 }
 
@@ -82,8 +91,10 @@ function scripted(options: { unreadable?: boolean } = {}): {
     stdin.on("data", (chunk: Buffer) => {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
-        if (rpc.id === undefined) continue;
-        if (options.unreadable && rpc.method === "tools/call") {
+        if (rpc.id === undefined) {
+          continue;
+        }
+        if (options.unreadable === true && rpc.method === "tools/call") {
           // A line that begins like an answer and is cut before it is JSON.
           stdout.write('{"jsonrpc": "2.0", "id": 3, "result":\n');
           continue;
@@ -109,7 +120,9 @@ function scripted(options: { unreadable?: boolean } = {}): {
         stdout.end();
       },
       onExit: (cb) => {
-        stdout.on("close", () => cb(0));
+        stdout.on("close", () => {
+          cb(0);
+        });
       },
     };
   };
@@ -117,7 +130,9 @@ function scripted(options: { unreadable?: boolean } = {}): {
     spawn,
     spawns: () => spawns,
     kills: () => kills,
-    set: (command, list) => byCommand.set(command, list),
+    set: (command, list) => {
+      byCommand.set(command, list);
+    },
   };
 }
 
@@ -127,9 +142,13 @@ function database(): Store {
   return new Store(db);
 }
 
-async function call<T>(wire: Wire, action: string, args: unknown): Promise<T> {
+async function call<T>(
+  wire: WireTransport,
+  action: string,
+  args: unknown,
+): Promise<T> {
   const frame: CallFrame = { op: "call", target: "mcp", action, args };
-  const outcome = await wire.registry.dispatch(frame, {
+  const outcome = await wire.dispatch(frame, {
     reply: () => undefined,
   });
   return outcome.result as T;
@@ -152,7 +171,9 @@ async function rpc(
     result?: unknown;
     error?: { message?: string };
   };
-  if (body.error !== undefined) throw new Error(body.error.message ?? "rpc");
+  if (body.error !== undefined) {
+    throw new Error(body.error.message ?? "rpc");
+  }
   return body.result;
 }
 
@@ -166,9 +187,12 @@ function emptyHome(): string {
 
 afterEach(async () => {
   const all = running.splice(0);
-  for (const one of all) await one.stop();
-  for (const dir of homes.splice(0))
+  for (const one of all) {
+    await one.stop();
+  }
+  for (const dir of homes.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe("MCP catalog", () => {
@@ -195,10 +219,11 @@ describe("MCP catalog", () => {
       command: "docs",
       agents: ["runtime:codex"],
     });
-    for (const id of ["first", "later"])
+    for (const id of ["first", "later"]) {
       expect(mcp.serversFor(id, "codex").map((server) => server.name)).toEqual([
         "yuki-mcp",
       ]);
+    }
     expect(mcp.serversFor("other", "claude")).toEqual([]);
     expect(mcp.serversFor("remote", "codex")).toEqual([]);
   });
@@ -523,32 +548,39 @@ function ssePlatform(hangOn: string): {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const encoder = new TextEncoder();
-      send = (text) => controller.enqueue(encoder.encode(text));
+      send = (text) => {
+        controller.enqueue(encoder.encode(text));
+      };
       send("event: endpoint\ndata: http://127.0.0.1/messages\n\n");
     },
   });
   const posts: RequestInit[] = [];
   const fake: typeof fetch = async (_input, init) => {
-    if (init?.method !== "POST")
+    if (init?.method !== "POST") {
       return new Response(stream, {
         headers: { "content-type": "text/event-stream" },
       });
+    }
     posts.push(init);
     const message = JSON.parse(String(init.body)) as {
       id?: number;
       method?: string;
     };
-    if (message.method === hangOn)
+    if (message.method === hangOn) {
       return new Promise<Response>((_resolve, reject) => {
-        const giveUp = (): void =>
+        const giveUp = (): void => {
           reject(new DOMException("timed out", "TimeoutError"));
+        };
         // A signal's own clock is the platform's, which a fake clock cannot reach: a request
         // sent with one is given up when the fake clock reaches how long it was given.
         init.signal?.addEventListener("abort", giveUp);
         if (init.signal !== undefined && init.signal !== null)
           setTimeout(giveUp, CALL_MS);
       });
-    if (message.id === undefined) return new Response(null, { status: 202 });
+    }
+    if (message.id === undefined) {
+      return new Response(null, { status: 202 });
+    }
     const result =
       message.method === "initialize"
         ? {
@@ -594,7 +626,7 @@ describe("a server on the old SSE transport", () => {
       cwd: "",
     });
     // Started and asked for its tools under the real clock: both are answered at once.
-    const row = catalog.rows()[0]!;
+    const row = expectPresent(catalog.rows()[0]);
     await pool.use(row, (backend) => backend.list());
     const unseen: unknown[] = [];
     const listen = (error: unknown): void => {
@@ -618,7 +650,9 @@ describe("a server on the old SSE transport", () => {
       process.off("unhandledRejection", listen);
       pool.stopAll();
     }
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
     expect(unseen).toEqual([]);
     expect(failure).toMatchObject({ why: "timeout" });
     expect(platform.posts.at(-1)?.signal).toBeInstanceOf(AbortSignal);
@@ -657,12 +691,12 @@ describe("OAuth concurrency and lifecycle safety", () => {
         });
       }
       if (url.endsWith("/register") && handlers.register !== undefined) {
-        return await handlers.register(
+        return handlers.register(
           JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
         );
       }
       if (url.endsWith("/token") && handlers.token !== undefined) {
-        return await handlers.token(new URLSearchParams(String(init?.body)));
+        return handlers.token(new URLSearchParams(String(init?.body)));
       }
       return new Response("missing", { status: 404 });
     };
@@ -682,7 +716,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       {
         accessToken: "access-1",
         refreshToken: "R1",
-        expiresAt: nowMs + 1_000,
+        expiresAt: nowMs + 1000,
         tokenEndpoint: "http://127.0.0.1/token",
         clientId: "yuki",
         resource: "http://127.0.0.1/upstream",
@@ -736,7 +770,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       {
         accessToken: "access-2",
         refreshToken: "R2",
-        expiresAt: nowMs + 1_000,
+        expiresAt: nowMs + 1000,
         tokenEndpoint: "http://127.0.0.1/token",
         clientId: "yuki",
         resource: "http://127.0.0.1/upstream",
@@ -786,10 +820,12 @@ describe("OAuth concurrency and lifecycle safety", () => {
         added.id,
         `http://127.0.0.1/callback?code=abc&state=${state}`,
       );
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
+      });
       oauth.logout(catalog, added.id);
       releaseExchange();
-      await expect(finishing).rejects.toThrow(/did not complete/);
+      await expect(finishing).rejects.toThrow(/did not complete/u);
       expect(catalog.require(added.id).auth).toBeNull();
       expect(oauth.signInOf(added.id)).toBeNull();
     } finally {
@@ -856,7 +892,9 @@ describe("OAuth concurrency and lifecycle safety", () => {
     try {
       const started = await oauth.begin(catalog, added.id);
       expect(oauth.signInOf(added.id)).toEqual({ state: "waiting" });
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 100);
+      });
       expect(oauth.signInOf(added.id)).toMatchObject({
         state: "failed",
         detail: expect.stringContaining("timed out"),
@@ -868,7 +906,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
           added.id,
           `http://127.0.0.1/callback?code=late&state=${state}`,
         ),
-      ).rejects.toThrow(/start the sign-in again/);
+      ).rejects.toThrow(/start the sign-in again/u);
     } finally {
       oauth.close();
     }
@@ -907,7 +945,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       const state = firstAuth.searchParams.get("state") ?? "";
 
       await expect(oauth.begin(catalog, added.id)).rejects.toThrow(
-        /refused to register/,
+        /refused to register/u,
       );
       expect(oauth.signInOf(added.id)).toEqual({ state: "waiting" });
 
@@ -937,7 +975,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       {
         accessToken: "expired-access",
         refreshToken: "R1",
-        expiresAt: nowMs + 5_000,
+        expiresAt: nowMs + 5000,
         tokenEndpoint: "http://127.0.0.1/token",
         clientId: "yuki",
         resource: "http://127.0.0.1/upstream",
@@ -998,11 +1036,13 @@ function httpOf(
     (server): server is Extract<McpServer, { type: "http" }> =>
       "type" in server && server.type === "http",
   );
-  if (found === undefined) throw new Error("no hub entry");
+  if (found === undefined) {
+    throw new Error("no hub entry");
+  }
   return found;
 }
 
-async function ids(wire: Wire): Promise<string[]> {
+async function ids(wire: WireTransport): Promise<string[]> {
   const snap = wire.snapshot("mcp");
   const list = snap?.sections.list as { id: string }[];
   return list.map((item) => item.id);

@@ -8,8 +8,8 @@
  * finds it in the row when it starts again (`AgentRequests.open`), instead of a turn nobody
  * remembers having begun.
  */
-import { type Row, type Store, newId } from "../store";
-import { clip } from "../text";
+import { type Row, type Store, newId } from "@yuki/host-core/store";
+import { clip } from "@yuki/host-core/text";
 
 export { clip };
 
@@ -113,11 +113,13 @@ export class AgentRequests {
     private readonly store: Store,
     private readonly now: () => number,
     /** Told whenever a row is written: a page that lists the requests reads it again. */
-    private readonly changed: () => void = () => {},
+    private readonly changed: () => void = (): void => {},
   ) {}
 
   #touch(changes: number | bigint): void {
-    if (Number(changes) > 0) this.changed();
+    if (Number(changes) > 0) {
+      this.changed();
+    }
   }
 
   insert(
@@ -149,7 +151,7 @@ export class AgentRequests {
   }
 
   get(id: string): AgentRequest | undefined {
-    const row = this.store.get<Row>(
+    const row = this.store.get(
       `SELECT ${COLUMNS} FROM agent_request WHERE id = ?`,
       id,
     );
@@ -158,7 +160,9 @@ export class AgentRequests {
 
   require(id: string): AgentRequest {
     const found = this.get(id);
-    if (found === undefined) throw new Error(`no request is ${id}`);
+    if (found === undefined) {
+      throw new Error(`no request is ${id}`);
+    }
     return found;
   }
 
@@ -190,7 +194,7 @@ export class AgentRequests {
   /** The requests that ended and were never brought to the one who asked: what a host that starts again brings. */
   untold(): AgentRequest[] {
     return this.store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM agent_request
           WHERE status IN ('answered', 'failed', 'cancelled') AND brought_at IS NULL
           ORDER BY created_at, id`,
@@ -278,7 +282,7 @@ export class AgentRequests {
   /** Every request not finished: what a host that starts again takes up. */
   openAll(): AgentRequest[] {
     return this.store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM agent_request WHERE status IN ('queued', 'working') ORDER BY created_at, id`,
       )
       .map(recordOf);
@@ -307,7 +311,7 @@ export class AgentRequests {
       params.push(filter.taskId);
     }
     return this.store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM agent_request ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`}
          ORDER BY updated_at DESC, id DESC LIMIT 200`,
         ...params,

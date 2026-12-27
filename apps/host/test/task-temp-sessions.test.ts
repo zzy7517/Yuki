@@ -11,6 +11,7 @@
  * - Cleaned-up directories, unreadable permissions, and offline SSH machines are refused
  *   explicitly without falling back to the project root or the wrong machine.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   BoardTaskDetail,
   ConversationInfo,
@@ -165,7 +166,7 @@ describe("task temporary sessions", () => {
         last: true,
       });
       expect(stored()).toEqual([]);
-      const other = connect(world.host.url.replace("http://", "ws://") + "/ws");
+      const other = connect(`${world.host.url.replace("http://", "ws://")}/ws`);
       try {
         await other.greeted;
         await Promise.all([
@@ -232,11 +233,11 @@ describe("task temporary sessions", () => {
       expect(await list()).toEqual([conversationId]);
       await send("accepted", ["sample-file"]);
       expect(userRows()).toEqual([{ text: "accepted" }]);
-      await world.follow("conversations." + conversationId);
+      await world.follow(`conversations.${conversationId}`);
       expect(
         section<TimelineSection>(
           world.client,
-          "conversations." + conversationId,
+          `conversations.${conversationId}`,
           "timeline",
         )?.messages[0]?.text,
       ).toBe("accepted");
@@ -312,8 +313,8 @@ describe("task temporary sessions", () => {
           ],
         },
       );
-      const task1 = created.tasks[0]!;
-      const task2 = created.tasks[1]!;
+      const task1 = expectPresent(created.tasks[0]);
+      const task2 = expectPresent(created.tasks[1]);
 
       // Wait until both tasks have created their real worktrees (and finished their initial turns).
       world.client.wire.subscribe(`tasks.${task1.id}`);
@@ -332,18 +333,14 @@ describe("task temporary sessions", () => {
         return Boolean(d1?.workspace?.path && d2?.workspace?.path);
       }, "both tasks to prepare their worktrees");
 
-      const detail1 = section<BoardTaskDetail>(
-        world.client,
-        `tasks.${task1.id}`,
-        "task",
-      )!;
-      const detail2 = section<BoardTaskDetail>(
-        world.client,
-        `tasks.${task2.id}`,
-        "task",
-      )!;
-      const wt1 = detail1.workspace!.path!;
-      const wt2 = detail2.workspace!.path!;
+      const detail1 = expectPresent(
+        section<BoardTaskDetail>(world.client, `tasks.${task1.id}`, "task"),
+      );
+      const detail2 = expectPresent(
+        section<BoardTaskDetail>(world.client, `tasks.${task2.id}`, "task"),
+      );
+      const wt1 = expectPresent(expectPresent(detail1.workspace).path);
+      const wt2 = expectPresent(expectPresent(detail2.workspace).path);
       expect(wt1).not.toBe(repo);
       expect(wt2).not.toBe(repo);
       expect(wt1).not.toBe(wt2);
@@ -354,7 +351,7 @@ describe("task temporary sessions", () => {
       expect(existsSync(join(repo, "TASK_ONLY_MARKER.txt"))).toBe(false);
 
       // Wait for Task 1's main execution chat initial turn to settle so we can check non-interference.
-      const mainChatId1 = detail1.executionConversationId!;
+      const mainChatId1 = expectPresent(detail1.executionConversationId);
       world.client.wire.subscribe(`conversations.${mainChatId1}`);
       await until(() => {
         const tl = section<TimelineSection>(
@@ -366,21 +363,19 @@ describe("task temporary sessions", () => {
           tl?.messages.some((m) => m.author === "agent" && m.status === "done"),
         );
       }, "task 1 main turn to finish");
-      const mainStatusBefore = section<BoardTaskDetail>(
-        world.client,
-        `tasks.${task1.id}`,
-        "task",
-      )!.status;
-      const mainMessagesBefore = section<TimelineSection>(
-        world.client,
-        `conversations.${mainChatId1}`,
-        "timeline",
-      )!.messages.length;
-      const sidebarBefore = section<ConversationSummary[]>(
-        world.client,
-        "conversations",
-        "list",
-      )!.map((c) => c.id);
+      const mainStatusBefore = expectPresent(
+        section<BoardTaskDetail>(world.client, `tasks.${task1.id}`, "task"),
+      ).status;
+      const mainMessagesBefore = expectPresent(
+        section<TimelineSection>(
+          world.client,
+          `conversations.${mainChatId1}`,
+          "timeline",
+        ),
+      ).messages.length;
+      const sidebarBefore = expectPresent(
+        section<ConversationSummary[]>(world.client, "conversations", "list"),
+      ).map((c) => c.id);
 
       // 1. Create two independent temporary sessions on Task 1.
       const s1Res = await world.call<{ session: WorkspaceSessionInfo }>(
@@ -400,11 +395,9 @@ describe("task temporary sessions", () => {
       expect(s1.taskId).toBe(task1.id);
 
       // Temporary sessions must NEVER appear in the sidebar conversation list.
-      const sidebarAfter = section<ConversationSummary[]>(
-        world.client,
-        "conversations",
-        "list",
-      )!.map((c) => c.id);
+      const sidebarAfter = expectPresent(
+        section<ConversationSummary[]>(world.client, "conversations", "list"),
+      ).map((c) => c.id);
       expect(sidebarAfter).toEqual(sidebarBefore);
       expect(sidebarAfter).not.toContain(s1.conversationId);
       expect(sidebarAfter).not.toContain(s2.conversationId);
@@ -423,11 +416,13 @@ describe("task temporary sessions", () => {
           ),
         "temp session 1 draft info to arrive",
       );
-      const s1DraftInfo = section<ConversationInfo>(
-        world.client,
-        `conversations.${s1.conversationId}`,
-        "info",
-      )!;
+      const s1DraftInfo = expectPresent(
+        section<ConversationInfo>(
+          world.client,
+          `conversations.${s1.conversationId}`,
+          "info",
+        ),
+      );
       expect(s1DraftInfo.abilities?.reset).toBe("chat");
       expect(s1DraftInfo.abilities?.switchAgent).toBe(true);
       expect(s1DraftInfo.workspaceTask).toMatchObject({
@@ -480,37 +475,49 @@ describe("task temporary sessions", () => {
 
       const s1Turns = turns.slice(turnsBefore);
       expect(s1Turns).toHaveLength(2);
-      expect(s1Turns[0]!.cwd).toBe(wt1);
-      expect(s1Turns[1]!.cwd).toBe(wt1);
+      expect(expectPresent(s1Turns[0]).cwd).toBe(wt1);
+      expect(expectPresent(s1Turns[1]).cwd).toBe(wt1);
       // Zero host MCP tools mounted on temporary session turns.
-      expect(s1Turns[0]!.mcpCount).toBe(0);
-      expect(s1Turns[1]!.mcpCount).toBe(0);
-      const s1SessionId = section<MemberView[]>(
-        world.client,
-        `conversations.${s1.conversationId}`,
-        "members",
-      )![0]!.sessionId;
-      const mainSessionId = section<MemberView[]>(
-        world.client,
-        `conversations.${mainChatId1}`,
-        "members",
-      )![0]!.sessionId;
+      expect(expectPresent(s1Turns[0]).mcpCount).toBe(0);
+      expect(expectPresent(s1Turns[1]).mcpCount).toBe(0);
+      const s1SessionId = expectPresent(
+        expectPresent(
+          section<MemberView[]>(
+            world.client,
+            `conversations.${s1.conversationId}`,
+            "members",
+          ),
+        )[0],
+      ).sessionId;
+      const mainSessionId = expectPresent(
+        expectPresent(
+          section<MemberView[]>(
+            world.client,
+            `conversations.${mainChatId1}`,
+            "members",
+          ),
+        )[0],
+      ).sessionId;
       expect(s1SessionId).toBeTruthy();
       expect(s1SessionId).not.toBe(mainSessionId);
 
-      const s1Replies = section<TimelineSection>(
-        world.client,
-        `conversations.${s1.conversationId}`,
-        "timeline",
-      )!.messages.filter((m): m is MessageView => m.author === "agent");
-      expect(s1Replies[0]!.text).toContain("ONLY_IN_TASK_1");
-      expect(s1Replies[1]!.text).toContain("turn-2-followup");
+      const s1Replies = expectPresent(
+        section<TimelineSection>(
+          world.client,
+          `conversations.${s1.conversationId}`,
+          "timeline",
+        ),
+      ).messages.filter((m): m is MessageView => m.author === "agent");
+      expect(expectPresent(s1Replies[0]).text).toContain("ONLY_IN_TASK_1");
+      expect(expectPresent(s1Replies[1]).text).toContain("turn-2-followup");
       // Persisted task-workspace free chats support unified resetContext and switchAgent, and appear in conversations.list with workspaceTask metadata.
-      const s1SavedInfo = section<ConversationInfo>(
-        world.client,
-        `conversations.${s1.conversationId}`,
-        "info",
-      )!;
+      const s1SavedInfo = expectPresent(
+        section<ConversationInfo>(
+          world.client,
+          `conversations.${s1.conversationId}`,
+          "info",
+        ),
+      );
       expect(s1SavedInfo.abilities?.reset).toBe("chat");
       expect(s1SavedInfo.abilities?.switchAgent).toBe(true);
       expect(s1SavedInfo.workspaceTask).toMatchObject({
@@ -519,11 +526,9 @@ describe("task temporary sessions", () => {
         title: task1.title,
         archived: false,
       });
-      const listed = section<ConversationSummary[]>(
-        world.client,
-        "conversations",
-        "list",
-      )!;
+      const listed = expectPresent(
+        section<ConversationSummary[]>(world.client, "conversations", "list"),
+      );
       expect(
         listed.find((c) => c.id === s1.conversationId)?.workspaceTask,
       ).toMatchObject({
@@ -586,13 +591,17 @@ describe("task temporary sessions", () => {
           ),
         );
       }, "temp session 2 turn to finish");
-      const s2Turn = turns.at(-1)!;
+      const s2Turn = expectPresent(turns.at(-1));
       expect(s2Turn.cwd).toBe(wt1);
-      const s2SessionId = section<MemberView[]>(
-        world.client,
-        `conversations.${s2.conversationId}`,
-        "members",
-      )![0]!.sessionId;
+      const s2SessionId = expectPresent(
+        expectPresent(
+          section<MemberView[]>(
+            world.client,
+            `conversations.${s2.conversationId}`,
+            "members",
+          ),
+        )[0],
+      ).sessionId;
       expect(s2SessionId).toBeTruthy();
       expect(s2SessionId).not.toBe(s1SessionId);
       expect(s2SessionId).not.toBe(mainSessionId);
@@ -639,30 +648,34 @@ describe("task temporary sessions", () => {
           ),
         );
       }, "temp session 2 post-switch turn to finish");
-      const s2PostSwitchTurn = turns.at(-1)!;
+      const s2PostSwitchTurn = expectPresent(turns.at(-1));
       expect(s2PostSwitchTurn.cwd).toBe(wt1);
       expect(s2PostSwitchTurn.mcpCount).toBe(0);
       expect(
-        section<MemberView[]>(
-          world.client,
-          `conversations.${s2.conversationId}`,
-          "members",
-        )![0]!.sessionId,
+        expectPresent(
+          expectPresent(
+            section<MemberView[]>(
+              world.client,
+              `conversations.${s2.conversationId}`,
+              "members",
+            ),
+          )[0],
+        ).sessionId,
       ).not.toBe(s2SessionId);
 
       // Verify Task 1's main execution chat, executor, and task status were NEVER modified!
-      const mainDetailAfter = section<BoardTaskDetail>(
-        world.client,
-        `tasks.${task1.id}`,
-        "task",
-      )!;
+      const mainDetailAfter = expectPresent(
+        section<BoardTaskDetail>(world.client, `tasks.${task1.id}`, "task"),
+      );
       expect(mainDetailAfter.status).toBe(mainStatusBefore);
       expect(mainDetailAfter.assigneeAgentId).toBe(worker.id);
-      const mainMessagesAfter = section<TimelineSection>(
-        world.client,
-        `conversations.${mainChatId1}`,
-        "timeline",
-      )!.messages.length;
+      const mainMessagesAfter = expectPresent(
+        section<TimelineSection>(
+          world.client,
+          `conversations.${mainChatId1}`,
+          "timeline",
+        ),
+      ).messages.length;
       expect(mainMessagesAfter).toBe(mainMessagesBefore);
 
       // 4. Verify a real PTY terminal on Task 1 runs in the EXACT SAME worktree directory and sees TASK_ONLY_MARKER.txt!
@@ -752,7 +765,7 @@ describe("task temporary sessions", () => {
           ),
         );
       }, "task 2 temp session to read task 2 marker");
-      expect(turns.at(-1)!.cwd).toBe(wt2);
+      expect(expectPresent(turns.at(-1)).cwd).toBe(wt2);
 
       // 6. Permission denied (unreadable worktree) refuses creation & send without falling back to project root.
       if (process.platform !== "win32" && process.getuid?.() !== 0) {
@@ -826,7 +839,7 @@ describe("task temporary sessions", () => {
           ],
         },
       );
-      const sshTask = created.tasks[0]!;
+      const sshTask = expectPresent(created.tasks[0]);
 
       // Refuses a local-machine agent on an SSH task workspace.
       await expect(

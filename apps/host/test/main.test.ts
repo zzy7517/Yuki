@@ -4,6 +4,7 @@
  * to answer: a stop, by a terminal's interrupt or hang-up as by a term, and one under way is not
  * cut short by a second signal.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -14,7 +15,9 @@ import { until } from "./client";
 import { tsxChild } from "./tsx";
 
 const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 /** How a process ended. */
 interface End {
@@ -29,7 +32,9 @@ let dir: string | undefined;
 afterEach(() => {
   child?.kill("SIGKILL");
   child = undefined;
-  if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  if (dir !== undefined) {
+    rmSync(dir, { recursive: true, force: true });
+  }
   dir = undefined;
 });
 
@@ -45,25 +50,31 @@ async function entry(): Promise<{
   dir = mkdtempSync(join(tmpdir(), "yuki-entry-"));
   child = tsxChild(
     join(import.meta.dirname, "..", "src", "main.ts"),
-    ["--port", "0", "--data-dir", dir!],
-    { env: { ...process.env, HOME: dir! } },
+    ["--port", "0", "--data-dir", expectPresent(dir)],
+    { env: { ...process.env, HOME: expectPresent(dir) } },
   );
   let said = "";
-  child.stdout!.on("data", (chunk: Buffer) => (said += chunk.toString("utf8")));
-  child.stderr!.on("data", (chunk: Buffer) => (said += chunk.toString("utf8")));
-  const ended = new Promise<End>((resolve) =>
-    child!.once("exit", (code, signal) => resolve({ code, signal })),
-  );
+  expectPresent(child.stdout).on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
+  expectPresent(child.stderr).on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
+  const ended = new Promise<End>((resolve) => {
+    expectPresent(child).once("exit", (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
   let port = 0;
   await until(
     () => {
-      port = Number(said.match(/is on http:\/\/[\d.]+:(\d+)/)?.[1]);
+      port = Number(said.match(/is on http:\/\/[\d.]+:(\d+)/u)?.[1]);
       return port > 0;
     },
     `the entry's first line (${said.slice(0, 300)})`,
     150_000,
   );
-  return { pid: child.pid!, port, ended };
+  return { pid: expectPresent(child.pid), port, ended };
 }
 
 /**
@@ -74,9 +85,9 @@ async function entry(): Promise<{
 function holding(port: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = connect(port, "127.0.0.1", () => {
-      socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n", () =>
-        resolve(socket),
-      );
+      socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n", () => {
+        resolve(socket);
+      });
     });
     socket.on("error", reject);
   });

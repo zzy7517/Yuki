@@ -57,7 +57,9 @@ function freePort(): Promise<number> {
         return;
       }
       const port = address.port;
-      server.close(() => resolve(port));
+      server.close(() => {
+        resolve(port);
+      });
     });
   });
 }
@@ -83,16 +85,24 @@ async function untilListening(port: number, ms: number): Promise<boolean> {
         "127.0.0.1",
         "true",
       ]);
-      probe.once("exit", () => resolve(true));
-      probe.once("error", () => resolve(false));
+      probe.once("exit", () => {
+        resolve(true);
+      });
+      probe.once("error", () => {
+        resolve(false);
+      });
       setTimeout(() => {
         probe.kill("SIGKILL");
         resolve(false);
       }, 1500);
     });
     // Any answer at all — even an auth refusal — means sshd is listening.
-    if (open) return true;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (open) {
+      return true;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
   }
   return false;
 }
@@ -111,15 +121,21 @@ real("the SSH terminal against a loopback sshd", () => {
   const untilSaid = async (needle: string, ms = 20_000): Promise<string> => {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-      if (said().includes(needle)) return said();
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (said().includes(needle)) {
+        return said();
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
     }
     return said();
   };
   const untilExited = async (ms = 15_000) => {
     const end = Date.now() + ms;
     while (exited === undefined && Date.now() < end) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
     }
     return exited;
   };
@@ -177,7 +193,7 @@ real("the SSH terminal against a loopback sshd", () => {
       writeFileSync(
         join(root, "sshd_config"),
         readFileSync(join(root, "sshd_config"), "utf8").replace(
-          /^Port \d+$/m,
+          /^Port \d+$/mu,
           `Port ${port}`,
         ),
       );
@@ -193,7 +209,9 @@ real("the SSH terminal against a loopback sshd", () => {
     output.length = 0;
     exited = undefined;
     set = new TerminalSet({
-      onData: (_id, text) => output.push(text),
+      onData: (_id, text) => {
+        output.push(text);
+      },
       onExit: (_id, code) => {
         exited = { code };
       },
@@ -269,7 +287,9 @@ real("the SSH terminal against a loopback sshd", () => {
 
     // A resize of the local PTY crosses through ssh -tt's window-change.
     set.resize(info.terminalId, 132, 43);
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 800);
+    });
     send("stty size\n");
     expect(await untilSaid("43 132")).toContain("43 132");
 
@@ -279,9 +299,13 @@ real("the SSH terminal against a loopback sshd", () => {
 
     // Ctrl-C interrupts a remote command.
     send("sleep 30\n");
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 800);
+    });
     send("\x03");
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 600);
+    });
     send("echo AFTER-$?\n");
     expect(await untilSaid("AFTER-130")).toContain("AFTER-130");
 
@@ -313,7 +337,9 @@ real("the SSH terminal against a loopback sshd", () => {
       join(root, "host_key"),
     ]);
     sshd.kill("SIGKILL");
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
     sshd = spawn(SSHD, ["-f", join(root, "sshd_config"), "-D", "-e"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -327,7 +353,7 @@ real("the SSH terminal against a loopback sshd", () => {
     const end = await untilExited(20_000);
     // ssh refuses before any remote command runs; the refusal is in the terminal's output.
     expect(end?.code).toBe(255);
-    expect(said()).toMatch(/HOST IDENTIFICATION|host key|Host key/i);
+    expect(said()).toMatch(/HOST IDENTIFICATION|host key|Host key/iu);
     // And nothing ran locally: no prompt of a local shell ever appeared.
     expect(said()).not.toContain(workspace);
     set.close(second.terminalId);

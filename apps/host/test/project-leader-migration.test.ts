@@ -8,7 +8,8 @@
  * order, and rows written into them as the old code wrote them. Nothing here asks a disk or a
  * network: the paths are strings, and no directory has to be there.
  */
-import { DatabaseSync } from "node:sqlite";
+import { expectPresent } from "../../../test/expect-present";
+import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -24,7 +25,9 @@ const shipped = loadMigrations(shippedDir);
 /** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
 function at(id: string): number {
   const index = shipped.findIndex((one) => one.id === id);
-  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  if (index < 0) {
+    throw new Error(`${shippedDir}: no migration ${id}`);
+  }
   return index;
 }
 
@@ -222,7 +225,7 @@ describe("the migration that gives a project one Leader and an agent one context
           ? { ...one, sql: `${one.sql}\nSELECT * FROM no_such_table_anywhere;` }
           : one,
       );
-      expect(() => applyMigrations(db, broken)).toThrow(/0038-project-leader/);
+      expect(() => applyMigrations(db, broken)).toThrow(/0038-project-leader/u);
       // Not one table, column, index or row of it stays, and it is not recorded as applied.
       expect(shape()).toEqual(was.shape);
       expect(counts(db)).toEqual(was.rows);
@@ -326,9 +329,9 @@ describe("the migration that gives a project one Leader and an agent one context
       expect(
         db.prepare("SELECT DISTINCT adhd_mode FROM project").all(),
       ).toEqual([{ adhd_mode: 0 }]);
-      expect(() => db.exec("UPDATE project SET adhd_mode = 2")).toThrow(
-        /CHECK/,
-      );
+      expect(() => {
+        db.exec("UPDATE project SET adhd_mode = 2");
+      }).toThrow(/CHECK/u);
       // Nothing is shared until someone turns it on, and no old chat is made the main one.
       expect(
         db
@@ -599,9 +602,9 @@ describe("project direct conversations", () => {
       ).toBeUndefined();
       // Migration 0059 dropped the `project_agent_chat` unique index so multiple chats can share
       // the same (project_id, direct_agent_id).
-      expect(() =>
-        db.exec("UPDATE conversation SET direct_agent_id='ada' WHERE id='c2'"),
-      ).not.toThrow();
+      expect(() => {
+        db.exec("UPDATE conversation SET direct_agent_id='ada' WHERE id='c2'");
+      }).not.toThrow();
     } finally {
       db.close();
     }
@@ -653,7 +656,7 @@ describe("project direct conversations", () => {
 it("upgrades a preview Bug Review database without reapplying its ALTER TABLEs", () => {
   const db = openDatabase(":memory:");
   try {
-    const review = shipped[at("0068-task-bug-review")]!;
+    const review = expectPresent(shipped[at("0068-task-bug-review")]);
     applyMigrations(db, [
       ...shipped.slice(0, at("0066-project-adhd-mode")),
       { ...review, id: "0066-task-bug-review" },
@@ -665,8 +668,8 @@ it("upgrades a preview Bug Review database without reapplying its ALTER TABLEs",
     ]);
     expect(applyMigrations(db, target)).toEqual([]);
     expect(() =>
-      applyMigrations(db, [{ ...review, sql: review.sql + " " }]),
-    ).toThrow(/changed after it was applied/);
+      applyMigrations(db, [{ ...review, sql: `${review.sql} ` }]),
+    ).toThrow(/changed after it was applied/u);
   } finally {
     db.close();
   }

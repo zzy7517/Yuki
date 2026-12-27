@@ -1,11 +1,12 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
-import { Store } from "../src/store";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
+import { Store } from "@yuki/host-core/store";
 import { computeTaskUsage, computeTaskUsageBrief } from "../src/tasks/usage";
 import { RETENTION_DAYS, UsageLedger } from "../src/usage";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
@@ -94,9 +95,9 @@ describe("UsageLedger and task usage queries", () => {
         "claude",
         "claude-opus-5",
         10_000,
-        2_000,
-        5_000,
-        1_000,
+        2000,
+        5000,
+        1000,
         1,
       );
       // Row 2: 3d ago (unpriced, cache_reported = 0)
@@ -106,8 +107,8 @@ describe("UsageLedger and task usage queries", () => {
         "conv-1",
         "codex",
         "unknown-model",
-        4_000,
-        1_000,
+        4000,
+        1000,
         0,
         0,
         0,
@@ -120,7 +121,7 @@ describe("UsageLedger and task usage queries", () => {
         "claude",
         "claude-opus-5",
         20_000,
-        4_000,
+        4000,
         0,
         0,
         1,
@@ -133,7 +134,7 @@ describe("UsageLedger and task usage queries", () => {
         "conv-1",
         "custom",
         "unknown-gateway-model",
-        2_000,
+        2000,
         500,
         0,
         0,
@@ -144,59 +145,74 @@ describe("UsageLedger and task usage queries", () => {
 
       const agents = ledger.agents(now);
       expect(agents).toHaveLength(2);
-      const a1 = agents.find((a) => a.agentId === "agent-1")!;
+      const a1 = expectPresent(agents.find((a) => a.agentId === "agent-1"));
       expect(a1.windows["5h"].total).toBe(18_000);
       expect(a1.windows["5h"].unpriced).toBe(0);
       expect(a1.windows["7d"].total).toBe(23_000);
       expect(a1.windows["7d"].unpriced).toBe(1);
-      expect(a1.windows["7d"].unpricedTokens).toBe(5_000);
+      expect(a1.windows["7d"].unpricedTokens).toBe(5000);
       // Live-evaluated cost = (10k*5 + 2k*25 + 5k*0.5 + 1k*6.25)/1e6 = 0.10875
       expect(Math.abs(a1.windows["30d"].cost - 0.10875)).toBeLessThan(1e-9);
       expect(a1.models).toHaveLength(2);
 
       const days = ledger.days(now);
       expect(days).toHaveLength(3);
-      expect(days[days.length - 1]!.day).toBe("2026-12-12");
+      expect(expectPresent(days[days.length - 1]).day).toBe("2026-12-12");
 
       // Hourly buckets carry UTC hour boundaries, cacheReportedPrompt/Read, and providerCost
       const hourly = ledger.hourly(now);
       expect(hourly).toHaveLength(4);
-      const h1 = hourly.find(
-        (h) => h.agentId === "agent-1" && h.model === "claude-opus-5",
-      )!;
+      const h1 = expectPresent(
+        hourly.find(
+          (h) => h.agentId === "agent-1" && h.model === "claude-opus-5",
+        ),
+      );
       expect(h1.hour).toBe(Date.UTC(2026, 11, 12, 10, 0, 0));
       expect(h1.cacheReportedRequests).toBe(1);
       expect(h1.cacheReportedPrompt).toBe(16_000);
-      expect(h1.cacheReportedRead).toBe(5_000);
+      expect(h1.cacheReportedRead).toBe(5000);
       expect(h1.cacheSavings).toBeGreaterThan(0);
 
-      const hAuth = hourly.find((h) => h.model === "unknown-gateway-model")!;
+      const hAuth = expectPresent(
+        hourly.find((h) => h.model === "unknown-gateway-model"),
+      );
       expect(hAuth.cost).toBeCloseTo(0.042, 9);
       expect(hAuth.providerCost).toBeCloseTo(0.042, 9);
       expect(hAuth.unpriced).toBe(0);
 
       const providers = ledger.providers(now);
       expect(
-        providers.find((p) => p.provider === "claude")!.windows["30d"].failed,
+        expectPresent(providers.find((p) => p.provider === "claude")).windows[
+          "30d"
+        ].failed,
       ).toBe(1);
 
       const models = ledger.models(now);
-      expect(models[0]!.model).toBe("claude-opus-5");
-      expect(models[0]!.total).toBe(42_000);
+      expect(expectPresent(models[0]).model).toBe("claude-opus-5");
+      expect(expectPresent(models[0]).total).toBe(42_000);
 
       // Conversation aggregation includes both members + cache hit counters + authoritative cost
-      const c1 = ledger.conversation("conv-1")!;
+      const c1 = expectPresent(ledger.conversation("conv-1"));
       expect(c1.requests).toBe(3);
       expect(c1.total).toBe(25_500);
       expect(c1.unpriced).toBe(1);
-      expect(c1.unpricedTokens).toBe(5_000);
+      expect(c1.unpricedTokens).toBe(5000);
       expect(c1.cacheReportedPrompt).toBe(16_000);
-      expect(c1.cacheReportedRead).toBe(5_000);
-      expect(Math.abs(c1.cost! - (0.10875 + 0.042))).toBeLessThan(1e-9);
+      expect(c1.cacheReportedRead).toBe(5000);
+      expect(Math.abs(expectPresent(c1.cost) - (0.10875 + 0.042))).toBeLessThan(
+        1e-9,
+      );
       expect(c1.members).toHaveLength(2);
-      expect(c1.members![0]!.agentId).toBe("agent-1");
-      expect(c1.members![1]!.agentId).toBe("agent-2");
-      expect(c1.members![1]!.cost).toBeCloseTo(0.042, 9);
+      expect(expectPresent(expectPresent(c1.members)[0]).agentId).toBe(
+        "agent-1",
+      );
+      expect(expectPresent(expectPresent(c1.members)[1]).agentId).toBe(
+        "agent-2",
+      );
+      expect(expectPresent(expectPresent(c1.members)[1]).cost).toBeCloseTo(
+        0.042,
+        9,
+      );
       expect(ledger.conversation("conv-empty")).toBeNull();
     } finally {
       cleanup();
@@ -228,9 +244,9 @@ describe("UsageLedger and task usage queries", () => {
       );
 
       // Initially unpriced.
-      expect(ledger.models(now)[0]!.unpriced).toBe(1);
-      expect(ledger.models(now)[0]!.cost).toBe(0);
-      expect(ledger.conversation("c1")!.cost).toBeNull();
+      expect(expectPresent(ledger.models(now)[0]).unpriced).toBe(1);
+      expect(expectPresent(ledger.models(now)[0]).cost).toBe(0);
+      expect(expectPresent(ledger.conversation("c1")).cost).toBeNull();
 
       // 1. Add host custom price -> immediately reprices historical rows & persists in SQLite!
       ledger.setCustomPrice({
@@ -240,9 +256,9 @@ describe("UsageLedger and task usage queries", () => {
         output: 10,
       });
       expect(pricingChangedCalls).toBe(1);
-      expect(ledger.models(now)[0]!.unpriced).toBe(0);
-      expect(ledger.models(now)[0]!.cost).toBeCloseTo(3, 9);
-      expect(ledger.conversation("c1")!.cost).toBeCloseTo(3, 9);
+      expect(expectPresent(ledger.models(now)[0]).unpriced).toBe(0);
+      expect(expectPresent(ledger.models(now)[0]).cost).toBeCloseTo(3, 9);
+      expect(expectPresent(ledger.conversation("c1")).cost).toBeCloseTo(3, 9);
 
       // Survives reloading from SQLite (simulating host restart).
       const reloadedCatalog = new PriceCatalog({
@@ -253,12 +269,15 @@ describe("UsageLedger and task usage queries", () => {
         now: () => now,
       });
       expect(reloadedLedger.customPrices()).toHaveLength(1);
-      expect(reloadedLedger.models(now)[0]!.cost).toBeCloseTo(3, 9);
+      expect(expectPresent(reloadedLedger.models(now)[0]).cost).toBeCloseTo(
+        3,
+        9,
+      );
 
       // 2. Delete custom price -> returns to unpriced.
       expect(ledger.deleteCustomPrice("", "new-model-x")).toBe(true);
-      expect(ledger.models(now)[0]!.unpriced).toBe(1);
-      expect(ledger.models(now)[0]!.cost).toBe(0);
+      expect(expectPresent(ledger.models(now)[0]).unpriced).toBe(1);
+      expect(expectPresent(ledger.models(now)[0]).cost).toBe(0);
 
       // 3. Refresh models.dev catalog containing `new-model-x` -> immediately reprices historical row!
       const refreshRes = await pricing.refresh(
@@ -279,9 +298,9 @@ describe("UsageLedger and task usage queries", () => {
         () => now,
       );
       expect(refreshRes.ok).toBe(true);
-      expect(ledger.models(now)[0]!.unpriced).toBe(0);
-      expect(ledger.models(now)[0]!.cost).toBeCloseTo(6, 9);
-      expect(ledger.conversation("c1")!.cost).toBeCloseTo(6, 9);
+      expect(expectPresent(ledger.models(now)[0]).unpriced).toBe(0);
+      expect(expectPresent(ledger.models(now)[0]).cost).toBeCloseTo(6, 9);
+      expect(expectPresent(ledger.conversation("c1")).cost).toBeCloseTo(6, 9);
     } finally {
       cleanup();
     }
@@ -310,21 +329,22 @@ describe("UsageLedger and task usage queries", () => {
 
       add(91, 999_000); // older than 90d -> pruned
       add(45, 45_000); // within 90d & 65d hourly -> kept
-      add(5, 5_000);
-      add(0.1, 1_000);
+      add(5, 5000);
+      add(0.1, 1000);
 
-      const before5h = ledger.agents(now)[0]!.windows["5h"].total;
-      const before24h = ledger.agents(now)[0]!.windows["24h"].total;
-      const before7d = ledger.agents(now)[0]!.windows["7d"].total;
+      const before5h = expectPresent(ledger.agents(now)[0]).windows["5h"].total;
+      const before24h = expectPresent(ledger.agents(now)[0]).windows["24h"]
+        .total;
+      const before7d = expectPresent(ledger.agents(now)[0]).windows["7d"].total;
 
       const pruned = ledger.prune(now);
       expect(pruned).toBe(1);
 
-      const after = ledger.agents(now)[0]!;
+      const after = expectPresent(ledger.agents(now)[0]);
       expect(after.windows["5h"].total).toBe(before5h);
       expect(after.windows["24h"].total).toBe(before24h);
       expect(after.windows["7d"].total).toBe(before7d);
-      expect(after.windows["30d"].total).toBe(6_000);
+      expect(after.windows["30d"].total).toBe(6000);
       // 45-day-old row still present in hourly() for 30d period-over-period comparisons
       expect(ledger.hourly(now).reduce((s, b) => s + b.total, 0)).toBe(51_000);
     } finally {
@@ -367,21 +387,21 @@ describe("UsageLedger and task usage queries", () => {
          VALUES ('r1', 't-parent', 'completed', 's1', ?, ?, ?)`,
         now - 10_000,
         now - 10_000,
-        now - 5_000,
+        now - 5000,
       );
       store.run(
         `INSERT INTO task_run (id, task_id, status, session_id, continues_run_id, created_at, started_at, finished_at)
          VALUES ('r2', 't-parent', 'completed', 's1', 'r1', ?, ?, ?)`,
-        now - 4_000,
-        now - 4_000,
-        now - 1_000,
+        now - 4000,
+        now - 4000,
+        now - 1000,
       );
       store.run(
         `INSERT INTO task_run (id, task_id, status, session_id, created_at, started_at, finished_at)
          VALUES ('r3', 't-child', 'completed', 's2', ?, ?, ?)`,
-        now - 8_000,
-        now - 8_000,
-        now - 6_000,
+        now - 8000,
+        now - 8000,
+        now - 6000,
       );
       store.run(
         `INSERT INTO agent (id, name, runtime, created_at, updated_at)
@@ -403,38 +423,38 @@ describe("UsageLedger and task usage queries", () => {
         `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
          VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 1000, 200, 0, 0, NULL, 1200, 0, 0, 0, 'ok')`,
-        now - 8_000,
+        now - 8000,
       );
       // Direct row with explicit task_id + task_run_id = 'r2' EVEN THOUGH `at` is slightly outside r2's window
       store.run(
         `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
          VALUES (?, 's1', 'a1', NULL, 't-parent', 'r2', 'claude', 'claude-opus-5', 2000, 300, 0, 0, NULL, 2300, 0, 0, 0, 'ok')`,
-        now - 6_000,
+        now - 6000,
       );
       // Direct row on child task r3
       store.run(
         `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
          VALUES (?, 's2', 'a1', NULL, 't-child', 'r3', 'claude', 'claude-opus-5', 500, 100, 0, 0, NULL, 600, 0, 0, 0, 'ok')`,
-        now - 7_000,
+        now - 7000,
       );
 
       const parentOnly = computeTaskUsage(store, "t-parent", false, pricing);
-      expect(parentOnly.totals.tokens?.total).toBe(3_500);
+      expect(parentOnly.totals.tokens?.total).toBe(3500);
       expect(parentOnly.runs).toHaveLength(2);
       // Legacy row went to r1, direct task_run_id row went strictly to r2 despite timestamp!
-      expect(parentOnly.runs[0]!.tokens?.total).toBe(1_200);
-      expect(parentOnly.runs[1]!.tokens?.total).toBe(2_300);
+      expect(expectPresent(parentOnly.runs[0]).tokens?.total).toBe(1200);
+      expect(expectPresent(parentOnly.runs[1]).tokens?.total).toBe(2300);
       // Live-evaluated cost across r1 (1k*5 + 200*25 = 0.01) + r2 (2k*5 + 300*25 = 0.0175) = 0.0275
       expect(parentOnly.totals.tokens?.cost).toBeCloseTo(0.0275, 9);
 
       const withSubtasks = computeTaskUsage(store, "t-parent", true, pricing);
-      expect(withSubtasks.totals.tokens?.total).toBe(4_100);
+      expect(withSubtasks.totals.tokens?.total).toBe(4100);
       expect(withSubtasks.taskIds).toEqual(["t-parent", "t-child"]);
 
       const brief = computeTaskUsageBrief(store, "t-parent", true, pricing);
-      expect(brief?.tokens?.total).toBe(4_100);
+      expect(brief?.tokens?.total).toBe(4100);
       expect(brief?.model).toBe("claude-opus-5");
 
       // Legacy row from before either run of the shared session falls back to the first run.
@@ -445,9 +465,9 @@ describe("UsageLedger and task usage queries", () => {
         now - 20_000,
       );
       const early = computeTaskUsage(store, "t-parent", false, pricing);
-      expect(early.runs[0]!.tokens?.total).toBe(1_300);
-      expect(early.runs[1]!.tokens?.total).toBe(2_300);
-      expect(early.totals.tokens?.total).toBe(3_600);
+      expect(expectPresent(early.runs[0]).tokens?.total).toBe(1300);
+      expect(expectPresent(early.runs[1]).tokens?.total).toBe(2300);
+      expect(early.totals.tokens?.total).toBe(3600);
     } finally {
       cleanup();
     }
@@ -478,8 +498,9 @@ it("projects both usage windows from one read and refreshes on the next snapshot
        VALUES (?,'a1','claude','claude-opus-5',50,10,0,0,60,1,0,0,'ok')`,
         now - age,
       );
-    for (const age of [30 * day, 30 * day + 1, 65 * day, 65 * day + 1])
+    for (const age of [30 * day, 30 * day + 1, 65 * day, 65 * day + 1]) {
       insert(age);
+    }
     const wire = createWire();
     const unregister = ledger.register(wire, { timer: false });
     const spy = vi.spyOn(store, "all");

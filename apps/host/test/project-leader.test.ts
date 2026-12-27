@@ -16,6 +16,8 @@
  *
  * What an agent learns across the chats is `shared-context.test.ts`.
  */
+import { sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime, UserQuestionAnswer } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import type {
@@ -237,7 +239,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       conversationId: chatId,
       text: "first word",
     });
-    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
     expect(sent.replies[0]?.agentId).toBe(ada.id);
     expect(summaryOf(world, chatId)).toMatchObject({
       type: "project",
@@ -295,8 +297,13 @@ describe("a project, its runtime configuration and the global Leader", () => {
       conversationId: made.id,
       text: "from the other",
     });
-    for (const sent of [one, other])
-      await world.settled(made.id, sent.replies.at(-1)!.id, "done");
+    for (const sent of [one, other]) {
+      await world.settled(
+        made.id,
+        expectPresent(sent.replies.at(-1)).id,
+        "done",
+      );
+    }
     expect(
       world
         .timeline(made.id)
@@ -348,7 +355,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       text: "who is here?",
       mentions: [ada.id],
     });
-    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
     expect(sent.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
 
     // Bob was never added to the chat, and is written to by being named — once, however often he
@@ -359,7 +366,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       mentions: [bob.id, bob.id],
     });
     expect(named.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(chatId, named.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(named.replies[0]).id, "done");
     expect(
       world
         .members(chatId)
@@ -391,7 +398,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       mentions: [ada.id],
     });
     expect(quoted.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
-    await world.settled(chatId, quoted.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(quoted.replies[0]).id, "done");
   });
 
   it("refuses a message that names nobody in a project with no configured agent, rather than choosing someone", async () => {
@@ -438,14 +445,14 @@ describe("a project, its runtime configuration and the global Leader", () => {
       text: "Ada, this one",
       mentions: [ada.id],
     });
-    await world.settled(chat.id, named.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(named.replies[0]).id, "done");
     expect(inputs).toHaveLength(1);
     const toBob = await world.send({
       conversationId: chat.id,
       text: "Bob, this one",
       mentions: [bob.id],
     });
-    await world.settled(chat.id, toBob.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(toBob.replies[0]).id, "done");
     expect(toBob.replies[0]?.agentId).toBe(bob.id);
     expect(summaryOf(world, chat.id)?.leaderId).toBeNull();
   });
@@ -463,7 +470,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       ada.id,
       "start this",
     );
-    await world.settled(chatId, sent.replies[0]!.id, "working");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "working");
     const queued = await world.send({
       conversationId: chatId,
       text: "and then this",
@@ -480,8 +487,8 @@ describe("a project, its runtime configuration and the global Leader", () => {
       busy: null,
     });
     hold.release();
-    await world.settled(chatId, sent.replies[0]!.id, "done");
-    await world.settled(chatId, queued.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
+    await world.settled(chatId, expectPresent(queued.replies[0]).id, "done");
     const bobChat = await world.workerChat(project.id, bob.id);
     expect(bobChat.id).not.toBe(chatId);
     const toBob = await world.send({
@@ -489,7 +496,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       text: "hi Bob",
     });
     expect(toBob.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(bobChat.id, toBob.replies[0]!.id, "done");
+    await world.settled(bobChat.id, expectPresent(toBob.replies[0]).id, "done");
 
     // Unused agents are never blocked from deletion by a project default runtime.
     await world.call("agents", "delete", { agentId: unused.id });
@@ -512,7 +519,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
     const { conversationId } = (await ensureLeader(ada.id)).globalLeader;
     expect(projectOf(world, project.id)?.leaderAgentId).toBeUndefined();
     const first = await toAgent(world, project.id, ada.id, "Only this project");
-    await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
+    await world.settled(
+      first.chatId,
+      expectPresent(first.sent.replies[0]).id,
+      "done",
+    );
     expect(first.chatId).not.toBe(conversationId);
     const worker = await world.workerChat(project.id, bob.id);
     const toWorker = await world.send({
@@ -520,7 +531,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
       text: "Bob's own chat",
     });
     expect(toWorker.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(worker.id, toWorker.replies[0]!.id, "done");
+    await world.settled(
+      worker.id,
+      expectPresent(toWorker.replies[0]).id,
+      "done",
+    );
     const { project: empty } = await world.call<ProjectResults["createEmpty"]>(
       "projects",
       "createEmpty",
@@ -542,13 +557,21 @@ describe("a project, its runtime configuration and the global Leader", () => {
       text: "Still Ada",
     });
     expect(kept.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
-    await world.settled(first.chatId, kept.replies[0]!.id, "done");
+    await world.settled(
+      first.chatId,
+      expectPresent(kept.replies[0]).id,
+      "done",
+    );
     const stillBob = await world.send({
       conversationId: worker.id,
       text: "Still Bob",
     });
     expect(stillBob.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(worker.id, stillBob.replies[0]!.id, "done");
+    await world.settled(
+      worker.id,
+      expectPresent(stillBob.replies[0]).id,
+      "done",
+    );
 
     await world.halt();
     world = await World.start({
@@ -580,7 +603,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
     });
     world.client.wire.subscribe(`conversations.${conversationId}`);
     const sent = await world.send({ conversationId, text: "remember this" });
-    await world.settled(conversationId, sent.replies[0]!.id, "done");
+    await world.settled(
+      conversationId,
+      expectPresent(sent.replies[0]).id,
+      "done",
+    );
 
     await world.halt();
     world = await World.start({
@@ -620,7 +647,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
     } finally {
       gate.release();
     }
-    await world.settled(conversationId, sent.replies[0]!.id, "done");
+    await world.settled(
+      conversationId,
+      expectPresent(sent.replies[0]).id,
+      "done",
+    );
     const switched = { globalLeader: { conversationId, agentId: bob.id } };
     expect(await change()).toEqual(switched);
     expect(await ensureLeader()).toEqual(switched);
@@ -634,7 +665,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
     ).toEqual([bob.id]);
     const next = await world.send({ conversationId, text: "Continue." });
     expect(next.replies[0]?.agentId).toBe(bob.id);
-    await world.settled(conversationId, next.replies[0]!.id, "done");
+    await world.settled(
+      conversationId,
+      expectPresent(next.replies[0]).id,
+      "done",
+    );
   });
 
   it("requires a clear first choice and respects an explicitly cleared global Leader", async () => {
@@ -670,7 +705,8 @@ describe("a project, its runtime configuration and the global Leader", () => {
     await refused(ensureLeader(), "global_leader_required");
     expect(world.conversations()).toHaveLength(0);
     expect(
-      world.host.store.value<string>(
+      world.host.store.readValue(
+        sqlText,
         "SELECT value FROM setting WHERE key = 'leader.globalChat'",
       ),
     ).toBe('{"id":');
@@ -757,7 +793,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
     });
     await world.settled(
       leader.conversationId,
-      leaderTurn.replies[0]!.id,
+      expectPresent(leaderTurn.replies[0]).id,
       "done",
     );
 
@@ -787,7 +823,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
       conversationId: first.conversation.id,
       text: "Standalone free chat message",
     });
-    await world.settled(first.conversation.id, freeTurn.replies[0]!.id, "done");
+    await world.settled(
+      first.conversation.id,
+      expectPresent(freeTurn.replies[0]).id,
+      "done",
+    );
     expect(world.host.store.all("SELECT id FROM task")).toEqual([]);
     expect(
       world.projects().filter((project) => project.kind === "project"),
@@ -826,7 +866,11 @@ describe("a project, its runtime configuration and the global Leader", () => {
       conversationId: first.conversation.id,
       text: "Continuing after restart",
     });
-    await world.settled(first.conversation.id, followUp.replies[0]!.id, "done");
+    await world.settled(
+      first.conversation.id,
+      expectPresent(followUp.replies[0]).id,
+      "done",
+    );
     expect(
       world
         .timeline(first.conversation.id)
@@ -841,7 +885,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
     const ada = await world.agent("Ada");
     const project = await configuredProject(world, ada.id);
     const { chatId, sent } = await toAgent(world, project.id, ada.id, "go");
-    await world.settled(chatId, sent.replies[0]!.id, "working");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "working");
     const info = () =>
       section<{ abilities: unknown }>(
         world.client,
@@ -884,7 +928,7 @@ describe("a project, its runtime configuration and the global Leader", () => {
       isMain: false,
     });
     hold.release();
-    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
   });
 
   it("maps what an older client asks of a project onto what the project does", async () => {
@@ -962,7 +1006,7 @@ describe("a project's chat put away and come back", () => {
       main.id,
     );
     const said = await world.send({ conversationId: main.id, text: "hello" });
-    await world.settled(main.id, said.replies[0]!.id, "done");
+    await world.settled(main.id, expectPresent(said.replies[0]).id, "done");
 
     await world.call("conversations", "update", {
       conversationId: main.id,
@@ -990,7 +1034,11 @@ describe("a project's chat put away and come back", () => {
       conversationId: fresh.conversation.id,
       text: "and now?",
     });
-    await world.settled(fresh.conversation.id, again.replies[0]!.id, "done");
+    await world.settled(
+      fresh.conversation.id,
+      expectPresent(again.replies[0]).id,
+      "done",
+    );
     expect(again.replies[0]?.agentId).toBe(ada.id);
   });
 });
@@ -1014,7 +1062,7 @@ describe("independent concurrent project chats", () => {
       ada.id,
       "take your time",
     );
-    await world.settled(main, sent.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "working");
     const other = await topic(world, project.id);
 
     // Another chat in the same project runs concurrently in its own session.
@@ -1023,7 +1071,11 @@ describe("independent concurrent project chats", () => {
       text: "quick question",
       mentions: [ada.id],
     });
-    await world.settled(other.id, parallel.replies[0]!.id, "working");
+    await world.settled(
+      other.id,
+      expectPresent(parallel.replies[0]).id,
+      "working",
+    );
     expect(hold.turns).toBe(2);
 
     // Steering and queueing inside `main` still work normally, and stopping `other` does not stop `main`.
@@ -1042,15 +1094,21 @@ describe("independent concurrent project chats", () => {
     await world
       .call("conversations", "stop", {
         conversationId: other.id,
-        messageId: sent.replies[0]!.id,
+        messageId: expectPresent(sent.replies[0]).id,
       })
       .catch(() => undefined);
-    expect(world.row(main, sent.replies[0]!.id)?.status).toBe("working");
+    expect(world.row(main, expectPresent(sent.replies[0]).id)?.status).toBe(
+      "working",
+    );
 
     hold.release();
-    await world.settled(main, sent.replies[0]!.id, "done");
-    await world.settled(main, queued.replies[0]!.id, "done");
-    await world.settled(other.id, parallel.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "done");
+    await world.settled(main, expectPresent(queued.replies[0]).id, "done");
+    await world.settled(
+      other.id,
+      expectPresent(parallel.replies[0]).id,
+      "done",
+    );
     expect(world.timeline(other.id).map((row) => row.text)).toEqual([
       "quick question",
       "Working on it done.",
@@ -1068,7 +1126,7 @@ describe("independent concurrent project chats", () => {
       ada.id,
       "look at this",
     );
-    const reply = sent.replies[0]!;
+    const reply = expectPresent(sent.replies[0]);
     await world.settled(main, reply.id, "waiting_for_input");
     const other = await topic(world, project.id);
 
@@ -1093,7 +1151,7 @@ describe("independent concurrent project chats", () => {
       text: "while we wait",
       mentions: [ada.id],
     });
-    await world.settled(other.id, now.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(now.replies[0]).id, "done");
     expect(world.timeline(other.id).map((row) => row.text)).toEqual([
       "while we wait",
       "ok",
@@ -1129,7 +1187,7 @@ describe("independent concurrent project chats", () => {
       mentions: [ada.id],
     });
     const main = busyTopic.id;
-    await world.settled(main, sent.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "working");
     const other = await world.workerChat(project.id, ada.id);
     await world.follow("channels");
     const { channel } = await world.call<ChannelResults["add"]>(
@@ -1155,7 +1213,7 @@ describe("independent concurrent project chats", () => {
     bot.emit(channel.id, "9", "1", "from the phone");
     await until(() => hold.turns === 2, "channel reply started");
     hold.release();
-    await world.settled(main, sent.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "done");
     await until(() => said.length === 1, "answered");
     expect(said[0]).toBe("Working on it done.");
     await until(
@@ -1229,7 +1287,7 @@ describe("independent concurrent project chats", () => {
       text: "remember me",
       clientId: "window-1/message-1",
     });
-    await world.settled(chatId, first.replies[0]!.id, "working");
+    await world.settled(chatId, expectPresent(first.replies[0]).id, "working");
     // The same client id, sent again from the same chat while its reply is under way: the same
     // message and the same replies, not a second turn and not a refusal for being busy.
     const again = await world.send({
@@ -1257,7 +1315,7 @@ describe("independent concurrent project chats", () => {
     );
     expect(world.timeline(other.id)).toEqual([]);
     hold.release();
-    await world.settled(chatId, first.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(first.replies[0]).id, "done");
   });
 
   it("lets each chat recover cleanly after its turn is stopped or fails", async () => {
@@ -1269,9 +1327,9 @@ describe("independent concurrent project chats", () => {
             throw new Error("the model went away");
           }
           turn.say("so far");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve());
+          });
         }),
       ),
     });
@@ -1283,23 +1341,23 @@ describe("independent concurrent project chats", () => {
       ada.id,
       "wait here",
     );
-    await world.settled(main, sent.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "working");
     await world.call("conversations", "stop", {
       conversationId: main,
-      messageId: sent.replies[0]!.id,
+      messageId: expectPresent(sent.replies[0]).id,
     });
-    await world.settled(main, sent.replies[0]!.id, "stopped");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "stopped");
 
     const failed = await world.send({
       conversationId: main,
       text: "FAIL",
     });
-    await world.settled(main, failed.replies[0]!.id, "failed");
+    await world.settled(main, expectPresent(failed.replies[0]).id, "failed");
     const back = await world.send({ conversationId: main, text: "back here" });
-    await world.settled(main, back.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(back.replies[0]).id, "working");
     await world.call("conversations", "stop", { conversationId: main });
-    await world.settled(main, back.replies[0]!.id, "stopped");
-  }, 15000);
+    await world.settled(main, expectPresent(back.replies[0]).id, "stopped");
+  }, 15_000);
 
   it("resumes queued replies per chat after a restart", async () => {
     let runs: { told: string[]; waiting: (() => void)[] } = {
@@ -1308,24 +1366,31 @@ describe("independent concurrent project chats", () => {
     };
     const runtime = runtimeOf("claude", async (turn) => {
       const word =
-        [...turn.input.matchAll(/ALPHA|BRAVO|CHARLIE/g)].at(-1)?.[0] ?? "other";
+        [...turn.input.matchAll(/ALPHA|BRAVO|CHARLIE/gu)].at(-1)?.[0] ??
+        "other";
       runs.told.push(word);
       turn.say(word);
       await new Promise<void>((resolve) => {
         runs.waiting.push(resolve);
-        turn.signal.addEventListener("abort", () => resolve());
+        turn.signal.addEventListener("abort", () => {
+          resolve();
+        });
       });
     });
     const release = async (keep: number) => {
-      while (runs.waiting.length > keep) runs.waiting.shift()!();
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      while (runs.waiting.length > keep) {
+        expectPresent(runs.waiting.shift())();
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
     };
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
     const project = await configuredProject(world, ada.id);
     const main = (await world.workerChat(project.id, ada.id)).id;
     const sent = await world.send({ conversationId: main, text: "ALPHA" });
-    await world.settled(main, sent.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "working");
     const inMain = await world.send({
       conversationId: main,
       text: "BRAVO",
@@ -1351,18 +1416,18 @@ describe("independent concurrent project chats", () => {
       "the first queued turn to start",
     );
     await release(0);
-    await again.settled(main, inMain.replies[0]!.id, "done");
+    await again.settled(main, expectPresent(inMain.replies[0]).id, "done");
     await until(
       () => after.told.includes("CHARLIE"),
       "the second queued turn to start",
     );
     await release(0);
-    await again.settled(main, third.replies[0]!.id, "done");
+    await again.settled(main, expectPresent(third.replies[0]).id, "done");
     expect(after.told).toEqual(["BRAVO", "CHARLIE"]);
-    expect(again.row(main, sent.replies[0]!.id)).toMatchObject({
+    expect(again.row(main, expectPresent(sent.replies[0]).id)).toMatchObject({
       status: "failed",
     });
-  }, 20000);
+  }, 20_000);
 });
 
 describe("per-chat rewind and context reset", () => {
@@ -1381,7 +1446,7 @@ describe("per-chat rewind and context reset", () => {
       ada.id,
       "say it again",
     );
-    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
     const rewound = await world.call<{
       replies: { id: string }[];
     }>("conversations", "rewind", {
@@ -1389,7 +1454,7 @@ describe("per-chat rewind and context reset", () => {
       messageId: sent.message.id,
       text: "say it differently",
     });
-    await world.settled(chatId, rewound.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(rewound.replies[0]).id, "done");
     expect(
       world
         .timeline(chatId)
@@ -1416,14 +1481,14 @@ describe("per-chat rewind and context reset", () => {
       ada.id,
       "the convention is X",
     );
-    await world.settled(main, sent.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "done");
     const other = await topic(world, project.id, undefined, "Plans");
     const there = await world.send({
       conversationId: other.id,
       text: "keep that in mind",
       mentions: [ada.id],
     });
-    await world.settled(other.id, there.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(there.replies[0]).id, "done");
     const otherSessionBefore = world
       .members(other.id)
       .find((one) => one.agentId === ada.id)?.sessionId;
@@ -1453,7 +1518,7 @@ describe("per-chat rewind and context reset", () => {
       conversationId: main,
       text: "and the convention is?",
     });
-    await world.settled(main, after.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(after.replies[0]).id, "done");
     expect(inputs.at(-1)).toBe(
       "[conversation: the convention is X]\nthe user says:\nand the convention is?",
     );
@@ -1470,7 +1535,7 @@ describe("per-chat rewind and context reset", () => {
       ada.id,
       "working here",
     );
-    await world.settled(main, sent.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "working");
     await refused(
       world.call("conversations", "resetContext", {
         conversationId: main,
@@ -1478,7 +1543,7 @@ describe("per-chat rewind and context reset", () => {
       "busy",
     );
     hold.release();
-    await world.settled(main, sent.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "done");
   });
 
   it("clears the participant session only in the requested chat", async () => {
@@ -1489,9 +1554,17 @@ describe("per-chat rewind and context reset", () => {
       const p = await configuredProject(world, agent.id);
       const q = await configuredProject(world, agent.id, path);
       const first = await toAgent(world, p.id, agent.id, "hi P");
-      await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
+      await world.settled(
+        first.chatId,
+        expectPresent(first.sent.replies[0]).id,
+        "done",
+      );
       const second = await toAgent(world, q.id, agent.id, "hi Q");
-      await world.settled(second.chatId, second.sent.replies[0]!.id, "done");
+      await world.settled(
+        second.chatId,
+        expectPresent(second.sent.replies[0]).id,
+        "done",
+      );
       const session = (chatId: string) =>
         world.host.store.value(
           "SELECT session_id FROM participant WHERE conversation_id=? AND agent_id=?",
@@ -1544,7 +1617,11 @@ describe("multiple independent chats per project agent", () => {
       conversationId: other.id,
       text: "Private",
     });
-    await world.settled(other.id, separate.replies[0]!.id, "done");
+    await world.settled(
+      other.id,
+      expectPresent(separate.replies[0]).id,
+      "done",
+    );
     expect(prompts).toHaveLength(1);
     expect(prompts.at(-1)).toContain("Private");
     expect(await world.session(other.id, bob.id)).toBeTruthy();
@@ -1589,7 +1666,7 @@ describe("multiple independent chats per project agent", () => {
     const send = async (chat: string, text: string, agent: string) => {
       const sent = await world.send({ conversationId: chat, text });
       expect(sent.replies[0]?.agentId).toBe(agent);
-      await world.settled(chat, sent.replies[0]!.id, "done");
+      await world.settled(chat, expectPresent(sent.replies[0]).id, "done");
       return world.session(chat, agent);
     };
     const change = (previousAgentId: string, agentId: string) =>
@@ -1652,7 +1729,9 @@ describe("multiple independent chats per project agent", () => {
   });
 
   it("keeps the old recipient, session and timeline if the new runtime fails to open", async () => {
-    const broken = runtimeOf("codex", (turn) => turn.say("unused"));
+    const broken = runtimeOf("codex", (turn) => {
+      turn.say("unused");
+    });
     world = await World.start({
       runtimes: registryOf(CLAUDE, {
         ...broken,
@@ -1665,7 +1744,7 @@ describe("multiple independent chats per project agent", () => {
     const bob = await world.agent("Bob", "codex");
     const project = await configuredProject(world, ada.id);
     const { chatId, sent } = await toAgent(world, project.id, ada.id, "stay");
-    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "done");
     const before = await world.session(chatId, ada.id);
     const history = world.timeline(chatId);
     await refused(
@@ -1718,7 +1797,7 @@ describe("multiple independent chats per project agent", () => {
     const bob = await world.agent("Bob");
     const project = await configuredProject(world, ada.id);
     const { chatId, sent } = await toAgent(world, project.id, ada.id, "hold");
-    await world.settled(chatId, sent.replies[0]!.id, "working");
+    await world.settled(chatId, expectPresent(sent.replies[0]).id, "working");
     try {
       await refused(
         world.call("conversations", "switchProjectAgent", {
@@ -1757,7 +1836,11 @@ describe("multiple independent chats per project agent", () => {
       isMain: false,
     });
     const leader = await toAgent(world, p.id, ada.id, "For Ada");
-    await world.settled(leader.chatId, leader.sent.replies[0]!.id, "done");
+    await world.settled(
+      leader.chatId,
+      expectPresent(leader.sent.replies[0]).id,
+      "done",
+    );
     const named = await world.call<ConversationResults["create"]>(
       "conversations",
       "create",
@@ -1779,7 +1862,11 @@ describe("multiple independent chats per project agent", () => {
       text: "For Bob",
     });
     expect(next.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(afterArchive.id, next.replies[0]!.id, "done");
+    await world.settled(
+      afterArchive.id,
+      expectPresent(next.replies[0]).id,
+      "done",
+    );
     expect(
       world.timeline(afterArchive.id).map((row) => row.text),
     ).not.toContain("For Ada");
@@ -1826,12 +1913,16 @@ describe("multiple independent chats per project agent", () => {
       text: "check this",
     });
     expect(sent.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    await world.settled(worker.id, sent.replies[0]!.id, "done");
+    await world.settled(worker.id, expectPresent(sent.replies[0]).id, "done");
     expect(world.members(worker.id).map((member) => member.agentId)).toEqual([
       bob.id,
     ]);
     const leader = await toAgent(world, p.id, ada.id, "Check something else");
-    await world.settled(leader.chatId, leader.sent.replies[0]!.id, "done");
+    await world.settled(
+      leader.chatId,
+      expectPresent(leader.sent.replies[0]).id,
+      "done",
+    );
     const leaderSession = await world.session(leader.chatId, ada.id);
     expect(leaderSession).toBeTruthy();
     await world.call("conversations", "resetContext", {

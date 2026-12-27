@@ -7,6 +7,7 @@
  * `yuki.memory-log` (verifying only global Leader turns are affected, while project chats,
  * ordinary free chats, and Worker task sessions are completely untouched).
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
@@ -41,7 +42,9 @@ function fakeTool(
 }
 
 function textOf(result: HostToolResult): string {
-  if (typeof result === "string") return result;
+  if (typeof result === "string") {
+    return result;
+  }
   return result.content
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("\n");
@@ -49,7 +52,9 @@ function textOf(result: HostToolResult): string {
 
 function findTool(tools: readonly HostTool[], name: string): HostTool {
   const tool = tools.find((one) => one.name === name);
-  if (tool === undefined) throw new Error(`missing tool: ${name}`);
+  if (tool === undefined) {
+    throw new Error(`missing tool: ${name}`);
+  }
   return tool;
 }
 
@@ -71,10 +76,11 @@ describe("LeaderRoundBudget unit", () => {
       "memory_search",
       "list_tasks",
     ]) {
-      expect(await lookup(name)).toBe("ok:" + name);
+      expect(await lookup(name)).toBe(`ok:${name}`);
     }
-    for (seq of [33, 46])
+    for (seq of [33, 46]) {
       expect(await lookup("list_tasks")).toBe("ok:list_tasks");
+    }
     seq = 57;
     expect(await lookup("list_tasks")).toContain(formatSurveyRoundReminder(4));
     expect(await lookup("memory_search")).toBe("ok:memory_search");
@@ -327,8 +333,9 @@ describe("LeaderRoundBudget unit", () => {
       SIGNAL,
     );
     expect(typeof jsonWithReminder).toBe("object");
-    if (typeof jsonWithReminder === "string")
+    if (typeof jsonWithReminder === "string") {
       throw new Error("expected object");
+    }
     expect(jsonWithReminder.content).toHaveLength(2);
     expect(jsonWithReminder.content[0]).toEqual({
       type: "text",
@@ -356,7 +363,9 @@ describe("LeaderRoundBudget unit", () => {
       {},
       SIGNAL,
     );
-    if (typeof locRes === "string") throw new Error("expected object");
+    if (typeof locRes === "string") {
+      throw new Error("expected object");
+    }
     expect(locRes.content).toHaveLength(2);
     expect(locRes.content[0]).toEqual(structuredJson.content[0]);
     expect(
@@ -418,7 +427,9 @@ describe("LeaderRoundBudget unit", () => {
     });
     const throwTools = afterThrow.wrapTools([
       fakeTool("list_projects", () => {
-        if (shouldThrow) throw new Error("tool failed");
+        if (shouldThrow) {
+          throw new Error("tool failed");
+        }
         return "recovered";
       }),
     ]);
@@ -496,15 +507,16 @@ describe("Global Leader round budget host integration", () => {
     p.play(async (emit) => {
       try {
         const server = servers?.find((s) => s.name === "yuki");
-        if (!server || !("url" in server))
+        if (!server || !("url" in server)) {
           throw new Error("missing yuki HTTP bridge");
+        }
         for (const count of [4, 1, 1, 1]) {
           emit({
             kind: "usage",
             usage: {
               context: {
                 tokens: 1000 + results.length,
-                contextWindow: 1048576,
+                contextWindow: 1_048_576,
               },
             },
           });
@@ -572,7 +584,7 @@ describe("Global Leader round budget host integration", () => {
       if (response.status !== 200) {
         throw new Error(`MCP server answered ${String(response.status)}`);
       }
-      return await response.json();
+      return response.json();
     };
 
     const callRaw = async (
@@ -654,8 +666,8 @@ describe("Global Leader round budget host integration", () => {
         }[];
         const [pRes, tRes] = batch;
         for (const [label, tool, res] of [
-          ["leader-t1-w1a", "list_projects", pRes!],
-          ["leader-t1-w1b", "list_tasks", tRes!],
+          ["leader-t1-w1a", "list_projects", expectPresent(pRes)],
+          ["leader-t1-w1b", "list_tasks", expectPresent(tRes)],
         ] as const) {
           logs.push({
             label,
@@ -743,9 +755,9 @@ describe("Global Leader round budget host integration", () => {
         return;
       }
 
-      const nonLeaderMatch = /^NON_LEADER:(\w+)$/m.exec(turn.input);
+      const nonLeaderMatch = /^NON_LEADER:(\w+)$/mu.exec(turn.input);
       if (nonLeaderMatch !== null) {
-        const tag = nonLeaderMatch[1]!;
+        const tag = expectPresent(nonLeaderMatch[1]);
         for (let idx = 1; idx <= 5; idx++) {
           const toolName =
             idx === 4 && names.includes("memory_overview")
@@ -798,11 +810,13 @@ describe("Global Leader round budget host integration", () => {
       text: string,
       expectedReply: string,
     ): Promise<void> => {
-      const sent = await world!.send({ conversationId, text });
+      const sent = await expectPresent(world).send({ conversationId, text });
       const reply = sent.replies.at(-1);
-      if (reply === undefined) throw new Error("expected agent reply");
-      await world!.settled(conversationId, reply.id, "done");
-      const row = world!
+      if (reply === undefined) {
+        throw new Error("expected agent reply");
+      }
+      await expectPresent(world).settled(conversationId, reply.id, "done");
+      const row = expectPresent(world)
         .timeline(conversationId)
         .find((entry) => entry.id === reply.id);
       expect(row?.text).toBe(expectedReply);
@@ -813,7 +827,9 @@ describe("Global Leader round budget host integration", () => {
 
     const byLabel = (label: string): CallLog => {
       const entry = logs.find((one) => one.label === label);
-      if (entry === undefined) throw new Error(`missing log: ${label}`);
+      if (entry === undefined) {
+        throw new Error(`missing log: ${label}`);
+      }
       return entry;
     };
 
@@ -888,10 +904,11 @@ describe("Global Leader round budget host integration", () => {
         ],
       },
     );
-    const taskId = created[0]!.id;
+    const taskId = expectPresent(created[0]).id;
     await until(
       () =>
-        world!.host.product.tasks.board.find(taskId)?.status === "in_review",
+        expectPresent(world).host.product.tasks.board.find(taskId)?.status ===
+        "in_review",
       "worker task in_review",
     );
     for (let idx = 1; idx <= 5; idx++) {

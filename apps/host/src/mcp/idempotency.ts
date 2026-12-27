@@ -1,4 +1,4 @@
-import type { Store } from "../store";
+import { type Store, sqlText, rowOf } from "@yuki/host-core/store";
 
 export interface McpIdempotency {
   get(key: string, ttlMs?: number): string | undefined;
@@ -26,7 +26,8 @@ export class SqliteMcpIdempotency implements McpIdempotency {
 
   get(key: string, ttlMs = this.#ttlMs): string | undefined {
     const cutoff = this.#now() - Math.max(0, ttlMs);
-    const row = this.#store.get<{ response: string }>(
+    const row = this.#store.readOne(
+      rowOf({ response: sqlText }),
       "SELECT response FROM mcp_tool_idempotency WHERE key = ? AND created_at >= ?",
       key,
       cutoff,

@@ -1,3 +1,5 @@
+import { sqlNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import {
   CHANNEL_PLATFORMS,
@@ -45,8 +47,8 @@ it.each(CHANNEL_PLATFORMS)(
             name,
             platform,
             agentId: agent.id,
-            token: "private-token-" + name,
-            appKey: "private-key-" + name,
+            token: `private-token-${name}`,
+            appKey: `private-key-${name}`,
             allowedSenders: [],
             enabled: true,
           })
@@ -77,7 +79,7 @@ it.each(CHANNEL_PLATFORMS)(
         "pair",
         { channelId: first },
       );
-      const code = channel.pairing!.code;
+      const code = expectPresent(channel.pairing).code;
       bot.emit(first, "A", "0", "untrusted");
       bot.emit(first, "A", "1", code);
       await until(() => row()?.pairing?.senderId === "A", "claim");
@@ -98,8 +100,10 @@ it.each(CHANNEL_PLATFORMS)(
       );
       bot.emit(first, "A", "0", "untrusted");
       bot.emit(first, "A", "2", "first-secret");
-      await until(() => !!row()?.lastReplyAt, "sent");
-      const chat = row()!.chats![0]!.conversationId;
+      await until(() => Boolean(row()?.lastReplyAt), "sent");
+      const chat = expectPresent(
+        expectPresent(expectPresent(row()).chats)[0],
+      ).conversationId;
       expect(
         world.conversations().find((item) => item.id === chat),
       ).toMatchObject({ projectId: agent.homeProjectId, stewardId: agent.id });
@@ -126,29 +130,31 @@ it.each(CHANNEL_PLATFORMS)(
       await until(
         () =>
           bot.replies.length === 4 &&
-          !!list(world).find((a) => a.id === second)?.lastReplyAt,
+          Boolean(list(world).find((a) => a.id === second)?.lastReplyAt),
         "other account",
       );
       expect(
         new Set(
-          list(world).flatMap((one) => one.chats!.map((c) => c.conversationId)),
+          list(world).flatMap((one) =>
+            expectPresent(one.chats).map((c) => c.conversationId),
+          ),
         ).size,
       ).toBe(3);
       expect(bot.replies).toEqual([
-        first + "/dm-A",
-        first + "/dm-A",
-        first + "/dm-B",
-        second + "/dm-A",
+        `${first}/dm-A`,
+        `${first}/dm-A`,
+        `${first}/dm-B`,
+        `${second}/dm-A`,
       ]);
       bot.fail();
       bot.emit(first, "A", "4", "fail");
-      await until(() => !!row()?.replyError, "reply error");
+      await until(() => (row()?.replyError ?? "") !== "", "reply error");
       expect(row()?.status).toBe("connected");
       expect(JSON.stringify([world.logs, list(world)])).not.toContain(
         "private-",
       );
       expect(prompts).toHaveLength(5);
-      await world.follow("conversations." + chat);
+      await world.follow(`conversations.${chat}`);
       expect(JSON.stringify(world.timeline(chat))).not.toContain("dm-A");
       expect(
         world.timeline(chat).filter((m) => m.author === "user"),
@@ -171,7 +177,7 @@ it("syncs the default, keeps the account on the old agent and replays that chat 
     }),
   );
   let world = await World.start({ runtimes });
-  const peer = connect(world.host.url.replace("http:", "ws:") + "/ws");
+  const peer = connect(`${world.host.url.replace("http:", "ws:")}/ws`);
   try {
     await peer.greeted;
     peer.wire.subscribe("agents");
@@ -186,9 +192,9 @@ it("syncs the default, keeps the account on the old agent and replays that chat 
     await world.call("agents", "setDefault", { agentId });
     await until(
       () =>
-        !!section<AgentView[]>(peer, "agents", "list")?.find(
+        section<AgentView[]>(peer, "agents", "list")?.find(
           (one) => one.id === agentId,
-        )?.isDefault,
+        )?.isDefault === true,
       "second client",
     );
     await world.follow("channels");
@@ -219,7 +225,9 @@ it("syncs the default, keeps the account on the old agent and replays that chat 
     );
     gate.release();
     await until(() => bot.replies.length === 1, "first reply");
-    const chat = list(world)[0]!.chats![0]!.conversationId;
+    const chat = expectPresent(
+      expectPresent(expectPresent(list(world)[0]).chats)[0],
+    ).conversationId;
     await world.call("agents", "update", { agentId, runtime: "codex" });
     await until(
       () =>
@@ -243,7 +251,10 @@ it("syncs the default, keeps the account on the old agent and replays that chat 
     expect(prompts[0]).toContain("remember pine");
     expect(list(world)[0]?.chats?.[0]?.conversationId).toBe(chat);
     await world.call("agents", "setDefault", { agentId: null });
-    await until(() => world.agents().every((one) => !one.isDefault), "clear");
+    await until(
+      () => world.agents().every((one) => one.isDefault !== true),
+      "clear",
+    );
   } finally {
     gate.release();
     peer.close();
@@ -281,14 +292,16 @@ it("rejects a replacement bot, repairs a lost binding explicitly and never mirro
       () => world.agents().some((a) => a.status === "working"),
       "DM being answered",
     );
-    const chat = row()!.chats![0]!.conversationId;
-    await world.follow("conversations." + chat);
+    const chat = expectPresent(
+      expectPresent(expectPresent(row()).chats)[0],
+    ).conversationId;
+    await world.follow(`conversations.${chat}`);
     const follow = await world.send({
       conversationId: chat,
       text: "local only",
     });
     gate.release();
-    await world.settled(chat, follow.replies[0]!.id, "done");
+    await world.settled(chat, expectPresent(follow.replies[0]).id, "done");
     expect(bot.replies).toHaveLength(1);
     await world.call("channels", "update", { channelId, token: "different" });
     await until(() => row()?.status === "needs_reauth", "refuse another bot");
@@ -306,7 +319,7 @@ it("rejects a replacement bot, repairs a lost binding explicitly and never mirro
     bot.emit(channelId, "9", "2", "start fresh");
     await until(() => bot.replies.length === 2, "repaired");
     await until(
-      () => row()?.agentId === lin.id && !!row()?.chats?.length,
+      () => row()?.agentId === lin.id && Boolean(row()?.chats?.length),
       "new conversation",
     );
     expect(row()?.chats?.[0]?.conversationId).not.toBe(chat);
@@ -321,7 +334,11 @@ it("expires an unconfirmed claim and keeps authorization and deduplication throu
   let now = Date.now();
   const world = await World.start({
     now: () => now,
-    runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+    runtimes: registryOf(
+      runtimeOf("claude", (turn) => {
+        turn.say("ok");
+      }),
+    ),
   });
   try {
     const { id: agentId } = await world.agent("Ada");
@@ -344,9 +361,9 @@ it("expires an unconfirmed claim and keeps authorization and deduplication throu
       "pair",
       { channelId },
     );
-    const code = channel.pairing!.code;
+    const code = expectPresent(channel.pairing).code;
     bot.emit(channelId, "new", "1", code);
-    await until(() => !!row()?.pairing?.senderId, "claim");
+    await until(() => (row()?.pairing?.senderId ?? "") !== "", "claim");
     now += 16 * 60 * 1000;
     await refused(
       world.call("channels", "rejectPair", {
@@ -377,7 +394,8 @@ it("expires an unconfirmed claim and keeps authorization and deduplication throu
     expect(row()?.allowedSenders).toEqual(["9"]);
     expect(row()?.chats).toHaveLength(1);
     expect(
-      world.host.store.value<number>(
+      world.host.store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM message WHERE author='user'",
       ),
     ).toBe(2);

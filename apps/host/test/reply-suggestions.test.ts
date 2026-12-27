@@ -5,7 +5,9 @@ import { registryOf, runtimeOf, section, until, WAITING, World } from "./world";
 async function exchange(world: World, conversationId: string, text: string) {
   const { message, replies } = await world.send({ conversationId, text });
   const [first] = replies;
-  if (!first) throw new Error("Expected a reply");
+  if (!first) {
+    throw new Error("Expected a reply");
+  }
   const reply = await world.settled(conversationId, first.id, "done");
   const suggest = () =>
     world.call("conversations", "suggestReply", {
@@ -123,10 +125,14 @@ it.each(["send", "disable"])(
     let count = 0;
     const runtime = runtimeOf("claude", async (turn) => {
       if (++count === 2) {
-        if (action === "disable") return WAITING(turn);
+        if (action === "disable") {
+          return WAITING(turn);
+        }
         await gate.promise;
         turn.say("Try that first");
-      } else turn.say("I found a workaround");
+      } else {
+        turn.say("I found a workaround");
+      }
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {

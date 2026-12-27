@@ -24,7 +24,7 @@ import type { Machine } from "./machine-work";
 export function projectDefaultBranch(
   repo: { defaultBranch?: string | null } | undefined,
   directory: { defaultBranch?: string | null },
-) {
+): string | null {
   return (repo ?? directory).defaultBranch ?? null;
 }
 
@@ -47,12 +47,16 @@ export interface InspectedCheckout {
 /** Parse `git remote -v` fetch entries, putting `origin` first. */
 export function parseGitRemotes(stdout: string): InspectedRemote[] {
   const seen = new Map<string, string>();
-  for (const line of stdout.split(/\r?\n/)) {
+  for (const line of stdout.split(/\r?\n/u)) {
     const trimmed = line.trim();
-    if (trimmed === "") continue;
+    if (trimmed === "") {
+      continue;
+    }
     // Format: `<name>\t<url> (fetch|push)`
-    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(trimmed);
-    if (match === null) continue;
+    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/u.exec(trimmed);
+    if (match === null) {
+      continue;
+    }
     const name = match[1]!;
     const url = match[2]!;
     const kind = match[3]!;
@@ -61,8 +65,12 @@ export function parseGitRemotes(stdout: string): InspectedRemote[] {
     }
   }
   const entries = [...seen.entries()].sort(([a], [b]) => {
-    if (a === "origin" && b !== "origin") return -1;
-    if (b === "origin" && a !== "origin") return 1;
+    if (a === "origin" && b !== "origin") {
+      return -1;
+    }
+    if (b === "origin" && a !== "origin") {
+      return 1;
+    }
     return a.localeCompare(b);
   });
   return entries.map(([name, rawUrl]) => {
@@ -99,8 +107,8 @@ export async function inspectCheckout(
   );
   if (dirs.ok) {
     const parts = dirs.stdout
-      .replace(/\r?\n$/, "")
-      .split(/\r?\n/)
+      .replace(/\r?\n$/u, "")
+      .split(/\r?\n/u)
       .map((one) => one.trim());
     if (
       parts.length === 3 &&
@@ -113,7 +121,9 @@ export async function inspectCheckout(
       // Linked worktree has gitDir != commonDir and commonDir ending with `/.git`.
       if (gitDir !== commonDir && commonDir.endsWith("/.git")) {
         const mainRoot = commonDir.slice(0, -5);
-        if (mainRoot !== "") root = mainRoot;
+        if (mainRoot !== "") {
+          root = mainRoot;
+        }
       }
     }
   }
@@ -323,8 +333,13 @@ export async function prepareGitRemoteBase(
           "read checkout HEAD branch",
         );
         const current = head.ok ? head.stdout.trim() : "";
-        if (current !== "" && current !== "HEAD" && !isTaskBranchName(current))
+        if (
+          current !== "" &&
+          current !== "HEAD" &&
+          !isTaskBranchName(current)
+        ) {
           branch = current;
+        }
       }
     }
   }
@@ -386,9 +401,9 @@ export interface ClassifiedRemoteBranchFailure {
   detail: string;
 }
 
-const SYMREF_HEAD_RE = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/;
-const REF_HEAD_RE = /^[0-9a-fA-F]{40,64}\s+refs\/heads\/(\S+)$/;
-const UNSAFE_TARGET_RE = /[\s\r\n\0\u0000-\u001f\u007f]/;
+const SYMREF_HEAD_RE = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/u;
+const REF_HEAD_RE = /^[0-9a-fA-F]{40,64}\s+refs\/heads\/(\S+)$/u;
+const UNSAFE_TARGET_RE = /[\s\r\n\0\u0000-\u001f\u007f]/u;
 
 /** Parse `git ls-remote --symref -- <target> HEAD refs/heads/*` output into sorted branch names. */
 export function parseLsRemoteHeads(stdout: string): {
@@ -397,19 +412,25 @@ export function parseLsRemoteHeads(stdout: string): {
 } {
   let defaultBranch: string | null = null;
   const seen = new Set<string>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  for (const rawLine of stdout.split(/\r?\n/u)) {
     const line = rawLine.trim();
-    if (line === "") continue;
+    if (line === "") {
+      continue;
+    }
     const symref = SYMREF_HEAD_RE.exec(line);
     if (symref !== null) {
       const name = symref[1]!;
-      if (name !== "" && !name.endsWith("^{}")) defaultBranch = name;
+      if (name !== "" && !name.endsWith("^{}")) {
+        defaultBranch = name;
+      }
       continue;
     }
     const ref = REF_HEAD_RE.exec(line);
     if (ref !== null) {
       const name = ref[1]!;
-      if (name !== "" && !name.endsWith("^{}")) seen.add(name);
+      if (name !== "" && !name.endsWith("^{}")) {
+        seen.add(name);
+      }
     }
   }
   const rest = [...seen]
@@ -523,7 +544,9 @@ export async function queryRemoteBranches(
     "list remote branches",
     input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS,
   );
-  if (!reply.ok) return { ok: false, reply };
+  if (!reply.ok) {
+    return { ok: false, reply };
+  }
   return { ok: true, ...parseLsRemoteHeads(reply.stdout) };
 }
 
@@ -540,7 +563,9 @@ export function pickPrimaryRemoteBranchFailure(
   current: ClassifiedRemoteBranchFailure | undefined,
   next: ClassifiedRemoteBranchFailure,
 ): ClassifiedRemoteBranchFailure {
-  if (current === undefined) return next;
+  if (current === undefined) {
+    return next;
+  }
   return FAILURE_PRIORITY[next.code] > FAILURE_PRIORITY[current.code]
     ? next
     : current;
@@ -573,14 +598,16 @@ export async function listMachineRemoteBranches(
     Math.floor(input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS),
   );
   const minAttemptMs = totalBudgetMs >= 500 ? 100 : 1;
-  const clock = input.now ?? (() => performance.now());
+  const clock = input.now ?? ((): number => performance.now());
   const deadline = clock() + totalBudgetMs;
   let attemptsRun = 0;
   let bestFailure: ClassifiedRemoteBranchFailure | undefined;
 
   const remainingBudget = (): number | null => {
     const left = Math.floor(deadline - clock());
-    if (attemptsRun === 0) return left > 0 ? left : null;
+    if (attemptsRun === 0) {
+      return left > 0 ? left : null;
+    }
     return left >= minAttemptMs ? left : null;
   };
 
@@ -596,8 +623,9 @@ export async function listMachineRemoteBranches(
     isSafeRemoteTarget(input.checkout.remoteName)
   ) {
     const budget = remainingBudget();
-    if (budget === null)
+    if (budget === null) {
       return { ok: false, failure: budgetExhaustedFailure() };
+    }
     attemptsRun += 1;
     const attempt = await queryRemoteBranches(askGit, {
       cwd: input.checkout.path,
@@ -605,7 +633,9 @@ export async function listMachineRemoteBranches(
       limitMs: budget,
       nonInteractiveSsh: true,
     });
-    if (attempt.ok) return attempt;
+    if (attempt.ok) {
+      return attempt;
+    }
     const classified = classifyRemoteBranchFailure(attempt.reply);
     bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
     if (attempt.reply.why === "missing" || attempt.reply.why === "timeout") {
@@ -615,10 +645,16 @@ export async function listMachineRemoteBranches(
 
   const urls: string[] = [];
   const pushUrl = (raw: string | null | undefined): void => {
-    if (raw === undefined || raw === null) return;
+    if (raw === undefined || raw === null) {
+      return;
+    }
     const sanitized = sanitizeGitRemote(raw);
-    if (!sanitized.ok) return;
-    if (!urls.includes(sanitized.remoteUrl)) urls.push(sanitized.remoteUrl);
+    if (!sanitized.ok) {
+      return;
+    }
+    if (!urls.includes(sanitized.remoteUrl)) {
+      urls.push(sanitized.remoteUrl);
+    }
   };
   pushUrl(input.checkout?.preferredRemoteUrl);
   pushUrl(input.repoRemoteUrl);
@@ -646,7 +682,9 @@ export async function listMachineRemoteBranches(
       limitMs: budget,
       nonInteractiveSsh: true,
     });
-    if (attempt.ok) return attempt;
+    if (attempt.ok) {
+      return attempt;
+    }
     const classified = classifyRemoteBranchFailure(attempt.reply);
     bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
     if (attempt.reply.why === "missing" || attempt.reply.why === "timeout") {
@@ -674,7 +712,9 @@ export async function listMachineRemoteBranches(
         limitMs: budget,
         nonInteractiveSsh: true,
       });
-      if (attempt.ok) return attempt;
+      if (attempt.ok) {
+        return attempt;
+      }
       const classified = classifyRemoteBranchFailure(attempt.reply);
       bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
     }

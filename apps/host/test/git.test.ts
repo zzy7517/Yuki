@@ -54,8 +54,9 @@ const alive = (pid: number): boolean => {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of Object.keys(process.env))
+  for (const key of Object.keys(process.env)) {
     if (!(key in saved)) delete process.env[key];
+  }
   Object.assign(process.env, saved);
 });
 
@@ -326,7 +327,9 @@ describe("how git is run", () => {
       });
       // Well before the 20 seconds the sleep was given.
       expect(Date.now() - started).toBeLessThan(10_000);
-      await new Promise((done) => setTimeout(done, 300));
+      await new Promise((done) => {
+        setTimeout(done, 300);
+      });
       expect(alive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });

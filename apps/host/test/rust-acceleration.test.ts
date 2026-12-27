@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   UnsupportedOptionError,
   type Runtime,
@@ -38,7 +39,7 @@ async function sendTurn(
   await world.follow(`conversations.${conversationId}`);
   const sent = await world.send({ conversationId, text });
   let replyId = sent.replies[0]?.id;
-  if (!replyId) {
+  if (replyId === undefined || replyId === "") {
     await until(
       () =>
         world
@@ -51,7 +52,9 @@ async function sendTurn(
       .timeline(conversationId)
       .find((row) => row.replyToId === sent.message.id)?.id;
   }
-  if (!replyId) throw new Error("expected a reply");
+  if (replyId === undefined || replyId === "") {
+    throw new Error("expected a reply");
+  }
   await world.settled(conversationId, replyId, "done");
 }
 
@@ -142,7 +145,7 @@ function captureRuntime(
   });
   return {
     ...base,
-    ...(opts.declareRefuseEnv
+    ...(opts.declareRefuseEnv === true
       ? {
           refusedSessionOptions: {
             env: "in-process runtime does not support env",
@@ -154,13 +157,13 @@ function captureRuntime(
       options: Parameters<Runtime["session"]>[1],
     ) => {
       seen.push(options);
-      if (opts.throwRefuseEnv && options.env !== undefined) {
+      if (opts.throwRefuseEnv === true && options.env !== undefined) {
         throw new UnsupportedOptionError(
           "env",
           `${id} refused session env at open`,
         );
       }
-      return await base.session(installation, options);
+      return base.session(installation, options);
     },
   } as unknown as Runtime;
 }
@@ -223,7 +226,7 @@ describe("host rust acceleration management, project overrides, session injectio
 
       await expect(
         world.call("rustAcceleration", "setEnabled", { enabled: true }),
-      ).rejects.toThrow(/Install huacnlee\/cargo/i);
+      ).rejects.toThrow(/Install huacnlee\/cargo/iu);
 
       // 2. Create agents first, then two projects with a Leader
       const { agent: claudeAgent } = await world.call<AgentResults["create"]>(
@@ -304,7 +307,7 @@ describe("host rust acceleration management, project overrides, session injectio
       const opensBefore = claudeSeen.length;
       await sendTurn(world, convA.conversation.id, "second turn accelerated");
       expect(claudeSeen.length).toBeGreaterThan(opensBefore);
-      const acceleratedOpen = claudeSeen.at(-1)!;
+      const acceleratedOpen = expectPresent(claudeSeen.at(-1));
       expect(acceleratedOpen.resume).toBeTruthy();
       expect(acceleratedOpen.env?.CARGO).toContain("versions/0.103.0-2/cargo");
       expect(
@@ -351,7 +354,7 @@ describe("host rust acceleration management, project overrides, session injectio
       latest = "0.103.0-4";
       await expect(
         world.call("rustAcceleration", "update", {}),
-      ).rejects.toThrow(/SHA-256 mismatch/i);
+      ).rejects.toThrow(/SHA-256 mismatch/iu);
       const afterFail = await world.call<RustAccelerationResults["status"]>(
         "rustAcceleration",
         "status",
@@ -470,7 +473,7 @@ describe("host rust acceleration management, project overrides, session injectio
           machineId: sshHost.machineId,
           enabled: true,
         }),
-      ).rejects.toThrow(/not linked|offline/i);
+      ).rejects.toThrow(/not linked|offline/iu);
 
       // Connect SSH host -> wait for remote daemon to join -> reports its own isolated toolRoot
       await lab.connect(sshHost.id);
@@ -490,7 +493,7 @@ describe("host rust acceleration management, project overrides, session injectio
       expect(connectedStatus.host.probe?.toolRoot).toContain(".yuki-remote");
 
       // Place a verified mock huacnlee/cargo binary ONLY inside the SSH host's remote home
-      const remoteToolRoot = connectedStatus.host.probe!.toolRoot;
+      const remoteToolRoot = expectPresent(connectedStatus.host.probe).toolRoot;
       const verDir = join(remoteToolRoot, "versions", "0.103.0-3");
       mkdirSync(verDir, { recursive: true });
       writeFileSync(
@@ -631,7 +634,7 @@ describe("host rust acceleration management, project overrides, session injectio
           ],
         },
       );
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       await world.follow(`tasks.${task.id}`);
       await until(
         () => {
@@ -657,7 +660,7 @@ describe("host rust acceleration management, project overrides, session injectio
         `tasks.${task.id}`,
         "task",
       ) as BoardTaskDetail;
-      const firstOpen = codexSeen[0]!;
+      const firstOpen = expectPresent(codexSeen[0]);
       expect(firstOpen.cwd).not.toBe(repo);
       expect(firstOpen.env?.CARGO).toContain("versions/0.103.0-2/cargo");
       expect(firstOpen.env?.CARGO_FORK_AUTO_UPDATE).toBe("0");
@@ -667,16 +670,16 @@ describe("host rust acceleration management, project overrides, session injectio
       // 2. Update to v0.103.0-3 -> resuming the task conversation reopens/resumes with v0.103.0-3
       latest = "0.103.0-3";
       await world.call("rustAcceleration", "update", {});
-      const execConvId = detail.executionConversationId!;
+      const execConvId = expectPresent(detail.executionConversationId);
       await sendTurn(world, execConvId, "follow up after update");
-      const resumedUpdated = codexSeen.at(-1)!;
+      const resumedUpdated = expectPresent(codexSeen.at(-1));
       expect(resumedUpdated.resume).toBeTruthy();
       expect(resumedUpdated.env?.CARGO).toContain("versions/0.103.0-3/cargo");
 
       // 3. Disable on host -> resuming the task conversation restores stock toolchain (no env override)
       await world.call("rustAcceleration", "setEnabled", { enabled: false });
       await sendTurn(world, execConvId, "follow up after disable");
-      const resumedStock = codexSeen.at(-1)!;
+      const resumedStock = expectPresent(codexSeen.at(-1));
       expect(resumedStock.resume).toBeTruthy();
       expect(resumedStock.env).toBeUndefined();
     } finally {

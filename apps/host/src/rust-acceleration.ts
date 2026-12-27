@@ -26,13 +26,13 @@ import {
 } from "@yuki/remote/rust-acceleration";
 import { join } from "node:path";
 import type { MachineRecord } from "./machines";
-import type { Wire } from "./pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { ProjectRecord } from "./projects";
 import type { Settings } from "./settings";
 import type { SshHosts } from "./ssh/hosts";
-import { RemoteRefusal } from "./ssh/remote";
+import { RemoteRefusal, type RemoteProgram } from "./ssh/remote";
 import { offline } from "./ssh/runtimes";
-import { publish, Refusal } from "./wire";
+import { publish, Refusal } from "@yuki/host-core/wire";
 
 export type LocalRustOptions = Omit<RustManagerOptions, "toolRoot">;
 
@@ -52,15 +52,25 @@ function effectiveStatusOf(
   enabled: boolean,
   probe: RustHostProbe | null,
 ): RustHostEffectiveStatus {
-  if (!online) return "offline";
-  if (probe === null) return "unsupported";
-  if (!probe.supported) return "unsupported";
-  if (!probe.installed) return "not_installed";
+  if (!online) {
+    return "offline";
+  }
+  if (probe === null) {
+    return "unsupported";
+  }
+  if (!probe.supported) {
+    return "unsupported";
+  }
+  if (!probe.installed) {
+    return "not_installed";
+  }
   return enabled ? "active" : "disabled";
 }
 
 function mapError(error: unknown, fallbackCode: string): never {
-  if (error instanceof Refusal) throw error;
+  if (error instanceof Refusal) {
+    throw error;
+  }
   if (error instanceof RustAccelerationError) {
     throw new Refusal(error.code, error.message, { code: error.code });
   }
@@ -117,7 +127,9 @@ export class RustAccelerationService {
     return publish(this.#wire, "rustAcceleration", {
       hosts: () => {
         const hosts: Record<string, RustHostStatusView> = {};
-        for (const [id, view] of this.#cache) hosts[id] = view;
+        for (const [id, view] of this.#cache) {
+          hosts[id] = view;
+        }
         return hosts;
       },
     });
@@ -172,7 +184,9 @@ export class RustAccelerationService {
         prev.effectiveStatus !== view.effectiveStatus ||
         prev.probe?.installed !== view.probe?.installed ||
         prev.probe?.activeVersion !== view.probe?.activeVersion);
-    if (forceBump || changed) this.#bump(view.machineId);
+    if (forceBump || changed) {
+      this.#bump(view.machineId);
+    }
     this.#cache.set(view.machineId, view);
     this.publish();
     return view;
@@ -252,8 +266,10 @@ export class RustAccelerationService {
     const machine = this.#machine(machineId);
     if (enabled) {
       const current = await this.status(machine.id);
-      if (!current.online) throw offline(machine.id);
-      if (!current.probe?.supported) {
+      if (!current.online) {
+        throw offline(machine.id);
+      }
+      if (current.probe?.supported !== true) {
         throw new Refusal(
           "unsupported_platform",
           current.probe?.unsupportedReason ??
@@ -284,7 +300,7 @@ export class RustAccelerationService {
       );
     }
     this.#bump(machine.id);
-    return await this.status(machine.id);
+    return this.status(machine.id);
   }
 
   async install(
@@ -454,7 +470,9 @@ export class RustAccelerationService {
         : mode === "disabled"
           ? false
           : this.isEnabled(machineId);
-    if (!desired) return { desired: false, signature: "off" };
+    if (!desired) {
+      return { desired: false, signature: "off" };
+    }
     const gen = this.#generations.get(machineId) ?? 0;
     if (machineId === this.#primary.id) {
       const local = await resolveRustSessionEnv({
@@ -477,7 +495,10 @@ export class RustAccelerationService {
     };
   }
 
-  #requireRemoteCapability(machineId: string, capability: string) {
+  #requireRemoteCapability(
+    machineId: string,
+    capability: string,
+  ): RemoteProgram {
     const program = this.#ssh.requireProgram(machineId);
     if (!program.hello.capabilities.includes(capability)) {
       throw new Refusal(

@@ -13,18 +13,19 @@
  * this: whoever may read the socket may read a file, a draft's as well as a message's — this host
  * has one reader, and the id is the whole of what is asked.
  */
-import type {
-  ArtifactKind,
-  ArtifactVersionView,
-  AttachmentView,
-  UpgradeStatusView,
+import {
+  type ArtifactKind,
+  type ArtifactVersionView,
+  type AttachmentView,
+  type UpgradeStatusView,
+  isPictureType,
 } from "@yuki/client-contracts";
-import { isPictureType } from "@yuki/client-contracts";
+
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import type { Artifacts } from "./artifacts";
 import { artifactLibrary } from "./artifacts/libs";
-import { Refusal } from "./wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -55,7 +56,7 @@ const TYPES: Readonly<Record<string, string>> = {
  * A file the build named by what it holds: a 10-character hash in its name, or in its
  * directory's. Such a file is never rewritten under the same name.
  */
-const NAMED_BY_CONTENT = /(?:^|[./])[0-9a-f]{10}(?=[./]|$)/;
+const NAMED_BY_CONTENT = /(?:^|[./])[0-9a-f]{10}(?=[./]|$)/u;
 
 /** The compressed copies the build writes beside each file, the smallest first. */
 const COPIES: ReadonlyArray<readonly [encoding: string, suffix: string]> = [
@@ -91,7 +92,9 @@ function under(root: string, relative: string): string | undefined {
  * takes nothing compressed.
  */
 function weight(said: string | null, coding: string): number | undefined {
-  if (said === null) return undefined;
+  if (said === null) {
+    return undefined;
+  }
   let any: number | undefined;
   for (const part of said.split(",")) {
     const [name, ...parameters] = part
@@ -99,8 +102,12 @@ function weight(said: string | null, coding: string): number | undefined {
       .map((piece) => piece.trim().toLowerCase());
     const q = parameters.find((parameter) => parameter.startsWith("q="));
     const value = q === undefined ? 1 : Number(q.slice(2));
-    if (name === coding) return value;
-    if (name === "*") any = value;
+    if (name === coding) {
+      return value;
+    }
+    if (name === "*") {
+      any = value;
+    }
   }
   return any;
 }
@@ -128,10 +135,10 @@ export interface SiteArtifacts
 }
 
 /** Where a file a message carries is asked for: `/attachments/<id>`, and nothing under it. */
-const ATTACHMENT_PATH = /^\/attachments\/([^/]+)$/;
+const ATTACHMENT_PATH = /^\/attachments\/([^/]+)$/u;
 
 /** Where a versioned artifact is asked for: `/artifacts/<id>/v<N>/<name>`. */
-const ARTIFACT_PATH = /^\/artifacts\/([^/]+)\/v(\d+)\/([^/]+)$/;
+const ARTIFACT_PATH = /^\/artifacts\/([^/]+)\/v(\d+)\/([^/]+)$/u;
 
 /**
  * Pure raster image MIME types safe to serve inline on `/artifacts/...`.
@@ -147,7 +154,9 @@ const INLINE_ARTIFACT_IMAGE_TYPES: ReadonlySet<string> = new Set([
 
 /** A name a browser can save as: ASCII where it can, the whole of it when it cannot. */
 function disposition(name: string): string {
-  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const ascii = name
+    .replaceAll(/[^\x20-\x7e]/gu, "_")
+    .replaceAll(/["\\]/gu, "_");
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
@@ -158,6 +167,7 @@ export function createSite(options: {
   commit?: string | undefined;
   /** The upgrade under way, or how the last one ended (`upgrade/status.ts`); left out by a host that has none. */
   upgradeStatus?: (() => UpgradeStatusView | undefined) | undefined;
+  verifyUpgrade?: () => Promise<{ id: string; commit: string } | undefined>;
   attachments?: SiteAttachments | undefined;
   artifacts?: SiteArtifacts | undefined;
   /** Optional origin allowlist check (used to emit `Cross-Origin-Resource-Policy: cross-origin` in dev). */
@@ -206,10 +216,13 @@ export function createSite(options: {
     // The smallest of those it takes, whatever order a browser named them in (it lists gzip
     // first, and takes brotli all the same).
     for (const [encoding, suffix] of COPIES) {
-      if ((weight(said, encoding) ?? 0) <= 0) continue;
+      if ((weight(said, encoding) ?? 0) <= 0) {
+        continue;
+      }
       const copy = await kept(`${path}${suffix}`);
-      if (copy !== undefined)
+      if (copy !== undefined) {
         return answer(copy, type, request, { encoding, immutable });
+      }
     }
     const plain = await kept(path);
     return plain === undefined
@@ -218,17 +231,20 @@ export function createSite(options: {
   }
 
   return async (request) => {
-    if (request.method !== "GET" && request.method !== "HEAD") return undefined;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return undefined;
+    }
     const url = new URL(request.url);
     // Always answered, token or not (see `access.ts`): a process manager asks this.
-    if (url.pathname === "/up")
+    if (url.pathname === "/up") {
       return new Response("ok\n", {
         headers: {
           "content-type": "text/plain; charset=utf-8",
           "cache-control": "no-store",
         },
       });
-    if (url.pathname === "/version")
+    }
+    if (url.pathname === "/version") {
       return Response.json(
         {
           name: "yuki",
@@ -237,6 +253,7 @@ export function createSite(options: {
         },
         { headers: { "cache-control": "no-store" } },
       );
+    }
     // Whether an update is under way, or how the last one ended: read from the status file
     // (`upgrade/status.ts`), which outlives the host that writes it. No content when there was
     // none, which a client reads as nothing to wait for. The gate runs before this, and `/up` is
@@ -262,12 +279,15 @@ export function createSite(options: {
       let bytes: Buffer;
       try {
         file = await options.attachments.read(id);
-        if (file === undefined)
+        if (file === undefined) {
           return new Response("not found", { status: 404 });
+        }
         bytes = await readFile(file.path);
       } catch (error) {
         const said = unreadable(error);
-        if (said !== undefined) return said;
+        if (said !== undefined) {
+          return said;
+        }
         return new Response("not found", { status: 404 });
       }
       const picture = isPictureType(file.attachment.contentType);
@@ -291,10 +311,12 @@ export function createSite(options: {
         },
       );
     }
-    const library = /^\/artifacts\/_libs\/([\w.-]+)$/.exec(url.pathname)?.[1];
+    const library = /^\/artifacts\/_libs\/([\w.-]+)$/u.exec(url.pathname)?.[1];
     if (library !== undefined) {
       const file = await artifactLibrary(library);
-      if (!file) return new Response("not found", { status: 404 });
+      if (!file) {
+        return new Response("not found", { status: 404 });
+      }
       return new Response(
         request.method === "HEAD" ? null : new Uint8Array(file.bytes),
         {
@@ -309,10 +331,19 @@ export function createSite(options: {
         },
       );
     }
-    const blob = /^\/artifacts\/_blob\/([a-f0-9]{32})$/.exec(url.pathname)?.[1];
-    if (blob && options.artifacts?.blob && options.artifacts.assetOwner) {
+    const blob = /^\/artifacts\/_blob\/([a-f0-9]{32})$/u.exec(
+      url.pathname,
+    )?.[1];
+    if (
+      blob !== undefined &&
+      blob !== "" &&
+      options.artifacts?.blob &&
+      options.artifacts.assetOwner
+    ) {
       const owner = options.artifacts.assetOwner(blob);
-      if (!owner) return new Response("not found", { status: 404 });
+      if (owner === undefined || owner === "") {
+        return new Response("not found", { status: 404 });
+      }
       try {
         const asset = await options.artifacts.blob(
           owner,
@@ -321,7 +352,7 @@ export function createSite(options: {
         );
         const inline =
           INLINE_ARTIFACT_IMAGE_TYPES.has(asset.contentType) ||
-          /^(?:audio|video)\//.test(asset.contentType);
+          /^(?:audio|video)\//u.test(asset.contentType);
         return new Response(
           request.method === "HEAD" ? null : new Uint8Array(asset.bytes),
           {
@@ -347,8 +378,9 @@ export function createSite(options: {
           : new Response("could not be read", { status: 500 });
       }
     }
-    if (/^\/artifacts\/_(?:blob|libs)\//.test(url.pathname))
+    if (/^\/artifacts\/_(?:blob|libs)\//u.test(url.pathname)) {
       return new Response("not found", { status: 404 });
+    }
     const artifactAsked = ARTIFACT_PATH.exec(url.pathname);
     if (artifactAsked !== null && options.artifacts !== undefined) {
       let id: string;
@@ -369,8 +401,9 @@ export function createSite(options: {
       let byteLength: number;
       try {
         file = await options.artifacts.readFile(id, version);
-        if (file === undefined || requestedName !== file.version.filename)
+        if (file === undefined || requestedName !== file.version.filename) {
           return new Response("not found", { status: 404 });
+        }
         if (request.method === "HEAD") {
           const info = await stat(file.path);
           byteLength = info.size;
@@ -420,8 +453,14 @@ export function createSite(options: {
     }
     // Whether an update is under way, or how the last one ended (`upgrade/status.ts`); nothing
     // to say is an empty answer.
-    if (url.pathname === "/upgrade/status") {
-      const status = options.upgradeStatus?.();
+    if (
+      url.pathname === "/upgrade/status" ||
+      url.pathname === "/upgrade/verification"
+    ) {
+      const status =
+        url.pathname === "/upgrade/status"
+          ? options.upgradeStatus?.()
+          : await options.verifyUpgrade?.();
       return status === undefined
         ? new Response(null, {
             status: 204,
@@ -431,22 +470,29 @@ export function createSite(options: {
             headers: { "cache-control": "no-store" },
           });
     }
-    if (root === undefined) return undefined;
+    if (root === undefined) {
+      return undefined;
+    }
 
     let relative: string;
     try {
-      relative = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+      relative = decodeURIComponent(url.pathname.replace(/^\/+/u, ""));
     } catch {
       return new Response("not found", { status: 404 });
     }
     const target = under(root, relative === "" ? "index.html" : relative);
-    if (target === undefined) return new Response("forbidden", { status: 403 });
+    if (target === undefined) {
+      return new Response("forbidden", { status: 403 });
+    }
     const found = await serve(target, request, NAMED_BY_CONTENT.test(relative));
     // The page is served at every path of the app: what is not a file is a route of it. It is the
     // page, asked about every time, whatever the route is named.
-    if (found !== undefined) return found;
-    if (relative === "" || extname(relative) !== "")
+    if (found !== undefined) {
+      return found;
+    }
+    if (relative === "" || extname(relative) !== "") {
       return new Response("not found", { status: 404 });
+    }
     return serve(resolve(root, "index.html"), request, false);
   };
 }

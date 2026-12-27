@@ -23,12 +23,12 @@ import { type Settings } from "./settings";
 import { type LeaderMemory } from "./memory";
 import { type LocalDaemon } from "./local-daemon";
 import { type SshHosts } from "./ssh/hosts";
-import { type Store } from "./store";
+import { type Store } from "@yuki/host-core/store";
 import { type Tasks } from "./tasks";
 import { type UsageLedger } from "./usage";
 import { type SubscriptionUsage } from "./subscription";
-import { op, publish, Refusal } from "./wire";
-import { type Wire } from "./pipe/wire-service";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 
 interface ProductTargetsDeps {
   offs: (() => void)[];
@@ -92,7 +92,9 @@ export function registerProductTargets({
   tasks,
 }: ProductTargetsDeps) {
   const admin = new RuntimeAdmin();
-  offs.push(() => admin.dispose());
+  offs.push(() => {
+    admin.dispose();
+  });
   const manage = async (
     runtimeId: string,
     machineId: string | undefined,
@@ -126,7 +128,9 @@ export function registerProductTargets({
                 ...(profile === undefined ? {} : { profileId: profile.id }),
                 force: true,
               })
-              .then(() => wire.pushNow("subscription"))
+              .then(() => {
+                wire.pushNow("subscription");
+              })
               .catch(() => undefined);
           }
         }
@@ -135,8 +139,9 @@ export function registerProductTargets({
     };
     if (machineId !== undefined && machineId !== primary.id) {
       const remote = ssh.requireRuntimes(machineId);
-      if (!remote.get(runtimeId))
+      if (!remote.get(runtimeId)) {
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
+      }
       if (
         profile !== undefined &&
         !remote.hasCapability("runtime.profilePrepare")
@@ -167,8 +172,9 @@ export function registerProductTargets({
       );
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
-    if (!runtime)
+    if (!runtime) {
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
+    }
     if (profile !== undefined) {
       if (
         request.action === "poll" ||
@@ -202,9 +208,13 @@ export function registerProductTargets({
     diskPath: deps.dataDir,
     timer: deps.timer,
     now: deps.now,
-    onPrimaryChanged: () => wire.push("machines"),
+    onPrimaryChanged: () => {
+      wire.push("machines");
+    },
   });
-  offs.push(() => machineResources.stop());
+  offs.push(() => {
+    machineResources.stop();
+  });
   offs.push(usage.register(wire, { timer: deps.timer }));
   offs.push(subscription.register(wire));
   offs.push(
@@ -295,11 +305,12 @@ export function registerProductTargets({
                 typeof defAgent === "string" && idSet.has(defAgent)
                   ? "default agent"
                   : undefined,
-                namingSettings(settings).agentId &&
+                (namingSettings(settings).agentId ?? "") !== "" &&
                 idSet.has(namingSettings(settings).agentId!)
                   ? "chat naming"
                   : undefined,
-                memory.view().agentId && idSet.has(memory.view().agentId!)
+                (memory.view().agentId ?? "") !== "" &&
+                idSet.has(memory.view().agentId!)
                   ? "memory"
                   : undefined,
                 projects
@@ -415,8 +426,7 @@ export function registerProductTargets({
       wire,
       "machines",
       "resources",
-      async (args) =>
-        await machineResources.sampleMachine(args.string("machineId")),
+      async (args) => machineResources.sampleMachine(args.string("machineId")),
       { unordered: true },
     ),
   );

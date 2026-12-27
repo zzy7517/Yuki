@@ -20,7 +20,9 @@ async function withBusyChat(
   const runtime = runtimeOf("claude", async (turn) => {
     inputs.push(turn.input);
     turn.say("working");
-    if (inputs.length === 1) await gate.promise;
+    if (inputs.length === 1) {
+      await gate.promise;
+    }
     turn.say("done");
   });
   const w = await World.start({ runtimes: registryOf(runtime) });
@@ -30,7 +32,9 @@ async function withBusyChat(
     } = await w.chat();
     const first = await w.send({ conversationId: id, text: "start" });
     await w.settled(id, replyId(first), "working");
-    await check(w, id, inputs, () => gate.resolve());
+    await check(w, id, inputs, () => {
+      gate.resolve();
+    });
   } finally {
     gate.resolve();
     await w.stop();
@@ -128,7 +132,9 @@ it("does not include queued text in a steer before its turn", async () => {
     inputs.push(turn.input);
     turn.say("working");
     await gate.promise;
-    if (turn.steered.length) steered = [...turn.steered];
+    if (turn.steered.length) {
+      steered = [...turn.steered];
+    }
     turn.say("done");
   });
   const w = await World.start({ runtimes: registryOf(runtime) });
@@ -218,8 +224,9 @@ it("restores the first recipient's turn if a second recipient refuses recall", a
       mentions,
     );
     const first = await world.send({ conversationId, mentions, text: "start" });
-    for (const row of first.replies)
+    for (const row of first.replies) {
       await world.settled(conversationId, row.id, "working");
+    }
     const next = await world.send({
       conversationId,
       mentions,
@@ -242,8 +249,9 @@ it("restores the first recipient's turn if a second recipient refuses recall", a
       spy.mockRestore();
     }
     gate.resolve();
-    for (const row of next.replies)
+    for (const row of next.replies) {
       await world.settled(conversationId, row.id, "done");
+    }
     expect(inputs.slice(2)).toEqual([
       expect.stringContaining("alpha"),
       expect.stringContaining("alpha"),
@@ -385,7 +393,9 @@ it("unlocking a queued edit immediately releases the lock and runs the original 
 
     release();
     // Wait briefly for the first turn to finish while `a` stays locked and queued.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 60);
+    });
     expect(w.host.product.engine.timeline.get(replyId(a))?.status).toBe(
       "queued",
     );
@@ -419,7 +429,9 @@ it("auto-releases an unattended queued-edit lease after expiry so the queue neve
 
     release();
     // Renew once before expiry to verify lease renewal extends protection.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
     const renewed = await w.call<ConversationResults["editQueuedLock"]>(
       "conversations",
       "editQueuedLock",

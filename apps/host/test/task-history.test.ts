@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store, sqlText } from "@yuki/host-core/store";
 import { TaskStore } from "../src/tasks/store";
 import { World, registryOf, runtimeOf } from "./world";
 
@@ -44,11 +45,11 @@ function attachment(store: Store, dir: string, id: string, contents: string) {
   mkdirSync(folder, { recursive: true });
   const file = {
     id,
-    name: id + ".txt",
+    name: `${id}.txt`,
     contentType: "text/plain",
     size: Buffer.byteLength(contents),
   };
-  writeFileSync(join(folder, id + "-" + file.name), contents);
+  writeFileSync(join(folder, `${id}-${file.name}`), contents);
   store.run(
     `INSERT INTO attachment(id,task_id,name,content_type,size,sha256,sent,created_at)
     VALUES(?,'t',?,?,?,?,1,2)`,
@@ -104,8 +105,10 @@ it("upgrades a pre-chat database once, preserving files, comments and continued 
         runtimes: registryOf(runtimeOf("claude", turn)),
       });
       const db = world.host.store;
-      const chat =
-        world.host.product.tasks.board.detail("t")!.executionConversationId!;
+      const chat = expectPresent(
+        expectPresent(world.host.product.tasks.board.detail("t"))
+          .executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       expect(
         db.get(
@@ -120,7 +123,7 @@ it("upgrades a pre-chat database once, preserving files, comments and continued 
         "Second answer.",
         "Summary.",
       ]);
-      expect(history[0]!.data.attachments).toEqual([brief]);
+      expect(expectPresent(history[0]).data.attachments).toEqual([brief]);
       expect(history[2]).toMatchObject({ id: "retry", mentions: [], data });
       expect(world.members(chat)).toMatchObject([
         { agentId: "ada", sessionId: "s" },
@@ -154,7 +157,9 @@ it("upgrades a pre-chat database once, preserving files, comments and continued 
         db.value("SELECT count(*) FROM conversation WHERE task_id='t'"),
       ).toBe(1);
       expect(db.all("PRAGMA foreign_key_check")).toEqual([]);
-      if (first) expect(history).toEqual(first);
+      if (first) {
+        expect(history).toEqual(first);
+      }
       first = history;
       await world.halt();
       world = undefined;
@@ -205,7 +210,9 @@ it.each([28, 29])(
       ]);
       expect(
         JSON.parse(
-          store.value<string>("SELECT data FROM message WHERE id='m1'")!,
+          expectPresent(
+            store.readValue(sqlText, "SELECT data FROM message WHERE id='m1'"),
+          ),
         ),
       ).toEqual({
         attachments: [],

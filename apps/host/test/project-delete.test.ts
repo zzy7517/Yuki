@@ -1,3 +1,5 @@
+import { sqlNumber, sqlNullableNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   DeletedProjectView,
   ProjectResults,
@@ -16,6 +18,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryLogStore } from "../src/plugins/memory-log/store";
+import { MemoryLogSource } from "../src/memory/log-source";
 import { Projects } from "../src/projects";
 import { formatProjectsList, resolveCodeProject } from "../src/tasks/discovery";
 import { section } from "./client";
@@ -72,7 +75,7 @@ describe("soft-deleting archived projects", () => {
     await world?.stop();
     world = undefined;
     while (dirs.length > 0) {
-      rmSync(dirs.pop()!, { recursive: true, force: true });
+      rmSync(expectPresent(dirs.pop()), { recursive: true, force: true });
     }
   });
 
@@ -95,7 +98,11 @@ describe("soft-deleting archived projects", () => {
       conversationId: directChat.id,
       text: "Review LegacyApp",
     });
-    await world.settled(directChat.id, sent.replies[0]!.id, "done");
+    await world.settled(
+      directChat.id,
+      expectPresent(sent.replies[0]).id,
+      "done",
+    );
     const sessionId = await world.session(directChat.id, ada.id);
     expect(sessionId).toBeTruthy();
 
@@ -114,7 +121,7 @@ describe("soft-deleting archived projects", () => {
       `INSERT INTO task_run (id, task_id, agent_id, status, session_id, created_at, started_at, finished_at)
        VALUES ('run-proj-hist', 'task-proj-hist', ?, 'completed', ?, ?, ?, ?)`,
       ada.id,
-      sessionId!,
+      expectPresent(sessionId),
       now,
       now,
       now,
@@ -129,14 +136,15 @@ describe("soft-deleting archived projects", () => {
     // Sync into memory-log before deletion
     const memoryLogPath = join(world.dataDir, "memory-log.db");
     const memoryLog = new MemoryLogStore(memoryLogPath);
+    const source = new MemoryLogSource(store.db);
     const projectsModel = new Projects(store);
     try {
-      memoryLog.syncFromHost(store.db, {
+      memoryLog.syncFromHost(source, {
         conversationScope: (c) => `project:${c.projectId}`,
         taskScope: (t) => (t.projectId ? `project:${t.projectId}` : undefined),
       });
       expect(
-        memoryLog.listSessions([`project:${project.id}`]).length,
+        memoryLog.history.listSessions([`project:${project.id}`]).length,
       ).toBeGreaterThanOrEqual(1);
 
       // Archive then soft-delete
@@ -170,41 +178,47 @@ describe("soft-deleting archived projects", () => {
         }),
       ).not.toContain("LegacyApp");
       expect(() => resolveCodeProject(projectsModel, project.id)).toThrow(
-        /no project is/,
+        /no project is/u,
       );
 
       // Historical DB rows survive intact with deleted_at stamped
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNullableNumber,
           "SELECT deleted_at FROM project WHERE id = ?",
           project.id,
         ),
       ).toBeGreaterThan(0);
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNumber,
           "SELECT count(*) FROM conversation WHERE id = ?",
           directChat.id,
         ),
       ).toBe(1);
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNumber,
           "SELECT count(*) FROM session WHERE id = ?",
-          sessionId!,
+          expectPresent(sessionId),
         ),
       ).toBe(1);
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNumber,
           "SELECT count(*) FROM task WHERE id = 'task-proj-hist' AND project_id = ?",
           project.id,
         ),
       ).toBe(1);
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNumber,
           "SELECT count(*) FROM task_run WHERE id = 'run-proj-hist'",
         ),
       ).toBe(1);
       expect(
-        store.value<number>(
+        store.readValue(
+          sqlNumber,
           "SELECT count(*) FROM task_activity WHERE id = 'act-proj-hist'",
         ),
       ).toBe(1);
@@ -214,11 +228,13 @@ describe("soft-deleting archived projects", () => {
       expect(readFileSync(markerFile, "utf8")).toBe("never delete disk files");
 
       // memory-log sync marks conversations and tasks of deleted project as deleted
-      memoryLog.syncFromHost(store.db, {
+      memoryLog.syncFromHost(source, {
         conversationScope: (c) => `project:${c.projectId}`,
         taskScope: (t) => (t.projectId ? `project:${t.projectId}` : undefined),
       });
-      expect(memoryLog.listSessions([`project:${project.id}`])).toEqual([]);
+      expect(memoryLog.history.listSessions([`project:${project.id}`])).toEqual(
+        [],
+      );
       const memDb = new DatabaseSync(memoryLogPath, { readOnly: true });
       try {
         const memRows = memDb
@@ -294,13 +310,15 @@ describe("soft-deleting archived projects", () => {
     // Git checkout and README remain on disk
     expect(existsSync(join(gitDir, "README.md"))).toBe(true);
     expect(
-      world.host.store.value<number>(
+      world.host.store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM project_repo WHERE project_id = ?",
         gitProj.id,
       ),
     ).toBe(1);
     expect(
-      world.host.store.value<number>(
+      world.host.store.readValue(
+        sqlNumber,
         "SELECT count(*) FROM project_repo_checkout WHERE project_id = ?",
         gitProj.id,
       ),
@@ -513,13 +531,13 @@ describe("soft-deleting archived projects", () => {
     );
 
     // 5. Running schedule_run
-    const primaryDirId = project.primaryDirectoryId!;
+    const primaryDirId = expectPresent(project.primaryDirectoryId);
     store.run(
       `INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
        VALUES ('sched-busy', 'Nightly', 'Run checks', ?, ?, ?, '0 0 * * *', 'UTC', 'active', ?, ?)`,
       project.id,
       primaryDirId,
-      project.machineId!,
+      expectPresent(project.machineId),
       now,
       now,
     );

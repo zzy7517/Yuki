@@ -1,5 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { MemoryLogSource } from "../src/memory/log-source";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { localMemory, paginateLocalObservations } from "../src/memory/mastra";
@@ -11,7 +13,7 @@ import {
 } from "../src/redact";
 import { locateTaskSessionTool } from "../src/tasks/locate-session";
 import { gitFailed } from "../src/tasks/workspace-git";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 describe("wave 2 host smell regressions", () => {
   it("redacts secrets consistently across plain text, URL credentials, PEM blocks, and JSON keys (重复77)", () => {
@@ -97,16 +99,21 @@ describe("wave 2 host smell regressions", () => {
   });
 
   it("upgrades storageKind to local_file when a live runtime verifies a session file and encapsulates conv:<id> (重复74, 缝隙51)", async () => {
-    const plugin = new MemoryLogPlugin({
-      dataDir: "/tmp/unused",
-      hostDb: {} as never,
-      resolvers: {
-        conversationScope: () => undefined,
-        taskScope: () => undefined,
-      },
-      warn: () => undefined,
-    });
-    expect(plugin.conversationSessionId("chat-42")).toBe("conv:chat-42");
+    const host = new DatabaseSync(":memory:");
+    try {
+      const plugin = new MemoryLogPlugin({
+        dataDir: tmpdir(),
+        source: new MemoryLogSource(host),
+        resolvers: {
+          conversationScope: () => undefined,
+          taskScope: () => undefined,
+        },
+        warn: () => undefined,
+      });
+      expect(plugin.conversationSessionId("chat-42")).toBe("conv:chat-42");
+    } finally {
+      host.close();
+    }
 
     const tool = locateTaskSessionTool(
       {

@@ -11,21 +11,22 @@ import {
   type PromptShortcutResults,
   type PromptShortcutView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { PromptShortcuts } from "../src/prompts";
-import { Store } from "../src/store";
-import { Refusal } from "../src/wire";
+import { Store } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { section, until } from "./client";
 import { CLAUDE, registryOf, World } from "./world";
 
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function openMigratedDb(dir: string) {

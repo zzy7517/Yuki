@@ -6,11 +6,11 @@
  */
 import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { Outbound, OutboundFile } from "./outbound";
-import type { InboundFile } from "./parse";
+import { type InboundFile, ChannelError, dingtalkInbound } from "./parse";
 import { dingtalkTitle } from "./render";
 import type { ChannelRecord } from "./store";
 import { platformBytes, platformFetch } from "./http";
-import { ChannelError, dingtalkInbound } from "./parse";
+
 import { connectSocket, pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
@@ -36,8 +36,9 @@ export async function sendDingtalk(
   outbound: Outbound,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!outbound.replyTo.startsWith("https://"))
+  if (!outbound.replyTo.startsWith("https://")) {
     throw new ChannelError("DingTalk did not give an address to answer at");
+  }
   for (const piece of outbound.pieces) {
     const response = await platformFetch(
       outbound.replyTo,
@@ -55,10 +56,11 @@ export async function sendDingtalk(
       },
       "",
     );
-    if ((response as { errcode?: number } | null)?.errcode !== 0)
+    if ((response as { errcode?: number } | null)?.errcode !== 0) {
       throw new ChannelError(
         "DingTalk refused the reply. Check the session webhook.",
       );
+    }
   }
 }
 
@@ -74,16 +76,19 @@ export async function pullDingtalk(
 ): Promise<OutboundFile | undefined> {
   try {
     const token = await accessToken(channel, signal);
-    if (token === undefined) return undefined;
+    if (token === undefined) {
+      return undefined;
+    }
     const [code, robot] = file.ref.split("\n");
-    const robotCode = robot || channel.appKey;
+    const robotCode = (robot ?? "") || channel.appKey;
     if (
       code === undefined ||
       code === "" ||
       robotCode === null ||
       robotCode === ""
-    )
+    ) {
       return undefined;
+    }
     const opened = await platformFetch(
       DOWNLOAD,
       {
@@ -98,10 +103,13 @@ export async function pullDingtalk(
       channel.token,
     );
     const url = (opened as { downloadUrl?: unknown }).downloadUrl;
-    if (typeof url !== "string" || !url.startsWith("https://"))
+    if (typeof url !== "string" || !url.startsWith("https://")) {
       return undefined;
+    }
     const bytes = await platformBytes(url, { signal }, MAX_ATTACHMENT_BYTES);
-    if (bytes === undefined) return undefined;
+    if (bytes === undefined) {
+      return undefined;
+    }
     return {
       name: file.name,
       contentType: file.contentType ?? "application/octet-stream",
@@ -119,9 +127,13 @@ async function accessToken(
   signal: AbortSignal,
 ): Promise<string | undefined> {
   const key = channel.appKey;
-  if (key === null || key === "") return undefined;
+  if (key === null || key === "") {
+    return undefined;
+  }
   const cached = tokens.get(key);
-  if (cached !== undefined && cached.until > Date.now()) return cached.token;
+  if (cached !== undefined && cached.until > Date.now()) {
+    return cached.token;
+  }
   const body = await platformFetch(
     TOKEN,
     {
@@ -134,11 +146,13 @@ async function accessToken(
   );
   const token = (body as { accessToken?: unknown }).accessToken;
   const expireIn = (body as { expireIn?: unknown }).expireIn;
-  if (typeof token !== "string" || token === "") return undefined;
-  const seconds = typeof expireIn === "number" ? expireIn : 7_200;
+  if (typeof token !== "string" || token === "") {
+    return undefined;
+  }
+  const seconds = typeof expireIn === "number" ? expireIn : 7200;
   tokens.set(key, {
     token,
-    until: Date.now() + Math.max(60, seconds - 60) * 1_000,
+    until: Date.now() + Math.max(60, seconds - 60) * 1000,
   });
   return token;
 }
@@ -149,8 +163,9 @@ async function connect(
   signal: AbortSignal,
   die: (error: Error) => void,
 ): Promise<{ account: string; close(): void }> {
-  if (channel.appKey === null || channel.appKey === "")
+  if (channel.appKey === null || channel.appKey === "") {
     throw new ChannelError("DingTalk needs an app key and an app secret");
+  }
   const opened = await platformFetch(
     OPEN,
     {
@@ -168,8 +183,9 @@ async function connect(
   );
   const endpoint = (opened as { endpoint?: unknown }).endpoint;
   const ticket = (opened as { ticket?: unknown }).ticket;
-  if (typeof endpoint !== "string" || typeof ticket !== "string")
+  if (typeof endpoint !== "string" || typeof ticket !== "string") {
     throw new ChannelError("DingTalk did not give a stream");
+  }
   const account = channel.appKey;
   return connectSocket({
     url: `${endpoint}?ticket=${encodeURIComponent(ticket)}`,
@@ -181,8 +197,12 @@ async function connect(
     },
     onMessage(frame, ctx) {
       const read = dingtalkInbound(frame);
-      if (read !== undefined) ctx.sendIfOpen(read.ack);
-      if (read?.message !== undefined) onFrame(frame);
+      if (read !== undefined) {
+        ctx.sendIfOpen(read.ack);
+      }
+      if (read?.message !== undefined) {
+        onFrame(frame);
+      }
     },
   });
 }

@@ -19,7 +19,9 @@ describe("runtime administration", () => {
         },
       }),
       accountUsage: async (_installation, opts) => {
-        if (fail) throw new Error("private");
+        if (fail) {
+          throw new Error("private");
+        }
         expect(opts?.limitResetDetails).toBe(false);
         return {
           kind: "available",
@@ -52,7 +54,7 @@ describe("runtime administration", () => {
         world.call("agents", "runtimeAdmin", args);
       await expect(
         logout({ runtime: "claude", request: { action: "logout" } }),
-      ).rejects.toThrow(/Confirmation/);
+      ).rejects.toThrow(/Confirmation/u);
       await expect(
         logout({
           runtime: "claude",
@@ -97,7 +99,9 @@ describe("runtime administration", () => {
         privileges: false,
       }),
       install: async (opts) => {
-        if (opts?.line !== "stable") throw new Error("unexpected line");
+        if (opts?.line !== "stable") {
+          throw new Error("unexpected line");
+        }
         count++;
         return {
           kind: "installed",
@@ -142,7 +146,9 @@ describe("runtime administration", () => {
     const runtime: Runtime = {
       ...CLAUDE,
       login: async (_found, interaction, opts) => {
-        if (opts?.openBrowser !== false) throw new Error("browser");
+        if (opts?.openBrowser !== false) {
+          throw new Error("browser");
+        }
         interaction.onEvent({
           kind: "device_code",
           verificationUri: "https://example.invalid",
@@ -164,8 +170,9 @@ describe("runtime administration", () => {
       code: "device",
       prompt: { kind: "secret" },
     });
-    if (started.kind !== "pending" || !started.prompt)
+    if (started.kind !== "pending" || !started.prompt) {
       throw new Error("login not started");
+    }
     const {
       ticket,
       prompt: { id: promptId },
@@ -182,7 +189,9 @@ describe("runtime administration", () => {
     );
     expect(response).toBe("private");
     expect((await admin.run(runtime, request)).kind).toBe("failed");
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
     expect(await admin.run(runtime, { action: "poll", ticket })).toEqual({
       kind: "done",
       status: "logged_in",
@@ -214,12 +223,16 @@ describe("runtime administration", () => {
       action: "login",
       confirmed: true,
     });
-    if (login.kind !== "pending") throw new Error("not pending");
+    if (login.kind !== "pending") {
+      throw new Error("not pending");
+    }
     expect(
       await admin.run(runtime, { action: "cancel", ticket: login.ticket }),
     ).toEqual({ kind: "done", status: "cancelled" });
     expect(aborted).toBe(true);
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
     expect(
       await admin.run(runtime, { action: "logout", confirmed: true }),
     ).toEqual({ kind: "failed", reason: "runtime_error" });

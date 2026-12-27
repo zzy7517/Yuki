@@ -15,7 +15,7 @@ import type {
   UsageHourBucket,
   UsageTotals,
 } from "@yuki/client-contracts";
-import type { Row, Store } from "../store";
+import type { Row, Store } from "@yuki/host-core/store";
 import { emptyUsage } from "../sessions/fold";
 import type { PriceCatalog } from "./pricing";
 
@@ -227,15 +227,21 @@ export class UsageAccumulator {
       row.source === "legacy" ||
       row.source === "delta" ||
       row.source === "live"
-    )
+    ) {
       this.estimated++;
-    if (row.parent) {
+    }
+    if (row.parent !== null && row.parent !== "") {
       this.childTokens += row.total;
       this.childRequests++;
-      if (evaluated.priceKnown) this.childCost += evaluated.cost;
-      else this.childUnpriced++;
+      if (evaluated.priceKnown) {
+        this.childCost += evaluated.cost;
+      } else {
+        this.childUnpriced++;
+      }
     }
-    if (row.status === "error") this.failed += 1;
+    if (row.status === "error") {
+      this.failed += 1;
+    }
     this.input += row.input;
     this.output += row.output;
     this.cacheRead += row.cacheRead;
@@ -316,7 +322,9 @@ export class UsageAccumulator {
   }
 
   toTaskTokenTotals(): TaskTokenTotals | null {
-    if (this.requests === 0) return null;
+    if (this.requests === 0) {
+      return null;
+    }
     return {
       requests: this.requests,
       estimatedRequests: this.estimated,
@@ -367,7 +375,9 @@ export class UsageAccumulator {
     conversationId: string,
     members: ConversationMemberUsage[],
   ): ConversationUsage | null {
-    if (this.requests === 0) return null;
+    if (this.requests === 0) {
+      return null;
+    }
     return {
       conversationId,
       requests: this.requests,
@@ -411,7 +421,9 @@ export class UsageAccumulator {
   }
 
   toMemberSpend(): MemberSpend {
-    if (this.requests === 0) return { input: null, output: null, cache: null };
+    if (this.requests === 0) {
+      return { input: null, output: null, cache: null };
+    }
     return {
       input: { value: this.input, coverage: "complete" },
       output: { value: this.output, coverage: "complete" },
@@ -436,7 +448,7 @@ export function aggregateSessionUsage(
   pricing: PriceCatalog,
 ): UsageAccumulator {
   const acc = new UsageAccumulator();
-  const rows = store.all<Row>(
+  const rows = store.all(
     `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE session_id = ?`,
     sessionId,
   );
@@ -449,7 +461,7 @@ export function aggregateSessionUsage(
 
 /** Load all persisted custom model price overrides from SQLite. */
 export function loadCustomPrices(store: Store): CustomModelPrice[] {
-  const rows = store.all<Row>(
+  const rows = store.all(
     `SELECT provider, model, input, output, cache_read, cache_write, cache_write_1h, updated_at
      FROM usage_custom_price
      ORDER BY model ASC, provider ASC`,

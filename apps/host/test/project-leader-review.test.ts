@@ -24,8 +24,19 @@
  *
  * The model is a script; what it is told and what its tools answer are read from the host.
  */
-import { SessionNotFoundError } from "@botiverse/oar";
-import type { RawEvent, Runtime } from "@botiverse/oar";
+import {
+  sqlText,
+  sqlNumber,
+  rowOf,
+  sqlNullableText,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  SessionNotFoundError,
+  type RawEvent,
+  type Runtime,
+} from "@botiverse/oar";
+
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type { ProjectResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
@@ -77,14 +88,16 @@ function brain() {
   const hold = (said: ScriptedTurn) =>
     new Promise<void>((resolve) => {
       hooks.finishHold = resolve;
-      said.signal.addEventListener("abort", () => resolve());
+      said.signal.addEventListener("abort", () => {
+        resolve();
+      });
     });
   const call = async (
     said: ScriptedTurn,
     name: string,
     input: Record<string, unknown>,
   ) => {
-    const tools = (await toolsOf(said))!;
+    const tools = expectPresent(await toolsOf(said));
     const reply = await tools.call(name, input);
     heard.tools.push({ name, ...reply });
     return reply;
@@ -97,18 +110,21 @@ function brain() {
     heard.prompts.push(input);
     heard.turns.push(last);
     if (input.includes("[answer from") || input.includes("[no answer from")) {
-      if (input.includes("CHAINON") && chain.agent !== undefined)
+      if (input.includes("CHAINON") && chain.agent !== undefined) {
         await ask(said, {
           agent: chain.agent,
           kind: "consult",
           project: chain.project,
           text: "the second link TOKEN C2",
         });
+      }
       said.say("GOT");
       return;
     }
     if (input.includes("[request from another agent")) {
-      if (input.includes("TITLE")) hooks.title?.();
+      if (input.includes("TITLE")) {
+        hooks.title?.();
+      }
       if (input.includes("TOOLS")) {
         await call(said, "list_tasks", {});
         await call(said, "list_tasks", { scope: "conversation" });
@@ -123,8 +139,8 @@ function brain() {
         await hold(said);
         return;
       }
-      const token = /TOKEN (\S+)/.exec(input)?.[1] ?? "nothing";
-      const task = /TASK (\S+)/.exec(input)?.[1];
+      const token = /TOKEN (\S+)/u.exec(input)?.[1] ?? "nothing";
+      const task = /TASK (\S+)/u.exec(input)?.[1];
       const answer = await call(said, "answer_request", {
         answer: `ANSWERED ${token}`,
         ...(task === undefined ? {} : { task }),
@@ -137,7 +153,7 @@ function brain() {
       await hold(said);
       return;
     }
-    const asking = /^ASK (\S+) (consult|delegate)(?: (\S+))? : (.+)$/.exec(
+    const asking = /^ASK (\S+) (consult|delegate)(?: (\S+))? : (.+)$/u.exec(
       last,
     );
     if (asking !== null) {
@@ -150,15 +166,24 @@ function brain() {
       said.say(reply.text);
       return;
     }
-    if (last.startsWith("list")) await call(said, "list_tasks", {});
-    if (last.startsWith("draft"))
+    if (last.startsWith("list")) {
+      await call(said, "list_tasks", {});
+    }
+    if (last.startsWith("draft")) {
       await call(said, "draft_task", {
         title: last,
         goal: "the goal",
         acceptance: "it is done",
       });
-    if (last === "EXIT") hooks.exit = () => said.exit(1);
-    if (last.includes("TITLE")) hooks.title?.();
+    }
+    if (last === "EXIT") {
+      hooks.exit = () => {
+        said.exit(1);
+      };
+    }
+    if (last.includes("TITLE")) {
+      hooks.title?.();
+    }
     said.say(`ok: ${last}`);
   };
   return { heard, hooks, chain, runtime: runtimeOf("claude", turn) };
@@ -198,20 +223,22 @@ function titled(inner: Runtime) {
       active = session.id;
       return new Proxy(session, {
         get: (at, name) => {
-          if (name === "rawEvents")
+          if (name === "rawEvents") {
             return (next: (record: RawEvent) => void) => {
               receive = next;
               return () => undefined;
             };
+          }
           const value = Reflect.get(at, name, at) as unknown;
           if (
             (name === "prompt" || name === "deliver") &&
             typeof value === "function"
-          )
+          ) {
             return (...args: unknown[]) => {
               active = session.id;
               return (value as (...a: unknown[]) => unknown).apply(at, args);
             };
+          }
           return typeof value === "function"
             ? (value as (...args: unknown[]) => unknown).bind(at)
             : value;
@@ -222,7 +249,9 @@ function titled(inner: Runtime) {
   return {
     runtime,
     title: (text: string) => {
-      if (active !== undefined) reports.get(active)?.(text);
+      if (active !== undefined) {
+        reports.get(active)?.(text);
+      }
     },
   };
 }
@@ -268,20 +297,14 @@ const summaryOf = (world: World, id: string) =>
   world.conversations().find((one) => one.id === id);
 
 const requests = (world: World) =>
-  world.host.store.all<{
-    id: string;
-    status: string;
-    depth: number;
-    text: string;
-  }>(
+  world.host.store.readAll(
+    rowOf({ id: sqlText, status: sqlText, depth: sqlNumber, text: sqlText }),
     "SELECT id, status, depth, text FROM agent_request ORDER BY created_at, id",
   );
 
 const mark = (world: World, conversationId: string, agentId: string) =>
-  world.host.store.get<{
-    session_id: string | null;
-    last_seq: number;
-  }>(
+  world.host.store.readOne(
+    rowOf({ session_id: sqlNullableText, last_seq: sqlNumber }),
     "SELECT session_id, last_seq FROM participant WHERE conversation_id = ? AND agent_id = ?",
     conversationId,
     agentId,
@@ -306,7 +329,7 @@ async function say(
     text,
     ...(mentions === undefined ? {} : { mentions }),
   });
-  const reply = sent.replies.at(-1)!;
+  const reply = expectPresent(sent.replies.at(-1));
   await world.settled(conversationId, reply.id, "done");
   return {
     sent,
@@ -347,7 +370,7 @@ async function chatOf(
 ) {
   const chat = await world.workerChat(projectId, agentId);
   const sent = await world.send({ conversationId: chat.id, text });
-  await world.settled(chat.id, sent.replies.at(-1)!.id, "done");
+  await world.settled(chat.id, expectPresent(sent.replies.at(-1)).id, "done");
   return chat.id;
 }
 
@@ -421,7 +444,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : what do you know of Q? TOKEN R1`,
     });
-    await world.settled(door, asking.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(asking.replies[0]).id, "done");
     await until(
       () => saidOf(world, door).includes("GOT"),
       "Ada to be given the answer",
@@ -448,12 +471,14 @@ describe("what an agent's turn speaks for", () => {
     // …and the chat was never touched beyond that: Ada asked from the door, and was answered there.
     expect(saidOf(world, qChat).at(-1)).toBe("ok: third words of Q");
     expect(saidOf(world, door).filter((one) => one === "GOT")).toHaveLength(1);
-  }, 20000);
+  }, 20_000);
 
   it("does not let a title reported while it answers rename the chat it answers as", async () => {
     const model = brain();
     const titles = titled(model.runtime);
-    model.hooks.title = () => titles.title("TITLE FROM ANOTHER AGENTS REQUEST");
+    model.hooks.title = () => {
+      titles.title("TITLE FROM ANOTHER AGENTS REQUEST");
+    };
     world = await World.start({ runtimes: registryOf(titles.runtime) });
     const { bob, door } = await stage(world);
     // The door's session opens now, before Q's chat does: `titled` gives its frame to the
@@ -467,7 +492,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : what is the convention? TITLE TOKEN T1`,
     });
-    await world.settled(door, asking.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(asking.replies[0]).id, "done");
     await until(
       () => saidOf(world, door).includes("GOT"),
       "Ada to be given the answer",
@@ -483,7 +508,7 @@ describe("what an agent's turn speaks for", () => {
     expect(summaryOf(world, qChat)?.name).toBe(
       "TITLE FROM ANOTHER AGENTS REQUEST",
     );
-  }, 20000);
+  }, 20_000);
 
   it("speaks for no chat in a project that has none, whatever chat the agent last worked in", async () => {
     const model = brain();
@@ -503,7 +528,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : what is open? TOOLS TOKEN S1`,
     });
-    await world.settled(door, asking.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(asking.replies[0]).id, "done");
     await until(
       () => model.heard.tools.some((one) => one.name === "answer_request"),
       "Bob's answering turn to have asked its tools",
@@ -530,7 +555,7 @@ describe("what an agent's turn speaks for", () => {
         (row) => row.kind === "task_draft",
       ),
     ).toHaveLength(0);
-  }, 20000);
+  }, 20_000);
 
   it("keeps acting for the chat of each turn after the runtime lost the instance's session", async () => {
     const model = brain();
@@ -547,7 +572,9 @@ describe("what an agent's turn speaks for", () => {
       conversationId: a.id,
       tasks: [{ title: "work said in topic A", assignee: bob.id }],
     });
-    const before = mark(world, a.id, bob.id)!.session_id!;
+    const before = expectPresent(
+      expectPresent(mark(world, a.id, bob.id)).session_id,
+    );
     world.client.wire.subscribe(`sessions.${before}`);
 
     // The process goes away between the turns, and the runtime no longer has the session: the
@@ -561,10 +588,13 @@ describe("what an agent's turn speaks for", () => {
     flaky.lose();
     await say(world, a.id, "after the loss", [bob.id]);
     await until(
-      () => world.logs.join("\n").match(/no longer has session/g)?.length === 1,
+      () =>
+        world.logs.join("\n").match(/no longer has session/gu)?.length === 1,
       "the session to be replaced",
     );
-    const after = mark(world, a.id, bob.id)!.session_id!;
+    const after = expectPresent(
+      expectPresent(mark(world, a.id, bob.id)).session_id,
+    );
     expect(after).not.toBe(before);
 
     const listed = model.heard.tools.length;
@@ -579,7 +609,7 @@ describe("what an agent's turn speaks for", () => {
     expect(
       world.timeline(a.id).filter((row) => row.kind === "task_draft"),
     ).toHaveLength(0);
-  }, 20000);
+  }, 20_000);
 
   it("answers a request with a task of the project answered for, and with no other", async () => {
     const model = brain();
@@ -597,7 +627,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob delegate ${q.name} : do this one TASK 1 TOKEN K1`,
     });
-    await world.settled(door, asking.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(asking.replies[0]).id, "done");
     await until(
       () => requests(world)[0]?.status === "failed",
       "the request to have ended",
@@ -613,7 +643,7 @@ describe("what an agent's turn speaks for", () => {
     expect(
       world.timeline(qChat).filter((row) => row.kind === "task_draft"),
     ).toHaveLength(0);
-  }, 20000);
+  }, 20_000);
 
   it("does not hold the one who asked to a chain of answers that ended", async () => {
     const model = brain();
@@ -629,7 +659,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : start CHAINON TOKEN C1`,
     });
-    await world.settled(door, first.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(first.replies[0]).id, "done");
     // Both answers came back, each as a turn of Ada's own in the chat she asked from.
     const told = () =>
       saidOf(world, door).filter((one) => one === "GOT").length;
@@ -642,7 +672,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : a fresh question TOKEN C3`,
     });
-    await world.settled(door, fresh.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(fresh.replies[0]).id, "done");
     expect(
       model.heard.tools.filter((one) => one.name === "request_agent").at(-1),
     ).toMatchObject({ refused: false });
@@ -653,12 +683,12 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Bob consult ${q.name} : one more ordinary question TOKEN C4`,
     });
-    await world.settled(door, more.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(more.replies[0]).id, "done");
     expect(
       model.heard.tools.filter((one) => one.name === "request_agent").at(-1),
     ).toMatchObject({ refused: false });
     expect(requests(world).map((one) => one.depth)).toEqual([0, 1, 0, 0]);
-  }, 30000);
+  }, 30_000);
 
   it("is not changed or deleted while it answers a request", async () => {
     const model = brain();
@@ -668,7 +698,7 @@ describe("what an agent's turn speaks for", () => {
       conversationId: door,
       text: `ASK Cal consult ${p.name} : take your time SLOW`,
     });
-    await world.settled(door, asking.replies[0]!.id, "done");
+    await world.settled(door, expectPresent(asking.replies[0]).id, "done");
     await until(
       () => requests(world)[0]?.status === "working",
       "the request to be under way",
@@ -691,7 +721,7 @@ describe("what an agent's turn speaks for", () => {
     expect(requests(world)[0]?.status).toBe("working");
     expect(world.agents().map((one) => one.id)).toContain(cal.id);
     expect(ada.id).toBeDefined();
-  }, 20000);
+  }, 20_000);
 });
 
 describe("a forked project chat", () => {
@@ -708,7 +738,9 @@ describe("a forked project chat", () => {
     const bob = await world.agent("Bob");
     const p = await configuredProject(world, bob.id);
     const main = await chatOf(world, p.id, bob.id, "hello P");
-    const mainSession = mark(world, main, bob.id)!.session_id!;
+    const mainSession = expectPresent(
+      expectPresent(mark(world, main, bob.id)).session_id,
+    );
     const forked = await world.call<{
       conversationId: string;
       draft?: true;
@@ -720,13 +752,13 @@ describe("a forked project chat", () => {
       conversationId: branch,
       text: "said in the branch",
     });
-    await world.settled(branch, first.replies[0]!.id, "done");
+    await world.settled(branch, expectPresent(first.replies[0]).id, "done");
 
     const holding = await world.send({
       conversationId: main,
       text: "HOLD",
     });
-    await world.settled(main, holding.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(holding.replies[0]).id, "working");
     // Independent project chats do not block each other's rewinds.
     await world.call("conversations", "rewind", {
       conversationId: branch,
@@ -739,8 +771,8 @@ describe("a forked project chat", () => {
       "the branch to be run again",
     );
     await world.call("conversations", "stop", { conversationId: main });
-    await world.settled(main, holding.replies[0]!.id, "stopped");
-  }, 20000);
+    await world.settled(main, expectPresent(holding.replies[0]).id, "stopped");
+  }, 20_000);
 
   it("keeps each chat's words isolated from other chats of the project", async () => {
     const model = brain();
@@ -761,7 +793,9 @@ describe("a forked project chat", () => {
       projectId: project.id,
       path: b,
     });
-    const p = world.projects().find((one) => one.id === project.id)!;
+    const p = expectPresent(
+      world.projects().find((one) => one.id === project.id),
+    );
     const [, dirB] = (p.directories ?? []).map((one) => one.id);
     const main = await chatOf(world, p.id, bob.id, "ALPHA is the convention");
     const branch = (
@@ -769,7 +803,7 @@ describe("a forked project chat", () => {
     ).id;
     await say(world, branch, "FORKONLY words of the branch", [bob.id]);
 
-    const narrow = await topic(world, p.id, "Narrow", [dirB!]);
+    const narrow = await topic(world, p.id, "Narrow", [expectPresent(dirB)]);
     await say(world, narrow.id, "BRAVO then", [bob.id]);
     const prompt = model.heard.prompts.find((one) =>
       one.includes("BRAVO then"),
@@ -779,7 +813,7 @@ describe("a forked project chat", () => {
     expect(mark(world, branch, bob.id)?.session_id).not.toBe(
       mark(world, main, bob.id)?.session_id,
     );
-  }, 20000);
+  }, 20_000);
 });
 
 describe("what the entry points refuse", () => {
@@ -801,7 +835,8 @@ describe("what the entry points refuse", () => {
     const conversationId = globalLeader.conversationId;
     const door = () =>
       JSON.parse(
-        world.host.store.value<string | null>(
+        world.host.store.readValue(
+          sqlNullableText,
           "SELECT value FROM setting WHERE key = 'leader.globalChat'",
         ) ?? "null",
       ) as string | null;
@@ -938,8 +973,9 @@ describe("a context migrated with two instances in one directory", () => {
     db.close();
 
     world = await World.start({ dataDir, runtimes: registryOf(model.runtime) });
-    for (const id of ["c1", "c2", "c3"])
+    for (const id of ["c1", "c2", "c3"]) {
       world.client.wire.subscribe(`conversations.${id}`);
+    }
     const inChat = async (id: string, text: string) => {
       await say(world, id, text, ["ada"]);
       return mark(world, id, "ada")?.session_id;
@@ -955,7 +991,7 @@ describe("a context migrated with two instances in one directory", () => {
       one.includes("Every message of this conversation is below"),
     );
     expect(again).toHaveLength(0);
-  }, 30000);
+  }, 30_000);
 });
 
 describe("a reply whose turn cannot be set up", () => {
@@ -981,10 +1017,10 @@ describe("a reply whose turn cannot be set up", () => {
       conversationId: main,
       text: "this one cannot begin",
     });
-    await world.settled(main, sent.replies.at(-1)!.id, "failed");
+    await world.settled(main, expectPresent(sent.replies.at(-1)).id, "failed");
     sessions.ensure = ensure;
     expect(broke).toBe(1);
-    const reply = await world.row(main, sent.replies.at(-1)!.id);
+    const reply = await world.row(main, expectPresent(sent.replies.at(-1)).id);
     expect(reply?.status).toBe("failed");
     expect(reply?.text).toBe(
       "The reply could not be started. Retry, and if it repeats, look at the host's log.",
@@ -1001,7 +1037,7 @@ describe("a reply whose turn cannot be set up", () => {
     const next = await say(world, main, "hello again");
     expect(next.text).toBe("ok: hello again");
     expect(broke).toBe(1);
-  }, 20000);
+  }, 20_000);
 });
 
 describe("a message that could not join the turn it was sent into", () => {
@@ -1017,7 +1053,7 @@ describe("a message that could not join the turn it was sent into", () => {
     const side = await topic(world, p.id, "On the side");
     const engine = world.host.product.engine;
     const working = await world.send({ conversationId: main, text: "HOLD" });
-    await world.settled(main, working.replies[0]!.id, "working");
+    await world.settled(main, expectPresent(working.replies[0]).id, "working");
     await until(() => !!model.hooks.finishHold, "the first turn to be held");
 
     // Finish normally while the join is pending. An explicit stop would withdraw the steer.
@@ -1025,13 +1061,17 @@ describe("a message that could not join the turn it was sent into", () => {
       .spyOn(engine, "trySteer")
       .mockImplementationOnce(async () => {
         model.hooks.finishHold!();
-        await world.settled(main, working.replies[0]!.id, "done");
+        await world.settled(main, expectPresent(working.replies[0]).id, "done");
         const other = await engine.send({
           conversationId: side.id,
           text: "HOLD",
           mentions: [ada.id],
         });
-        await world.settled(side.id, other.replies[0]!.id, "working");
+        await world.settled(
+          side.id,
+          expectPresent(other.replies[0]).id,
+          "working",
+        );
         return false;
       });
     const sent = await world.send({
@@ -1040,14 +1080,14 @@ describe("a message that could not join the turn it was sent into", () => {
     });
     expect(steer).toHaveBeenCalledTimes(1);
     expect(sent.replies).toHaveLength(1);
-    await world.settled(main, sent.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(sent.replies[0]).id, "done");
     expect(
       world.timeline(main).some((row) => row.data.event === "agent_busy"),
     ).toBe(false);
     await engine.stop(side.id);
     const next = await say(world, main, "hello again");
     expect(next.text).toBe("ok: hello again");
-  }, 20000);
+  }, 20_000);
 
   it("withdraws a rejected steer when the user stops its specific reply", async () => {
     const model = brain();
@@ -1055,7 +1095,7 @@ describe("a message that could not join the turn it was sent into", () => {
     const { main } = await stage(world);
     const engine = world.host.product.engine;
     const working = await world.send({ conversationId: main, text: "HOLD" });
-    const replyId = working.replies[0]!.id;
+    const replyId = expectPresent(working.replies[0]).id;
     await world.settled(main, replyId, "working");
     vi.spyOn(engine, "trySteer").mockImplementationOnce(async () => {
       await engine.stop(main, replyId);

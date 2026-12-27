@@ -2,8 +2,15 @@
  * What happens when a run cannot go on: the runtime fails, is not there, loses the conversation,
  * or the host itself goes away under a reply.
  */
-import type { CredentialProblem, FailureClass, Runtime } from "@botiverse/oar";
-import { SessionNotFoundError } from "@botiverse/oar";
+import { sqlNumber, rowOf } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type CredentialProblem,
+  type FailureClass,
+  type Runtime,
+  SessionNotFoundError,
+} from "@botiverse/oar";
+
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type { AgentResults, ConversationResults } from "@yuki/client-contracts";
 import { DatabaseSync } from "node:sqlite";
@@ -44,7 +51,7 @@ describe("a reply that could not run", () => {
       });
       const row = await world.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "failed",
       );
       expect(row.data.code).toBe("run_failed");
@@ -57,7 +64,7 @@ describe("a reply that could not run", () => {
       // They are kept for whoever looks further: on the row, and in the host's log.
       expect(String(row.data.error)).toContain("the model refused");
       expect(world.logs.join("\n")).toMatch(
-        /\[conversations\] Ada on claude failed: .*the model refused/,
+        /\[conversations\] Ada on claude failed: .*the model refused/u,
       );
       await until(
         () => world.agents()[0]?.status === "idle",
@@ -129,7 +136,7 @@ describe("a reply that could not run", () => {
         });
         const row = await world.settled(
           conversation.id,
-          replies[0]!.id,
+          expectPresent(replies[0]).id,
           "failed",
         );
         expect(row, failure).toMatchObject({
@@ -158,14 +165,14 @@ describe("a reply that could not run", () => {
       });
       const row = await world.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "failed",
       );
       expect(row.data.code).toBe("unavailable");
       expect(row.text).toContain("not installed");
       // The message was not lost: the lane is free and the next one runs when the runtime is back.
       expect(
-        world.row(conversation.id, replies[0]!.id)?.replyToId,
+        world.row(conversation.id, expectPresent(replies[0]).id)?.replyToId,
       ).toBeTruthy();
     } finally {
       await world.stop();
@@ -206,7 +213,11 @@ describe("a reply that could not run", () => {
         conversationId: conversation.id,
         text: "hold on",
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "working",
+      );
       const adaSession = await world.session(conversation.id, ada.id);
       const swapped = await world.call<ConversationResults["setSteward"]>(
         "conversations",
@@ -215,7 +226,8 @@ describe("a reply that could not run", () => {
       );
       expect(swapped.conversation.stewardId).toBe(bob.id);
       expect(
-        world.host.store.get<{ retired: number }>(
+        world.host.store.readOne(
+          rowOf({ retired: sqlNumber }),
           "SELECT retired FROM session WHERE id = ?",
           adaSession,
         )?.retired,
@@ -223,7 +235,11 @@ describe("a reply that could not run", () => {
       expect(
         swapped.conversation.participants.map((member) => member.agentId),
       ).toEqual([bob.id]);
-      await world.settled(conversation.id, sent.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "stopped",
+      );
       await refused(
         world.call("conversations", "remove", {
           conversationId: conversation.id,
@@ -250,7 +266,11 @@ describe("a reply that could not run", () => {
         text: "hold on",
         mentions: [ada.id],
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "working",
+      );
       const adaSession = await world.session(conversation.id, ada.id);
       // A second agent is recorded as having taken part under the reply in flight: it goes on,
       // in the chat it was in.
@@ -262,23 +282,32 @@ describe("a reply that could not run", () => {
       expect(
         invited.conversation.participants.map((member) => member.agentId),
       ).toEqual([ada.id, bob.id]);
-      expect(world.row(conversation.id, sent.replies[0]!.id)?.status).toBe(
-        "working",
-      );
-      expect(world.row(conversation.id, sent.replies[0]!.id)?.agentId).toBe(
-        ada.id,
-      );
       expect(
-        world.host.store.get<{ retired: number }>(
+        world.row(conversation.id, expectPresent(sent.replies[0]).id)?.status,
+      ).toBe("working");
+      expect(
+        world.row(conversation.id, expectPresent(sent.replies[0]).id)?.agentId,
+      ).toBe(ada.id);
+      expect(
+        world.host.store.readOne(
+          rowOf({ retired: sqlNumber }),
           "SELECT retired FROM session WHERE id = ?",
           adaSession,
         )?.retired,
       ).toBe(0);
-      await world.settled(conversation.id, sent.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "working",
+      );
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "stopped",
+      );
       // Named, the agent it names answers.
       const toBob = await world.send({
         conversationId: conversation.id,
@@ -286,11 +315,19 @@ describe("a reply that could not run", () => {
         mentions: [bob.id],
       });
       expect(toBob.replies.map((row) => row.agentId)).toEqual([bob.id]);
-      await world.settled(conversation.id, toBob.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(toBob.replies[0]).id,
+        "working",
+      );
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
       });
-      await world.settled(conversation.id, toBob.replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(toBob.replies[0]).id,
+        "stopped",
+      );
       // Naming nobody in a historical topic wakes nobody — refused whole, nothing written.
       const rows = world.timeline(conversation.id).length;
       await refused(
@@ -366,7 +403,7 @@ describe("why a run failed, as the timeline reads it", () => {
         },
         "Codex",
       ).text,
-    ).toMatch(/^Codex has no sign-in/);
+    ).toMatch(/^Codex has no sign-in/u);
     // On an SSH host the sentence names the machine, and says where to sign in; a name that
     // would not read in a sentence is "that machine".
     const elsewhere = explain(
@@ -424,14 +461,20 @@ describe("the runtime's side of a conversation", () => {
         text: "one",
       });
       expect(
-        (await world.settled(conversation.id, one.replies[0]!.id, "done")).text,
+        (
+          await world.settled(
+            conversation.id,
+            expectPresent(one.replies[0]).id,
+            "done",
+          )
+        ).text,
       ).toBe("on a new session");
       const firstSession = await world.session(conversation.id, agent.id);
 
       // The runtime's process ends between the turns. The next turn opens the conversation again,
       // which continues the runtime's own; the runtime no longer has it, so the side moves to a
       // new session, and the turn runs there.
-      firstTurn!.exit(1);
+      expectPresent(firstTurn).exit(1);
       await until(
         () => world.core(firstSession)?.running === false,
         "the session to be idle",
@@ -443,17 +486,17 @@ describe("the runtime's side of a conversation", () => {
       });
       const second = await world.settled(
         conversation.id,
-        two.replies[0]!.id,
+        expectPresent(two.replies[0]).id,
         "done",
       );
       expect(second.text).toBe("on a new session");
       const secondSession = await world.session(conversation.id, agent.id);
       expect(secondSession).not.toBe(firstSession);
-      expect(world.logs.join("\n")).toMatch(/no longer has session/);
+      expect(world.logs.join("\n")).toMatch(/no longer has session/u);
       // The old session is not followed any more; what it said stays in the host's records.
       await expect(
         world.call("sessions", "resync", { session: firstSession }),
-      ).rejects.toThrow(/no session/);
+      ).rejects.toThrow(/no session/u);
       expect(
         world.transcript(secondSession).map((entry) => entry.message.role),
       ).toEqual(["user", "assistant"]);
@@ -474,15 +517,16 @@ describe("the runtime's side of a conversation", () => {
       });
       const row = await again.settled(
         conversation.id,
-        three.replies[0]!.id,
+        expectPresent(three.replies[0]).id,
         "done",
       );
       expect(row.text).toBe("on the old session");
       // The same side as before the restart, with everything it ever said in order.
       const session = await again.session(conversation.id, agent.id);
-      expect(world.logs.join("\n")).not.toMatch(/could not open/);
+      expect(world.logs.join("\n")).not.toMatch(/could not open/u);
       void session;
-      const rows = again.host.store.all<{ seq: number }>(
+      const rows = again.host.store.readAll(
+        rowOf({ seq: sqlNumber }),
         "SELECT seq FROM session_entry WHERE session_id = ? ORDER BY seq",
         session,
       );
@@ -501,7 +545,7 @@ describe("the runtime's side of a conversation", () => {
       conversationId: conversation.id,
       text: "go",
     });
-    const replyId = replies[0]!.id;
+    const replyId = expectPresent(replies[0]).id;
     await world.settled(conversation.id, replyId, "working");
     const dataDir = world.dataDir;
     const conversationId = conversation.id;
@@ -524,9 +568,17 @@ describe("the runtime's side of a conversation", () => {
       expect(row?.data.code).toBe("restart");
       // The runtime's process went with the host; a new host resumes the conversation.
       const next = await again.send({ conversationId, text: "once more" });
-      await again.settled(conversationId, next.replies[0]!.id, "working");
+      await again.settled(
+        conversationId,
+        expectPresent(next.replies[0]).id,
+        "working",
+      );
       await again.call("conversations", "stop", { conversationId });
-      await again.settled(conversationId, next.replies[0]!.id, "stopped");
+      await again.settled(
+        conversationId,
+        expectPresent(next.replies[0]).id,
+        "stopped",
+      );
     } finally {
       await again.halt();
     }
@@ -565,9 +617,9 @@ describe("the runtime's side of a conversation", () => {
       runtimes: registryOf(
         runtimeOf("claude", async (turn) => {
           turn.say("working");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve());
+          });
           gate.release();
         }),
       ),
@@ -578,7 +630,11 @@ describe("the runtime's side of a conversation", () => {
         conversationId: conversation.id,
         text: "go",
       });
-      await world.settled(conversation.id, replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "working",
+      );
       // How it answers cannot change under an answer; what it is called can.
       await refused(
         world.call("agents", "update", {
@@ -597,7 +653,11 @@ describe("the runtime's side of a conversation", () => {
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
       });
-      await world.settled(conversation.id, replies[0]!.id, "stopped");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "stopped",
+      );
       // Idle again: the model is changed, and its open process is let go so the next turn opens
       // on it.
       const before = await world.session(conversation.id, agent.id);

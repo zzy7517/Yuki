@@ -6,10 +6,14 @@
 import { isPictureType, MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
-import type { InboundFile } from "./parse";
+import {
+  type InboundFile,
+  ChannelError,
+  telegramInbound,
+  type Inbound,
+} from "./parse";
 import type { ChannelRecord } from "./store";
 import { platformBytes, platformFetch } from "./http";
-import { ChannelError, telegramInbound, type Inbound } from "./parse";
 
 export interface ChannelSession {
   account?: string | undefined;
@@ -36,8 +40,9 @@ export async function openTelegram(
     channel.token,
   );
   const id = (bot as { result?: { id?: unknown } } | null)?.result?.id;
-  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number")
+  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number") {
     throw new ChannelError("Telegram could not verify the bot");
+  }
   const closed = new AbortController();
   return {
     account: String(id),
@@ -50,8 +55,9 @@ export async function openTelegram(
         channel.token,
       );
       const parsed = telegramInbound(body);
-      if (parsed === undefined)
+      if (parsed === undefined) {
         throw new ChannelError("Telegram did not answer with updates");
+      }
       return {
         messages: parsed.messages,
         cursor: parsed.cursor === "" ? (cursor ?? "") : parsed.cursor,
@@ -68,10 +74,12 @@ export async function sendTelegram(
   outbound: Outbound,
   signal: AbortSignal,
 ): Promise<void> {
-  for (const piece of outbound.pieces)
+  for (const piece of outbound.pieces) {
     await sendText(channel, outbound.replyTo, piece, outbound.quoteId, signal);
-  for (const file of outbound.files)
+  }
+  for (const file of outbound.files) {
     await sendFile(channel, outbound.replyTo, file, outbound.quoteId, signal);
+  }
 }
 
 /** `sendChatAction` shows "typing" for a few seconds. One call, not a loop. */
@@ -109,10 +117,12 @@ export async function pullTelegram(
     if (
       typeof result?.file_size === "number" &&
       result.file_size > MAX_ATTACHMENT_BYTES
-    )
+    ) {
       return undefined;
-    if (typeof result?.file_path !== "string" || result.file_path === "")
+    }
+    if (typeof result?.file_path !== "string" || result.file_path === "") {
       return undefined;
+    }
     const path = result.file_path
       .split("/")
       .map((part) => encodeURIComponent(part))
@@ -122,7 +132,9 @@ export async function pullTelegram(
       { signal },
       MAX_ATTACHMENT_BYTES,
     );
-    if (bytes === undefined) return undefined;
+    if (bytes === undefined) {
+      return undefined;
+    }
     return {
       name: file.name,
       contentType: file.contentType ?? "application/octet-stream",
@@ -155,8 +167,9 @@ async function sendText(
     );
   } catch (error) {
     // HTML the platform rejects is sent as the markdown it was cut from.
-    if (!(error instanceof ChannelError) || !error.message.includes("400"))
+    if (!(error instanceof ChannelError) || !error.message.includes("400")) {
       throw error;
+    }
     await call(
       channel,
       "sendMessage",
@@ -186,15 +199,18 @@ async function sendFile(
     file.name,
   );
   const reply = replyParameters(quoteId);
-  if (reply !== undefined)
+  if (reply !== undefined) {
     form.append("reply_parameters", JSON.stringify(reply));
+  }
   await call(channel, photo ? "sendPhoto" : "sendDocument", form, signal);
 }
 
 function replyParameters(
   quoteId: string | undefined,
 ): { message_id: number } | undefined {
-  if (quoteId === undefined || !/^\d+$/u.test(quoteId)) return undefined;
+  if (quoteId === undefined || !/^\d+$/u.test(quoteId)) {
+    return undefined;
+  }
   return { message_id: Number(quoteId) };
 }
 
@@ -218,10 +234,11 @@ async function call(
     channel.token,
   );
   const read = answered as { ok?: unknown; description?: unknown } | null;
-  if (read?.ok === false)
+  if (read?.ok === false) {
     throw new ChannelError(
       typeof read.description === "string" && read.description !== ""
         ? read.description
         : "Telegram refused the message",
     );
+  }
 }

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import type { Event, TokenTotals, UsageReport } from "@botiverse/oar";
 import type { AssistantMessage } from "@yuki/client-contracts";
 import { offered } from "@yuki/runtimes";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   Fold,
   isCounterReset,
@@ -15,7 +16,7 @@ import {
   usageBetween,
 } from "../src/sessions/fold";
 import { Sessions } from "../src/sessions";
-import { type Row, Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
 import { projectRows } from "./project-rows";
 import { puppet } from "./world";
@@ -81,12 +82,12 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     const r1 = runTurn(
       undefined,
       "round 1",
-      { input: 100_000, output: 5_000, cacheRead: 20_000, cacheWrite: 0 },
+      { input: 100_000, output: 5000, cacheRead: 20_000, cacheWrite: 0 },
       "m1",
     );
     expect(r1.message.usage.input).toBe(80_000);
     expect(r1.message.usage.cacheRead).toBe(20_000);
-    expect(r1.message.usage.output).toBe(5_000);
+    expect(r1.message.usage.output).toBe(5000);
     expect(r1.message.usage.totalTokens).toBe(105_000);
 
     // Round 2: cumulative 200k input (incl 80k cacheRead), 12k output
@@ -98,7 +99,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     );
     expect(r2.message.usage.input).toBe(40_000);
     expect(r2.message.usage.cacheRead).toBe(60_000);
-    expect(r2.message.usage.output).toBe(7_000);
+    expect(r2.message.usage.output).toBe(7000);
     expect(r2.message.usage.totalTokens).toBe(107_000);
 
     const total = r1.message.usage.totalTokens + r2.message.usage.totalTokens;
@@ -122,17 +123,17 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       { input: 194_000, output: 11_000, cacheRead: 0, cacheWrite: 0 },
       "m2",
     );
-    expect(compact.message.usage.totalTokens).toBe(5_000);
+    expect(compact.message.usage.totalTokens).toBe(5000);
 
     // Post-compaction turn: runtime resets its cumulative counter to 10k
     const r2 = runTurn(
       compact.charged,
       "after compaction",
-      { input: 9_000, output: 1_000, cacheRead: 0, cacheWrite: 0 },
+      { input: 9000, output: 1000, cacheRead: 0, cacheWrite: 0 },
       "m3",
     );
-    expect(r2.message.usage.input).toBe(9_000);
-    expect(r2.message.usage.output).toBe(1_000);
+    expect(r2.message.usage.input).toBe(9000);
+    expect(r2.message.usage.output).toBe(1000);
     expect(r2.message.usage.totalTokens).toBe(10_000);
 
     const grandTotal =
@@ -145,43 +146,43 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
   it("treats a counter reset as a fresh delta and continues accumulating afterwards", () => {
     expect(
       isCounterReset(
-        { input: 200_000, output: 5_000 },
-        { input: 10_000, output: 1_000 },
+        { input: 200_000, output: 5000 },
+        { input: 10_000, output: 1000 },
       ),
     ).toBe(true);
 
     const delta = usageBetween(
-      { input: 200_000, output: 5_000, cacheRead: 100_000, cacheWrite: 10_000 },
-      { input: 10_000, output: 1_000, cacheRead: 4_000, cacheWrite: 0 },
+      { input: 200_000, output: 5000, cacheRead: 100_000, cacheWrite: 10_000 },
+      { input: 10_000, output: 1000, cacheRead: 4000, cacheWrite: 0 },
     );
     expect(delta).toBeDefined();
-    expect(delta!.input).toBe(6_000);
-    expect(delta!.cacheRead).toBe(4_000);
-    expect(delta!.output).toBe(1_000);
-    expect(delta!.totalTokens).toBe(11_000);
+    expect(expectPresent(delta).input).toBe(6000);
+    expect(expectPresent(delta).cacheRead).toBe(4000);
+    expect(expectPresent(delta).output).toBe(1000);
+    expect(expectPresent(delta).totalTokens).toBe(11_000);
 
     // Subsequent turn after reset grows from the reset baseline.
     const r1 = runTurn(
       undefined,
       "pre-reset",
-      { input: 200_000, output: 5_000, cacheRead: 100_000, cacheWrite: 10_000 },
+      { input: 200_000, output: 5000, cacheRead: 100_000, cacheWrite: 10_000 },
       "m1",
     );
     const r2 = runTurn(
       r1.charged,
       "post-reset-1",
-      { input: 10_000, output: 1_000, cacheRead: 4_000, cacheWrite: 0 },
+      { input: 10_000, output: 1000, cacheRead: 4000, cacheWrite: 0 },
       "m2",
     );
     const r3 = runTurn(
       r2.charged,
       "post-reset-2",
-      { input: 25_000, output: 3_000, cacheRead: 12_000, cacheWrite: 0 },
+      { input: 25_000, output: 3000, cacheRead: 12_000, cacheWrite: 0 },
       "m3",
     );
-    expect(r3.message.usage.input).toBe(7_000);
-    expect(r3.message.usage.cacheRead).toBe(8_000);
-    expect(r3.message.usage.output).toBe(2_000);
+    expect(r3.message.usage.input).toBe(7000);
+    expect(r3.message.usage.cacheRead).toBe(8000);
+    expect(r3.message.usage.output).toBe(2000);
     expect(r3.message.usage.totalTokens).toBe(17_000);
 
     const sum =
@@ -194,23 +195,23 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
   it("does not treat an expired cache as a reset while the running total still grows", () => {
     expect(
       isCounterReset(
-        { input: 100_000, output: 5_000, cacheRead: 20_000, cacheWrite: 4_000 },
-        { input: 120_000, output: 8_000, cacheRead: 10_000, cacheWrite: 1_000 },
+        { input: 100_000, output: 5000, cacheRead: 20_000, cacheWrite: 4000 },
+        { input: 120_000, output: 8000, cacheRead: 10_000, cacheWrite: 1000 },
       ),
     ).toBe(false);
 
     const delta = usageBetween(
-      { input: 100_000, output: 5_000, cacheRead: 20_000, cacheWrite: 4_000 },
-      { input: 120_000, output: 8_000, cacheRead: 10_000, cacheWrite: 1_000 },
+      { input: 100_000, output: 5000, cacheRead: 20_000, cacheWrite: 4000 },
+      { input: 120_000, output: 8000, cacheRead: 10_000, cacheWrite: 1000 },
     );
     expect(delta).toBeDefined();
     // Input grew by 20k and still includes the cache that remains; the expired cache is not
     // a new write, and the whole previous context is not counted again.
-    expect(delta!.input).toBe(20_000);
-    expect(delta!.cacheRead).toBe(0);
-    expect(delta!.cacheWrite).toBe(0);
-    expect(delta!.output).toBe(3_000);
-    expect(delta!.totalTokens).toBe(23_000);
+    expect(expectPresent(delta).input).toBe(20_000);
+    expect(expectPresent(delta).cacheRead).toBe(0);
+    expect(expectPresent(delta).cacheWrite).toBe(0);
+    expect(expectPresent(delta).output).toBe(3000);
+    expect(expectPresent(delta).totalTokens).toBe(23_000);
   });
 
   it("commits trailing usage arriving after the last open assistant message closed (#open === undefined)", () => {
@@ -220,7 +221,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     // The assistant message closed on tool_call_ended before any usage frame arrived.
     const rows = fold.take();
     expect(rows).toHaveLength(2);
-    expect(fold.reported(rows[0]!)).toBe(false);
+    expect(fold.reported(expectPresent(rows[0]))).toBe(false);
     expect(fold.open).toBeUndefined();
 
     // Now Claude's turn-end `result` frame arrives with usage + 1h cache write split.
@@ -228,27 +229,27 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       usageEvent({
         tokens: {
           input: 50_000,
-          output: 2_000,
+          output: 2000,
           cacheRead: 30_000,
           cacheWrite: 10_000,
         },
-        cacheWriteByTtl: { "5m": 4_000, "1h": 6_000 },
+        cacheWriteByTtl: { "5m": 4000, "1h": 6000 },
       }),
     );
     fold.end({ status: "completed" });
     expect(fold.take()).toHaveLength(0);
     const extra = fold.takeExtraUsage();
     expect(extra).toHaveLength(1);
-    expect(extra[0]!.usage).toMatchObject({
+    expect(expectPresent(extra[0]).usage).toMatchObject({
       input: 10_000,
       cacheRead: 30_000,
       cacheWrite: 10_000,
-      output: 2_000,
+      output: 2000,
       totalTokens: 52_000,
     });
-    expect(extra[0]!.cacheReported).toBe(true);
-    expect(extra[0]!.cacheWrite1h).toBe(6_000);
-    expect(extra[0]!.status).toBe("ok");
+    expect(expectPresent(extra[0]).cacheReported).toBe(true);
+    expect(expectPresent(extra[0]).cacheWrite1h).toBe(6000);
+    expect(expectPresent(extra[0]).status).toBe("ok");
   });
 
   it("accounts for UsageReport.total excess (subagents/compaction) and child path usage without double-counting", () => {
@@ -259,7 +260,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     t1.see(toolStartEvent("call-sub", "Agent"));
     t1.see(
       usageEvent(
-        { tokens: { input: 25_000, output: 2_000, cacheRead: 10_000 } },
+        { tokens: { input: 25_000, output: 2000, cacheRead: 10_000 } },
         ["call-sub"],
       ),
     );
@@ -272,7 +273,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     // Turn finishes with root tokens (100k/5k) + session total (145k/10k).
     t1.see(
       usageEvent({
-        tokens: { input: 100_000, output: 5_000, cacheRead: 40_000 },
+        tokens: { input: 100_000, output: 5000, cacheRead: 40_000 },
         total: { input: 145_000, output: 10_000, cacheRead: 50_000 },
       }),
     );
@@ -280,16 +281,22 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     const extra1 = t1.takeExtraUsage();
     expect(extra1).toHaveLength(1);
     // Total across turn 1 = 27k (child) + 128k (root 105k + unattributed 23k) = 155k (= 145k + 10k).
-    expect(msg1.usage.totalTokens + extra1[0]!.usage.totalTokens).toBe(155_000);
-    expect(msg1.usage.output + extra1[0]!.usage.output).toBe(10_000);
-    expect(msg1.usage.cacheRead + extra1[0]!.usage.cacheRead).toBe(50_000);
+    expect(
+      msg1.usage.totalTokens + expectPresent(extra1[0]).usage.totalTokens,
+    ).toBe(155_000);
+    expect(msg1.usage.output + expectPresent(extra1[0]).usage.output).toBe(
+      10_000,
+    );
+    expect(
+      msg1.usage.cacheRead + expectPresent(extra1[0]).usage.cacheRead,
+    ).toBe(50_000);
 
     // Turn 2 continues from persisted baseline: root grows to 160k/8k, total grows to 220k/15k.
     const t2 = new Fold("claude", "claude-opus-5", t1.chargedBaseline);
     t2.see(textEvent("done", "m2"));
     t2.see(
       usageEvent({
-        tokens: { input: 160_000, output: 8_000, cacheRead: 80_000 },
+        tokens: { input: 160_000, output: 8000, cacheRead: 80_000 },
         total: { input: 220_000, output: 15_000, cacheRead: 100_000 },
       }),
     );
@@ -298,12 +305,12 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     expect(t2.takeExtraUsage()).toHaveLength(0);
     // Turn 2 billed delta = (220k - 145k) + (15k - 10k) = 75k + 5k = 80k.
     expect(msg2.usage.totalTokens).toBe(80_000);
-    expect(msg2.usage.output).toBe(5_000);
+    expect(msg2.usage.output).toBe(5000);
     expect(msg2.usage.cacheRead).toBe(50_000);
     // Grand total across Turn 1 + Turn 2 = 155k + 80k = 235k (= 220k + 15k).
     expect(
       msg1.usage.totalTokens +
-        extra1[0]!.usage.totalTokens +
+        expectPresent(extra1[0]).usage.totalTokens +
         msg2.usage.totalTokens,
     ).toBe(235_000);
   });
@@ -535,7 +542,9 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
         remote: () => {
           throw new Error("no remote");
         },
-        warn: (line: string) => warnings.push(line),
+        warn: (line: string) => {
+          warnings.push(line);
+        },
         pricing,
         now: () => now,
       });
@@ -566,7 +575,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       await boot1.sessions.run(rec1, boot1.agent, "hi", "Chat");
 
       // Verify baseline persisted on `session` and `cache_write_1h` stored on `usage`.
-      const savedRow = boot1.store.get<Row>(
+      const savedRow = boot1.store.get(
         "SELECT charged_usage FROM session WHERE id = ?",
         rec1.id,
       );
@@ -578,7 +587,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
           cacheWrite: 10_000,
         },
       });
-      const firstUsage = boot1.store.get<Row>(
+      const firstUsage = boot1.store.get(
         "SELECT total, cache_write_1h FROM usage WHERE session_id = ?",
         rec1.id,
       );
@@ -592,7 +601,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
 
       // Boot 2: Resume same session. Runtime reports cumulative 230k/15k (contains Turn 1's 190k/10k!).
       const boot2 = makeSessions();
-      const rec2 = boot2.sessions.of("agent-1", "conv-1")!;
+      const rec2 = expectPresent(boot2.sessions.of("agent-1", "conv-1"));
       expect(rec2.id).toBe(rec1.id);
       p.play((emit) => {
         emit({ kind: "model", model: "claude-opus-5" });
@@ -613,7 +622,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       await boot2.sessions.run(rec2, boot2.agent, "continue", "Chat");
 
       // Should only bill the delta (40k + 5k = 45k), NOT 245k!
-      const rowsAfter2 = boot2.store.all<Row>(
+      const rowsAfter2 = boot2.store.all(
         "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
         rec1.id,
       );
@@ -625,7 +634,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       boot2.db.close();
 
       const boot3 = makeSessions();
-      const rec3 = boot3.sessions.of("agent-1", "conv-1")!;
+      const rec3 = expectPresent(boot3.sessions.of("agent-1", "conv-1"));
       p.play((emit) => {
         emit({ kind: "model", model: "claude-opus-5" });
         emit({ kind: "text_delta", text: "turn 3", messageId: "m3" });
@@ -633,8 +642,8 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
           kind: "usage",
           usage: {
             tokens: {
-              input: 9_000,
-              output: 1_000,
+              input: 9000,
+              output: 1000,
               cacheRead: 0,
               cacheWrite: 0,
             },
@@ -644,7 +653,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       });
       await boot3.sessions.run(rec3, boot3.agent, "after reset", "Chat");
 
-      const rowsAfter3 = boot3.store.all<Row>(
+      const rowsAfter3 = boot3.store.all(
         "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
         rec1.id,
       );
@@ -667,7 +676,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       );
       rawDb.close();
       const boot4 = makeSessions();
-      const rec4 = boot4.sessions.of("agent-1", "conv-1")!;
+      const rec4 = expectPresent(boot4.sessions.of("agent-1", "conv-1"));
       p.play((emit) => {
         emit({ kind: "model", model: "claude-opus-5" });
         emit({ kind: "text_delta", text: "turn 4", messageId: "m4" });
@@ -676,7 +685,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
           usage: {
             tokens: {
               input: 20_000,
-              output: 4_000,
+              output: 4000,
               cacheRead: 0,
               cacheWrite: 0,
             },
@@ -690,7 +699,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
         "after the bad write",
         "Chat",
       );
-      const rowsAfter4 = boot4.store.all<Row>(
+      const rowsAfter4 = boot4.store.all(
         "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
         rec1.id,
       );
@@ -701,20 +710,20 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       // What the runtime said is kept as where the count stands, so the turns after go on from it.
       expect(
         parseChargedBaseline(
-          boot4.store.get<Row>(
+          boot4.store.get(
             "SELECT charged_usage FROM session WHERE id = ?",
             rec1.id,
           )?.charged_usage,
         ),
       ).toEqual({
-        root: { input: 20_000, output: 4_000, cacheRead: 0, cacheWrite: 0 },
+        root: { input: 20_000, output: 4000, cacheRead: 0, cacheWrite: 0 },
       });
       await boot4.sessions.releaseAgent("agent-1");
       boot4.wire.dispose();
       boot4.db.close();
 
       const boot5 = makeSessions();
-      const rec5 = boot5.sessions.of("agent-1", "conv-1")!;
+      const rec5 = expectPresent(boot5.sessions.of("agent-1", "conv-1"));
       p.play((emit) => {
         emit({ kind: "model", model: "claude-opus-5" });
         emit({ kind: "text_delta", text: "turn 5", messageId: "m5" });
@@ -723,7 +732,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
           usage: {
             tokens: {
               input: 30_000,
-              output: 6_000,
+              output: 6000,
               cacheRead: 0,
               cacheWrite: 0,
             },
@@ -732,7 +741,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
         emit({ kind: "turn_ended", outcome: { kind: "completed" } });
       });
       await boot5.sessions.run(rec5, boot5.agent, "and on", "Chat");
-      const rowsAfter5 = boot5.store.all<Row>(
+      const rowsAfter5 = boot5.store.all(
         "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
         rec1.id,
       );

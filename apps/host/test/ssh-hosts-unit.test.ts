@@ -1,25 +1,152 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PathRules } from "@yuki/places";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { proxyOf, routeKey } from "../src/ssh/config-hosts";
 import { gitSubcommandOf, SshHosts } from "../src/ssh/hosts";
 import type { RemoteProgram } from "../src/ssh/remote";
+import type { SshRun } from "../src/ssh/run";
 import { RemoteRuntimes } from "../src/ssh/runtimes";
+import { afterFence, FENCE } from "../src/ssh/shell-output";
 import {
-  afterFence,
-  FENCE,
+  listShellPlace,
   placeRefusal,
+  probeShellRepository,
   reportedOs,
   reportedPath,
+  resolveShellPlace,
 } from "../src/ssh/shell-places";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const MIGRATIONS = loadMigrations(
   join(import.meta.dirname, "..", "src", "migrations"),
 );
+
+describe("SSH shell place replies", () => {
+  const rules = new PathRules("posix", "/home/dev");
+
+  it("checks a Git marker before treating a parent as the root without Git", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
+    const probe = (script: string): Promise<SshRun> =>
+      Promise.resolve({
+        stdout: execFileSync("/bin/sh", ["-c", script], {
+          encoding: "utf8",
+          timeout: 2_000,
+          env: { HOME: dir, PATH: dir },
+        }),
+        code: 0,
+        stderr: "",
+      });
+    try {
+      symlinkSync(
+        execFileSync("sh", ["-c", "command -v dirname"], {
+          encoding: "utf8",
+        }).trim(),
+        join(dir, "dirname"),
+      );
+      const nested = join(dir, "nested");
+      mkdirSync(nested);
+      mkdirSync(join(dir, ".git"));
+      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
+        {
+          root: nested,
+          repository: false,
+        },
+      );
+      for (const name of ["refs", "objects"])
+        mkdirSync(join(dir, ".git", name));
+      writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
+        {
+          root: dir,
+          repository: true,
+        },
+      );
+      writeFileSync(join(nested, ".git"), "gitdir: ../.git\n");
+      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
+        {
+          root: nested,
+          repository: true,
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { code: 1, stdout: `${FENCE}\nn\n` },
+    { code: 0, stdout: "login banner only" },
+    { code: 0, stdout: `${FENCE}\nunknown\n` },
+  ])(
+    "rejects a failed or malformed shell operation ($code, $stdout)",
+    async (reply) => {
+      const command = async () => ({ ...reply, stderr: "private diagnostic" });
+      const failure = { problem: { code: "other" } };
+      await expect(
+        resolveShellPlace(rules, "~", command),
+      ).rejects.toMatchObject(failure);
+      await expect(
+        listShellPlace(rules, "~", true, command),
+      ).rejects.toMatchObject(failure);
+      await expect(
+        probeShellRepository(rules, "~", command),
+      ).rejects.toMatchObject(failure);
+    },
+  );
+
+  it.each([
+    [3, "not_found"],
+    [4, "not_directory"],
+    [5, "denied"],
+  ] as const)("preserves path refusal %i", async (code, expected) => {
+    const command = async () => ({ code, stdout: "", stderr: "" });
+    await expect(
+      listShellPlace(rules, "~", false, command),
+    ).rejects.toMatchObject({ problem: { code: expected } });
+  });
+
+  it("distinguishes explicit absence, an empty directory, and a folder outside Git", async () => {
+    const reply = (body: string) => async () => ({
+      code: 0,
+      stdout: `banner\n${FENCE}\n${body}`,
+      stderr: "",
+    });
+    await expect(
+      resolveShellPlace(rules, "~/missing", reply("n\n")),
+    ).resolves.toMatchObject({ exists: false });
+    await expect(
+      listShellPlace(rules, "~", true, reply("")),
+    ).resolves.toMatchObject({ entries: [], truncated: false });
+    await expect(
+      probeShellRepository(rules, "~", reply("root=/home/dev\nrepo=no\n")),
+    ).resolves.toMatchObject({ repository: false });
+  });
+
+  it("returns only requested entry kinds using the shared place listing rules", async () => {
+    const command = async () => ({
+      code: 0,
+      stderr: "",
+      stdout: `${FENCE}\nf readme\nd two\ndg project\nmore\n`,
+    });
+    const listing = await listShellPlace(rules, "~", false, command);
+    expect(listing.entries.map(({ name, git }) => [name, git])).toEqual([
+      ["project", true],
+      ["two", false],
+    ]);
+    expect(listing.truncated).toBe(true);
+  });
+});
 
 describe("SshHosts decomposed modules, git subcommand detection, and session SQL", () => {
   const dirs: string[] = [];
@@ -345,7 +472,7 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
   });
 
   it("deduplicates RemoteRuntimes inventory/info probes, preserves last brand on failed fresh probe, and rejects post-dispose writes", async () => {
-    let clock = 1_000;
+    let clock = 1000;
     const runtimes = new RemoteRuntimes("machine-1", {
       warn: () => undefined,
       now: () => clock,
@@ -362,8 +489,12 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
       request: async (method: string) => {
         if (method === "runtime.inventory") {
           inventoryCalls += 1;
-          if (holdGate !== undefined) await holdGate;
-          if (shouldFailNext) throw new Error("probe timed out");
+          if (holdGate !== undefined) {
+            await holdGate;
+          }
+          if (shouldFailNext) {
+            throw new Error("probe timed out");
+          }
           return {
             id: "claude",
             brand: { name: "Claude Code", icon: null },

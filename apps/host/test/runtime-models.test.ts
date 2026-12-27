@@ -2,7 +2,7 @@
  * One runtime's models on an SSH machine can arrive while another's listModels
  * is still being asked there. The page reads `info`; `infos` is every runtime.
  */
-import type { Inventory } from "@yuki/remote/protocol";
+import type { Inventory } from "@yuki/remote-protocol";
 import { describe, expect, it } from "vitest";
 import type { RemoteProgram } from "../src/ssh/remote";
 import { RemoteRuntimes } from "../src/ssh/runtimes";
@@ -40,9 +40,13 @@ describe("an SSH machine's runtimes", () => {
       notify: () => undefined,
       request: async (method: string, params: { runtimeId?: string }) => {
         const id = params.runtimeId ?? "";
-        if (method === "runtime.inventory") return inventory(id);
+        if (method === "runtime.inventory") {
+          return inventory(id);
+        }
         if (method === "runtime.models") {
-          if (id === "codex") await gate;
+          if (id === "codex") {
+            await gate;
+          }
           return {
             kind: "ok",
             models: [

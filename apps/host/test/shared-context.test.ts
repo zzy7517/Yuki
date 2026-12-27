@@ -11,6 +11,13 @@
  *
  * The model is a script; what it is told and what its tools answer are read from the host.
  */
+import {
+  sqlNullableText,
+  sqlText,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ConversationSummary,
   ProjectResults,
@@ -56,7 +63,8 @@ const summaryOf = (world: World, id: string) =>
 
 /** The session a chat's member row points at, as the host keeps it (not as a client last heard). */
 const sessionOf = (world: World, conversationId: string, agentId: string) =>
-  world.host.store.value<string | null>(
+  world.host.store.readValue(
+    sqlNullableText,
     "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
     conversationId,
     agentId,
@@ -110,7 +118,7 @@ describe("an agent's context across the chats of a project", () => {
       conversationId: main,
       text: "the convention is that errors are typed",
     });
-    await world.settled(main, first.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(first.replies[0]).id, "done");
     expect(told[0]?.resume).toBeUndefined();
 
     // Another chat in the same directory runs in its own independent session with no carry-over.
@@ -125,7 +133,7 @@ describe("an agent's context across the chats of a project", () => {
       text: "keep that in mind",
       mentions: [ada.id],
     });
-    await world.settled(other.id, there.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(there.replies[0]).id, "done");
     expect(told[1]).toMatchObject({ resume: undefined });
     expect(told[1]?.input).toContain("keep that in mind");
     expect(told[1]?.input).not.toContain("errors are typed");
@@ -143,7 +151,7 @@ describe("an agent's context across the chats of a project", () => {
       conversationId: main,
       text: "so, typed errors?",
     });
-    await world.settled(main, back.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(back.replies[0]).id, "done");
     expect(told[2]?.input).toContain("so, typed errors?");
     expect(told[2]?.input).not.toContain("keep that in mind");
     expect(told[2]?.input).not.toContain("carried over");
@@ -158,7 +166,7 @@ describe("an agent's context across the chats of a project", () => {
       conversationId: main,
       text: "the convention is that errors are typed",
     });
-    await world.settled(main, first.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(first.replies[0]).id, "done");
     const unreadBefore = summaryOf(world, main)?.unread;
     const nameBefore = summaryOf(world, main)?.name;
     const rowsBefore = world.timeline(main).length;
@@ -174,7 +182,7 @@ describe("an agent's context across the chats of a project", () => {
       text: "keep that in mind",
       mentions: [ada.id],
     });
-    await world.settled(other.id, there.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(there.replies[0]).id, "done");
 
     // Nothing said in the main chat is a row of the topic's, or the other way round.
     expect(
@@ -223,7 +231,7 @@ describe("an agent's context across the chats of a project", () => {
       text: "Bob, a note",
       mentions: [bob.id],
     });
-    await world.settled(other.id, named.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(named.replies[0]).id, "done");
     expect(named.replies[0]?.agentId).toBe(bob.id);
     // Bob's context in the project is his own: he was told the topic as one new to it, and Ada's
     // later turns are told nothing of what only he was told.
@@ -240,7 +248,7 @@ describe("an agent's context across the chats of a project", () => {
       text: "and the convention is?",
       mentions: [ada.id],
     });
-    await world.settled(other.id, next.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(next.replies[0]).id, "done");
     expect(next.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
     expect(told.at(-1)?.input).not.toContain(
       "This answer runs in a session that holds none",
@@ -253,7 +261,7 @@ describe("an agent's context across the chats of a project", () => {
     const project = await configured(world, ada.id, world.dataDir);
     const main = (await world.workerChat(project.id, ada.id)).id;
     const first = await world.send({ conversationId: main, text: "one" });
-    await world.settled(main, first.replies[0]!.id, "done");
+    await world.settled(main, expectPresent(first.replies[0]).id, "done");
     const other = await topic(
       world,
       project.id,
@@ -265,12 +273,13 @@ describe("an agent's context across the chats of a project", () => {
       text: "two",
       mentions: [ada.id],
     });
-    await world.settled(other.id, there.replies[0]!.id, "done");
+    await world.settled(other.id, expectPresent(there.replies[0]).id, "done");
     // One session, two chats: each turn's usage is its own chat's, not all of it the session's
     // first chat.
     expect(
       world.host.store
-        .all<{ conversation_id: string; turns: number }>(
+        .readAll(
+          rowOf({ conversation_id: sqlText, turns: sqlNumber }),
           "SELECT conversation_id, count(*) AS turns FROM usage GROUP BY conversation_id",
         )
         .map((row) => [row.conversation_id, Number(row.turns)])
@@ -298,16 +307,19 @@ describe("a context across directories", () => {
       more: turn.options.additionalDirectories ?? [],
       resume: turn.options.resume,
     });
-    if (!turn.input.includes("MAKE")) return turn.say("ok");
+    if (!turn.input.includes("MAKE")) {
+      turn.say("ok");
+      return;
+    }
     const tools = await toolsOf(turn);
     made.push(
-      await tools!.call("draft_task", {
+      await expectPresent(tools).call("draft_task", {
         title: `Task ${made.length + 1}`,
         goal: "Do it.",
         acceptance: "It is done.",
       }),
     );
-    turn.say(made.at(-1)!.text);
+    turn.say(expectPresent(made.at(-1)).text);
   });
   afterEach(async () => {
     await world?.stop();
@@ -333,8 +345,10 @@ describe("a context across directories", () => {
     expect(project.id).not.toBe(other.id);
     const ids = (projectId: string) =>
       world.projects().find((one) => one.id === projectId)?.directories ?? [];
-    const aId = ids(project.id).find((one) => one.path === a)!.id;
-    const bIdOfP = ids(project.id).find((one) => one.path === b)!.id;
+    const aId = expectPresent(ids(project.id).find((one) => one.path === a)).id;
+    const bIdOfP = expectPresent(
+      ids(project.id).find((one) => one.path === b),
+    ).id;
     return { project, other, a, b, aId, bIdOfP };
   }
 
@@ -351,7 +365,7 @@ describe("a context across directories", () => {
       text: "ALPHA is the convention",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, one.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(one.replies[0]).id, "done");
     expect(told[0]).toMatchObject({ cwd: a, more: [b], resume: undefined });
 
     // In 乙 the agent works from B alone in its own session, hearing nothing from 甲.
@@ -360,7 +374,7 @@ describe("a context across directories", () => {
       text: "BRAVO then",
       mentions: [ada.id],
     });
-    await world.settled(narrow.id, two_.replies[0]!.id, "done");
+    await world.settled(narrow.id, expectPresent(two_.replies[0]).id, "done");
     expect(told[1]).toMatchObject({ cwd: b, more: [], resume: undefined });
     expect(told[1]?.input).not.toContain("carried over");
     expect(told[1]?.input).not.toContain("ALPHA is the convention");
@@ -376,7 +390,7 @@ describe("a context across directories", () => {
       text: "CHARLIE to finish",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, three.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(three.replies[0]).id, "done");
     expect(told[2]).toMatchObject({ cwd: a, more: [b] });
     expect(told[2]?.input).toContain("CHARLIE to finish");
     expect(told[2]?.input).not.toContain("carried over");
@@ -414,7 +428,7 @@ describe("a context across directories", () => {
       text: "from A and B",
       mentions: [ada.id],
     });
-    await world.settled(chat.id, one.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(one.replies[0]).id, "done");
     expect(told[0]).toMatchObject({ cwd: a, more: [b] });
 
     // Narrowed to B: the turn after starts there, and works in B alone.
@@ -428,7 +442,7 @@ describe("a context across directories", () => {
       text: "now from B",
       mentions: [ada.id],
     });
-    await world.settled(chat.id, two_.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(two_.replies[0]).id, "done");
     expect(told[1]).toMatchObject({ cwd: b, more: [] });
 
     // Widened again with B first: the order sent is the order kept.
@@ -441,7 +455,7 @@ describe("a context across directories", () => {
       text: "B then A",
       mentions: [ada.id],
     });
-    await world.settled(chat.id, three.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(three.replies[0]).id, "done");
     expect(told[2]).toMatchObject({ cwd: b, more: [a] });
 
     // None at all, and one that is not the project's, are refused and change nothing.
@@ -486,7 +500,7 @@ describe("a context across directories", () => {
       text: "ALPHA is the convention",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, one.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(one.replies[0]).id, "done");
 
     // Project Q works in B, which P works in too. Its chat with Ada starts where P's 乙 would,
     // but its agent's context is Q's own.
@@ -495,7 +509,7 @@ describe("a context across directories", () => {
       conversationId: qChat,
       text: "QUEBEC is elsewhere",
     });
-    await world.settled(qChat, first.replies[0]!.id, "done");
+    await world.settled(qChat, expectPresent(first.replies[0]).id, "done");
     expect(told.at(-1)?.cwd).toBe(b);
     expect(told.at(-1)?.input).not.toContain("ALPHA");
     expect(told.at(-1)?.input).not.toContain("carried over");
@@ -511,7 +525,7 @@ describe("a context across directories", () => {
       text: "back in P",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, back.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(back.replies[0]).id, "done");
     expect(told.at(-1)?.input).not.toContain("QUEBEC");
 
     // P's tasks are not Q's, by project and not by directory.
@@ -522,14 +536,14 @@ describe("a context across directories", () => {
       text: "MAKE one",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, inP.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(inP.replies[0]).id, "done");
     const inQ = await world.send({ conversationId: qChat, text: "MAKE one" });
-    await world.settled(qChat, inQ.replies[0]!.id, "done");
+    await world.settled(qChat, expectPresent(inQ.replies[0]).id, "done");
     expect(made.map((one) => one.refused)).toEqual([false, false]);
-    const board = world.host.store.all<{
-      project_id: string;
-      origin_conversation_id: string;
-    }>("SELECT project_id, origin_conversation_id FROM task");
+    const board = world.host.store.readAll(
+      rowOf({ project_id: sqlText, origin_conversation_id: sqlText }),
+      "SELECT project_id, origin_conversation_id FROM task",
+    );
     expect(
       board.map((row) => [row.project_id, row.origin_conversation_id]).sort(),
     ).toEqual(
@@ -551,17 +565,19 @@ describe("a context across directories", () => {
     const { project, a, b, aId, bIdOfP } = await two(world, ada.id);
     await world.call("tasks", "setSettings", { createTasksDirectly: true });
     const taskOf = (origin: string) =>
-      world.host.store.get<{
-        id: string;
-        project_id: string;
-        origin_conversation_id: string;
-      }>(
+      world.host.store.readOne(
+        rowOf({
+          id: sqlText,
+          project_id: sqlText,
+          origin_conversation_id: sqlText,
+        }),
         "SELECT id, project_id, origin_conversation_id FROM task WHERE origin_conversation_id = ?",
         origin,
       );
     /** The rows a task's worktrees are kept in, in the order they were given. */
     const workspacesOf = (taskId: string) =>
-      world.host.store.all<{ directory_id: string; position: number }>(
+      world.host.store.readAll(
+        rowOf({ directory_id: sqlText, position: sqlNumber }),
         "SELECT directory_id, position FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       );
@@ -574,19 +590,19 @@ describe("a context across directories", () => {
       text: "MAKE one",
       mentions: [ada.id],
     });
-    await world.settled(narrow.id, one.replies[0]!.id, "done");
+    await world.settled(narrow.id, expectPresent(one.replies[0]).id, "done");
     expect(made[0]).toMatchObject({ refused: false });
     expect(told[0]).toMatchObject({ cwd: b, more: [] });
     const inNarrow = taskOf(narrow.id);
     expect(inNarrow).toMatchObject({ project_id: project.id });
     await until(
-      () => workspacesOf(inNarrow!.id).length > 0,
+      () => workspacesOf(expectPresent(inNarrow).id).length > 0,
       "the task made in 乙 to have its worktree",
       10_000,
     );
-    expect(workspacesOf(inNarrow!.id).map((row) => row.directory_id)).toEqual([
-      bIdOfP,
-    ]);
+    expect(
+      workspacesOf(expectPresent(inNarrow).id).map((row) => row.directory_id),
+    ).toEqual([bIdOfP]);
 
     // 甲 starts in A with B as well: a task made there is for both, in that order, and the turn
     // was given both directories.
@@ -596,20 +612,19 @@ describe("a context across directories", () => {
       text: "MAKE one",
       mentions: [ada.id],
     });
-    await world.settled(wide.id, two_.replies[0]!.id, "done");
+    await world.settled(wide.id, expectPresent(two_.replies[0]).id, "done");
     expect(made[1]).toMatchObject({ refused: false });
     expect(told[1]).toMatchObject({ cwd: a, more: [b] });
     const inWide = taskOf(wide.id);
     expect(inWide).toMatchObject({ project_id: project.id });
     await until(
-      () => workspacesOf(inWide!.id).length === 2,
+      () => workspacesOf(expectPresent(inWide).id).length === 2,
       "the task made in 甲 to have its worktrees",
       10_000,
     );
-    expect(workspacesOf(inWide!.id).map((row) => row.directory_id)).toEqual([
-      aId,
-      bIdOfP,
-    ]);
+    expect(
+      workspacesOf(expectPresent(inWide).id).map((row) => row.directory_id),
+    ).toEqual([aId, bIdOfP]);
 
     // The two turns above started where their own chats start, with the directories their own
     // chats gave: the same agent in the same project, and neither chat's range fixed for the

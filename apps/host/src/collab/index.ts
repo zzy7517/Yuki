@@ -17,7 +17,7 @@
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { ProjectRecord } from "../projects";
-import { type Store, messageOf } from "../store";
+import { type Store, messageOf } from "@yuki/host-core/store";
 import { AgentRequests, clip, type AgentRequest } from "./requests";
 import { collaborationTools, type CollaborationDeps } from "./tools";
 
@@ -73,9 +73,12 @@ export class AgentCollaboration {
         {
           ...extra,
           requests: this.requests,
-          ask: (request) => this.ask(request),
-          cancel: (request) =>
-            this.cancel(request, "taken back by the one who asked", false),
+          ask: (request) => {
+            this.ask(request);
+          },
+          cancel: (request) => {
+            this.cancel(request, "taken back by the one who asked", false);
+          },
         },
         who,
       );
@@ -83,9 +86,9 @@ export class AgentCollaboration {
 
   /** Start the turn that answers a request just made. Nothing is waited for, and nothing of it is left to reject unhandled. */
   ask(request: AgentRequest): void {
-    void this.#run(request.id).catch((error: unknown) =>
-      this.deps.warn(`[collab] request ${request.id}: ${messageOf(error)}`),
-    );
+    void this.#run(request.id).catch((error: unknown) => {
+      this.deps.warn(`[collab] request ${request.id}: ${messageOf(error)}`);
+    });
   }
 
   /**
@@ -94,10 +97,12 @@ export class AgentCollaboration {
    */
   cancel(request: AgentRequest, detail: string, tell: boolean): AgentRequest {
     const cancelled = this.requests.fail(request.id, detail, "cancelled");
-    if (!cancelled) return this.requests.require(request.id);
+    if (!cancelled) {
+      return this.requests.require(request.id);
+    }
     this.deps.engine.stopSpoken(request.id);
     const now = this.requests.require(request.id);
-    if (now.toConversationId !== null)
+    if (now.toConversationId !== null) {
       this.deps.engine.note(
         now.toConversationId,
         `The request was taken back: ${detail}`,
@@ -106,9 +111,14 @@ export class AgentCollaboration {
           requestId: now.id,
         },
       );
-    if (tell) this.#deliver(now);
+    }
+    if (tell) {
+      this.#deliver(now);
+    }
     // Taken back by the one who asked: there is nobody else to tell, and nothing is brought later.
-    else this.requests.brought(request.id);
+    else {
+      this.requests.brought(request.id);
+    }
     return now;
   }
 
@@ -120,8 +130,9 @@ export class AgentCollaboration {
    */
   recover(): void {
     for (const open of this.requests.openAll()) {
-      if (open.status === "queued") this.ask(open);
-      else {
+      if (open.status === "queued") {
+        this.ask(open);
+      } else {
         this.requests.fail(
           open.id,
           `the host restarted before ${this.deps.agents.get(open.toAgentId)?.name ?? "they"} answered`,
@@ -132,12 +143,16 @@ export class AgentCollaboration {
     // One that ended under the host that stopped — answered, and not yet brought when the turn
     // was stopped for the host going away — is brought now. A request refused because the one
     // asked was busy, and one the asker took back themselves, have nothing to bring.
-    for (const row of this.requests.untold()) this.#deliver(row);
+    for (const row of this.requests.untold()) {
+      this.#deliver(row);
+    }
   }
 
   async #run(id: string): Promise<void> {
     const request = this.requests.open(id);
-    if (request === undefined || request.toProjectId === null) return;
+    if (request === undefined || request.toProjectId === null) {
+      return;
+    }
     let outcome: Awaited<ReturnType<Engine["speakFor"]>> | undefined;
     try {
       const target = this.deps.agents.require(request.toAgentId);
@@ -161,10 +176,14 @@ export class AgentCollaboration {
     }
     // The host is going away: the turn was stopped for that, and the row is left as it is for the
     // host that starts after (`recover`) to end and tell.
-    if (this.deps.engine.closing) return;
+    if (this.deps.engine.closing) {
+      return;
+    }
     const now = this.requests.require(id);
     // A request taken back is told of by the one who took it back (`cancel`), once.
-    if (now.status === "cancelled") return;
+    if (now.status === "cancelled") {
+      return;
+    }
     if (now.status === "working") {
       const named =
         this.deps.agents.get(request.toAgentId)?.name ?? "the agent asked";
@@ -180,8 +199,12 @@ export class AgentCollaboration {
 
   /** The answer, back to the one who asked: a folded line and a turn of its own, in the chat it asked from. */
   #deliver(request: AgentRequest): void {
-    if (!this.requests.brought(request.id)) return;
-    if (request.fromConversationId === null) return;
+    if (!this.requests.brought(request.id)) {
+      return;
+    }
+    if (request.fromConversationId === null) {
+      return;
+    }
     const target =
       this.deps.agents.get(request.toAgentId)?.name ?? "the agent asked";
     const asked = clip(request.text);

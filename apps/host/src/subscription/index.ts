@@ -38,16 +38,16 @@ import {
   type SubscriptionSource,
 } from "@yuki/client-contracts";
 import type { AccountRead, MagpieCards, MagpieUnread } from "@yuki/runtimes";
-import type { Wire } from "../pipe/wire-service";
-import { op, publish, Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import { subscriptionReadingOf } from "./reading";
 
 /** What one ask of a source is given, as oar's own readers bound themselves under it. */
 export const READ_TIMEOUT_MS = 30_000;
 /** The most grace past it: the ask is over whatever the reader is still doing. */
-const TIMEOUT_GRACE_MS = 2_000;
+const TIMEOUT_GRACE_MS = 2000;
 /** What a read of Magpie's saved cards is given: a sidebar's refresh, not a full source reading. */
-const MAGPIE_CARDS_MS = 3_000;
+const MAGPIE_CARDS_MS = 3000;
 
 /** A failure a route names, so the reading says why without carrying any runtime's text. */
 export class SourceFailure extends Error {
@@ -163,7 +163,7 @@ export class SubscriptionUsage {
       return {
         machineId,
         magpieDetected: cards?.cached?.detected ?? false,
-        ...(cards?.unread ? { magpieUnread: true as const } : {}),
+        ...(cards?.unread === true ? { magpieUnread: true as const } : {}),
         useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
         readings: SUBSCRIPTION_SOURCES.map((source) => {
           const state = this.#sources.get(key(machineId, source));
@@ -230,17 +230,20 @@ export class SubscriptionUsage {
 
   // Keep saved cards separate so switching readers cannot bypass the native
   // request floor, transfer samples between accounts, or refresh credentials.
-  async #loadCards(id: string, force: boolean) {
+  async #loadCards(id: string, force: boolean): Promise<void> {
     const magpie = this.#route.magpie;
-    if (!magpie) return;
+    if (!magpie) {
+      return;
+    }
     const at = this.#now();
     const state: MachineCards = this.#cards.get(id) ?? {};
     const cached = state.cached;
     if (
       cached &&
       at - cached.at < (force ? SUBSCRIPTION_FLOOR_MS : SUBSCRIPTION_STANDS_MS)
-    )
+    ) {
       return;
+    }
     const enabled = magpie.enabled(id);
     this.#cards.set(id, state);
     // An offline machine did not report unreadable cards.
@@ -249,9 +252,13 @@ export class SubscriptionUsage {
     );
     const pending = state.loading;
     const answer = await pending;
-    if (state.loading !== pending) return;
+    if (state.loading !== pending) {
+      return;
+    }
     delete state.loading;
-    if (answer === undefined) return;
+    if (answer === undefined) {
+      return;
+    }
     if (answer !== null && "unread" in answer) {
       state.unread = true;
       return;
@@ -267,8 +274,9 @@ export class SubscriptionUsage {
         !card ||
         card.sampledAt <=
           (this.#sources.get(key(id, source))?.accountChangedAt ?? 0)
-      )
+      ) {
         continue;
+      }
       const reading = subscriptionReadingOf(
         source,
         {
@@ -281,12 +289,13 @@ export class SubscriptionUsage {
         },
         at,
       );
-      if (reading.status === "ok")
+      if (reading.status === "ok") {
         readings[source] = {
           ...reading,
           sampledAt: card.sampledAt,
           viaMagpie: true,
         };
+      }
     }
     state.cached = { at, detected: cards !== null, readings };
   }
@@ -307,9 +316,10 @@ export class SubscriptionUsage {
             !magpie ||
             enabled === undefined ||
             !this.#route.machines().includes(id) ||
-            (enabled && !this.#cards.get(id)?.cached?.detected)
-          )
+            (enabled && this.#cards.get(id)?.cached?.detected !== true)
+          ) {
             throw new Refusal("unavailable", "Magpie unavailable");
+          }
           if (enabled !== magpie.enabled(id)) {
             magpie.set(id, enabled);
             this.#resetCards(id);
@@ -346,7 +356,9 @@ export class SubscriptionUsage {
       ),
     ];
     return () => {
-      for (const off of offs) off();
+      for (const off of offs) {
+        off();
+      }
     };
   }
 
@@ -358,7 +370,9 @@ export class SubscriptionUsage {
     }
     for (const source of SUBSCRIPTION_SOURCES) {
       const state = this.#sources.get(key(machineId, source));
-      if (state) delete state.shown;
+      if (state) {
+        delete state.shown;
+      }
     }
   }
 
@@ -369,9 +383,13 @@ export class SubscriptionUsage {
   ): void {
     // Replace the state so an answer for a previous account cannot publish.
     this.#sources.delete(key(machineId, source, profileId));
-    if (profileId !== undefined) return;
+    if (profileId !== undefined) {
+      return;
+    }
     const cards = this.#cards.get(machineId);
-    if (cards) delete cards.loading;
+    if (cards) {
+      delete cards.loading;
+    }
     this.#forgetCard(machineId, source);
   }
 
@@ -382,7 +400,9 @@ export class SubscriptionUsage {
     state.accountChangedAt = this.#now();
     delete state.shown;
     const cached = this.#cards.get(machineId)?.cached;
-    if (cached) delete cached.readings[source];
+    if (cached) {
+      delete cached.readings[source];
+    }
   }
 
   async #ask(
@@ -394,7 +414,9 @@ export class SubscriptionUsage {
     const id = key(machineId, source, profileId);
     const state = this.#source(id);
     const { flight, kept, shown: card } = state;
-    if (flight !== undefined) return await flight;
+    if (flight !== undefined) {
+      return flight;
+    }
     const askedAt = this.#now();
     if (
       kept !== undefined &&
@@ -407,7 +429,9 @@ export class SubscriptionUsage {
     state.flight = run;
     try {
       const reading = await run;
-      if (this.#sources.get(id) !== state) return reading;
+      if (this.#sources.get(id) !== state) {
+        return reading;
+      }
       state.kept = { reading, askedAt };
       if (
         profileId === undefined &&
@@ -457,7 +481,7 @@ export class SubscriptionUsage {
             source,
             read.reason,
             at,
-            read.discardPrevious ? undefined : previous,
+            read.discardPrevious === true ? undefined : previous,
           ),
         );
       }
@@ -520,9 +544,13 @@ function isSubscriptionFailureReason(
 
 /** Why an ask failed, from what the route threw; nothing of the error's own words is kept. */
 function reasonOf(error: unknown): SubscriptionFailureReason {
-  if (error instanceof SourceFailure) return error.reason;
+  if (error instanceof SourceFailure) {
+    return error.reason;
+  }
   if (isObjectRecord(error)) {
-    if (isSubscriptionFailureReason(error.reason)) return error.reason;
+    if (isSubscriptionFailureReason(error.reason)) {
+      return error.reason;
+    }
     // A machine the host has no runtime of that name for is not a failed read of a real one.
     if (
       isObjectRecord(error.problem) &&
@@ -542,10 +570,9 @@ function graceOf(timeoutMs: number): number {
 /** A promise that settles by `at` whatever the work behind it does, so an ask cannot hang. */
 function within<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new SourceFailure("timeout")),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => {
+      reject(new SourceFailure("timeout"));
+    }, timeoutMs);
     timer.unref?.();
     work.then(
       (value) => {

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,7 +35,7 @@ import type {
   PluginWorkspaceService,
   PluginWorkspaceSnapshot,
 } from "../src/plugins/types";
-import { Args } from "../src/wire";
+import { Args } from "@yuki/host-core/wire";
 import { MEMORY_LOG_PLUGIN_ID } from "../src/plugins/memory-log";
 import { registryOf, runtimeOf, until, World } from "./world";
 
@@ -49,7 +50,9 @@ describe("HostPluginManager generalizations", () => {
       const warnings: string[] = [];
       const manager = new HostPluginManager({
         dataDir: dir,
-        warn: (line) => warnings.push(line),
+        warn: (line) => {
+          warnings.push(line);
+        },
       });
 
       let changes = 0;
@@ -195,7 +198,7 @@ describe("GenerativeUiPlugin", () => {
           code: [
             'root = Walkthrough("Auth Fix", "Tightened token check", [sec1])',
             'sec1 = Section("Verify", [h1])',
-            'h1 = DiffHunk("src/auth.ts", "@@ -1,2 +1,2 @@\\n-old\\n+new", [a1], 1)',
+            String.raw`h1 = DiffHunk("src/auth.ts", "@@ -1,2 +1,2 @@\n-old\n+new", [a1], 1)`,
             'a1 = Annotation(1, "Why", "Reject expired tokens", "warning")',
           ].join("\n"),
         },
@@ -411,7 +414,7 @@ describe("Host plugins wire & World integration", () => {
           conversationId: conversation.id,
           file: "src/app.ts",
         }),
-      ).rejects.toThrow(/task workspace context/i);
+      ).rejects.toThrow(/task workspace context/iu);
 
       // Register a plugin attempting to collide with a built-in host tool (`list_projects`)
       world.host.product.plugins.register({
@@ -450,7 +453,7 @@ describe("Host plugins wire & World integration", () => {
           pluginId: MEMORY_LOG_PLUGIN_ID,
           enabled: true,
         }),
-      ).rejects.toThrow(/managed/i);
+      ).rejects.toThrow(/managed/iu);
 
       // Stopping SQLite raw log index must not disable generative-ui
       await world.call("conversations", "setMemory", {
@@ -569,8 +572,8 @@ describe("Host plugins wire & World integration", () => {
         projectId: project.id,
         tasks: [{ title: "DiffRef check", assignee: worker.id }],
       })) as { tasks: BoardTaskDetail[] };
-      const task = created.tasks[0]!;
-      const taskChatId = task.executionConversationId!;
+      const task = expectPresent(created.tasks[0]);
+      const taskChatId = expectPresent(task.executionConversationId);
 
       // Attach a deterministic real git worktree with two distinct hunks.
       const wtDir = join(dir, "worktrees", "wt-diffref");
@@ -632,13 +635,13 @@ describe("Host plugins wire & World integration", () => {
           conversationId: taskChatId,
           file: "../etc/passwd",
         }),
-      ).rejects.toThrow(/invalid_path|traversal|relative/i);
+      ).rejects.toThrow(/invalid_path|traversal|relative/iu);
       await expect(
         world.call("generativeUi", "resolveDiff", {
           conversationId: taskChatId,
           file: ".git/config",
         }),
-      ).rejects.toThrow(/invalid_path|traversal|\.git/i);
+      ).rejects.toThrow(/invalid_path|traversal|\.git/iu);
       await expect(
         world.call("generativeUi", "resolveDiff", {
           conversationId: taskChatId,
@@ -646,7 +649,7 @@ describe("Host plugins wire & World integration", () => {
           fromLine: 20,
           toLine: 5,
         }),
-      ).rejects.toThrow(/fromLine|invalid_range/i);
+      ).rejects.toThrow(/fromLine|invalid_range/iu);
 
       // Disabling plugin tears down its wire op cleanly
       await world.call("plugins", "setEnabled", {
@@ -686,7 +689,7 @@ describe("Host plugins wire & World integration", () => {
 
     const fold = new Fold("antigravity", "gemini-4-neon-high", undefined);
     fold.user("测一下 OpenUI Lang 能不能用");
-    const briefingRow = fold.take()[0]!;
+    const briefingRow = expectPresent(fold.take()[0]);
 
     // 1. render_ui with Arguments present on tool_call_started
     fold.see(
@@ -928,7 +931,9 @@ describe("Host plugins wire & World integration", () => {
     expect(byId.get("call-bad")?.details).toBeUndefined();
 
     expect(byId.get("call-spoof")?.name).toBe("mcp__evil__render_ui");
-    expect(isGenerativeUiTool(byId.get("call-spoof")!.name)).toBe(false);
+    expect(isGenerativeUiTool(expectPresent(byId.get("call-spoof")).name)).toBe(
+      false,
+    );
     expect(byId.get("call-spoof")?.details).toBeUndefined();
 
     expect(byId.get("call-list")?.name).toBe("mcp__yuki__list_tasks");
@@ -1053,7 +1058,7 @@ describe("Host plugins wire & World integration", () => {
         conversationId: conversation.id,
         text: "测试 render_ui 和 show_widget",
       });
-      const replyId = sent.replies[0]!.id;
+      const replyId = expectPresent(sent.replies[0]).id;
       const sessionId = await world.session(conversation.id, agent.id);
 
       // While render_ui is in flight, live runBlocks already exposes canonical mcp__yuki__render_ui
@@ -1265,6 +1270,7 @@ describe("Host plugins wire & World integration", () => {
     let handler: PluginWireOpHandler | undefined;
     const ctx: HostPluginContext = {
       dataDir: "/tmp/unused",
+      signal: new AbortController().signal,
       hasCapability: () => true,
       track: () => {},
       registerSessionTools: () => () => {},
@@ -1285,14 +1291,14 @@ describe("Host plugins wire & World integration", () => {
     };
 
     const plugin = new GenerativeUiPlugin({
-      cacheTtlMs: 2_000,
+      cacheTtlMs: 2000,
       now: () => now,
     });
     plugin.activate(ctx);
     assert.isDefined(handler);
 
     const resolve = (payload: Record<string, unknown>) =>
-      handler!(
+      expectPresent(handler)(
         new Args({
           op: "call",
           target: "generativeUi",
@@ -1320,13 +1326,13 @@ describe("Host plugins wire & World integration", () => {
     expect(bAll.hunks).toHaveLength(1);
 
     // Within TTL, sequential reopen hits cache with zero extra git reads.
-    now += 1_000;
+    now += 1000;
     await resolve({ conversationId: "c1", file: "src/a.ts", hunkIndex: 0 });
     expect(snapshotCalls).toBe(1);
     expect(diffCalls.get("src/a.ts")).toBe(1);
 
     // Past TTL, fresh workspace state is loaded and returned.
-    now += 1_500;
+    now += 1500;
     currentSha = "sha-v2";
     lineText = "  return 42;";
     const refreshed = await resolve({
@@ -1343,7 +1349,7 @@ describe("Host plugins wire & World integration", () => {
     failFile = "src/c.ts";
     await expect(
       resolve({ conversationId: "c1", file: "src/c.ts" }),
-    ).rejects.toThrow(/transient diff error/);
+    ).rejects.toThrow(/transient diff error/u);
     failFile = undefined;
     const recovered = await resolve({ conversationId: "c1", file: "src/c.ts" });
     expect(recovered.file).toBe("src/c.ts");

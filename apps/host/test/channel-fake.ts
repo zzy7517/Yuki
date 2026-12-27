@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { vi } from "vitest";
 import type { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
 import { platforms } from "../src/channels/platforms";
@@ -21,30 +22,37 @@ export const fakePlatform = (name: (typeof CHANNEL_PLATFORMS)[number]) => {
       signal,
     ),
   );
-  if (platform.senderName)
+  if (platform.senderName) {
     vi.spyOn(platform, "senderName").mockResolvedValue("test");
-  if (platform.typing) vi.spyOn(platform, "typing").mockResolvedValue();
-  if (platform.clearTyping)
+  }
+  if (platform.typing) {
+    vi.spyOn(platform, "typing").mockResolvedValue();
+  }
+  if (platform.clearTyping) {
     vi.spyOn(platform, "clearTyping").mockResolvedValue();
+  }
   vi.spyOn(platform, "send").mockImplementation(async (account, out) => {
-    if (broken)
+    if (broken) {
       throw new Error("denied " + account.token + " " + account.appKey);
-    replies.push(account.id + "/" + out.replyTo);
+    }
+    replies.push(`${account.id}/${out.replyTo}`);
   });
   return {
     replies,
-    disconnect: (id: string) => failures.get(id)!(new Error("Disconnected")),
+    disconnect: (id: string) => {
+      expectPresent(failures.get(id))(new Error("Disconnected"));
+    },
     fail: () => {
       broken = true;
     },
     emit(account: string, sender: string, id: string, text: string) {
-      sockets.get(account)!({
+      expectPresent(sockets.get(account))({
         senderId: sender,
         senderName: sender,
         id,
         text,
         cursor: id,
-        replyTo: "dm-" + sender,
+        replyTo: `dm-${sender}`,
       });
     },
   };

@@ -42,11 +42,12 @@ import { stat } from "node:fs/promises";
 import {
   compareKey,
   type GitReply,
+  isMissingGitIdentity,
   markerRoot,
   realPath,
 } from "@yuki/reposcan";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { Refusal } from "./wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 export { compareKey, markerRoot, markedRepository } from "@yuki/reposcan";
 
@@ -95,11 +96,11 @@ export async function pathKeys(path: string): Promise<string[]> {
 }
 
 /** The lines git wrote, without the last newline. */
-const lines = (out: string): string[] => out.replace(/\n$/, "").split("\n");
+const lines = (out: string): string[] => out.replace(/\n$/u, "").split("\n");
 
 /** Git's root as this machine writes paths: on POSIX a backslash is a filename character, and git already reports `/`. */
 const rootAs = (told: string): string =>
-  sep === "\\" ? told.replace(/\//g, "\\") : told;
+  sep === "\\" ? told.replaceAll("/", "\\") : told;
 
 /* ---------------------------------------------------------------- asking */
 
@@ -115,7 +116,9 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
     mainCheckout: null,
     asked,
   });
-  if (!(await isDirectory(path))) return outside(true);
+  if (!(await isDirectory(path))) {
+    return outside(true);
+  }
   let asked = true;
   /** Git's stdout, or undefined when it failed: by its own word (a code), or because it never ran. */
   const ask = async (
@@ -127,7 +130,9 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
     } catch (error) {
       // A code that is not a number is a process that did not start (there is no git) or one that
       // was killed (the time ran out). A number is git's own answer, and it is no.
-      if (typeof (error as GitError).code !== "number") asked = false;
+      if (typeof (error as GitError).code !== "number") {
+        asked = false;
+      }
       return undefined;
     }
   };
@@ -138,7 +143,9 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
   ]);
   const [inside, bare] = first === undefined ? [] : lines(first);
   const no = inside === "false" && bare === "false";
-  if (no) return outside(asked);
+  if (no) {
+    return outside(asked);
+  }
   if (inside !== "true" && bare !== "true") {
     // Not sure: git could not be asked, or said something else. The markers say.
     const root = await markerRoot(path);
@@ -147,13 +154,14 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
       : { repository: true, root, mainCheckout: null, asked };
   }
   // A bare repository has no work tree: its root is where its markers are, else the directory.
-  if (inside !== "true")
+  if (inside !== "true") {
     return {
       repository: true,
       root: (await markerRoot(path)) ?? path,
       mainCheckout: null,
       asked,
     };
+  }
   // Three lines, one each. A path with a newline in it makes them ambiguous, and the markers say.
   const place = await ask([
     "rev-parse",
@@ -162,13 +170,14 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
     "--git-common-dir",
   ]);
   const named = place === undefined ? [] : lines(place);
-  if (named.length !== 3 || named.some((line) => line === ""))
+  if (named.length !== 3 || named.some((line) => line === "")) {
     return {
       repository: true,
       root: (await markerRoot(path)) ?? path,
       mainCheckout: null,
       asked,
     };
+  }
   const [toplevel, gitDir, commonDir] = named as [string, string, string];
   return {
     repository: true,
@@ -190,22 +199,24 @@ async function mainCheckoutOf(
   ask: (args: string[], cwd: string) => Promise<string | undefined>,
 ): Promise<string | null> {
   const common = await realPath(resolve(path, commonDir));
-  if (common === null) return null;
+  if (common === null) {
+    return null;
+  }
   const own = await realPath(resolve(path, gitDir));
-  if (own === common || basename(common) !== ".git") return null;
+  if (own === common || basename(common) !== ".git") {
+    return null;
+  }
   const main = dirname(common);
   const told = await ask(["rev-parse", "--show-toplevel"], main);
-  if (told !== undefined && told.trim() !== "") return rootAs(told.trim());
+  if (told !== undefined && told.trim() !== "") {
+    return rootAs(told.trim());
+  }
   return (await markerRoot(main)) ?? main;
 }
 
 /* ---------------------------------------------------------------- the markers */
 
 /* ---------------------------------------------------------------- making one */
-
-/** What git says when it has no author to commit as: read where a commit is made of a user's message too (`tasks/task-workspace.ts`). */
-export const NO_AUTHOR =
-  /Please tell me who you are|user\.name|user\.email|auto-detect email/i;
 
 /**
  * Git asked on a machine (`machine-work.ts`'s `Machine`): a question in a directory, and what came
@@ -236,11 +247,12 @@ export async function createRepository(
     "could not make the repository (git init)",
   );
   if (!init.ok) {
-    if (init.why === "missing")
+    if (init.why === "missing") {
       throw new Refusal(
         "no_git",
         "git is not installed on the machine, so a new project cannot be made a repository",
       );
+    }
     throw new Refusal("git_init_failed", `git init failed: ${init.said}`, {
       detail: init.said,
     });
@@ -250,12 +262,15 @@ export async function createRepository(
     dir,
     "could not make the first commit (git commit --allow-empty)",
   );
-  if (commit.ok) return;
-  if (commit.why !== "missing" && NO_AUTHOR.test(commit.said))
+  if (commit.ok) {
+    return;
+  }
+  if (commit.why === "refused" && isMissingGitIdentity(commit.said)) {
     throw new Refusal(
       "git_identity_missing",
       'Git has no author configured. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then try again.',
     );
+  }
   throw new Refusal(
     "initial_commit_failed",
     `the first commit could not be made: ${commit.said}`,

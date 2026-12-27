@@ -60,8 +60,10 @@ appendFileSync(
   `${JSON.stringify({ args, cwd, head })}\n`,
 );
 const named = (file) => {
-  if (!existsSync(join(lab, file))) return false;
-  const words = readFileSync(join(lab, file), "utf8").split(/\s+/);
+  if (!existsSync(join(lab, file))) {
+    return false;
+  }
+  const words = readFileSync(join(lab, file), "utf8").split(/\s+/u);
   return words.includes("*") || words.includes(head);
 };
 
@@ -73,8 +75,12 @@ if (args[0] === "install") {
     process.exit(1);
   }
   for (;;) {
-    if (!existsSync(join(lab, "hold-install"))) break;
-    await new Promise((done) => setTimeout(done, 50));
+    if (!existsSync(join(lab, "hold-install"))) {
+      break;
+    }
+    await new Promise((done) => {
+      setTimeout(done, 50);
+    });
   }
   console.log("Lockfile is up to date, dependency tree already satisfied");
   process.exit(0);
@@ -139,8 +145,9 @@ if (args[0] === "run" && args[1] === "serve") {
   const tsx = process.env.YUKI_LAB_TSX;
   // A host that is not the commit asked for: one from the lab's second clone.
   const checkoutAt = rest.indexOf("--checkout");
-  if (named("wrong-checkout") && checkoutAt >= 0)
+  if (named("wrong-checkout") && checkoutAt >= 0) {
     rest[checkoutAt + 1] = process.env.YUKI_LAB_OTHER;
+  }
   const dataDir = rest[rest.indexOf("--data-dir") + 1] ?? "";
   const host = spawn(
     process.execPath,
@@ -159,11 +166,16 @@ if (args[0] === "run" && args[1] === "serve") {
   // One that is a script does neither: it is ended by the signal itself, the host left running.
   if (named("ghost-pnpm")) {
     process.on("SIGINT", () => undefined);
-    process.on("SIGTERM", () => setTimeout(() => process.exit(143), 100));
+    process.on("SIGTERM", () => {
+      setTimeout(() => process.exit(143), 100);
+    });
     process.on("SIGHUP", () => process.exit(129));
-  } else
+  } else {
     for (const name of ["SIGINT", "SIGTERM", "SIGHUP"])
-      process.on(name, () => host.kill(name));
+      process.on(name, () => {
+        host.kill(name);
+      });
+  }
   if (named("die-after-ready")) {
     const statusFile = join(dataDir, "upgrade-status.json");
     const waitVerifying = setInterval(() => {
@@ -173,7 +185,9 @@ if (args[0] === "run" && args[1] === "serve") {
       }
       try {
         const current = JSON.parse(readFileSync(statusFile, "utf8"));
-        if (current?.phase !== "verifying") return;
+        if (current?.phase !== "verifying") {
+          return;
+        }
       } catch {
         return;
       }
@@ -192,7 +206,9 @@ if (args[0] === "run" && args[1] === "serve") {
     console.error(error.message);
     process.exit(1);
   });
-  await new Promise(() => undefined);
+  await new Promise(() => {
+    undefined;
+  });
 }
 
 console.error(`fake pnpm: not told how to answer ${JSON.stringify(args)}`);

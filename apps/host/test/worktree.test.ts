@@ -20,17 +20,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  type WorktreeFailure,
   gitHere,
   prepareWorktree,
   removeWorktree,
-  WorktreeFailure,
 } from "../src/tasks/workspace";
 
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A repository with one commit, as a project is. */
@@ -86,9 +87,10 @@ describe("a task's worktree on this machine", () => {
         root: join(dir, "data", "worktrees"),
       });
     } finally {
-      for (const [name, value] of Object.entries(before))
+      for (const [name, value] of Object.entries(before)) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
+      }
     }
     expect(made).toMatchObject({
       path: join(dir, "data", "worktrees", "task-1"),
@@ -131,7 +133,7 @@ describe("a task's worktree on this machine", () => {
       "Git is not installed on this machine, so the worktree could not be made: install git, or let the task work in the project's directory.",
     );
     expect(none.said).toMatch(
-      /^git could not be run: spawn no-such-git-yuki ENOENT/,
+      /^git could not be run: spawn no-such-git-yuki ENOENT/u,
     );
     // A git that answers and not as asked: its own words are for the log, apart from the sentence.
     mkdirSync(join(dir, "plain"));
@@ -149,7 +151,7 @@ describe("a task's worktree on this machine", () => {
     expect(plain.message).toBe(
       "The project is not a git repository, so its tasks can only run in local mode.",
     );
-    expect(plain.said).toMatch(/not a git repository/);
+    expect(plain.said).toMatch(/not a git repository/u);
   });
 
   it("tells a git that did not answer in time apart from one that refused, with nothing of git's for the time", async () => {

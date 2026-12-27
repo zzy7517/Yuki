@@ -3,9 +3,13 @@ import type { Usage } from "@yuki/client-contracts";
 import type { SessionRecord } from "../sessions/record";
 import { spokeIn } from "../sessions/spoke-in";
 import { usageBetween, type UsageDelta } from "../sessions/fold";
-import type { Store, Row } from "../store";
+import type { Store } from "@yuki/host-core/store";
 import type { PriceCatalog } from "./pricing";
-import { parseRawUsageRow, RAW_USAGE_COLUMNS } from "./aggregate";
+import {
+  parseRawUsageRow,
+  RAW_USAGE_COLUMNS,
+  type RawUsageRow,
+} from "./aggregate";
 
 type Charge = Omit<UsageDelta, "seq"> & {
   key: string;
@@ -30,7 +34,7 @@ export function charge(
   pricing: PriceCatalog,
   record: SessionRecord,
   entry: Charge,
-) {
+): number {
   const u = entry.usage;
   const providerCost =
     entry.providerCost ?? (u.cost.total > 0 ? u.cost.total : null);
@@ -77,7 +81,7 @@ export function charge(
   ).changes;
 }
 
-function sameTokens(a: ReturnType<typeof parseRawUsageRow>, b: Usage) {
+function sameTokens(a: ReturnType<typeof parseRawUsageRow>, b: Usage): boolean {
   return (
     a.output === b.output &&
     a.total === b.totalTokens &&
@@ -95,18 +99,20 @@ export function reconcileRequests(
   record: SessionRecord,
   batch: readonly NativeUsage[],
   runId: string | null,
-) {
-  if (!batch.length || !record.nativeId) return 0;
+): number {
+  if (!batch.length || record.nativeId === null || record.nativeId === "") {
+    return 0;
+  }
   return store.transaction(() => {
     const rows = store
-      .all<Row>(
+      .all(
         `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE session_id = ?
       AND (native_root = ? OR native_root IS NULL) ORDER BY id`,
         record.id,
         record.nativeId,
       )
       .map(parseRawUsageRow);
-    const identity = (thread: string, key: string) =>
+    const identity = (thread: string, key: string): string =>
       JSON.stringify([thread, key]);
     const known = new Map(
       rows
@@ -119,7 +125,7 @@ export function reconcileRequests(
     );
     const owners = new Map(
       store
-        .all<Row>(
+        .all(
           "SELECT thread_id,turn_id,task_run_id FROM usage_turn WHERE session_id=?",
           record.id,
         )
@@ -128,18 +134,22 @@ export function reconcileRequests(
           String(r.task_run_id),
         ]),
     );
-    const runs = store.all<Row>(
+    const runs = store.all(
       "SELECT id,COALESCE(started_at,created_at) AS start,finished_at FROM task_run WHERE session_id = ? ORDER BY created_at",
       record.id,
     );
     let added = 0;
     // Reserve exact matches first so a missing response can never eat a
     // larger live observation belonging to another request in the same turn.
-    const eligible = (request: NativeUsage) =>
+    const eligible = (request: NativeUsage): RawUsageRow[] =>
       fallback.filter(
         (r) =>
           (r.thread ?? record.nativeId) === request.thread &&
-          (!request.turn || !r.turn || request.turn === r.turn),
+          (request.turn === null ||
+            request.turn === "" ||
+            r.turn === null ||
+            r.turn === "" ||
+            request.turn === r.turn),
       );
     const fresh = batch.filter((r) => !known.has(identity(r.thread, r.key)));
     const exactMatches = new Map<NativeUsage, (typeof rows)[number]>();
@@ -182,8 +192,9 @@ export function reconcileRequests(
         candidates.some(
           (r) => r.providerCost !== null && r.total >= usage.totalTokens,
         )
-      )
+      ) {
         continue;
+      }
       const owner =
         (turn && owners.get(identity(thread, turn))) ??
         match?.taskRunId ??
@@ -205,7 +216,9 @@ export function reconcileRequests(
         usage,
         at,
         model:
-          request.model ?? match?.model ?? (parent ? "" : (record.model ?? "")),
+          request.model ??
+          match?.model ??
+          (parent !== null && parent !== "" ? "" : (record.model ?? "")),
         runId: typeof owner === "string" ? owner : null,
         cacheReported:
           tokens.cacheRead !== undefined || tokens.cacheWrite !== undefined,
@@ -214,13 +227,19 @@ export function reconcileRequests(
         ...(status !== undefined ? { status } : {}),
         ...(error !== undefined ? { error } : {}),
       });
-      if (!inserted) continue;
+      if (!inserted) {
+        continue;
+      }
       added++;
-      if (!match) continue;
+      if (!match) {
+        continue;
+      }
       if (match.total === usage.totalTokens) {
         store.run("DELETE FROM usage WHERE id=?", match.id);
         const i = fallback.indexOf(match);
-        if (i !== -1) fallback.splice(i, 1);
+        if (i !== -1) {
+          fallback.splice(i, 1);
+        }
       } else {
         const rest = {
           ...match,

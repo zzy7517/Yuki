@@ -7,7 +7,7 @@ import {
   FrameType,
   parseJson,
   PROTOCOL,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,7 +18,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { localBrokerPaths } from "../src/local-daemon/broker-main";
 import { LocalDaemon } from "../src/local-daemon";
 import { RemoteProgram } from "../src/ssh/remote";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrationsDir = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -45,7 +45,9 @@ async function startFakeBroker(
   const server = createServer((socket) => {
     connections += 1;
     sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
+    socket.once("close", () => {
+      sockets.delete(socket);
+    });
 
     const decoder = new FrameDecoder();
     let frameId = 1;
@@ -58,7 +60,9 @@ async function startFakeBroker(
           continue;
         }
         const message = parseJson(frame.payload);
-        if (!("id" in message) || !("method" in message)) continue;
+        if (!("id" in message) || !("method" in message)) {
+          continue;
+        }
         const id = message.id;
         const method = message.method;
         if (method === "hello") {
@@ -113,7 +117,9 @@ async function startFakeBroker(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(socketPath, () => resolve());
+    server.listen(socketPath, () => {
+      resolve();
+    });
   });
 
   return {
@@ -121,8 +127,14 @@ async function startFakeBroker(
     sockets,
     connectionCount: () => connections,
     close: async () => {
-      for (const sock of [...sockets]) sock.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const sock of [...sockets]) {
+        sock.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     },
   };
 }
@@ -135,11 +147,18 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    for (const d of daemons.splice(0)) d.detach();
-    for (const b of brokers.splice(0)) await b.close();
-    for (const db of dbs.splice(0)) db.close();
-    for (const dir of dirs.splice(0))
+    for (const d of daemons.splice(0)) {
+      d.detach();
+    }
+    for (const b of brokers.splice(0)) {
+      await b.close();
+    }
+    for (const db of dbs.splice(0)) {
+      db.close();
+    }
+    for (const dir of dirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   function makeLocalDaemon(fingerprint = "current-fp"): {
@@ -160,7 +179,7 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
       options: {
         root: join(dir, "brokers"),
         fingerprint,
-        remote: { helloMs: 2_000 },
+        remote: { helloMs: 2000 },
       },
     });
     daemons.push(daemon);
@@ -194,7 +213,9 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
     );
 
     // Drop the initial connection so #bindCurrent schedules reconnect + reattach.
-    for (const sock of [...broker.sockets]) sock.destroy();
+    for (const sock of [...broker.sockets]) {
+      sock.destroy();
+    }
 
     await secondAttemptPromise;
     expect(reattachAttempts).toBe(2);
@@ -228,7 +249,9 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
 
     // Detaching closes the single attached socket cleanly with zero leaked connections.
     daemon.detach();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
     expect(legacyBroker.sockets.size).toBe(0);
   }, 15_000);
 });

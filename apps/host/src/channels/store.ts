@@ -1,13 +1,22 @@
 /**
  * The channel rows. The token and the app key stay here: a view never carries them.
  */
-import type {
-  ChannelPlatform,
-  ChannelStatus,
-  ChannelView,
+import {
+  type ChannelPlatform,
+  type ChannelStatus,
+  type ChannelView,
+  CHANNEL_PLATFORMS,
 } from "@yuki/client-contracts";
-import { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
-import { newId, type Store } from "../store";
+
+import {
+  newId,
+  type Store,
+  sqlText,
+  sqlNullableText,
+  sqlNullableNumber,
+  sqlNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 
 export interface ChannelRecord {
   id: string;
@@ -31,27 +40,28 @@ export interface ChannelRecord {
   updatedAt: number;
 }
 
-interface ChannelRow extends Record<string, unknown> {
-  id: string;
-  platform: string;
-  name: string;
-  conversation_id: string;
-  agent_id: string | null;
-  last_reply_at: number | null;
-  reply_error: string | null;
-  allowed_senders: string;
-  enabled: number;
-  token: string;
-  app_key: string | null;
-  cursor: string | null;
-  mirror: number;
-  status: string;
-  last_error: string | null;
-  last_message_at: number | null;
-  dropped_count: number;
-  created_at: number;
-  updated_at: number;
-}
+const readChannelRow = rowOf({
+  id: sqlText,
+  platform: sqlText,
+  name: sqlText,
+  conversation_id: sqlText,
+  agent_id: sqlNullableText,
+  last_reply_at: sqlNullableNumber,
+  reply_error: sqlNullableText,
+  allowed_senders: sqlText,
+  enabled: sqlNumber,
+  token: sqlText,
+  app_key: sqlNullableText,
+  cursor: sqlNullableText,
+  mirror: sqlNumber,
+  status: sqlText,
+  last_error: sqlNullableText,
+  last_message_at: sqlNullableNumber,
+  dropped_count: sqlNumber,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+});
+type ChannelRow = ReturnType<typeof readChannelRow>;
 
 const STATUSES = new Set<ChannelStatus>([
   "connecting",
@@ -73,7 +83,9 @@ function recordOf(row: ChannelRow): ChannelRecord {
     platform: row.platform as ChannelPlatform,
     name: row.name,
     conversationId: row.conversation_id,
-    ...(row.agent_id ? { agentId: row.agent_id } : {}),
+    ...(row.agent_id !== null && row.agent_id !== ""
+      ? { agentId: row.agent_id }
+      : {}),
     lastReplyAt: row.last_reply_at,
     replyError: row.reply_error,
     allowedSenders: Array.isArray(senders)
@@ -101,7 +113,9 @@ export function viewOf(record: ChannelRecord): ChannelView {
     platform: record.platform,
     name: record.name,
     conversationId: record.conversationId,
-    ...(record.agentId ? { agentId: record.agentId } : {}),
+    ...(record.agentId !== undefined && record.agentId !== ""
+      ? { agentId: record.agentId }
+      : {}),
     lastReplyAt: record.lastReplyAt ?? null,
     replyError: record.replyError ?? null,
     allowedSenders: record.allowedSenders,
@@ -123,7 +137,9 @@ export function sendersOf(values: readonly string[]): string[] {
   const out: string[] = [];
   for (const value of values) {
     const sender = value.trim();
-    if (sender === "" || seen.has(sender)) continue;
+    if (sender === "" || seen.has(sender)) {
+      continue;
+    }
     seen.add(sender);
     out.push(sender);
   }
@@ -138,12 +154,13 @@ export class ChannelsStore {
 
   list(): ChannelRecord[] {
     return this.store
-      .all<ChannelRow>("SELECT * FROM channel ORDER BY created_at")
+      .readAll(readChannelRow, "SELECT * FROM channel ORDER BY created_at")
       .map(recordOf);
   }
 
   get(id: string): ChannelRecord | undefined {
-    const row = this.store.get<ChannelRow>(
+    const row = this.store.readOne(
+      readChannelRow,
       "SELECT * FROM channel WHERE id = ?",
       id,
     );
@@ -202,7 +219,9 @@ export class ChannelsStore {
     },
   ): void {
     const current = this.get(id);
-    if (current === undefined) return;
+    if (current === undefined) {
+      return;
+    }
     this.store.run(
       `UPDATE channel SET
          name = ?, conversation_id = ?, allowed_senders = ?, enabled = ?, token = ?,
@@ -224,7 +243,7 @@ export class ChannelsStore {
   }
 
   /** Pin a verified bot independently of credential rotation. Never expose its key. */
-  verify(id: string, hash: string) {
+  verify(id: string, hash: string): boolean {
     return (
       this.store.run(
         "UPDATE OR IGNORE channel SET account_hash = ? WHERE id = ? AND (account_hash IS NULL OR account_hash = ?)",
@@ -235,22 +254,24 @@ export class ChannelsStore {
     );
   }
 
-  chat(id: string, sender: string) {
-    return this.store.value<string>(
+  chat(id: string, sender: string): string | undefined {
+    return this.store.readValue(
+      sqlText,
       "SELECT conversation_id FROM channel_chat WHERE channel_id = ? AND sender_id = ?",
       id,
       sender,
     );
   }
 
-  chats(id: string) {
-    return this.store.all<{ senderId: string; conversationId: string }>(
+  chats(id: string): { senderId: string; conversationId: string }[] {
+    return this.store.readAll(
+      rowOf({ senderId: sqlText, conversationId: sqlText }),
       "SELECT sender_id AS senderId, conversation_id AS conversationId FROM channel_chat WHERE channel_id = ?",
       id,
     );
   }
 
-  bind(id: string, sender: string, chat: string) {
+  bind(id: string, sender: string, chat: string): void {
     this.store.run(
       "INSERT INTO channel_chat VALUES (?, ?, ?)",
       id,
@@ -259,23 +280,24 @@ export class ChannelsStore {
     );
   }
 
-  repair(id: string, agentId: string, invalid: string[]) {
+  repair(id: string, agentId: string, invalid: string[]): void {
     this.store.transaction(() => {
       this.store.run(
         "UPDATE channel SET agent_id = ? WHERE id = ?",
         agentId,
         id,
       );
-      for (const chat of invalid)
+      for (const chat of invalid) {
         this.store.run(
           "DELETE FROM channel_chat WHERE channel_id = ? AND conversation_id = ?",
           id,
           chat,
         );
+      }
     });
   }
 
-  delivery(id: string, error: string | null) {
+  delivery(id: string, error: string | null): void {
     this.store.run(
       "UPDATE channel SET last_reply_at = coalesce(?, last_reply_at), reply_error = ? WHERE id = ?",
       error === null ? this.now() : null,
@@ -284,7 +306,7 @@ export class ChannelsStore {
     );
   }
 
-  rejected(id: string, key: string) {
+  rejected(id: string, key: string): boolean {
     return !!this.store.value(
       "SELECT 1 FROM channel_rejection WHERE channel_id = ? AND fingerprint = ?",
       id,
@@ -321,7 +343,9 @@ export class ChannelsStore {
       id,
       key,
     );
-    if (pairing) return;
+    if (pairing) {
+      return;
+    }
     this.store.run(
       "UPDATE channel SET dropped_count = dropped_count + 1, updated_at = ? WHERE id = ?",
       this.now(),

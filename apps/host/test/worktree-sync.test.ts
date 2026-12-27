@@ -5,6 +5,8 @@
  * timeout recovery, fixed baselines, no-upstream explanation, reuse/continuation/rerun, local
  * mode, and multi-directory tasks.
  */
+import { sqlText, sqlNullableText, rowOf } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
@@ -34,7 +36,9 @@ interface Tools {
 
 async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined || !("url" in server)) return undefined;
+  if (server === undefined || !("url" in server)) {
+    return undefined;
+  }
   let id = 0;
   return {
     async call(name, args) {
@@ -51,8 +55,9 @@ async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
           params: { name, arguments: args },
         }),
       });
-      if (response.status !== 200)
+      if (response.status !== 200) {
         throw new Error(`tools server answered ${response.status}`);
+      }
     },
   };
 }
@@ -63,7 +68,9 @@ const workerTurn =
   (act: (turn: ScriptedTurn, tools: Tools) => Promise<void>): Turn =>
   async (turn) => {
     const tools = await toolsOf(turn);
-    if (tools) await act(turn, tools);
+    if (tools) {
+      await act(turn, tools);
+    }
     turn.say("Done.");
   };
 
@@ -71,8 +78,9 @@ const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function scratch(): string {
@@ -123,15 +131,17 @@ function makeLocalOnlyRepo(baseDir: string, name: string, branch = "feature") {
   return { repo, initial };
 }
 
-type RunRow = {
-  id: string;
-  status: string;
-  error: string | null;
-  workspace: string | null;
-};
+const readRunRow = rowOf({
+  id: sqlText,
+  status: sqlText,
+  error: sqlNullableText,
+  workspace: sqlNullableText,
+});
+type RunRow = ReturnType<typeof readRunRow>;
 
 const latestRun = (world: World, taskId: string): RunRow | undefined =>
-  world.host.store.get<RunRow>(
+  world.host.store.readOne(
+    readRunRow,
     "SELECT id, status, error, workspace FROM task_run WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
     taskId,
   );
@@ -146,11 +156,11 @@ const waitRun = async (
     `run to reach ${status} (currently ${latestRun(world, taskId)?.status}: ${latestRun(world, taskId)?.error ?? ""})`,
     30_000,
   );
-  return latestRun(world, taskId)!;
+  return expectPresent(latestRun(world, taskId));
 };
 
 const detailOf = (world: World, taskId: string): BoardTaskDetail =>
-  world.host.product.tasks.board.detail(taskId)!;
+  expectPresent(world.host.product.tasks.board.detail(taskId));
 
 const activityOf = (world: World, taskId: string): TaskActivityView[] =>
   world.host.product.tasks.board.activity(taskId);
@@ -182,7 +192,7 @@ describe("automatic worktree base-branch sync on task creation", {
 
     let firstTurnRead = "";
     const worker = workerTurn(async (turn, tools) => {
-      const cwd = turn.options.cwd!;
+      const cwd = expectPresent(turn.options.cwd);
       firstTurnRead = readFileSync(join(cwd, "app.txt"), "utf8");
       await tools.call("finish_task", {
         summary: `Read: ${firstTurnRead.trim()}`,
@@ -211,9 +221,9 @@ describe("automatic worktree base-branch sync on task creation", {
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       const run = await waitRun(world, task.id, "completed");
-      const wt = run.workspace!;
+      const wt = expectPresent(run.workspace);
 
       // 1. Worker's first turn actually read the latest remote file.
       expect(firstTurnRead).toBe("v2-from-remote\n");
@@ -323,7 +333,9 @@ describe("automatic worktree base-branch sync on task creation", {
 
     const seenWeb: string[] = [];
     const worker = workerTurn(async (turn, tools) => {
-      seenWeb.push(readFileSync(join(turn.options.cwd!, "app.txt"), "utf8"));
+      seenWeb.push(
+        readFileSync(join(expectPresent(turn.options.cwd), "app.txt"), "utf8"),
+      );
       await tools.call("finish_task", { summary: "Done." });
     });
 
@@ -344,7 +356,7 @@ describe("automatic worktree base-branch sync on task creation", {
         "create",
         {
           projectId: project.id,
-          directoryIds: [project.primaryDirectoryId!, apiDir.id],
+          directoryIds: [expectPresent(project.primaryDirectoryId), apiDir.id],
           tasks: [
             {
               title: "Multi",
@@ -354,17 +366,21 @@ describe("automatic worktree base-branch sync on task creation", {
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       await waitRun(world, task.id, "completed");
       expect(seenWeb).toEqual(["web-v2-remote\n"]);
 
       const detail = detailOf(world, task.id);
-      const webWs = detail.workspaces!.find(
-        (one) => one.directoryId === project.primaryDirectoryId,
-      )!;
-      const apiWs = detail.workspaces!.find(
-        (one) => one.directoryId === apiDir.id,
-      )!;
+      const webWs = expectPresent(
+        expectPresent(detail.workspaces).find(
+          (one) => one.directoryId === project.primaryDirectoryId,
+        ),
+      );
+      const apiWs = expectPresent(
+        expectPresent(detail.workspaces).find(
+          (one) => one.directoryId === apiDir.id,
+        ),
+      );
       expect(webWs).toMatchObject({
         baseRef: "upstream/develop",
         baseCommit: remoteTip,
@@ -379,9 +395,9 @@ describe("automatic worktree base-branch sync on task creation", {
           note: "Local branch local-dev has no upstream tracking branch; started from local commit.",
         },
       });
-      expect(readFileSync(join(apiWs.path!, "app.txt"), "utf8")).toBe(
-        "local-only-v1\n",
-      );
+      expect(
+        readFileSync(join(expectPresent(apiWs.path), "app.txt"), "utf8"),
+      ).toBe("local-only-v1\n");
 
       // Advance remote AND break remote URL: follow-up and rerun must NOT fetch again.
       commitFile(web.peer, "app.txt", "web-v3-remote\n", "Web v3");
@@ -392,24 +408,28 @@ describe("automatic worktree base-branch sync on task creation", {
       await world.call("tasks", "rerun", { taskId: task.id });
       await waitRun(world, task.id, "completed");
       expect(seenWeb).toEqual(["web-v2-remote\n", "web-v2-remote\n"]);
-      expect(git(webWs.path!, "rev-parse", "HEAD")).toBe(remoteTip);
+      expect(git(expectPresent(webWs.path), "rev-parse", "HEAD")).toBe(
+        remoteTip,
+      );
       expect(detailOf(world, task.id).workspace.baseCommit).toBe(remoteTip);
 
       // Legacy local-mode task never fetches even when remote URL is broken.
-      const localTask = world.host.product.tasks.board.make(
-        {
-          projectId: project.id,
-          workspace: "local",
-          tasks: [
-            {
-              title: "Local mode",
-              description: "Run in place.",
-              assignee: agent.id,
-            },
-          ],
-        },
-        { kind: "user", agentId: null },
-      )[0]!;
+      const localTask = expectPresent(
+        world.host.product.tasks.board.make(
+          {
+            projectId: project.id,
+            workspace: "local",
+            tasks: [
+              {
+                title: "Local mode",
+                description: "Run in place.",
+                assignee: agent.id,
+              },
+            ],
+          },
+          { kind: "user", agentId: null },
+        )[0],
+      );
       const localRun = await waitRun(world, localTask.id, "completed");
       expect(localRun.workspace).toBe(web.repo);
       expect(detailOf(world, localTask.id).workspace.baseSync).toBeUndefined();
@@ -437,7 +457,7 @@ describe("automatic worktree base-branch sync on task creation", {
     git(peer, "push", "--quiet", "origin", "develop");
 
     const worker = workerTurn(async (turn, tools) => {
-      const cwd = turn.options.cwd!;
+      const cwd = expectPresent(turn.options.cwd);
       const head = git(cwd, "rev-parse", "HEAD");
       await tools.call("finish_task", { summary: `HEAD=${head}` });
     });
@@ -450,63 +470,73 @@ describe("automatic worktree base-branch sync on task creation", {
       const { project } = await world.project(repo);
 
       // 1. Fixed tag baseline succeeds even while local and remote are diverged.
-      const onTag = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Pinned tag",
-              description: "Check HEAD.",
-              assignee: agent.id,
-              base: "v1.0",
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const onTag = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Pinned tag",
+                description: "Check HEAD.",
+                assignee: agent.id,
+                base: "v1.0",
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const tagRun = await waitRun(world, onTag.id, "completed");
-      expect(git(tagRun.workspace!, "rev-parse", "HEAD")).toBe(initial);
+      expect(git(expectPresent(tagRun.workspace), "rev-parse", "HEAD")).toBe(
+        initial,
+      );
       expect(detailOf(world, onTag.id).workspace.baseSync?.status).toBe(
         "fixed",
       );
 
       // 2. #task dependency baseline uses task #1's branch without fetching.
-      const onDep = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Depends on #1",
-              description: "Check HEAD.",
-              assignee: agent.id,
-              dependsOn: [{ task: "#1" }],
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const onDep = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Depends on #1",
+                description: "Check HEAD.",
+                assignee: agent.id,
+                dependsOn: [{ task: "#1" }],
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const depRun = await waitRun(world, onDep.id, "completed");
-      expect(git(depRun.workspace!, "rev-parse", "HEAD")).toBe(initial);
+      expect(git(expectPresent(depRun.workspace), "rev-parse", "HEAD")).toBe(
+        initial,
+      );
       expect(detailOf(world, onDep.id).workspace.baseSync?.status).toBe(
         "fixed",
       );
 
       // 3. Default base on diverged branch fails with clear recoverable sentence and creates no worktree.
-      const diverged = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Diverged",
-              description: "Should fail cleanly.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const diverged = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Diverged",
+                description: "Should fail cleanly.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const failedRun = await waitRun(world, diverged.id, "failed");
       expect(failedRun.error).toBe(
         "Cannot fast-forward develop from upstream/develop because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.",
       );
-      expect(reads(failedRun.error!)).toBe(true);
+      expect(reads(expectPresent(failedRun.error))).toBe(true);
       expect(detailOf(world, diverged.id).workspace.path).toBeNull();
       expect(existsSync(join(world.dataDir, "worktrees", "task-3"))).toBe(
         false,
@@ -517,7 +547,9 @@ describe("automatic worktree base-branch sync on task creation", {
       git(repo, "remote", "set-url", "upstream", bare);
       await world.call("tasks", "rerun", { taskId: diverged.id });
       const recovered = await waitRun(world, diverged.id, "completed");
-      expect(git(recovered.workspace!, "rev-parse", "HEAD")).toBe(remoteCommit);
+      expect(git(expectPresent(recovered.workspace), "rev-parse", "HEAD")).toBe(
+        remoteCommit,
+      );
       expect(detailOf(world, diverged.id).workspace.baseSync?.status).toBe(
         "fast_forwarded",
       );
@@ -556,23 +588,25 @@ exec "${realGit}" "$@"
     try {
       const agent = await world.agent("Ada");
       const { project } = await world.project(repo);
-      const task = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Auth fail",
-              description: "Check auth.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const task = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Auth fail",
+                description: "Check auth.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const run = await waitRun(world, task.id, "failed");
       expect(run.error).toBe(
         "Authentication failed while syncing develop from upstream/develop. Refresh your Git credentials or SSH agent and retry. Git's own words are in the host's log.",
       );
-      expect(reads(run.error!)).toBe(true);
+      expect(reads(expectPresent(run.error))).toBe(true);
       expect(detailOf(world, task.id).workspace.path).toBeNull();
     } finally {
       await world.stop();
@@ -591,19 +625,21 @@ exec "${realGit}" "$@"
     try {
       const agent = await world.agent("Ada");
       const { project } = await world.project(repo);
-      const task = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Corrupt",
-              branchSlug: "test-corruption",
-              description: "Test.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const task = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Corrupt",
+                branchSlug: "test-corruption",
+                description: "Test.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await waitRun(world, task.id, "completed");
       world.host.store.run(
         "UPDATE task_workspace SET base_sync = ? WHERE task_id = ?",
@@ -653,21 +689,27 @@ exec "${realGit}" "$@"
 
       // 1. Create new task while project checkout is on `yuki/task-245`:
       //    must start at latest `origin/main` and compare against `origin/main` with 0 committed diff.
-      const first = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Fresh task on origin/main",
-              description: "Verify clean baseline.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const first = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Fresh task on origin/main",
+                description: "Verify clean baseline.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const run1 = await waitRun(world, first.id, "completed");
-      expect(git(run1.workspace!, "rev-parse", "HEAD")).toBe(remoteTip);
-      expect(existsSync(join(run1.workspace!, "stale-245.txt"))).toBe(false);
+      expect(git(expectPresent(run1.workspace), "rev-parse", "HEAD")).toBe(
+        remoteTip,
+      );
+      expect(
+        existsSync(join(expectPresent(run1.workspace), "stale-245.txt")),
+      ).toBe(false);
       expect(git(repo, "symbolic-ref", "--short", "HEAD")).toBe(
         "yuki/task-245",
       );
@@ -690,20 +732,24 @@ exec "${realGit}" "$@"
       // 2. Detach HEAD and take origin offline: new task safely falls back to cached origin/main.
       git(repo, "checkout", "--quiet", "--detach", staleTip);
       git(repo, "remote", "set-url", "origin", join(dir, "offline.git"));
-      const second = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Offline fallback task",
-              description: "Verify offline cached fallback.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const second = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Offline fallback task",
+                description: "Verify offline cached fallback.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       const run2 = await waitRun(world, second.id, "completed");
-      expect(git(run2.workspace!, "rev-parse", "HEAD")).toBe(remoteTip);
+      expect(git(expectPresent(run2.workspace), "rev-parse", "HEAD")).toBe(
+        remoteTip,
+      );
       expect(detailOf(world, second.id).workspace.baseSync).toMatchObject({
         status: "cached_remote",
         baseRef: "origin/main",

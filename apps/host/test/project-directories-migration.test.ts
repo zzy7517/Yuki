@@ -8,7 +8,8 @@
  * order, and rows written into them as the old code wrote them. Nothing here asks a disk or a
  * network: the paths are strings, and no directory has to be there.
  */
-import { DatabaseSync } from "node:sqlite";
+import { expectPresent } from "../../../test/expect-present";
+import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -24,7 +25,9 @@ const shipped = loadMigrations(shippedDir);
 /** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
 function at(id: string): number {
   const index = shipped.findIndex((one) => one.id === id);
-  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  if (index < 0) {
+    throw new Error(`${shippedDir}: no migration ${id}`);
+  }
   return index;
 }
 
@@ -322,7 +325,7 @@ describe("the migration that pulls a project apart from a directory", () => {
   it("recognizes an identical rebuild applied under the pre-merge migration number", () => {
     const { db } = oldHost();
     try {
-      const rebuild = shipped[at("0036-project-directories")]!;
+      const rebuild = expectPresent(shipped[at("0036-project-directories")]);
       applyMigrations(db, [{ ...rebuild, id: "0035-project-directories" }]);
       expect(applyMigrations(db, shipped)).not.toContain(rebuild.id);
       expect(applyMigrations(db, shipped)).toEqual([]);

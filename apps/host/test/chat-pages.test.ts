@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ConversationSummary,
   HistoryResult,
@@ -38,7 +39,7 @@ it("keeps archived summaries off the initial connection and publishes both direc
     expect(counts()).toEqual({ chat: 1, group: 0 });
     release();
     const warm = connect(
-      world.host.url.replace("http:", "ws:") + "/ws?defer=conversations",
+      `${world.host.url.replace("http:", "ws:")}/ws?defer=conversations`,
     );
     try {
       await warm.greeted;
@@ -83,20 +84,22 @@ it("pages long chats in either direction, including multibyte and oversized mess
     const newest = views.timeline(conversationId);
     expect(newest.messages).toEqual(all.slice(-40));
     expect(newest.hasMore).toBe(true);
-    const anchor = all[7]!;
+    const anchor = expectPresent(all[7]);
     const middle = await page({ aroundMessageId: anchor.id, limit: 5 });
     expect(middle.messages).toEqual(all.slice(5, 10));
     expect(middle.hasNewer).toBe(true);
     expect(middle.hasMore).toBe(true);
     const forward = await page({
-      afterSeq: middle.messages.at(-1)!.seq,
+      afterSeq: expectPresent(middle.messages.at(-1)).seq,
       limit: 5,
     });
     expect(forward.messages).toEqual(all.slice(10, 15));
     expect(forward.hasNewer).toBe(true);
-    expect((await page({ afterSeq: all.at(-1)!.seq })).hasNewer).toBe(false);
+    expect(
+      (await page({ afterSeq: expectPresent(all.at(-1)).seq })).hasNewer,
+    ).toBe(false);
     await expect(page({ afterSeq: 1, beforeSeq: 2 })).rejects.toThrow(
-      /one history cursor/,
+      /one history cursor/u,
     );
     const other = await world.chat("Other");
     const foreign = engine.timeline.append({
@@ -118,21 +121,29 @@ it("pages long chats in either direction, including multibyte and oversized mess
     for (;;) {
       expect(current.messages.length).toBeGreaterThan(0);
       collected.unshift(...current.messages);
-      if (!current.hasMore) break;
-      current = await page({ beforeSeq: current.messages[0]!.seq });
+      if (!current.hasMore) {
+        break;
+      }
+      current = await page({
+        beforeSeq: expectPresent(current.messages[0]).seq,
+      });
     }
     expect(collected).toEqual(all);
     // The prompt before the window and its reply must be reachable together.
     const prompt = append("question");
     const reply = engine.timeline.reply(
       conversationId,
-      conversation.participants[0]!.agentId,
+      expectPresent(conversation.participants[0]).agentId,
       prompt,
     );
-    for (let i = 0; i < 39; i++) append("short");
+    for (let i = 0; i < 39; i++) {
+      append("short");
+    }
     const aligned = views.timeline(conversationId);
     expect(aligned.messages).toHaveLength(39);
-    const prior = await page({ beforeSeq: aligned.messages[0]!.seq });
+    const prior = await page({
+      beforeSeq: expectPresent(aligned.messages[0]).seq,
+    });
     expect(prior.messages.slice(-2)).toEqual([prompt, reply]);
   } finally {
     await world.stop();

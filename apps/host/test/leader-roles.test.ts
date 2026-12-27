@@ -14,6 +14,8 @@
  *
  * The model is a script; what each of its turns is told is read back from the host.
  */
+import { sqlNullableText, sqlText, rowOf } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
@@ -45,23 +47,26 @@ function brain() {
   const prompts: { run: boolean; input: string }[] = [];
   let held = false;
   const turn = async (said: ScriptedTurn) => {
-    const tools = (await toolsOf(said))!;
+    const tools = expectPresent(await toolsOf(said));
     if ((await tools.names()).includes("finish_task")) {
-      if (said.input.includes("ROLES-REPORT-77") && !said.options.launchArgs)
+      if (said.input.includes("ROLES-REPORT-77") && !said.options.launchArgs) {
         writeFileSync(join(said.options.cwd, "evidence.txt"), "Worker change");
+      }
       prompts.push({ run: true, input: said.input });
       if (said.input.includes("HOLDTASK") && !held) {
         held = true;
         said.say("Working.");
-        await new Promise<void>((resolve) =>
-          said.signal.addEventListener("abort", () => resolve()),
-        );
+        await new Promise<void>((resolve) => {
+          said.signal.addEventListener("abort", () => resolve());
+        });
         return;
       }
-      const asked = /REPORT (in_review|blocked) (.+)/.exec(said.input);
-      if (asked === null) throw new Error("a run's prompt says no REPORT line");
+      const asked = /REPORT (in_review|blocked) (.+)/u.exec(said.input);
+      if (asked === null) {
+        throw new Error("a run's prompt says no REPORT line");
+      }
       const reply = await tools.call("finish_task", {
-        summary: asked[2]!,
+        summary: expectPresent(asked[2]),
         status: asked[1],
       });
       said.say(reply.text);
@@ -69,10 +74,10 @@ function brain() {
     }
     prompts.push({ run: false, input: said.input });
     const last = said.input.trimEnd().split("\n").at(-1) ?? "";
-    const call = /^CALL (\S+)(?: (.*))?$/.exec(last);
+    const call = /^CALL (\S+)(?: (.*))?$/u.exec(last);
     if (call !== null) {
       const reply = await tools.call(
-        call[1]!,
+        expectPresent(call[1]),
         call[2] === undefined ? {} : JSON.parse(call[2]),
       );
       said.say(reply.text);
@@ -125,7 +130,7 @@ async function askIn(
     text,
     ...(mentions === undefined ? {} : { mentions }),
   });
-  const reply = sent.replies.at(-1)!;
+  const reply = expectPresent(sent.replies.at(-1));
   await world.settled(conversationId, reply.id, "done");
   return (
     world.timeline(conversationId).find((row) => row.id === reply.id)?.text ??
@@ -170,7 +175,9 @@ describe("one agent as global Leader and task executor", () => {
     const check = (enabled: boolean) => {
       const prompt = prompts.shift();
       expect(prompt).toContain("Keep my preset");
-      expect(prompt?.match(/i-have-adhd/g) ?? []).toHaveLength(enabled ? 1 : 0);
+      expect(prompt?.match(/i-have-adhd/gu) ?? []).toHaveLength(
+        enabled ? 1 : 0,
+      );
     };
     // A legacy project value must never override the global choice.
     world.host.store.run(
@@ -189,7 +196,7 @@ describe("one agent as global Leader and task executor", () => {
           projectId,
           tasks: [
             {
-              title: "Check " + adhdMode,
+              title: `Check ${adhdMode}`,
               assignee: agent.id,
               description: "REPORT in_review Done",
             },
@@ -204,7 +211,9 @@ describe("one agent as global Leader and task executor", () => {
         "the worker report",
       );
       check(adhdMode);
-      if (!adhdMode) continue;
+      if (!adhdMode) {
+        continue;
+      }
       const main = await world.legacyTopic(projectId, "Historical main");
       world.host.store.run(
         "UPDATE conversation SET main = 1, direct_agent_id = ? WHERE id = ?",
@@ -225,19 +234,19 @@ describe("one agent as global Leader and task executor", () => {
           workspaceTask: { taskId },
         },
       );
-      world.client.wire.subscribe("conversations." + conversation.id);
+      world.client.wire.subscribe(`conversations.${conversation.id}`);
       await askIn(world, conversation.id, "workspace");
       check(true);
       const { globalLeader } = await world.call<
         ConversationResults["ensureGlobalLeader"]
       >("conversations", "ensureGlobalLeader", { agentId: agent.id });
-      await world.follow("conversations." + globalLeader.conversationId);
+      await world.follow(`conversations.${globalLeader.conversationId}`);
       await askIn(world, globalLeader.conversationId, "home");
       check(true);
       const { conversation: free } = await world.call<
         ConversationResults["create"]
       >("conversations", "create", { agentIds: [agent.id] });
-      await world.follow("conversations." + free.id);
+      await world.follow(`conversations.${free.id}`);
       await askIn(world, free.id, "outside");
       check(true);
     }
@@ -284,7 +293,7 @@ describe("one agent as global Leader and task executor", () => {
       ConversationResults["ensureGlobalLeader"]
     >("conversations", "ensureGlobalLeader", { agentId: a });
     const id = globalLeader.conversationId;
-    await world.follow("conversations." + id);
+    await world.follow(`conversations.${id}`);
     const path = join(world.dataDir, "named");
     repository(path);
     const { project } = await world.call<{ project: ProjectView }>(
@@ -315,7 +324,7 @@ describe("one agent as global Leader and task executor", () => {
       model: "claude:chat",
     });
     const first = await world.send({ conversationId: chat.id, text: "Hello" });
-    await world.settled(chat.id, first.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(first.replies[0]).id, "done");
     expect(first.replies[0]?.agentId).toBe(b);
     verify("chat", "BRONZE-PRESET", "AZURE-PRESET");
     await world.call("conversations", "setModelOverride", {
@@ -341,16 +350,15 @@ describe("one agent as global Leader and task executor", () => {
       const result = await askIn(
         world,
         id,
-        "CALL draft_task " +
-          JSON.stringify({
-            project: project.id,
-            title,
-            goal: "REPORT in_review complete",
-            acceptance: "done",
-            ...selection,
-          }),
+        `CALL draft_task ${JSON.stringify({
+          project: project.id,
+          title,
+          goal: "REPORT in_review complete",
+          acceptance: "done",
+          ...selection,
+        })}`,
       );
-      expect(result).toMatch(/draft/i);
+      expect(result).toMatch(/draft/iu);
       const draft = world
         .timeline(id)
         .find((row) => row.kind === "task_draft" && row.data.title === title);
@@ -363,7 +371,7 @@ describe("one agent as global Leader and task executor", () => {
       expect(task.dispatch).toBeUndefined();
       await until(
         () => board.find(task.id)?.status === "in_review",
-        "report from " + title,
+        `report from ${title}`,
       );
       if (title === "By name") {
         verify("quick", "BRONZE-PRESET", "AZURE-PRESET");
@@ -376,7 +384,7 @@ describe("one agent as global Leader and task executor", () => {
       } else {
         expect(opened.at(-1)?.model).toBe("base");
         expect(opened.at(-1)?.appendSystemPrompt ?? "").not.toMatch(
-          /AZURE-PRESET|BRONZE-PRESET/,
+          /AZURE-PRESET|BRONZE-PRESET/u,
         );
       }
     }
@@ -391,7 +399,7 @@ describe("one agent as global Leader and task executor", () => {
     });
     await askIn(world, chat.id, "Again");
     verify("base", "UPDATED-PRESET", "BRONZE-PRESET");
-  }, 30000);
+  }, 30_000);
 
   it("dispatches temporary Workers with runtime overrides and task-only skills", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
@@ -415,7 +423,7 @@ describe("one agent as global Leader and task executor", () => {
       { path },
     );
     const id = globalLeader.conversationId;
-    await world.follow("conversations." + id);
+    await world.follow(`conversations.${id}`);
     await world.call("conversations", "setLeaderInstructions", {
       instructions: "LEADER-ONLY-TEXT",
     });
@@ -425,16 +433,15 @@ describe("one agent as global Leader and task executor", () => {
       askIn(
         world,
         id,
-        "CALL draft_task " +
-          JSON.stringify({
-            project: project.id,
-            title,
-            goal: "review",
-            acceptance: "done",
-            ...args,
-          }),
+        `CALL draft_task ${JSON.stringify({
+          project: project.id,
+          title,
+          goal: "review",
+          acceptance: "done",
+          ...args,
+        })}`,
       );
-    expect(await draft("default", {})).toMatch(/draft/i);
+    expect(await draft("default", {})).toMatch(/draft/iu);
     expect(
       await draft("custom", {
         runtime: "claude",
@@ -442,7 +449,7 @@ describe("one agent as global Leader and task executor", () => {
         thinkingLevel: "high",
         skills: ["code-review"],
       }),
-    ).toMatch(/draft/i);
+    ).toMatch(/draft/iu);
     const rows = world.timeline(id).filter((row) => row.kind === "task_draft");
     expect(rows[0]?.data).toMatchObject({ assignee: home });
     const worker = world.agents().find((a) => a.model === "claude:special");
@@ -461,7 +468,7 @@ describe("one agent as global Leader and task executor", () => {
       "confirmDraft",
       {
         conversationId: id,
-        messageId: rows[1]!.id,
+        messageId: expectPresent(rows[1]).id,
         edits: { status: "backlog" },
       },
     );
@@ -490,7 +497,11 @@ describe("one agent as global Leader and task executor", () => {
       conversationId: main.id,
       text: `remember this: ${CONVENTION}`,
     });
-    await world.settled(main.id, opened.replies.at(-1)!.id, "done");
+    await world.settled(
+      main.id,
+      expectPresent(opened.replies.at(-1)).id,
+      "done",
+    );
     // The same agent's own global Leader chat.
     const { globalLeader } = await world.call<
       ConversationResults["ensureGlobalLeader"]
@@ -500,7 +511,7 @@ describe("one agent as global Leader and task executor", () => {
 
     // What the latest turn in a chat was told, whole.
     const chatPrompt = () =>
-      model.prompts.filter((one) => !one.run).at(-1)!.input;
+      expectPresent(model.prompts.filter((one) => !one.run).at(-1)).input;
 
     // The door: the global Leader's view of every project, and none of what it knows in the
     // project's own chats.
@@ -543,30 +554,33 @@ describe("one agent as global Leader and task executor", () => {
     // A task it executes: a session of its own that is no chat's, a worktree of its own, and
     // told none of the three chats' words nor the door's line.
     const board = world.host.product.tasks.board;
-    const task = (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: main.id,
-        tasks: [
-          {
-            title: "Ship it",
-            assignee: ada,
-            description: "REPORT in_review ROLES-REPORT-77 the work is done",
-          },
-        ],
-      })
-    ).tasks[0]!;
+    const task = expectPresent(
+      (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: main.id,
+          tasks: [
+            {
+              title: "Ship it",
+              assignee: ada,
+              description: "REPORT in_review ROLES-REPORT-77 the work is done",
+            },
+          ],
+        })
+      ).tasks[0],
+    );
     await until(
       () => board.find(task.id)?.status === "in_review",
       "the task to report",
     );
-    const detail = board.detail(task.id)!;
-    const run = detail.runs.at(-1)!;
-    const session = world.host.store.get<{
-      task_id: string | null;
-      conversation_id: string | null;
-      project_id: string | null;
-      cwd: string;
-    }>(
+    const detail = expectPresent(board.detail(task.id));
+    const run = expectPresent(detail.runs.at(-1));
+    const session = world.host.store.readOne(
+      rowOf({
+        task_id: sqlNullableText,
+        conversation_id: sqlNullableText,
+        project_id: sqlNullableText,
+        cwd: sqlText,
+      }),
       "SELECT task_id, conversation_id, project_id, cwd FROM session WHERE id = ?",
       run.sessionId,
     );
@@ -576,29 +590,32 @@ describe("one agent as global Leader and task executor", () => {
     expect(
       world.host.store.value(
         "SELECT task_id FROM conversation WHERE id = ?",
-        session!.conversation_id!,
+        expectPresent(expectPresent(session).conversation_id),
       ),
     ).toBe(task.id);
     expect([doorSession, mainSession, secondSession]).not.toContain(
       run.sessionId,
     );
     expect(detail.workspace.mode).toBe("worktree");
-    expect(readFileSync(join(session!.cwd, "evidence.txt"), "utf8")).toBe(
-      "Worker change",
-    );
+    expect(
+      readFileSync(join(expectPresent(session).cwd, "evidence.txt"), "utf8"),
+    ).toBe("Worker change");
     // Global Leader stays in pure-dispatch mode without inspect_repository.
     expect(await askIn(world, doorId, "TOOLS")).not.toContain(
       "inspect_repository",
     );
     expect(detail.workspace.path).not.toBe(repo);
-    const runPrompt = model.prompts.filter((one) => one.run).at(-1)!.input;
+    const runPrompt = expectPresent(
+      model.prompts.filter((one) => one.run).at(-1),
+    ).input;
     for (const word of [
       CONVENTION,
       DOOR_ONLY,
       "[project tasks —",
       "[projects —",
-    ])
+    ]) {
       expect(runPrompt).not.toContain(word);
+    }
     expect(
       board
         .activity(task.id)
@@ -612,20 +629,23 @@ describe("one agent as global Leader and task executor", () => {
 
     // Stop and retry are the run's own: a run stopped is interrupted, and the task runs again
     // and reports.
-    const held = (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: main.id,
-        tasks: [
-          {
-            title: "Hold",
-            assignee: ada,
-            description:
-              "HOLDTASK REPORT in_review ROLES-REPORT-88 tried again",
-          },
-        ],
-      })
-    ).tasks[0]!;
-    const newest = () => board.detail(held.id)!.runs.at(-1)!;
+    const held = expectPresent(
+      (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: main.id,
+          tasks: [
+            {
+              title: "Hold",
+              assignee: ada,
+              description:
+                "HOLDTASK REPORT in_review ROLES-REPORT-88 tried again",
+            },
+          ],
+        })
+      ).tasks[0],
+    );
+    const newest = () =>
+      expectPresent(expectPresent(board.detail(held.id)).runs.at(-1));
     await until(() => newest().status === "running", "the run to be under way");
     await world.call("tasks", "interrupt", {
       taskId: held.id,
@@ -640,7 +660,7 @@ describe("one agent as global Leader and task executor", () => {
       () => board.find(held.id)?.status === "in_review",
       "the second run to report",
     );
-    expect(board.detail(held.id)!.runs).toHaveLength(2);
+    expect(expectPresent(board.detail(held.id)).runs).toHaveLength(2);
     expect(
       world.host.product.engine.timeline
         .after(main.id, 0)
@@ -653,7 +673,7 @@ describe("one agent as global Leader and task executor", () => {
     expect(chatPrompt()).not.toContain("[project tasks —");
     expect(chatPrompt()).not.toContain("ROLES-REPORT-77");
     await askIn(world, doorId, "RAW");
-    const doorAfter = chatPrompt().split("\n")[0]!;
+    const doorAfter = expectPresent(chatPrompt().split("\n")[0]);
     expect(doorAfter).toContain(`"${project.name}": 2 open`);
     expect(doorAfter).not.toContain("default runtime");
     expect(doorAfter).toContain("2 awaiting acceptance");
@@ -669,7 +689,7 @@ describe("one agent as global Leader and task executor", () => {
       }),
       "not_addressable_here",
     );
-  }, 60000);
+  }, 60_000);
 
   it("confines the global Leader's repository and task tools to the projects it manages, and gives a project's chats none of them", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
@@ -714,14 +734,14 @@ describe("one agent as global Leader and task executor", () => {
         chat.id,
         'CALL draft_task {"title":"local","goal":"check","acceptance":"done"}',
       ),
-    ).toMatch(/draft/i);
+    ).toMatch(/draft/iu);
 
     // The global Leader, in the chat that is its door: pure-dispatch mode without inspect_repository,
     // lists active projects and directories, and accesses projectless tasks while refusing archived projects.
     const { globalLeader } = await world.call<
       ConversationResults["ensureGlobalLeader"]
     >("conversations", "ensureGlobalLeader", { agentId: ada });
-    await world.follow("conversations." + globalLeader.conversationId);
+    await world.follow(`conversations.${globalLeader.conversationId}`);
     const door = globalLeader.conversationId;
     expect(await askIn(world, door, "TOOLS")).not.toContain(
       "inspect_repository",
@@ -737,12 +757,14 @@ describe("one agent as global Leader and task executor", () => {
     expect(listedProjects).not.toContain(p.id);
 
     // A project put away is none of the door's to touch: archived tasks return an explicit archived error.
-    const other = (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        projectId: q.id,
-        tasks: [{ title: "private", assignee: ada, status: "backlog" }],
-      })
-    ).tasks[0]!;
+    const other = expectPresent(
+      (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: q.id,
+          tasks: [{ title: "private", assignee: ada, status: "backlog" }],
+        })
+      ).tasks[0],
+    );
     await world.call("projects", "update", {
       projectId: q.id,
       archived: true,
@@ -771,7 +793,7 @@ describe("one agent as global Leader and task executor", () => {
         `CALL request_agent {"project":"${q.id}","agent":"${ada}","kind":"consult","text":"test"}`,
       ),
     ).toContain("only the global Leader asks");
-  }, 60000);
+  }, 60_000);
 
   it("tells each kind of chat what its agent is, and restricts only the global Leader's door", async () => {
     const opened: { cwd: string; system: string; options: SessionOptions }[] =
@@ -787,7 +809,7 @@ describe("one agent as global Leader and task executor", () => {
           options,
           system: options.appendSystemPrompt ?? "",
         });
-        return await base.session(installation, options, context);
+        return base.session(installation, options, context);
       },
     };
     world = await World.start({ runtimes: registryOf(recording) });
@@ -805,22 +827,24 @@ describe("one agent as global Leader and task executor", () => {
     //    with the ordinary run of the tools — no Leader's restrictions, no Leader's standing.
     const projectChat = await world.workerChat(project.id, ada);
     await askIn(world, projectChat.id, "hello project");
-    const projectSystem = opened.at(-1)!.system;
+    const projectSystem = expectPresent(opened.at(-1)).system;
     expect(projectSystem).toContain(
       "You are an agent working in this project; the global Leader coordinates projects.",
     );
     expect(projectSystem).not.toContain("Never edit or run commands");
-    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    expect(expectPresent(opened.at(-1)).options.launchArgs).toBeUndefined();
     expect(projectSystem).not.toContain("dispatch a Worker via draft_task");
 
     // 2. Another agent's own chat in the same project: the same standing, the same freedom.
     const workerChat = await world.workerChat(project.id, cal);
     await askIn(world, workerChat.id, "hello worker");
-    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
-    expect(opened.at(-1)!.system).toContain(
+    expect(expectPresent(opened.at(-1)).options.launchArgs).toBeUndefined();
+    expect(expectPresent(opened.at(-1)).system).toContain(
       "You are an agent working in this project; the global Leader coordinates projects.",
     );
-    expect(opened.at(-1)!.system).not.toContain("Never edit or run commands");
+    expect(expectPresent(opened.at(-1)).system).not.toContain(
+      "Never edit or run commands",
+    );
 
     // 3. A historical topic: the agent was named, and the project has no Leader of its own.
     //    Multi-member project topics include the @Name guidance only once (no duplicate wording).
@@ -828,13 +852,13 @@ describe("one agent as global Leader and task executor", () => {
     const dee = (await world.agent("Dee")).id;
     await askIn(world, history.id, "hello topic", [ada]);
     await askIn(world, history.id, "hello topic again", [dee]);
-    const topicSystem = opened.at(-1)!.system;
+    const topicSystem = expectPresent(opened.at(-1)).system;
     expect(topicSystem).toContain("The project has no Leader of its own");
     expect(
-      topicSystem.match(/start a line of your reply with @/g),
+      topicSystem.match(/start a line of your reply with @/gu),
     ).toHaveLength(1);
     expect(topicSystem).not.toContain('scope "leading"');
-    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    expect(expectPresent(opened.at(-1)).options.launchArgs).toBeUndefined();
 
     // 4. The global Leader's door chat: pure-dispatch role, progressive disclosure, and
     //    static leader.instructions via appendSystemPrompt (reloaded on idle release).
@@ -846,7 +870,7 @@ describe("one agent as global Leader and task executor", () => {
       instructions: "CUSTOM-LEADER-RULE-V1",
     });
     await askIn(world, globalLeader.conversationId, "hello global leader");
-    const globalLeaderSystem = opened.at(-1)!.system;
+    const globalLeaderSystem = expectPresent(opened.at(-1)).system;
     expect(globalLeaderSystem).toContain(
       "You are the global Leader across projects.",
     );
@@ -857,7 +881,7 @@ describe("one agent as global Leader and task executor", () => {
     expect(globalLeaderSystem).toContain("CUSTOM-LEADER-RULE-V1");
     expect(globalLeaderSystem).not.toContain("inspect_repository");
     expect(globalLeaderSystem).not.toContain("even if only one exists");
-    const door = opened.at(-1)!.options;
+    const door = expectPresent(opened.at(-1)).options;
     expect(door.launchArgs).toContain("--restricted");
     expect(door.disallowedTools).toEqual(
       expect.arrayContaining(["Bash", "Read", "Edit", "Write", "Agent"]),
@@ -870,8 +894,12 @@ describe("one agent as global Leader and task executor", () => {
     });
     await askIn(world, globalLeader.conversationId, "hello after update");
     expect(opened.length).toBeGreaterThan(opensBeforeUpdate);
-    expect(opened.at(-1)!.system).toContain("CUSTOM-LEADER-RULE-V2");
-    expect(opened.at(-1)!.system).not.toContain("CUSTOM-LEADER-RULE-V1");
+    expect(expectPresent(opened.at(-1)).system).toContain(
+      "CUSTOM-LEADER-RULE-V2",
+    );
+    expect(expectPresent(opened.at(-1)).system).not.toContain(
+      "CUSTOM-LEADER-RULE-V1",
+    );
 
     // 5. An ordinary free chat (not the door): neither the standing nor the restrictions.
     const { conversation: freeChat } = await world.call<{
@@ -879,12 +907,12 @@ describe("one agent as global Leader and task executor", () => {
     }>("conversations", "create", { agentIds: [cal] });
     world.client.wire.subscribe(`conversations.${freeChat.id}`);
     await askIn(world, freeChat.id, "hello free chat");
-    const freeSystem = opened.at(-1)!.system;
+    const freeSystem = expectPresent(opened.at(-1)).system;
     expect(freeSystem).not.toContain("global Leader across projects");
     expect(freeSystem).not.toContain("CUSTOM-LEADER-RULE");
     expect(freeSystem).not.toContain('scope "leading"');
-    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    expect(expectPresent(opened.at(-1)).options.launchArgs).toBeUndefined();
     expect(globalLeaderSystem).toContain("Use request_agent with `project`");
     expect(globalLeaderSystem).toContain("list_host_runtimes");
-  }, 60000);
+  }, 60_000);
 });

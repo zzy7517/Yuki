@@ -1,3 +1,5 @@
+import { MemoryLogSource } from "../src/memory/log-source";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentResults,
   ConversationResults,
@@ -66,7 +68,7 @@ function makeRepoWithRemote(
 
 afterEach(() => {
   while (dirs.length > 0) {
-    rmSync(dirs.pop()!, { recursive: true, force: true });
+    rmSync(expectPresent(dirs.pop()), { recursive: true, force: true });
   }
 });
 
@@ -123,13 +125,15 @@ describe("Lane 3 architecture & smell regressions", () => {
       });
       await world.settled(
         openedChat.conversation.id,
-        sent.replies[0]!.id,
+        expectPresent(sent.replies[0]).id,
         "done",
       );
 
       // 3. Discovery eligibility and machine formatting handle Git projects accurately
       const primaryId =
-        section<MachineView[]>(world.client, "machines", "list")?.[0]!.id ?? "";
+        expectPresent(
+          section<MachineView[]>(world.client, "machines", "list")?.[0],
+        ).id ?? "";
       const gitRecord = new Projects(world.host.store).require(
         first.project.id,
       );
@@ -163,8 +167,8 @@ describe("Lane 3 architecture & smell regressions", () => {
           tasks: [{ title: "Git task", assignee: ada.id }],
         },
       );
-      expect(createdTask.tasks[0]!.directoryIds).toEqual([
-        first.project.checkouts![0]!.directory.id,
+      expect(expectPresent(createdTask.tasks[0]).directoryIds).toEqual([
+        expectPresent(expectPresent(first.project.checkouts)[0]).directory.id,
       ]);
       const scanned = await world.call<WorkspacesScanResult>(
         "workspaces",
@@ -199,7 +203,7 @@ describe("Lane 3 architecture & smell regressions", () => {
       await refused(
         world.call("projects", "unbindCheckout", {
           projectId: first.project.id,
-          repoId: first.project.repos![0]!.id,
+          repoId: expectPresent(expectPresent(first.project.repos)[0]).id,
         }),
         "directory_in_use",
       );
@@ -223,7 +227,7 @@ describe("Lane 3 architecture & smell regressions", () => {
 
       // Cancel backlog task, archive project (which pauses the active schedule!), then soft-delete
       await world.call("tasks", "update", {
-        taskId: createdTask.tasks[0]!.id,
+        taskId: expectPresent(createdTask.tasks[0]).id,
         status: "cancelled",
       });
       await world.call("projects", "update", {
@@ -304,7 +308,9 @@ describe("Lane 3 architecture & smell regressions", () => {
       ).toBe(ada.id);
 
       // 2. project_machine_config.default_agent_id was cleared to null
-      const updatedProject = world.projects().find((p) => p.id === project.id)!;
+      const updatedProject = expectPresent(
+        world.projects().find((p) => p.id === project.id),
+      );
       expect(updatedProject.machineConfigs?.[0]?.defaultAgentId).toBeNull();
 
       // 3. Schedule assigned to Ada was paused with explanatory lastError
@@ -330,11 +336,9 @@ describe("Lane 3 architecture & smell regressions", () => {
       runtimes: registryOf(CLAUDE),
     });
     try {
-      const primary = section<MachineView[]>(
-        world.client,
-        "machines",
-        "list",
-      )?.[0]!;
+      const primary = expectPresent(
+        section<MachineView[]>(world.client, "machines", "list")?.[0],
+      );
       const service = new RustAccelerationService({
         dataDir: world.dataDir,
         primary: {
@@ -486,9 +490,11 @@ describe("Lane 3 architecture & smell regressions", () => {
           tasks: [{ title: "Queue bound task", assignee: ada.id }],
         },
       );
-      const task = created.tasks[0]!;
-      const execChatId = world.host.product.tasks.board.detail(task.id)!
-        .executionConversationId!;
+      const task = expectPresent(created.tasks[0]);
+      const execChatId = expectPresent(
+        expectPresent(world.host.product.tasks.board.detail(task.id))
+          .executionConversationId,
+      );
       const lane = { taskId: task.id, agentId: null };
 
       const m1 = timeline.append({
@@ -558,9 +564,11 @@ describe("Lane 3 architecture & smell regressions", () => {
           tasks: [{ title: "Archivable task", assignee: ada.id }],
         },
       );
-      const task = created.tasks[0]!;
-      const detail = world.host.product.tasks.board.detail(task.id)!;
-      const execChatId = detail.executionConversationId!;
+      const task = expectPresent(created.tasks[0]);
+      const detail = expectPresent(
+        world.host.product.tasks.board.detail(task.id),
+      );
+      const execChatId = expectPresent(detail.executionConversationId);
       expect(execChatId).toBeTruthy();
 
       world.host.product.engine.timeline.append({
@@ -579,13 +587,16 @@ describe("Lane 3 architecture & smell regressions", () => {
           conversationScope: (c: { projectId: string }) =>
             `project:${c.projectId}`,
           taskScope: (t: { projectId: string | null; archived: number }) =>
-            t.archived === 1 || !t.projectId
+            t.archived === 1 || t.projectId === null || t.projectId === ""
               ? undefined
               : `project:${t.projectId}`,
         };
-        memStore.syncFromHost(world.host.store.db, resolvers);
+        memStore.syncFromHost(
+          new MemoryLogSource(world.host.store.db),
+          resolvers,
+        );
         expect(
-          memStore
+          memStore.history
             .listSessions([`project:${project.id}`])
             .some((s) => s.id === `conv:${execChatId}`),
         ).toBe(true);
@@ -597,9 +608,12 @@ describe("Lane 3 architecture & smell regressions", () => {
         });
         await world.call("tasks", "archive", { taskId: task.id });
 
-        memStore.syncFromHost(world.host.store.db, resolvers);
+        memStore.syncFromHost(
+          new MemoryLogSource(world.host.store.db),
+          resolvers,
+        );
         expect(
-          memStore
+          memStore.history
             .listSessions([`project:${project.id}`])
             .some((s) => s.id === `conv:${execChatId}`),
         ).toBe(false);
@@ -638,13 +652,15 @@ describe("Lane 3 architecture & smell regressions", () => {
         "createGit",
         { repos: [{ remoteUrl: "https://127.0.0.1:1/org/private-repo.git" }] },
       );
-      const repoId = project.repos![0]!.id;
+      const repoId = expectPresent(expectPresent(project.repos)[0]).id;
 
       let sshGitInvoked = false;
       const origProgram = lab.world.host.ssh.program.bind(lab.world.host.ssh);
       lab.world.host.ssh.program = ((machineId: string) => {
         const prog = origProgram(machineId);
-        if (!prog || machineId !== added.host.machineId) return prog;
+        if (!prog || machineId !== added.host.machineId) {
+          return prog;
+        }
         return new Proxy(prog, {
           get(target, prop) {
             if (prop === "request") {
@@ -653,8 +669,10 @@ describe("Lane 3 architecture & smell regressions", () => {
                 params: unknown,
                 timeout?: number,
               ) => {
-                if (method === "git.run") sshGitInvoked = true;
-                return await (
+                if (method === "git.run") {
+                  sshGitInvoked = true;
+                }
+                return (
                   target.request as (
                     m: string,
                     p: unknown,

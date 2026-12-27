@@ -83,7 +83,7 @@ function timings() {
     /** The new host (or the old one, put back), from its start to saying it is ready. */
     readyMs: 120_000,
     /** How long `/up` has to go on answering. */
-    holdMs: Number.isFinite(over) && over > 0 ? over : 5_000,
+    holdMs: Number.isFinite(over) && over > 0 ? over : 5000,
     pollMs: 500,
     /** Putting a commit back's dependencies in place. */
     installMs: 900_000,
@@ -94,7 +94,7 @@ function timings() {
     crashWindowMs: envMs("YUKI_SUPERVISOR_CRASH_WINDOW_MS", 60_000),
     crashLimit: envCount("YUKI_SUPERVISOR_CRASH_LIMIT", 3),
     /** Exponential backoff bounds for restarting a crashed host. */
-    restartBaseMs: envMs("YUKI_SUPERVISOR_RESTART_BASE_MS", 1_000),
+    restartBaseMs: envMs("YUKI_SUPERVISOR_RESTART_BASE_MS", 1000),
     restartMaxMs: envMs("YUKI_SUPERVISOR_RESTART_MAX_MS", 15_000),
     autoRestart: process.env.YUKI_SUPERVISOR_AUTO_RESTART !== "0",
   };
@@ -115,8 +115,9 @@ const root = resolve(hostDir, "..", "..");
 /** Where the host keeps everything, as its own flag says; `~/.yuki` as it does by default. */
 function dataDirOf(args) {
   const at = args.indexOf("--data-dir");
-  if (at >= 0 && args[at + 1] !== undefined && !args[at + 1].startsWith("-"))
+  if (at >= 0 && args[at + 1] !== undefined && !args[at + 1].startsWith("-")) {
     return resolve(args[at + 1]);
+  }
   const equals = args.find((arg) => arg.startsWith("--data-dir="));
   return equals
     ? resolve(equals.slice("--data-dir=".length))
@@ -132,12 +133,13 @@ const pnpm = process.env.YUKI_PNPM || process.env.npm_execpath || "pnpm";
  * this Node; a bare name on Windows is a `.cmd`, which only a shell runs.
  */
 function pnpmCommand(named) {
-  if (/\.[cm]?js$/i.test(named))
+  if (/\.[cm]?js$/iu.test(named)) {
     return { program: process.execPath, before: [named], shell: false };
+  }
   return {
     program: named,
     before: [],
-    shell: process.platform === "win32" && !/[\\/]/.test(named),
+    shell: process.platform === "win32" && !/[\\/]/u.test(named),
   };
 }
 const runsPnpm = pnpmCommand(pnpm);
@@ -154,8 +156,9 @@ function say(line) {
 }
 
 // After a hang-up that was held the terminal may be gone: a write to it must not end the update.
-for (const stream of [process.stdout, process.stderr])
+for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", () => undefined);
+}
 
 /* ------------------------------------------------------------------ the status file */
 
@@ -188,8 +191,12 @@ function statusOf(dataDir) {
   let claimed = false;
   const syncAndCanWrite = () => {
     const onDisk = readStatus(dataDir);
-    if (onDisk === undefined) return true;
-    if (status?.id !== undefined && onDisk.id !== status.id) return false;
+    if (onDisk === undefined) {
+      return true;
+    }
+    if (status?.id !== undefined && onDisk.id !== status.id) {
+      return false;
+    }
     if (!claimed) {
       // Pick up any final lines the host flushed between opening the handle and hand-off.
       if (onDisk.id === status?.id && Array.isArray(onDisk.log)) {
@@ -206,7 +213,9 @@ function statusOf(dataDir) {
       return status?.id;
     },
     phase(phase) {
-      if (!syncAndCanWrite()) return;
+      if (!syncAndCanWrite()) {
+        return;
+      }
       status = {
         ...status,
         state: "running",
@@ -220,13 +229,17 @@ function statusOf(dataDir) {
       writeStatus(dataDir, status);
     },
     log(line) {
-      if (!syncAndCanWrite()) return;
+      if (!syncAndCanWrite()) {
+        return;
+      }
       log = [...log, line.slice(0, 400)].slice(-LOG_LINES);
       status = { ...status, owner: "supervisor", pid: process.pid, log };
       writeStatus(dataDir, status);
     },
     finish(state, error) {
-      if (!syncAndCanWrite()) return;
+      if (!syncAndCanWrite()) {
+        return;
+      }
       status = {
         ...status,
         state,
@@ -256,7 +269,7 @@ async function backupDatabase(dataDir, id) {
   // host that did not stop cleanly is read whole so.
   const db = new DatabaseSync(source);
   try {
-    db.exec(`VACUUM INTO '${path.replace(/'/g, "''")}'`);
+    db.exec(`VACUUM INTO '${path.replaceAll("'", "''")}'`);
   } finally {
     db.close();
   }
@@ -278,8 +291,9 @@ async function backupDatabase(dataDir, id) {
       at: statSync(join(dir, name)).mtimeMs,
     }))
     .sort((a, b) => b.at - a.at)
-    .slice(TIME.backups))
+    .slice(TIME.backups)) {
     rmSync(old.path, { force: true });
+  }
   return path;
 }
 
@@ -287,8 +301,9 @@ async function backupDatabase(dataDir, id) {
 function restoreDatabase(dataDir, backup) {
   const source = join(dataDir, "yuki.sqlite");
   copyFileSync(backup, source);
-  for (const suffix of ["-wal", "-shm"])
+  for (const suffix of ["-wal", "-shm"]) {
     rmSync(`${source}${suffix}`, { force: true });
+  }
 }
 
 /* ------------------------------------------------------------------ the builds */
@@ -298,7 +313,9 @@ function swapIn(dir) {
   const next = join(dir, NEXT);
   const prev = join(dir, PREV);
   const names = readdirSync(next).filter((name) => !name.startsWith("."));
-  if (names.length === 0) throw new Error(`nothing was built into ${next}`);
+  if (names.length === 0) {
+    throw new Error(`nothing was built into ${next}`);
+  }
   rmSync(prev, { recursive: true, force: true });
   mkdirSync(prev, { recursive: true });
   const kept = [];
@@ -316,13 +333,18 @@ function swapIn(dir) {
 /** Puts back what `swapIn` replaced in `dir`, and takes the new away. Nothing where none was swapped. */
 function swapBack(dir) {
   const prev = join(dir, PREV);
-  if (!existsSync(join(prev, MANIFEST))) return;
+  if (!existsSync(join(prev, MANIFEST))) {
+    return;
+  }
   const { names, kept } = JSON.parse(
     readFileSync(join(prev, MANIFEST), "utf8"),
   );
-  for (const name of names)
+  for (const name of names) {
     rmSync(join(dir, name), { recursive: true, force: true });
-  for (const name of kept) renameSync(join(prev, name), join(dir, name));
+  }
+  for (const name of kept) {
+    renameSync(join(prev, name), join(dir, name));
+  }
   rmSync(prev, { recursive: true, force: true });
 }
 
@@ -345,14 +367,17 @@ function run(program, args, options) {
     let held = "";
     const give = (chunk) => {
       held += chunk.toString("utf8");
-      const lines = held.split(/\r?\n/);
+      const lines = held.split(/\r?\n/u);
       held = lines.pop() ?? "";
-      for (const line of lines)
+      for (const line of lines) {
         if (line.trim() !== "") options.line?.(line.slice(0, 400));
+      }
     };
     child.stdout.on("data", give);
     child.stderr.on("data", give);
-    const timer = setTimeout(() => child.kill("SIGKILL"), options.ms);
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, options.ms);
     child.once("error", (error) => {
       clearTimeout(timer);
       resolvePromise({ code: 127, error: error.message });
@@ -368,7 +393,7 @@ function run(program, args, options) {
 
 const token = randomBytes(24).toString("hex");
 const authorized = (request) => {
-  const given = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+  const given = request.headers.authorization?.replace(/^Bearer /u, "") ?? "";
   const wanted = Buffer.from(token);
   const have = Buffer.from(given);
   return have.length === wanted.length && timingSafeEqual(have, wanted);
@@ -396,8 +421,9 @@ let crashes = [];
 let respawnTimer;
 
 function sayHeld(name) {
-  if (heldSignals++ === 0)
+  if (heldSignals++ === 0) {
     say(`a restart is under way: ${name} is held until the host is back`);
+  }
 }
 
 const alive = (pid) => {
@@ -415,7 +441,9 @@ const alive = (pid) => {
  * but an end, and not where the host has not said which process it is.
  */
 function askHost(signal) {
-  if (process.platform === "win32" || hostPid === undefined) return false;
+  if (process.platform === "win32" || hostPid === undefined) {
+    return false;
+  }
   try {
     process.kill(hostPid, signal);
     return true;
@@ -431,18 +459,24 @@ function askHost(signal) {
  * on to hand one on.
  */
 function stopSignal() {
-  if (askHost("SIGINT")) return;
+  if (askHost("SIGINT")) {
+    return;
+  }
   if (
     child !== undefined &&
     child.exitCode === null &&
     child.signalCode === null
-  )
+  ) {
     child.kill("SIGINT");
+  }
 }
 
 for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(name, () => {
-    if (held) return sayHeld(name);
+    if (held) {
+      sayHeld(name);
+      return;
+    }
     stopping = true;
     if (respawnTimer !== undefined) {
       clearTimeout(respawnTimer);
@@ -450,7 +484,9 @@ for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       process.exit(0);
     }
     // No host and no restart under way: nothing is left to stop, and nothing would end this.
-    if (child === undefined) process.exit(0);
+    if (child === undefined) {
+      process.exit(0);
+    }
     // A signal sent to this process alone (a `kill`, a process manager) is the host's too; one
     // from the terminal reached the foreground group already, and the host hears a second as
     // nothing (pnpm gives each script it runs a group of its own, and hands the signal on).
@@ -499,12 +535,15 @@ function startHost() {
   });
   started.once("exit", (code, signal) => {
     child = undefined;
-    if (restarting !== undefined) return;
+    if (restarting !== undefined) {
+      return;
+    }
     const status = readStatus(dataDir);
-    if (status?.state === "running")
+    if (status?.state === "running") {
       say(
         `the host ended during an update (${status.phase}): say "pnpm start" again to run what is on disk, and check for updates once it is up`,
       );
+    }
     const exitCode = code ?? (signal === null ? 1 : 128);
     const crashed =
       !stopping &&
@@ -535,7 +574,9 @@ function startHost() {
       );
       respawnTimer = setTimeout(() => {
         respawnTimer = undefined;
-        if (stopping || restarting !== undefined) return;
+        if (stopping || restarting !== undefined) {
+          return;
+        }
         startHost();
       }, delay);
     };
@@ -556,7 +597,7 @@ function startHost() {
 async function up(port) {
   try {
     const answer = await fetch(`http://127.0.0.1:${port}/up`, {
-      signal: AbortSignal.timeout(2_000),
+      signal: AbortSignal.timeout(2000),
     });
     return answer.ok;
   } catch {
@@ -569,12 +610,16 @@ function ready(started, ms) {
   return new Promise((resolvePromise, reject) => {
     let finished = false;
     const timer = setTimeout(() => {
-      if (finished) return;
+      if (finished) {
+        return;
+      }
       finished = true;
       reject(new Error("the host did not say it was ready in time"));
     }, ms);
     started.once("exit", (code, signal) => {
-      if (finished) return;
+      if (finished) {
+        return;
+      }
       finished = true;
       clearTimeout(timer);
       reject(
@@ -584,7 +629,9 @@ function ready(started, ms) {
       );
     });
     const look = setInterval(() => {
-      if (told === undefined || finished) return;
+      if (told === undefined || finished) {
+        return;
+      }
       finished = true;
       clearTimeout(timer);
       clearInterval(look);
@@ -603,46 +650,62 @@ async function hostEndedAfterProbeFailure(started, pid, graceMs = 250) {
     started.exitCode !== null ||
     started.signalCode !== null ||
     (pid !== undefined && !alive(pid));
-  if (gone()) return true;
-  return await new Promise((resolvePromise) => {
+  if (gone()) {
+    return true;
+  }
+  return new Promise((resolvePromise) => {
     let settled = false;
     const finish = (ended) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       clearInterval(poll);
       started.off("exit", onExit);
       resolvePromise(ended);
     };
-    const onExit = () => finish(true);
+    const onExit = () => {
+      finish(true);
+    };
     started.once("exit", onExit);
     const poll = setInterval(() => {
-      if (gone()) finish(true);
+      if (gone()) {
+        finish(true);
+      }
     }, 20);
-    const timer = setTimeout(() => finish(gone()), graceMs);
+    const timer = setTimeout(() => {
+      finish(gone());
+    }, graceMs);
   });
 }
 
 /** Whether the host under way goes on answering `/up` for the hold, as the commit asked for. */
 async function verifies(commit) {
-  if (told === undefined) return "it never said it was ready";
-  if (told.commit !== commit)
+  if (told === undefined) {
+    return "it never said it was ready";
+  }
+  if (told.commit !== commit) {
     return `it says it runs ${short(told.commit)} and not ${short(commit)}`;
+  }
   const until = Date.now() + TIME.holdMs;
   for (;;) {
     const started = child;
     const pid = hostPid;
-    if (started === undefined || (pid !== undefined && !alive(pid)))
+    if (started === undefined || (pid !== undefined && !alive(pid))) {
       return "it ended as it was checked";
+    }
     if (!(await up(told.port))) {
       return (await hostEndedAfterProbeFailure(started, pid))
         ? "it ended as it was checked"
         : "it stopped answering /up";
     }
-    if (Date.now() >= until) return undefined;
-    await new Promise((resolvePromise) =>
-      setTimeout(resolvePromise, TIME.pollMs),
-    );
+    if (Date.now() >= until) {
+      return undefined;
+    }
+    await new Promise((resolvePromise) => {
+      setTimeout(resolvePromise, TIME.pollMs);
+    });
   }
 }
 
@@ -661,7 +724,10 @@ function stopHost() {
       started.signalCode !== null) &&
     (pid === undefined || !alive(pid));
   return new Promise((resolvePromise) => {
-    if (gone()) return resolvePromise();
+    if (gone()) {
+      resolvePromise();
+      return;
+    }
     askHost("SIGTERM");
     started?.kill("SIGTERM");
     const until = Date.now() + TIME.stopMs;
@@ -672,7 +738,9 @@ function stopHost() {
         resolvePromise();
         return;
       }
-      if (killed || Date.now() < until) return;
+      if (killed || Date.now() < until) {
+        return;
+      }
       killed = true;
       say("the host did not stop when asked: ending it");
       askHost("SIGKILL");
@@ -688,14 +756,19 @@ function stopHost() {
  */
 function awaitOldHost() {
   const started = child;
-  if (started === undefined) return stopHost();
+  if (started === undefined) {
+    return stopHost();
+  }
   return new Promise((resolvePromise) => {
     const settled = () => stopHost().then(resolvePromise, resolvePromise);
-    if (started.exitCode !== null || started.signalCode !== null)
+    if (started.exitCode !== null || started.signalCode !== null) {
       return settled();
+    }
     started.once("exit", settled);
     setTimeout(() => {
-      if (child !== started) return;
+      if (child !== started) {
+        return;
+      }
       say("the old host did not stop for the restart: stopping it");
       settled();
     }, TIME.exitMs).unref();
@@ -760,8 +833,12 @@ async function restart(request) {
       await ready(started, TIME.readyMs);
       status.phase("verifying");
       why = await verifies(request.to);
-      if (why !== undefined) throw new Error(why);
-      for (const dir of request.swaps) swapDone(dir);
+      if (why !== undefined) {
+        throw new Error(why);
+      }
+      for (const dir of request.swaps) {
+        swapDone(dir);
+      }
       status.finish("done");
       log(`update done: Yuki is on ${short(request.to)}`);
       return;
@@ -776,15 +853,18 @@ async function restart(request) {
       log(`${why}; going back to ${short(request.from)}`);
       status.phase("rolling-back");
       await stopHost();
-      if (swapped) for (const dir of request.swaps) swapBack(dir);
+      if (swapped) {
+        for (const dir of request.swaps) swapBack(dir);
+      }
       const back = await run("git", ["reset", "--keep", request.from], {
         cwd: request.root,
         ms: TIME.gitMs,
       });
-      if (back.code !== 0)
+      if (back.code !== 0) {
         throw new Error(
           `git could not put the checkout back on ${short(request.from)} (exit ${back.code}${back.error ? `: ${back.error}` : ""})`,
         );
+      }
       const installed = await run(
         runsPnpm.program,
         [...runsPnpm.before, "install", "--frozen-lockfile"],
@@ -792,23 +872,29 @@ async function restart(request) {
           cwd: request.root,
           ms: TIME.installMs,
           env: { CI: "true" },
-          line: (line) => log(`  ${line}`),
+          line: (line) => {
+            log(`  ${line}`);
+          },
           shell: runsPnpm.shell,
         },
       );
-      if (installed.code !== 0)
+      if (installed.code !== 0) {
         throw new Error(
           `the dependencies of ${short(request.from)} were not installed again (exit ${installed.code})`,
         );
-      if (backup !== undefined) restoreDatabase(dataDir, backup);
+      }
+      if (backup !== undefined) {
+        restoreDatabase(dataDir, backup);
+      }
       log(
         `the checkout and the data are back on ${short(request.from)}; starting the old host`,
       );
       const started = startHost();
       await ready(started, TIME.readyMs);
       const wrong = await verifies(request.from);
-      if (wrong !== undefined)
+      if (wrong !== undefined) {
         throw new Error(`the old host did not hold either: ${wrong}`);
+      }
       status.finish(
         "rolled-back",
         `${why}; the checkout and the data are back on ${short(request.from)}`,
@@ -847,7 +933,9 @@ const server = createServer(async (request, response) => {
     return;
   }
   let body = "";
-  for await (const part of request) body += part;
+  for await (const part of request) {
+    body += part;
+  }
   let said;
   try {
     said = JSON.parse(body);
@@ -857,7 +945,9 @@ const server = createServer(async (request, response) => {
   }
   if (path === "/hello") {
     // Which process the host is, said as it began: what a stop asks.
-    if (Number.isInteger(said?.pid) && said.pid > 0) hostPid = said.pid;
+    if (Number.isInteger(said?.pid) && said.pid > 0) {
+      hostPid = said.pid;
+    }
     response.writeHead(204).end();
     return;
   }
@@ -901,7 +991,9 @@ const server = createServer(async (request, response) => {
 });
 
 const port = await new Promise((resolvePromise) => {
-  server.listen(0, "127.0.0.1", () => resolvePromise(server.address().port));
+  server.listen(0, "127.0.0.1", () => {
+    resolvePromise(server.address().port);
+  });
 });
 
 startHost();

@@ -2,6 +2,7 @@
  * The database and its migrations (`db.ts`): brought up to date once, in order, and never under
  * a migration that changed after it was applied.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -9,13 +10,21 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { fileURLToPath } from "node:url";
-import { Store } from "../src/store";
+import {
+  rowOf,
+  sqlLiteral,
+  sqlNullableText,
+  sqlNumber,
+  sqlText,
+  Store,
+} from "@yuki/host-core/store";
 
 /** A directory of migrations, written as files the way they are kept. */
 function migrations(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "yuki-migrations-"));
-  for (const [name, sql] of Object.entries(files))
+  for (const [name, sql] of Object.entries(files)) {
     writeFileSync(join(dir, name), sql);
+  }
   return dir;
 }
 
@@ -30,7 +39,9 @@ const shipped = loadMigrations(shippedDir);
 /** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
 function at(id: string): number {
   const index = shipped.findIndex((one) => one.id === id);
-  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  if (index < 0) {
+    throw new Error(`${shippedDir}: no migration ${id}`);
+  }
   return index;
 }
 
@@ -40,8 +51,12 @@ describe("migrations", () => {
     (build) => {
       const db = openDatabase(":memory:");
       try {
-        const artifacts = shipped[at("0074-interactive-artifacts")]!;
-        const history = shipped[at("0075-message-history-revisions")]!;
+        const artifacts = expectPresent(
+          shipped[at("0074-interactive-artifacts")],
+        );
+        const history = expectPresent(
+          shipped[at("0075-message-history-revisions")],
+        );
         applyMigrations(db, shipped.slice(0, at(artifacts.id)));
         if (build === "preview") {
           applyMigrations(db, [
@@ -60,8 +75,8 @@ describe("migrations", () => {
           db.prepare("SELECT revision FROM message_history_watermark").get(),
         ).toEqual({ revision: build === "preview" ? 42 : 0 });
         expect(() =>
-          applyMigrations(db, [{ ...history, sql: history.sql + " " }]),
-        ).toThrow(/changed after it was applied/);
+          applyMigrations(db, [{ ...history, sql: `${history.sql} ` }]),
+        ).toThrow(/changed after it was applied/u);
       } finally {
         db.close();
       }
@@ -74,7 +89,9 @@ describe("migrations", () => {
       const db = openDatabase(":memory:");
       try {
         const leader = at("0073-leader-facts-cursor");
-        const interactive = shipped[at("0074-interactive-artifacts")]!;
+        const interactive = expectPresent(
+          shipped[at("0074-interactive-artifacts")],
+        );
         applyMigrations(db, shipped.slice(0, leader));
         db.exec(`
           INSERT INTO artifact (id,title,kind,created_by_kind,created_at,updated_at)
@@ -87,7 +104,7 @@ describe("migrations", () => {
             { ...interactive, id: "0073-interactive-artifacts" },
           ]);
         } else {
-          applyMigrations(db, [shipped[leader]!]);
+          applyMigrations(db, [expectPresent(shipped[leader])]);
         }
         const target = shipped.slice(0, at(interactive.id) + 1);
         expect(applyMigrations(db, target)).toEqual([
@@ -107,8 +124,8 @@ describe("migrations", () => {
           capabilities: "[]",
         });
         expect(() =>
-          applyMigrations(db, [{ ...interactive, sql: interactive.sql + " " }]),
-        ).toThrow(/changed after it was applied/);
+          applyMigrations(db, [{ ...interactive, sql: `${interactive.sql} ` }]),
+        ).toThrow(/changed after it was applied/u);
       } finally {
         db.close();
       }
@@ -128,13 +145,13 @@ describe("migrations", () => {
         "0010-ten",
       ]);
       writeFileSync(join(dir, "notes.txt"), "");
-      expect(() => loadMigrations(dir)).toThrow(/not a migration: notes\.txt/);
+      expect(() => loadMigrations(dir)).toThrow(/not a migration: notes\.txt/u);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
     const twice = migrations({ "0001-a.sql": "", "0001-b.sql": "" });
     try {
-      expect(() => loadMigrations(twice)).toThrow(/claim one number/);
+      expect(() => loadMigrations(twice)).toThrow(/claim one number/u);
     } finally {
       rmSync(twice, { recursive: true, force: true });
     }
@@ -172,7 +189,7 @@ describe("migrations", () => {
         "0002-second",
       ]);
       expect((kept[0] as { checksum: string }).checksum).toMatch(
-        /^[0-9a-f]{64}$/,
+        /^[0-9a-f]{64}$/u,
       );
       expect(db.prepare("SELECT id FROM a").all()).toEqual([{ id: "one" }]);
     } finally {
@@ -190,7 +207,7 @@ describe("migrations", () => {
         "CREATE TABLE a (id INTEGER);",
       );
       expect(() => applyMigrations(db, loadMigrations(dir))).toThrow(
-        /0001-first changed after it was applied/,
+        /0001-first changed after it was applied/u,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -205,7 +222,7 @@ describe("migrations", () => {
     try {
       const db = openDatabase(":memory:");
       expect(() => applyMigrations(db, loadMigrations(dir))).toThrow(
-        /0002-broken: /,
+        /0002-broken: /u,
       );
       // The one before it was applied on its own, and stays; the broken one left nothing.
       expect(
@@ -225,7 +242,7 @@ describe("migrations", () => {
     try {
       const db = openDatabase(":memory:");
       expect(() => applyMigrations(db, loadMigrations(dir))).toThrow(
-        /0002-broken: /,
+        /0002-broken: /u,
       );
       expect(db.prepare("SELECT id FROM schema_migration").all()).toEqual([
         { id: "0001-first" },
@@ -243,10 +260,11 @@ describe("migrations", () => {
     db.prepare(
       "INSERT INTO machine (id, kind, name, created_at) VALUES ('m1', 'primary', 'here', 0)",
     ).run();
-    for (const id of ["p1", "p2"])
+    for (const id of ["p1", "p2"]) {
       db.prepare(
         "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES (?, 'm1', ?, ?, 0, 0)",
       ).run(id, `/repos/${id}`, id);
+    }
     db.prepare(
       "INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'A group', 0, 0)",
     ).run();
@@ -330,10 +348,11 @@ describe("migrations", () => {
     db.exec(`INSERT INTO machine (id, kind, name, created_at) VALUES ('m', 'primary', 'here', 0);
       INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p', 'm', '/project', 'Project', 0, 0);`);
     const sources = ["agent", "derived", "model", "user"];
-    for (const source of sources)
+    for (const source of sources) {
       db.prepare(
         "INSERT INTO conversation (id, project_id, kind, name, name_source, created_at, updated_at) VALUES (?, 'p', 'group', 'Title', ?, 0, 0)",
       ).run(source, source);
+    }
     applyMigrations(db, shipped);
     expect(
       db.prepare("SELECT id, name_source FROM conversation ORDER BY id").all(),
@@ -350,10 +369,11 @@ describe("migrations", () => {
     for (const [id, name] of [
       ["ada", "Ada"],
       ["bob", "Bob"],
-    ] as const)
+    ] as const) {
       db.prepare(
         "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES (?, ?, 'claude', 0, 0)",
       ).run(id, name);
+    }
     db.prepare(
       "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p1', 'm1', '/repos/p1', 'p1', 0, 0)",
     ).run();
@@ -444,9 +464,13 @@ describe("migrations", () => {
         `INSERT INTO ssh_host (id, machine_id, host, source, created_at, updated_at${removed ? ", removed_at" : ""}) VALUES (?, ?, 'lab', 'manual', 0, 0${removed ? ", 1" : ""})`,
       ).run(id, `m-${id}`);
     };
-    expect(() => add("h2", false)).toThrow();
+    expect(() => {
+      add("h2", false);
+    }).toThrow();
     db.prepare("UPDATE ssh_host SET removed_at = 1 WHERE id = 'h1'").run();
-    expect(() => add("h2", false)).not.toThrow();
+    expect(() => {
+      add("h2", false);
+    }).not.toThrow();
   });
 });
 
@@ -459,7 +483,7 @@ describe("the store", () => {
       store.transaction(
         () => (
           store.run("INSERT INTO t VALUES ('a')"),
-          store.value<number>("SELECT COUNT(*) FROM t")
+          store.readValue(sqlNumber, "SELECT COUNT(*) FROM t")
         ),
       ),
     ).toBe(1);
@@ -469,7 +493,45 @@ describe("the store", () => {
         throw new Error("half way");
       }),
     ).toThrow("half way");
-    expect(store.value<number>("SELECT COUNT(*) FROM t")).toBe(1);
+    expect(store.readValue(sqlNumber, "SELECT COUNT(*) FROM t")).toBe(1);
+  });
+
+  it("checks each selected SQLite field without confusing a missing row with NULL", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(db);
+    try {
+      const read = rowOf({
+        id: sqlText,
+        name: sqlNullableText,
+        kind: sqlLiteral("chat", "task"),
+      });
+      expect(store.readValue(sqlNullableText, "SELECT NULL")).toBeNull();
+      expect(store.readValue(sqlText, "SELECT 'a' WHERE 0")).toBeUndefined();
+      expect(store.readOne(read, "SELECT 1 WHERE 0")).toBeUndefined();
+      expect(
+        store.readOne(
+          read,
+          "SELECT ? AS id, NULL AS name, 'task' AS kind",
+          "a",
+        ),
+      ).toEqual({
+        id: "a",
+        name: null,
+        kind: "task",
+      });
+      expect(() => store.readValue(sqlNumber, "SELECT '3'")).toThrow(TypeError);
+      expect(() =>
+        store.readOne(read, "SELECT 'a' AS id, 'chat' AS kind"),
+      ).toThrow(/name/u);
+      expect(() =>
+        store.readAll(
+          read,
+          "SELECT 'a' AS id, NULL AS name, 'chat' AS kind UNION ALL SELECT 'b', NULL, 'unexpected'",
+        ),
+      ).toThrow(/kind/u);
+    } finally {
+      db.close();
+    }
   });
 
   it("joins a transaction opened inside another to the outer one", () => {
@@ -482,7 +544,7 @@ describe("the store", () => {
       ),
     );
     expect(inner).toBe("inner");
-    expect(store.value<number>("SELECT COUNT(*) FROM t")).toBe(1);
+    expect(store.readValue(sqlNumber, "SELECT COUNT(*) FROM t")).toBe(1);
     // A failure inside that the outer one catches still rolls the outer one back: no caller can
     // commit half of a change.
     expect(() =>
@@ -498,22 +560,25 @@ describe("the store", () => {
         }
         return "outer";
       }),
-    ).toThrow(/transaction inside this one failed/);
-    expect(store.value<number>("SELECT COUNT(*) FROM t")).toBe(1);
+    ).toThrow(/transaction inside this one failed/u);
+    expect(store.readValue(sqlNumber, "SELECT COUNT(*) FROM t")).toBe(1);
     // And the store is usable again: no transaction was left open by the throw.
     expect(
       store.transaction(() => store.run("INSERT INTO t VALUES ('d')").changes),
     ).toBe(1);
-    expect(store.value<number>("SELECT COUNT(*) FROM t")).toBe(2);
-    expect(store.value<string>("SELECT id FROM t ORDER BY id LIMIT 1")).toBe(
-      "a",
-    );
+    expect(store.readValue(sqlNumber, "SELECT COUNT(*) FROM t")).toBe(2);
     expect(
-      store.get<{ id: string }>("SELECT id FROM t WHERE id = 'zzz'"),
+      store.readValue(sqlText, "SELECT id FROM t ORDER BY id LIMIT 1"),
+    ).toBe("a");
+    expect(
+      store.readOne(
+        rowOf({ id: sqlText }),
+        "SELECT id FROM t WHERE id = 'zzz'",
+      ),
     ).toBeUndefined();
     expect(
       store
-        .all<{ id: string }>("SELECT id FROM t ORDER BY id")
+        .readAll(rowOf({ id: sqlText }), "SELECT id FROM t ORDER BY id")
         .map((row) => row.id),
     ).toEqual(["a", "d"]);
   });
