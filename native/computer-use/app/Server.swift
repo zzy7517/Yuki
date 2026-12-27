@@ -174,7 +174,7 @@ final class Server {
 
         while true {
             let count = chunk.withUnsafeMutableBytes { raw in
-                recv(connection.fd, raw.baseAddress, chunk.count, 0)
+                recv(connection.fd, raw.baseAddress, Server.chunkSize, 0)
             }
             if count == 0 { return }
             if count < 0 {
