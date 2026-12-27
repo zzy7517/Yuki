@@ -21,6 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import {
+  LAYERFS_VERSION,
   LayerCli,
   completeLayerBinary,
   installedLayer,
@@ -206,8 +207,13 @@ async function verify(root: string, bin: string): Promise<void> {
     await rm(source, { recursive: true, force: true });
   }
   const home = await cli.call("home", "get");
-  if (home.state !== "ready" || home.version !== "2.0.0")
-    throw new Error("LayerFS version mismatch");
+  if (home.state !== "ready") {
+    throw new Error("LayerFS home is not ready");
+  }
+  // home get omits the release tag's leading "v".
+  if (home.version !== LAYERFS_VERSION.slice(1)) {
+    throw new Error(`LayerFS version mismatch: expected ${LAYERFS_VERSION}`);
+  }
   const name = "check" + randomUUID().replaceAll("-", "");
   const target = await realpath(await mkdtemp(join(base, "check-")));
   const handle = "host:" + name;
