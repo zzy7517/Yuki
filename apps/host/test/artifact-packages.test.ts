@@ -46,11 +46,11 @@ vi.mock("node:fs/promises", async (original) => {
   const api = await original<typeof import("node:fs/promises")>();
   return {
     ...api,
-    link: async (...args: Parameters<typeof api.link>) => {
+    async link(...args: Parameters<typeof api.link>) {
       if (!fs.allowLinks) {
         throw Object.assign(new Error("no links"), { code: "EPERM" });
       }
-      api.link(...args);
+      await api.link(...args);
     },
   };
 });
