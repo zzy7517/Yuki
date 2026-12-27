@@ -64,7 +64,9 @@ const asDir = option("--as", dist);
 // Re-read them only to detect edits before publishing the artifacts.
 const snapshot = new Map();
 function input(name) {
-  if (!snapshot.has(name)) snapshot.set(name, readFileSync(join(root, name)));
+  if (!snapshot.has(name)) {
+    snapshot.set(name, readFileSync(join(root, name)));
+  }
   return snapshot.get(name);
 }
 for (const name of [
@@ -73,9 +75,10 @@ for (const name of [
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "LICENSE",
-  ...readdirSync(join(root, "patches")).map((file) => "patches/" + file),
-])
+  ...readdirSync(join(root, "patches")).map((file) => `patches/${file}`),
+]) {
   input(name);
+}
 
 /** Where esbuild is: the remote package's own devDependency, found from its manifest. */
 const esbuild = await import(
@@ -103,35 +106,44 @@ const external = ["@earendil-works/*", "@cursor/sdk", "@deepseek-ai/*"];
 // resolve each workspace. Record these as soon as the workspace is reached.
 const workspaces = new Set();
 function workspaceOf(name) {
-  if (name.includes("/node_modules/")) return undefined;
-  return /^((?:apps|packages)\/[^/]+)\//.exec(name)?.[1];
+  if (name.includes("/node_modules/")) {
+    return undefined;
+  }
+  return /^((?:apps|packages)\/[^/]+)\//u.exec(name)?.[1];
 }
 
 /** In CommonJS there is no import.meta: the three properties the sources use, from `__filename`. */
 const cjsMetaPlugin = {
   name: "import-meta-for-cjs",
   setup(build) {
-    build.onLoad({ filter: /\.(?:[cm]?[jt]s|json)$/ }, (loaded) => {
+    // esbuild converts flags for its Go regexp engine, which has no (?u).
+    const filter = new RegExp(/\.(?:[cm]?[jt]s|json)$/u.source);
+    build.onLoad({ filter }, (loaded) => {
       const name = relative(root, loaded.path).replaceAll("\\", "/");
       const workspace = workspaceOf(name);
       if (workspace && !workspaces.has(workspace)) {
         workspaces.add(workspace);
-        input(workspace + "/package.json");
-        const tsconfig = workspace + "/tsconfig.json";
-        if (existsSync(join(root, tsconfig))) input(tsconfig);
+        input(`${workspace}/package.json`);
+        const tsconfig = `${workspace}/tsconfig.json`;
+        if (existsSync(join(root, tsconfig))) {
+          input(tsconfig);
+        }
       }
-      if (name.endsWith(".json"))
+      if (name.endsWith(".json")) {
         return workspace ? { contents: input(name), loader: "json" } : null;
+      }
       const text = workspace
         ? input(name).toString("utf8")
         : readFileSync(loaded.path, "utf8");
-      if (!workspace && !text.includes("import.meta")) return null;
+      if (!workspace && !text.includes("import.meta")) {
+        return null;
+      }
       return {
         contents: text
           .replaceAll("import.meta.resolve(", "__yukiImportMetaResolve(")
           .replaceAll("import.meta.url", "__yukiImportMetaUrl")
           .replaceAll("import.meta.dir", "__yukiImportMetaDir"),
-        loader: /\.[cm]?ts$/.test(loaded.path) ? "ts" : "js",
+        loader: /\.[cm]?ts$/u.test(loaded.path) ? "ts" : "js",
       };
     });
   },
@@ -186,7 +198,9 @@ const writeWhole = (path, text) => {
   whole(part, path);
 };
 process.on("exit", () => {
-  for (const part of parts) rmSync(part, { force: true });
+  for (const part of parts) {
+    rmSync(part, { force: true });
+  }
 });
 
 const libraryRoot = "packages/machine-library/src";
@@ -221,8 +235,9 @@ const bundle = (entry, out, bannerText, licenses) =>
   });
 
 function noticeInput(path, own) {
-  if (own)
+  if (own) {
     return input(relative(root, path).replaceAll("\\", "/")).toString("utf8");
+  }
   return readFileSync(path, "utf8");
 }
 
@@ -232,15 +247,19 @@ async function licensesOf(result) {
   for (const path of Object.keys(result.metafile.inputs)) {
     // Through pnpm's store layout: node_modules/.pnpm/<name>@<version>[_peers]/node_modules/<name>/...
     const match =
-      /node_modules\/\.pnpm\/([^/]+)\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(
+      /node_modules\/\.pnpm\/([^/]+)\/node_modules\/((?:@[^/]+\/)?[^/]+)\//u.exec(
         path,
       );
     // A workspace package is linked, not stored: its files are under `packages/<dir>/` in this
     // repository, and its name is the one its manifest gives (`@yuki/places` for `places`).
-    const workspace = /^packages\/([^/]+)\//.exec(path);
-    if (match === null && workspace === null) continue;
-    if (match !== null && seen.has(match[2])) continue;
-    const spec = match === null ? "" : match[1].replace(/_.*$/, "");
+    const workspace = /^packages\/([^/]+)\//u.exec(path);
+    if (match === null && workspace === null) {
+      continue;
+    }
+    if (match !== null && seen.has(match[2])) {
+      continue;
+    }
+    const spec = match === null ? "" : match[1].replace(/_.*$/u, "");
     const dir =
       match === null
         ? resolve(root, "packages", workspace[1])
@@ -255,7 +274,9 @@ async function licensesOf(result) {
     }
     const name =
       match === null ? (pkg.name ?? `@yuki/${workspace[1]}`) : match[2];
-    if (name === undefined || seen.has(name)) continue;
+    if (name === undefined || seen.has(name)) {
+      continue;
+    }
     seen.set(name, { spec, name, dir, own, pkg });
   }
   const notices = [];
@@ -326,7 +347,7 @@ const packages = Object.entries(output?.inputs ?? {})
   .map(([path, info]) => ({ path, bytes: info.bytesInOutput }))
   .reduce((all, one) => {
     const match =
-      /node_modules\/\.pnpm\/([^/]+)\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(
+      /node_modules\/\.pnpm\/([^/]+)\/node_modules\/((?:@[^/]+\/)?[^/]+)\//u.exec(
         one.path,
       );
     const name = match === null ? "(yuki-remote)" : match[2];
@@ -338,14 +359,16 @@ const packages = Object.entries(output?.inputs ?? {})
 for (const build of [result, relayBuild]) {
   for (const path of Object.keys(build.metafile.inputs)) {
     const name = path.replaceAll("\\", "/");
-    if (workspaceOf(name) && !snapshot.has(name))
+    if (workspaceOf(name) && !snapshot.has(name)) {
       throw new Error(`Untracked workspace input: ${name}`);
+    }
   }
 }
 const buildInputs = new Map();
 for (const [name, source] of snapshot) {
-  if (!source.equals(readFileSync(join(root, name))))
+  if (!source.equals(readFileSync(join(root, name)))) {
     throw new Error(`Remote input changed during build: ${name}`);
+  }
   buildInputs.set(name, createHash("sha256").update(source).digest("hex"));
 }
 const meta = {

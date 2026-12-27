@@ -16,9 +16,16 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { join } from "node:path";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /** The Node the host brings to a machine that has none. */
 export const NODE_VERSION = "24.22.3";
@@ -118,14 +125,14 @@ const lastLines = (text: string): string => {
   return lines.slice(-3).join(" | ").slice(0, 300);
 };
 
-/** The archives checked against their pin in this run of the host: a file is not read twice for it. */
-const checked = new Set<string>();
+/** Sharing ends with the fetch. A file replaced later must pass the pin again. */
+const downloads = new Map<string, Promise<void>>();
 
 /**
  * The archive of Node for `target`, fetched if the host has it not, checked against its
  * checksum; where it is on this computer. The directory it is kept in is the host's own to make
- * (`dir`, under the data directory, made by nothing else). A file that is there and is not what
- * was pinned is taken away and fetched again. `fetch` has `timeoutMs` to end.
+ * (`dir`, under the data directory). A corrupt archive is replaced only
+ * after the new file has been verified. `fetch` has `timeoutMs` to end.
  */
 export async function obtainNode(
   target: NodeTarget,
@@ -136,12 +143,34 @@ export async function obtainNode(
   const builds = options.builds ?? NODE_BUILDS;
   const archive = builds[target][kind];
   const path = join(options.dir, archive.file);
-  if (checked.has(path) || kept(path, archive)) {
-    checked.add(path);
-    return { path, archive };
+  if (!kept(path, archive)) {
+    const key = `${path}\0${archive.sha256}`;
+    const pending = downloads.get(key);
+    if (pending) {
+      await pending;
+    } else {
+      const download = downloadNode(path, archive, options, timeoutMs);
+      downloads.set(key, download);
+      try {
+        await download;
+      } finally {
+        downloads.delete(key);
+      }
+    }
   }
+  return { path, archive };
+}
+
+async function downloadNode(
+  path: string,
+  archive: NodeArchive,
+  options: NodeOptions,
+  timeoutMs: number,
+): Promise<void> {
+  let stage: string;
   try {
     mkdirSync(options.dir, { recursive: true, mode: 0o700 });
+    stage = mkdtempSync(join(options.dir, ".download-"));
   } catch (error) {
     throw new NodeFailure(
       "Node.js could not be kept under Yuki's data directory on this computer, so it was not fetched to be brought to the host.",
@@ -149,12 +178,32 @@ export async function obtainNode(
       error instanceof Error ? error.message : String(error),
     );
   }
-  rmSync(path, { force: true });
-  const part = `${path}.part`;
-  rmSync(part, { force: true });
+  try {
+    const part = join(stage, "archive");
+    await fetchNode(part, archive, options, timeoutMs);
+    const sum = sha256Of(part);
+    if (sum !== archive.sha256) {
+      throw new NodeFailure(
+        "The Node.js package fetched from nodejs.org did not match its published checksum, so it was not used.",
+        "Connect again later; if it persists, install Node.js on the host instead.",
+        `sha256 ${sum} for ${archive.file}, pinned ${archive.sha256}`,
+      );
+    }
+    renameSync(part, path);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+function fetchNode(
+  part: string,
+  archive: NodeArchive,
+  options: NodeOptions,
+  timeoutMs: number,
+): Promise<void> {
   const url = `${options.dist ?? NODE_DIST}/${archive.file}`;
   const program = options.fetch ?? "curl";
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const child = spawn(
       program,
       [
@@ -171,21 +220,23 @@ export async function obtainNode(
       { stdio: ["ignore", "ignore", "pipe"] },
     );
     let said = "";
-    child.stderr.on(
-      "data",
-      (chunk: Buffer) => (said += chunk.toString("utf8")),
-    );
-    child.once("error", (error) =>
+    child.stderr.on("data", (chunk: Buffer) => {
+      said += chunk.toString("utf8");
+    });
+    child.once("error", (error) => {
       reject(
         new NodeFailure(
           `${program} is not on this computer, so Node.js could not be fetched to be brought to the host.`,
           `Install ${program}, or install Node.js ${MIN_NODE} or later on the host, then connect again.`,
           error instanceof Error ? error.message : String(error),
         ),
-      ),
-    );
+      );
+    });
     child.once("close", (code) => {
-      if (code === 0) return resolve();
+      if (code === 0) {
+        resolve();
+        return;
+      }
       const detail = lastLines(said);
       reject(
         new NodeFailure(
@@ -196,17 +247,6 @@ export async function obtainNode(
       );
     });
   });
-  const sum = sha256Of(part);
-  if (sum !== archive.sha256) {
-    rmSync(part, { force: true });
-    throw new NodeFailure(
-      "The Node.js package fetched from nodejs.org did not match its published checksum, so it was not used.",
-      "Connect again later; if it persists, install Node.js on the host instead.",
-      `sha256 ${sum} for ${archive.file}, pinned ${archive.sha256}`,
-    );
-  }
-  renameSync(part, path);
-  return { path, archive };
 }
 
 /** Whether the file at `path` is the archive pinned, by its checksum; false when there is none. */
@@ -221,14 +261,16 @@ function kept(path: string, archive: NodeArchive): boolean {
 
 /** Whether a version is one the remote program runs on (`v24.1.3`, `24`): `MIN_NODE` or later. */
 export function nodeOk(version: string): boolean {
-  const major = Number(/^v?(\d+)/.exec(version.trim())?.[1]);
+  const major = Number(/^v?(\d+)/u.exec(version.trim())?.[1]);
   return Number.isInteger(major) && major >= MIN_NODE;
 }
 
 /** Whether a glibc version (`2.31`) is late enough for the official builds. */
 export function glibcOk(version: string): boolean {
-  const read = /^(\d+)\.(\d+)$/.exec(version.trim());
-  if (read === null) return false;
+  const read = /^(\d+)\.(\d+)$/u.exec(version.trim());
+  if (read === null) {
+    return false;
+  }
   const [major, minor] = MIN_GLIBC.split(".").map(Number) as [number, number];
   return (
     Number(read[1]) > major ||
@@ -242,8 +284,14 @@ export function targetOf(
   arch: string,
   libc: string | null,
 ): NodeTarget | null {
-  if (platform !== "linux" || libc !== "glibc") return null;
-  if (arch === "x64" || arch === "x86_64") return "linux-x64";
-  if (arch === "arm64" || arch === "aarch64") return "linux-arm64";
+  if (platform !== "linux" || libc !== "glibc") {
+    return null;
+  }
+  if (arch === "x64" || arch === "x86_64") {
+    return "linux-x64";
+  }
+  if (arch === "arm64" || arch === "aarch64") {
+    return "linux-arm64";
+  }
   return null;
 }

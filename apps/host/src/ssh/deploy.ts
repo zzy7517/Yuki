@@ -33,11 +33,10 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { pipeline } from "node:stream/promises";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { SshConnectionStage, SshFailure } from "@yuki/client-contracts";
-import { Refusal } from "../wire";
+import type { SshFailure } from "@yuki/client-contracts";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   AGENT_PID_NAME,
   AGENT_SOCKET_NAME,
@@ -64,22 +63,15 @@ import {
   type NodeOptions,
   type NodeTarget,
 } from "./node-runtime";
-import { shellQuote, type SshRun, type SshStream } from "./run";
-
-/** What a kept connection lets the deploy do (`ssh/connection.ts`, `Link`). */
-export interface LinkAccess {
-  /** A script through `sh -c` over the connection, as it ended. */
-  command(script: string): Promise<SshRun>;
-  /** A script over the connection with its stdio as pipes: given its input, or streaming. */
-  stream(script: string): Promise<SshStream>;
-  deploying(stage: SshConnectionStage): void;
-  note(line: string): void;
-  /**
-   * How long a file being put through the connection has before it is stopped (`writeThrough`);
-   * left out, the fifteen minutes. A test gives less.
-   */
-  readonly transferMs?: number | undefined;
-}
+import { shellQuote } from "./run";
+import { afterFence, FENCE } from "./shell-output";
+import {
+  HASH,
+  type LinkAccess,
+  remotePath,
+  writeThrough,
+  installNodeScript,
+} from "./transfer";
 
 /** The built remote program, as the host sends it. */
 export interface RemoteBundle {
@@ -207,161 +199,11 @@ const DEFAULT_POLL_MS = 250;
 const ROOM_NEEDED = 300 * 1024 * 1024;
 /** How long a daemon asked to stop has to go before the new one is started anyway. */
 const STOP_MS = 10_000;
-/** How long a file has to be put over a connection: a machine that stops taking it is not waited on forever. */
-const TRANSFER_MS = 15 * 60_000;
-
-/** A path under the program's root on the machine, as a word of a script there: `$HOME` is read there. */
-const at = (...parts: string[]): string =>
-  `"$HOME/${REMOTE_ROOT_NAME}/${parts.join("/")}"`;
-
 /** How many bytes a file of this computer's is, as a machine without `sha256sum` is asked to compare. */
 const sizeOf = (path: string): number => statSync(path).size;
 
-/** The lines after the fence: what the script said, a login banner left out. */
-export function afterFence(stdout: string, fence: string): string[] {
-  const lines = stdout.split("\n");
-  const at = lines.indexOf(fence);
-  return at === -1 ? [] : lines.slice(at + 1).filter((line) => line !== "");
-}
-
-/** The fence a transfer's answer is read after: a login shell's banner is printed before it. */
-const FENCE = "@@yuki@@";
-
-/**
- * Whether `remote` (a shell word) is already a file of this many bytes. Prints the path when it
- * is, and `absent` when it is not: a file of the same size is not written again.
- */
-function sameSizeScript(remote: string, bytes: number): string {
-  return [
-    `printf '%s\\n' ${shellQuote(FENCE)}`,
-    `f=${remote}`,
-    // `wc` is only asked of a file that is there: a missing one is absent, not an error.
-    `if [ -f "$f" ]; then b="$(wc -c < "$f" | tr -d '[:space:]')"; if [ "$b" = ${bytes} ]; then printf '%s\\n' "$f"; exit 0; fi; fi`,
-    `printf 'absent\\n'`,
-  ].join("\n");
-}
-
-/**
- * The script that writes `bytes` to `remote` (a shell word) and checks them before they take the
- * name: a transfer cut short leaves nothing under it. The first line after the fence is the check
- * (`sha256`, or `bytes=` where the machine has no `sha256sum`); the last is the path.
- */
-function transferScript(remote: string, bytes: number, sha256: string): string {
-  return [
-    `printf '%s\\n' ${shellQuote(FENCE)}`,
-    `f=${remote}`,
-    'd="$(dirname "$f")"',
-    'mkdir -p "$d" && chmod 700 "$d" 2>/dev/null',
-    `cat > "$f.part" || { rm -f "$f.part"; printf "failed\\n"; exit 1; }`,
-    `if command -v sha256sum >/dev/null 2>&1; then s="$(sha256sum "$f.part" | cut -d" " -f1)"; if [ "$s" = "${sha256}" ]; then printf "%s\\n" "$s"; else rm -f "$f.part"; printf "wrong %s\\n" "$s"; exit 1; fi; else b="$(wc -c < "$f.part")"; if [ "$b" = "${bytes}" ]; then printf "bytes=%s\\n" "$b"; else rm -f "$f.part"; printf "wrong bytes=%s\\n" "$b"; exit 1; fi; fi`,
-    'mv -f "$f.part" "$f"',
-    `printf '%s\\n' "$f"`,
-  ].join("\n");
-}
-
-/** Stream a bundled LayerFS archive. Only its verified digest enters the SSH command. */
-export async function sendLayerPackage(
-  link: LinkAccess,
-  dir: string,
-  digest: string,
-): Promise<void> {
-  if (!HASH.test(digest)) throw new Error("Invalid LayerFS digest");
-  const name = digest + ".tar.gz";
-  const path = join(dir, name);
-  const bytes = sizeOf(path);
-  if (bytes <= 0 || bytes > 2 * 1024 ** 3)
-    throw new Error("Invalid LayerFS package size");
-  const stream = await link.stream(
-    transferScript(at("tools", "layerfs", name), bytes, digest),
-  );
-  const timer = setTimeout(() => stream.kill(), TRANSFER_MS);
-  try {
-    await pipeline(createReadStream(path), stream.stdin);
-    const result = await stream.done;
-    const checked = afterFence(result.stdout, FENCE)[0];
-    if (
-      result.code !== 0 ||
-      (checked !== digest && checked !== "bytes=" + bytes)
-    )
-      throw new Error("LayerFS transfer failed");
-  } finally {
-    clearTimeout(timer);
-    if (!stream.ended()) stream.kill();
-  }
-}
-
-/** What a transfer said of itself, read after the fence. */
-export interface Transfer {
-  code: number;
-  stdout: string;
-  stderr: string;
-  /** The first line after the fence: the check, or why it was not. */
-  said: string;
-  /** The path the script printed last, when it took the name. */
-  path: string;
-}
-
-/**
- * Write `bytes` through the connection to `remote`, checking them before they take the name.
- * The caller reads `said`: this does not decide that the transfer went. As with a LayerFS package
- * (`sendLayerPackage`), a machine that stops taking them is not waited on past the connection's
- * `transferMs`: the stream is stopped, and it is a transfer that did not go.
- */
-async function writeThrough(
-  link: LinkAccess,
-  remote: string,
-  bytes: Buffer,
-  sha256: string,
-): Promise<Transfer> {
-  const stream = await link.stream(
-    transferScript(remote, bytes.length, sha256),
-  );
-  const timer = setTimeout(() => stream.kill(), link.transferMs ?? TRANSFER_MS);
-  try {
-    stream.stdin.on("error", () => undefined);
-    stream.stdin.end(bytes);
-    const run = await stream.done;
-    const lines = afterFence(run.stdout, FENCE);
-    return {
-      code: run.code,
-      stdout: run.stdout,
-      stderr: run.stderr,
-      said: lines[0] ?? "",
-      path: lines.length > 1 ? (lines[lines.length - 1] ?? "") : "",
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Put `bytes` at `remote` (a shell word on the machine). A file of the same size already there is
- * left as it is and its path is returned: writing it again would only wear the link. Undefined
- * when what arrived was not what was sent, or when the machine stopped taking it (`writeThrough`).
- * Throws only when the connection itself fails.
- */
-export async function putBytes(
-  link: LinkAccess,
-  remote: string,
-  bytes: Buffer,
-): Promise<string | undefined> {
-  const looked = await link.command(sameSizeScript(remote, bytes.length));
-  const there = afterFence(looked.stdout, FENCE);
-  if (looked.code === 0 && there[0] !== undefined && there[0] !== "absent")
-    return there[0];
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const written = await writeThrough(link, remote, bytes, sha256);
-  const checked =
-    written.said === sha256 || written.said === `bytes=${bytes.length}`;
-  if (written.code !== 0 || !checked || written.path === "") return undefined;
-  return written.path;
-}
-
-/** Whether a word is a content hash, as a build's file is named by. */
-const HASH = /^[0-9a-f]{64}$/;
-
 /** What may be a path a machine reported of itself. */
-const PATH_OK = /^\/[^\u0000-\u001f\u007f]{0,4095}$/;
+const PATH_OK = /^\/[^\u0000-\u001f\u007f]{0,4095}$/u;
 
 export class Deployer {
   readonly #options: DeployOptions;
@@ -402,13 +244,7 @@ export class Deployer {
     `r="$HOME/${REMOTE_ROOT_NAME}"`,
     `if [ -r "$r/run/${AGENT_PID_NAME}" ]; then read -r p s h < "$r/run/${AGENT_PID_NAME}"; if kill -0 "$p" 2>/dev/null; then printf 'daemon=%s %s\\n' "$p" "$h"; else printf 'daemon=stale\\n'; fi; else printf 'daemon=none\\n'; fi`,
     `if [ -S "$r/run/${AGENT_SOCKET_NAME}" ]; then printf 'socket=yes\\n'; else printf 'socket=no\\n'; fi`,
-    // What is there of the program's and of Node's, each by what the machine itself says it is: a
-    // file's hash where the machine can say it (its size where it cannot), so that one there
-    // under its name and not what the name says is found and sent again, not trusted. What a
-    // transfer has under way, or cut short left (`*.part`), is not one of them: it is neither read
-    // nor taken away here — the probe runs whenever anything asks of the host (a browse, a test),
-    // and another computer's Yuki may be writing that file. (`bringUp` takes the left ones away,
-    // before this connection puts anything of its own.)
+    // Never touch another connection's uploads, including an older .part.
     `for f in "$r/versions"/* "$r/runtimes"/*; do [ -f "$f" ] || continue; n="$(basename "$f")"; case "$n" in *.part) continue;; esac; if command -v sha256sum >/dev/null 2>&1; then printf 'file=%s %s\\n' "$n" "$(sha256sum "$f" | cut -d" " -f1)"; else printf 'file=%s size:%s\\n' "$n" "$(wc -c < "$f")"; fi; done`,
   ];
 
@@ -421,9 +257,9 @@ export class Deployer {
    * shell prints as it starts is passed over, to a mark of the probe's own.
    */
   static readonly LOGIN_PROBE: readonly string[] = [
-    `printf '%s\\n' ${shellQuote("@@yuki@@")}`,
+    `printf '%s\\n' ${shellQuote(FENCE)}`,
     `s="\${SHELL:-}"; [ -x "$s" ] || s=/bin/sh`,
-    `"$s" -ilc ${shellQuote('printf "%s\\n" @@yuki-node@@; command -v node 2>/dev/null; node --version 2>/dev/null')} 2>/dev/null | { while IFS= read -r line; do [ "$line" = "@@yuki-node@@" ] && break; done; read -r n; read -r v; printf 'login-node=%s\\nlogin-nodeversion=%s\\n' "$n" "$v"; }`,
+    `"$s" -ilc ${shellQuote(String.raw`printf "%s\n" @@yuki-node@@; command -v node 2>/dev/null; node --version 2>/dev/null`)} 2>/dev/null | { while IFS= read -r line; do [ "$line" = "@@yuki-node@@" ] && break; done; read -r n; read -r v; printf 'login-node=%s\\nlogin-nodeversion=%s\\n' "$n" "$v"; }`,
   ];
 
   /** The machine as the probe's lines say of it. */
@@ -437,15 +273,17 @@ export class Deployer {
     // `file=<name> <what the machine says of it>`: a hash, or `size:<n>`.
     const files = new Map<string, string>();
     for (const line of lines) {
-      const read = /^file=(\S+) (size:\d+|[0-9a-f]{64})$/.exec(line);
-      if (read !== null) files.set(read[1]!, read[2]!);
+      const read = /^file=(\S+) (size:\d+|[0-9a-f]{64})$/u.exec(line);
+      if (read !== null) {
+        files.set(read[1]!, read[2]!);
+      }
     }
     return {
       os: (of("os") ?? "").toLowerCase(),
       arch: of("arch") ?? "",
       libc: libc === "glibc" || libc === "musl" ? libc : "unknown",
       glibc:
-        libc === "glibc" && glibc !== undefined && /^\d+\.\d+$/.test(glibc)
+        libc === "glibc" && glibc !== undefined && /^\d+\.\d+$/u.test(glibc)
           ? glibc
           : null,
       node:
@@ -457,10 +295,10 @@ export class Deployer {
           .filter((line) => line.startsWith("have="))
           .map((line) => line.slice("have=".length)),
       ),
-      room: /^\d+$/.test(of("room") ?? "") ? Number(of("room")) * 1024 : null,
+      room: /^\d+$/u.test(of("room") ?? "") ? Number(of("room")) * 1024 : null,
       daemon:
         pid !== undefined &&
-        /^\d+$/.test(pid) &&
+        /^\d+$/u.test(pid) &&
         sha256 !== undefined &&
         HASH.test(sha256)
           ? { pid: Number(pid), sha256 }
@@ -482,16 +320,11 @@ export class Deployer {
     link: LinkAccess,
     machine: Machine,
   ): Promise<Deployed> {
-    const note = (line: string): void => link.note(line);
+    const note = (line: string): void => {
+      link.note(line);
+    };
     try {
       link.deploying("probing");
-      // What a transfer or an unpacking cut short left half-written is taken away. Here, before
-      // this connection puts anything of its own: in the probe it fell at any asking of any host
-      // (a browse, a test), and took the file out from under a transfer that another computer's
-      // Yuki had under way. What cannot be taken away is left: nothing is read from a `.part`.
-      await link.command(
-        `rm -rf ${at("versions")}/*.part ${at("runtimes")}/*.part 2>/dev/null`,
-      );
       const node = await this.#node(machine, link, note);
       const bundle = await this.#options.bundle();
       link.deploying("uploading");
@@ -511,7 +344,9 @@ export class Deployer {
                 // both were left behind, by a daemon that died or by a restart of the machine
                 // (which may have given the number to another process). Taken away, and this build
                 // is started as on a machine that has no daemon.
-                if (!(error instanceof RemoteNoDaemon)) throw error;
+                if (!(error instanceof RemoteNoDaemon)) {
+                  throw error;
+                }
                 return null;
               },
             )
@@ -521,7 +356,7 @@ export class Deployer {
           `a daemon is named there (${found.pid}) but nothing answers on its socket: it was left behind, and is taken away`,
         );
         await link.command(
-          `rm -f ${at("run", AGENT_PID_NAME)} ${at("run", AGENT_SOCKET_NAME)}`,
+          `rm -f ${remotePath("run", AGENT_PID_NAME)} ${remotePath("run", AGENT_SOCKET_NAME)}`,
         );
         running = null;
       }
@@ -563,22 +398,7 @@ export class Deployer {
           // Left to finish its work, or to be read: the new build is put beside it, and takes its
           // place when that is done.
           link.deploying("updating");
-          await this.#version(
-            link,
-            machine,
-            bundle.relay,
-            `${bundle.sha256}.relay.cjs`,
-            bundle.relaySha256,
-            note,
-          );
-          await this.#version(
-            link,
-            machine,
-            bundle.program,
-            `${bundle.sha256}.cjs`,
-            bundle.sha256,
-            note,
-          );
+          await this.#stageBundle(link, machine, bundle);
           note(
             !working && !unread
               ? "the remote program declined an idle-only stop: it is kept and the new build waits for the next connection"
@@ -597,42 +417,19 @@ export class Deployer {
         await this.#gone(link, found.pid, note);
         running = null;
       }
-      if (running !== null)
+      if (running !== null) {
         throw new DeployFailure(
           "Another remote program of Yuki is running on the machine but does not answer, so this one was not started beside it.",
           "Log in to the machine and end the process named in Settings › Logs, then connect again.",
         );
+      }
       link.deploying("uploading");
-      const relayName = `${bundle.sha256}.relay.cjs`;
-      const programName = `${bundle.sha256}.cjs`;
-      if (
-        isThere(machine, relayName, bundle.relaySha256, sizeOf(bundle.relay)) &&
-        isThere(machine, programName, bundle.sha256, sizeOf(bundle.program))
-      )
-        note(
-          `this build (${bundle.sha256.slice(0, 12)}) is on the machine already`,
-        );
-      await this.#version(
-        link,
-        machine,
-        bundle.relay,
-        relayName,
-        bundle.relaySha256,
-        note,
-      );
-      await this.#version(
-        link,
-        machine,
-        bundle.program,
-        programName,
-        bundle.sha256,
-        note,
-      );
+      await this.#stageBundle(link, machine, bundle);
       link.deploying("starting");
       await this.#start(
         link,
         runner,
-        at("versions", `${bundle.sha256}.cjs`),
+        remotePath("versions", `${bundle.sha256}.cjs`),
         machine,
       );
       await this.#up(link);
@@ -640,7 +437,7 @@ export class Deployer {
       note(
         `the remote program is up (${bundle.sha256.slice(0, 12)}) on Node ${program.hello.node}; it keeps ${program.hello.runtimes.join(", ")}`,
       );
-      await this.#sweep(link, bundle.sha256, note);
+      await this.#sweep(link, machine, bundle.sha256);
       await this.#joinedAndAttach(hostId, program);
       return { program, failure: null, update: false };
     } catch (error) {
@@ -684,19 +481,21 @@ export class Deployer {
     link: LinkAccess,
     note: (line: string) => void,
   ): Promise<Node> {
-    if (machine.node !== null && nodeOk(machine.node.version))
+    if (machine.node !== null && nodeOk(machine.node.version)) {
       return {
         kind: "machine",
         word: shellQuote(machine.node.path),
         version: machine.node.version,
       };
-    if (machine.node !== null)
+    }
+    if (machine.node !== null) {
       note(
         `the Node on the machine's PATH is ${machine.node.version}, too old for the program`,
       );
+    }
     // The PATH of the login shell, where a version manager puts its Node.
     const asked = await link.command(Deployer.LOGIN_PROBE.join("\n"));
-    const login = afterFence(asked.stdout, "@@yuki@@");
+    const login = afterFence(asked.stdout) ?? [];
     const path = login
       .find((line) => line.startsWith("login-node="))
       ?.slice("login-node=".length);
@@ -711,11 +510,12 @@ export class Deployer {
     // The one the host brings: for a machine a build is pinned for.
     const target = targetOf(machine.os, machine.arch, machine.libc);
     if (target === null) {
-      if (machine.libc === "musl")
+      if (machine.libc === "musl") {
         throw new DeployFailure(
           "The machine runs Linux on musl (as Alpine does), for which Yuki brings no Node.js, so its remote program cannot run there.",
           `Install Node.js ${MIN_NODE} or later on the machine (its own package will do), then connect again; its folders can be walked meanwhile.`,
         );
+      }
       throw new DeployFailure(
         `The machine has no Node.js that Yuki can use, and Yuki brings none for ${machine.os === "" ? "its system" : machine.os} on ${machine.arch === "" ? "its processor" : machine.arch}.`,
         `Install Node.js ${MIN_NODE} or later on the machine, then connect again; its folders can be walked meanwhile.`,
@@ -725,21 +525,24 @@ export class Deployer {
       machine.libc === "glibc" &&
       machine.glibc !== null &&
       !glibcOk(machine.glibc)
-    )
+    ) {
       throw new DeployFailure(
         `The machine's C library is glibc ${machine.glibc}, older than the ${MIN_GLIBC} that the Node.js Yuki brings needs.`,
         `Install Node.js ${MIN_NODE} or later on the machine, or update its system, then connect again.`,
       );
-    if (!machine.have.has("tar"))
+    }
+    if (!machine.have.has("tar")) {
       throw new DeployFailure(
         "The machine has no tar, which Yuki needs to unpack the Node.js it brings.",
         `Install tar on the machine, or Node.js ${MIN_NODE} or later, then connect again.`,
       );
-    if (machine.room !== null && machine.room < ROOM_NEEDED)
+    }
+    if (machine.room !== null && machine.room < ROOM_NEEDED) {
       throw new DeployFailure(
         "There is not enough room in the home directory on the machine for Node.js and Yuki's remote program.",
         "Free some space in the home directory on the machine, then connect again.",
       );
+    }
     const archiveKind: NodeKind = machine.have.has("xz") ? "tar.xz" : "tar.gz";
     note(
       `no Node.js ${MIN_NODE} or later on the machine: bringing nodejs.org's ${archiveKind} build for ${target}`,
@@ -764,28 +567,21 @@ export class Deployer {
     note: (line: string) => void,
   ): Promise<Node & { kind: "machine" }> {
     const name = `${node.archive.sha256}.${node.archiveKind}`;
-    const dir = at("runtimes", `node-${node.archive.sha256}`);
-    await this.#sendIfAbsent(
-      link,
-      node.local,
-      at("runtimes", name),
+    const remote = remotePath("runtimes", name);
+    await this.#sendIfAbsent(link, machine, {
+      local: node.local,
+      remote,
       name,
+      sha256: node.archive.sha256,
+    });
+    const script = installNodeScript(
+      remote,
       node.archive.sha256,
-      machine,
-      note,
+      node.archiveKind,
     );
-    const flag = node.archiveKind === "tar.xz" ? "-J" : "-z";
-    const script = [
-      `d=${dir}`,
-      `a=${at("runtimes", name)}`,
-      // A Node there that does not answer is taken away with what was being unpacked, and made again.
-      `if ! "$d/bin/node" --version >/dev/null 2>&1; then rm -rf "$d" "$d.part"; mkdir -p "$d.part" && chmod 700 "$d.part" 2>/dev/null && tar ${flag} -xf "$a" -C "$d.part" --strip-components=1 && [ -x "$d.part/bin/node" ] && mv "$d.part" "$d" || { rm -rf "$d.part"; printf "failed\\n"; exit 1; }; fi`,
-      `chmod 700 "$d" 2>/dev/null`,
-      `"$d/bin/node" --version`,
-    ].join("\n");
     const run = await link.command(script);
     const version = run.stdout.trim().split("\n").at(-1) ?? "";
-    if (run.code !== 0 || !/^v\d+\./.test(version)) {
+    if (run.code !== 0 || !/^v\d+\./u.test(version)) {
       note(
         `unpacking Node there did not go (${run.code}): ${[run.stdout, run.stderr].join(" ").trim().slice(0, 300)}`,
       );
@@ -797,58 +593,74 @@ export class Deployer {
     note(`Node ${version} is unpacked there`);
     return {
       kind: "machine",
-      word: at("runtimes", `node-${node.archive.sha256}`, "bin", "node"),
+      word: remotePath(
+        "runtimes",
+        `node-${node.archive.sha256}`,
+        "bin",
+        "node",
+      ),
       version,
     };
   }
 
-  /** Put one of the program's files on the machine under `versions/`, unless it is there as what it is named by. */
-  #version(
+  async #stageBundle(
     link: LinkAccess,
     machine: Machine,
-    local: string,
-    name: string,
-    sha256: string,
-    note: (line: string) => void,
+    bundle: RemoteBundle,
   ): Promise<void> {
-    return this.#sendIfAbsent(
-      link,
-      local,
-      at("versions", name),
-      name,
-      sha256,
-      machine,
-      note,
-    );
+    if (!HASH.test(bundle.sha256) || !HASH.test(bundle.relaySha256)) {
+      throw new DeployFailure(
+        "The remote program has an invalid build manifest.",
+        "Reinstall Yuki and try again.",
+      );
+    }
+    const relay = `${bundle.sha256}.relay.cjs`;
+    const daemon = `${bundle.sha256}.cjs`;
+    const files = [
+      { local: bundle.relay, name: relay, sha256: bundle.relaySha256 },
+      { local: bundle.program, name: daemon, sha256: bundle.sha256 },
+    ];
+    if (
+      files.every(({ local, name, sha256 }) =>
+        isThere(machine, name, sha256, sizeOf(local)),
+      )
+    ) {
+      link.note(
+        `this build (${bundle.sha256.slice(0, 12)}) is on the machine already`,
+      );
+    }
+    for (const file of files) {
+      await this.#sendIfAbsent(link, machine, {
+        ...file,
+        remote: remotePath("versions", file.name),
+      });
+    }
   }
 
-  /**
-   * Send a file through the connection unless it is there as what it is named by (what the
-   * machine said of it, `isThere`; one there under the name and not what the name says is sent
-   * again, over it). The machine checks what arrived before it takes the name: a transfer cut
-   * short leaves nothing under the name, and its half-written file is taken away.
-   *
-   * What the script says is read after a fence: a login shell that prints a line at every command
-   * (a cluster's, with a message in its `.bashrc`) is left out of the answer.
-   */
   async #sendIfAbsent(
     link: LinkAccess,
-    local: string,
-    remote: string,
-    name: string,
-    sha256: string,
     machine: Machine,
-    note: (line: string) => void,
+    file: {
+      readonly local: string;
+      readonly remote: string;
+      readonly name: string;
+      readonly sha256: string;
+    },
   ): Promise<void> {
+    const { local, remote, name, sha256 } = file;
+    const note = (line: string): void => {
+      link.note(line);
+    };
     const bytes = readFileSync(local);
     if (isThere(machine, name, sha256, bytes.length)) {
       note(`${name} is there already`);
       return;
     }
-    if (machine.files.has(name))
+    if (machine.files.has(name)) {
       note(
         `${name} is there but not what it is named by (the machine says ${saidOf(machine, name)}): it is sent again`,
       );
+    }
     // What arrived is checked where it lay, before it is given the name: wrong, it is taken away.
     // The script's one line that matters is the first after the fence; the path follows it.
     const run = await writeThrough(link, remote, bytes, sha256);
@@ -881,7 +693,7 @@ export class Deployer {
     const args = [
       shellQuote("daemon"),
       shellQuote("--root"),
-      at(),
+      remotePath(),
       ...(this.#options.daemonArgs ?? []).map(shellQuote),
     ];
     // Nothing of the SSH session: the login shell's own PATH is captured by the daemon itself.
@@ -902,10 +714,10 @@ export class Deployer {
       "exec",
       ...(machine.have.has("setsid") ? ['"$(command -v setsid)"'] : []),
       ...env,
-      `</dev/null >>${at("logs", "daemon.out")} 2>&1`,
+      `</dev/null >>${remotePath("logs", "daemon.out")} 2>&1`,
     ];
     const script = [
-      `r=${at()}`,
+      `r=${remotePath()}`,
       'mkdir -p "$r/run" "$r/logs" "$r/versions" "$r/runtimes" "$r/worktrees" && chmod 700 "$r" "$r/run" 2>/dev/null',
       `( trap '' HUP; ${run.join(" ")} ) &`,
       `printf 'started\\n'`,
@@ -930,27 +742,30 @@ export class Deployer {
     const end = Date.now() + (this.#options.startMs ?? DEFAULT_START_MS);
     for (;;) {
       const asked = await link.command(
-        `if [ -S ${at("run", AGENT_SOCKET_NAME)} ]; then printf 'up\\n'; fi`,
+        `if [ -S ${remotePath("run", AGENT_SOCKET_NAME)} ]; then printf 'up\\n'; fi`,
       );
-      if (asked.stdout.includes("up")) return;
+      if (asked.stdout.includes("up")) {
+        return;
+      }
       if (Date.now() > end) {
         const said = await link
           .command(
-            `if [ -r ${at("logs", "daemon.out")} ]; then tail -n 12 ${at("logs", "daemon.out")}; else printf 'the daemon wrote nothing\\n'; fi`,
+            `if [ -r ${remotePath("logs", "daemon.out")} ]; then tail -n 12 ${remotePath("logs", "daemon.out")}; else printf 'the daemon wrote nothing\\n'; fi`,
           )
           .catch(() => null);
-        if (said !== null)
+        if (said !== null) {
           link.note(
             `what the daemon said there (${said.code}): ${said.stdout.trim().slice(0, 600) || said.stderr.trim().slice(0, 300) || "nothing"}`,
           );
+        }
         throw new DeployFailure(
           "Yuki's remote program did not come up on the machine in time.",
           "Look at what is kept of the attempt in Settings › Logs, then connect again.",
         );
       }
-      await new Promise((resolve) =>
-        setTimeout(resolve, this.#options.pollMs ?? DEFAULT_POLL_MS),
-      );
+      await new Promise((resolve) => {
+        setTimeout(resolve, this.#options.pollMs ?? DEFAULT_POLL_MS);
+      });
     }
   }
 
@@ -965,16 +780,18 @@ export class Deployer {
       const asked = await link.command(
         `if kill -0 ${pid} 2>/dev/null; then printf 'living\\n'; fi`,
       );
-      if (!asked.stdout.includes("living")) return;
+      if (!asked.stdout.includes("living")) {
+        return;
+      }
       if (Date.now() > end) {
         note(
           `the remote program there (pid ${pid}) did not stop in time: the new one is started anyway`,
         );
         return;
       }
-      await new Promise((resolve) =>
-        setTimeout(resolve, this.#options.pollMs ?? DEFAULT_POLL_MS),
-      );
+      await new Promise((resolve) => {
+        setTimeout(resolve, this.#options.pollMs ?? DEFAULT_POLL_MS);
+      });
     }
   }
 
@@ -985,31 +802,55 @@ export class Deployer {
     node: Node & { kind: "machine" },
     sha256: string,
   ): Promise<RemoteProgram> {
-    const script = `exec ${node.word} ${at("versions", `${sha256}.relay.cjs`)} connect --root ${at()}`;
-    return await RemoteProgram.open(
+    const script = `exec ${node.word} ${remotePath("versions", `${sha256}.relay.cjs`)} connect --root ${remotePath()}`;
+    return RemoteProgram.open(
       await link.stream(script),
       { sha256, ...(this.#options.remote ?? {}) },
       this.sessions(hostId),
     );
   }
 
-  /** Take away the builds that are neither the one running nor this one. */
+  /** Prune only complete older pairs from this connection's original probe.
+   * A concurrent deploy may have created other files after that snapshot. */
   async #sweep(
     link: LinkAccess,
+    machine: Machine,
     sha256: string,
-    note: (line: string) => void,
   ): Promise<void> {
-    const asked = await link.command(
-      `read -r p s h < ${at("run", AGENT_PID_NAME)} 2>/dev/null; printf '%s\\n' "$h"`,
-    );
-    const running = asked.stdout.trim();
-    const keep = new Set([sha256, ...(HASH.test(running) ? [running] : [])]);
-    const script = `for f in ${at("versions")}/*; do [ -e "$f" ] || continue; n="$(basename "$f")"; case "$n" in ${[...keep].map((one) => `${one}*`).join("|")}) ;; *) rm -f "$f"; printf 'gone %s\\n' "$n";; esac; done`;
+    const builds: string[] = [];
+    for (const name of machine.files.keys()) {
+      if (!name.endsWith(".cjs")) {
+        continue;
+      }
+      const digest = name.slice(0, -4);
+      if (
+        HASH.test(digest) &&
+        digest !== sha256 &&
+        machine.files.has(`${digest}.relay.cjs`)
+      ) {
+        builds.push(digest);
+      }
+    }
+    if (builds.length === 0) {
+      return;
+    }
+    const script = [
+      `d=${remotePath("versions")}`,
+      `for digest in ${builds.join(" ")}; do`,
+      `  read -r p s h < ${remotePath("run", AGENT_PID_NAME)} 2>/dev/null || exit 0`,
+      `  [ "$h" = "${sha256}" ] || exit 0`,
+      '  for name in "$digest.cjs" "$digest.relay.cjs"; do',
+      '    [ -f "$d/$name" ] && [ ! -L "$d/$name" ] || continue',
+      `    rm -f "$d/$name" && printf 'gone %s\\n' "$name"`,
+      "  done",
+      "done",
+    ].join("\n");
     const run = await link.command(script);
     for (const line of run.stdout
       .split("\n")
-      .filter((line) => line.startsWith("gone ")))
-      note(`took ${line.slice(5)} away, a build no longer run`);
+      .filter((line) => line.startsWith("gone "))) {
+      link.note(`took ${line.slice(5)} away, a build no longer run`);
+    }
   }
 }
 
@@ -1040,7 +881,7 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
   const checkout = existsSync(join(root, "scripts", "remote.mjs"));
   let building: Promise<RemoteBundle> | undefined;
   return () => {
-    building ??= (async () => {
+    building ??= (async (): Promise<RemoteBundle> => {
       const read = (): RemoteBundle | null => {
         try {
           const parsed = JSON.parse(
@@ -1082,12 +923,12 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
       };
       let bundle = read();
       if (bundle === null && checkout) {
-        await new Promise<void>((resolve, reject) =>
+        await new Promise<void>((resolve, reject) => {
           execFile(
             process.execPath,
             [join(root, "scripts", "remote.mjs"), "build"],
             { cwd: root, maxBuffer: 16 * 1024 * 1024 },
-            (error, _stdout, stderr) =>
+            (error, _stdout, stderr) => {
               error === null
                 ? resolve()
                 : reject(
@@ -1096,16 +937,18 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
                       "Look at what is kept of the attempt in Settings › Logs, then connect again.",
                       `the build ended with ${error.message}; its last words: ${stderr.toString().trim().split("\n").at(-1)?.slice(0, 300) ?? "nothing"}`,
                     ),
-                  ),
-          ),
-        );
+                  );
+            },
+          );
+        });
         bundle = read();
       }
-      if (bundle === null)
+      if (bundle === null) {
         throw new DeployFailure(
           "Yuki's remote program could not be built on this computer.",
           "Look at what is kept of the attempt in Settings › Logs, then connect again.",
         );
+      }
       return bundle;
     })().finally(() => {
       // Coalesce concurrent connections but re-check after a checkout edit or a failed build.
@@ -1117,14 +960,16 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
 
 /** Missing metadata from an older build, unreadable paths and deleted files also require a rebuild. */
 function stale(root: string, inputs: unknown): boolean {
-  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs))
+  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) {
     return true;
+  }
   const entries = Object.entries(inputs);
   return (
     entries.length === 0 ||
     entries.some(([name, digest]) => {
-      if (!name || name.includes("\\") || name.split("/").includes(".."))
+      if (!name || name.includes("\\") || name.split("/").includes("..")) {
         return true;
+      }
       return (
         createHash("sha256")
           .update(readFileSync(join(root, name)))
