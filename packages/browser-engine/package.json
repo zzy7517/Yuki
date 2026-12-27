@@ -15,7 +15,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@yuki/client-contracts": "*"
+    "@yuki/client-contracts": "*",
+    "@yuki/json": "*"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

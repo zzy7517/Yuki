@@ -14,18 +14,19 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.159.1",
+    "@mastra/core": "1.91.0",
+    "@mastra/libsql": "1.35.1",
+    "@mastra/memory": "1.45.0",
     "@yuki/browser-engine": "*",
     "@yuki/client-contracts": "*",
     "@yuki/client-wire-proto": "*",
     "@yuki/host-core": "*",
+    "@yuki/json": "*",
     "@yuki/machine-library": "*",
     "@yuki/mcp-bridge": "*",
     "@yuki/places": "*",
     "@yuki/relay": "*",
     "@yuki/relay-contract": "*",
-    "@mastra/core": "1.91.0",
-    "@mastra/libsql": "1.35.1",
-    "@mastra/memory": "1.45.0",
     "@yuki/remote": "*",
     "@yuki/remote-protocol": "*",
     "@yuki/reposcan": "*",
@@ -36,6 +37,7 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@yuki/client-transport": "*",
     "@ai-sdk/provider": "2.0.5",
     "@types/ws": "^8.18.0"
   }
