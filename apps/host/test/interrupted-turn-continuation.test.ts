@@ -15,6 +15,8 @@
  *   archived chat/task/project, newer user message, or non-empty queue.
  * - Alive SessionBroker takes precedence (lossless reattach with NO continuation).
  */
+import { sqlText, rowOf, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -298,7 +300,7 @@ describe("interrupted turn continuation planners (unit)", () => {
           task: {
             id: "task-1",
             workable: true,
-            archivedAt: 12345,
+            archivedAt: 12_345,
             isPlan: false,
           },
         }),
@@ -343,22 +345,28 @@ describe("interrupted turn continuation integration", {
             return;
           }
           turn.say("partial output");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve());
+          });
         }),
       );
 
     // Part A: In-process graceful stop() settles replies before exiting -> MUST NOT auto-continue.
     const graceful1 = await World.start({ runtimes: makeRuntime() });
     const gracefulDir = graceful1.dataDir;
-    cleanups.push(() => rmSync(gracefulDir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(gracefulDir, { recursive: true, force: true });
+    });
     const { conversation: gConv } = await graceful1.chat("Graceful", "claude");
     const gSent = await graceful1.send({
       conversationId: gConv.id,
       text: "graceful stop prompt",
     });
-    await graceful1.settled(gConv.id, gSent.replies[0]!.id, "working");
+    await graceful1.settled(
+      gConv.id,
+      expectPresent(gSent.replies[0]).id,
+      "working",
+    );
     await graceful1.halt();
 
     const promptsAfterGraceful = seenPrompts.length;
@@ -368,7 +376,9 @@ describe("interrupted turn continuation integration", {
     });
     try {
       await graceful2.follow(`conversations.${gConv.id}`);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
       expect(seenPrompts.length).toBe(promptsAfterGraceful);
       expect(
         graceful2
@@ -386,7 +396,9 @@ describe("interrupted turn continuation integration", {
     seenPrompts.length = 0;
     const host1 = await World.start({ runtimes: makeRuntime() });
     const dataDir = host1.dataDir;
-    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dataDir, { recursive: true, force: true });
+    });
 
     const { conversation } = await host1.chat("ContAgent", "claude");
     const conversationId = conversation.id;
@@ -394,9 +406,10 @@ describe("interrupted turn continuation integration", {
       conversationId,
       text: "run dangerous non-idempotent side-effect prompt",
     });
-    const firstReplyId = sent.replies[0]!.id;
+    const firstReplyId = expectPresent(sent.replies[0]).id;
     await host1.settled(conversationId, firstReplyId, "working");
-    const sessionBefore = host1.host.store.value<string>(
+    const sessionBefore = host1.host.store.readValue(
+      sqlNullableText,
       "SELECT session_id FROM participant WHERE conversation_id = ?",
       conversationId,
     );
@@ -407,10 +420,13 @@ describe("interrupted turn continuation integration", {
     );
 
     // Capture the exact mid-turn working row state as it sits in SQLite before graceful stop.
-    const workingRow = host1.host.store.get<{
-      text: string;
-      data: string;
-    }>("SELECT text, data FROM message WHERE id = ?", firstReplyId)!;
+    const workingRow = expectPresent(
+      host1.host.store.readOne(
+        rowOf({ text: sqlText, data: sqlText }),
+        "SELECT text, data FROM message WHERE id = ?",
+        firstReplyId,
+      ),
+    );
     expect(
       typeof (JSON.parse(workingRow.data) as Record<string, unknown>).runFrom,
     ).toBe("number");
@@ -444,13 +460,16 @@ describe("interrupted turn continuation integration", {
             ),
         "automatic continuation reply to start",
       );
-      const contRow = host2
-        .timeline(conversationId)
-        .find(
-          (row) => row.author === "agent" && row.replyToId === continuationId,
-        )!;
+      const contRow = expectPresent(
+        host2
+          .timeline(conversationId)
+          .find(
+            (row) => row.author === "agent" && row.replyToId === continuationId,
+          ),
+      );
       contReplyId = contRow.id;
-      contWorkingRow = host2.host.store.get<{ text: string; data: string }>(
+      contWorkingRow = host2.host.store.readOne(
+        rowOf({ text: sqlText, data: sqlText }),
         "SELECT text, data FROM message WHERE id = ?",
         contReplyId,
       );
@@ -476,7 +495,8 @@ describe("interrupted turn continuation integration", {
       expect(seenPrompts).toHaveLength(2);
       expect(seenPrompts[1]).toBe("continue");
       expect(
-        host2.host.store.value<string>(
+        host2.host.store.readValue(
+          sqlNullableText,
           "SELECT session_id FROM participant WHERE conversation_id = ?",
           conversationId,
         ),
@@ -494,7 +514,11 @@ describe("interrupted turn continuation integration", {
       .prepare(
         "UPDATE message SET status = 'working', text = ?, data = ? WHERE id = ?",
       )
-      .run(contWorkingRow!.text, contWorkingRow!.data, contReplyId);
+      .run(
+        expectPresent(contWorkingRow).text,
+        expectPresent(contWorkingRow).data,
+        contReplyId,
+      );
     crashDb2.close();
 
     // Start host3: the crashed continuation turn settles as failed/restart and MUST NOT
@@ -510,7 +534,9 @@ describe("interrupted turn continuation integration", {
             .some((row) => row.id === contReplyId && row.status === "failed"),
         "crashed continuation reply to settle as failed",
       );
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
       const notices = host3
         .timeline(conversationId)
         .filter(
@@ -539,44 +565,61 @@ describe("interrupted turn continuation integration", {
             throw new Error("normal runtime error");
           }
           turn.say("holding");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve());
+          });
         }),
       );
 
     const host1 = await World.start({ runtimes: makeRuntime() });
     const dataDir = host1.dataDir;
-    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dataDir, { recursive: true, force: true });
+    });
     const { conversation } = await host1.chat();
     const convId = conversation.id;
 
     // 1. Normal completion, normal failure, user Stop
     mode = "done";
     const doneSend = await host1.send({ conversationId: convId, text: "ok" });
-    await host1.settled(convId, doneSend.replies[0]!.id, "done");
+    await host1.settled(convId, expectPresent(doneSend.replies[0]).id, "done");
 
     mode = "fail";
     const failSend = await host1.send({ conversationId: convId, text: "err" });
-    await host1.settled(convId, failSend.replies[0]!.id, "failed");
+    await host1.settled(
+      convId,
+      expectPresent(failSend.replies[0]).id,
+      "failed",
+    );
 
     mode = "wait";
     const stopSend = await host1.send({ conversationId: convId, text: "stop" });
-    await host1.settled(convId, stopSend.replies[0]!.id, "working");
+    await host1.settled(
+      convId,
+      expectPresent(stopSend.replies[0]).id,
+      "working",
+    );
     await host1.call("conversations", "stop", { conversationId: convId });
-    await host1.settled(convId, stopSend.replies[0]!.id, "stopped");
+    await host1.settled(
+      convId,
+      expectPresent(stopSend.replies[0]).id,
+      "stopped",
+    );
 
     // 2. Active turn that crashes while paused on waiting_for_input, or archived, or with newer human message
     const crashedSend = await host1.send({
       conversationId: convId,
       text: "crashed prompt",
     });
-    const crashedReplyId = crashedSend.replies[0]!.id;
+    const crashedReplyId = expectPresent(crashedSend.replies[0]).id;
     await host1.settled(convId, crashedReplyId, "working");
-    const workingRow = host1.host.store.get<{ text: string; data: string }>(
-      "SELECT text, data FROM message WHERE id = ?",
-      crashedReplyId,
-    )!;
+    const workingRow = expectPresent(
+      host1.host.store.readOne(
+        rowOf({ text: sqlText, data: sqlText }),
+        "SELECT text, data FROM message WHERE id = ?",
+        crashedReplyId,
+      ),
+    );
     await host1.halt();
 
     // Case 2a: waiting_for_input must NEVER auto-continue.
@@ -591,7 +634,9 @@ describe("interrupted turn continuation integration", {
     const host2 = await World.start({ runtimes: makeRuntime(), dataDir });
     try {
       await host2.follow(`conversations.${convId}`);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       expect(prompts.length).toBe(promptsBeforeWaiting);
       expect(
         host2
@@ -619,7 +664,9 @@ describe("interrupted turn continuation integration", {
     const host3 = await World.start({ runtimes: makeRuntime(), dataDir });
     try {
       await host3.follow(`conversations.${convId}`);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       expect(prompts.length).toBe(promptsBeforeArchived);
       expect(
         host3
@@ -667,7 +714,9 @@ describe("interrupted turn continuation integration", {
     const host4 = await World.start({ runtimes: makeRuntime(), dataDir });
     try {
       await host4.follow(`conversations.${convId}`);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       expect(prompts.length).toBe(promptsBeforeNewer);
       expect(
         host4
@@ -724,19 +773,17 @@ describe("interrupted turn continuation integration", {
       await host1.stop().catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     });
-    await host1.localDaemon!.ensureConnected();
+    await expectPresent(host1.localDaemon).ensureConnected();
 
     const openClient = async (host: Host) => {
       const client = connect(`ws://127.0.0.1:${host.port}/ws`);
       await client.greeted;
-      cleanups.push(() => client.close());
+      cleanups.push(() => {
+        client.close();
+      });
       return {
         client,
-        call: <T>(
-          target: string,
-          action: string,
-          args: Record<string, unknown> = {},
-        ) => client.wire.call<T>(target, action, args),
+        call: client.call,
         follow: async (target: string) => {
           client.wire.subscribe(target);
           await until(
@@ -788,13 +835,14 @@ describe("interrupted turn continuation integration", {
       "send",
       { conversationId: chat.id, text: "alive broker reattach" },
     );
-    const reply1Id = t1.replies[0]!.id;
+    const reply1Id = expectPresent(t1.replies[0]).id;
     await until(
       () =>
         c1
           .timeline(chat.id)
           .some((row) => row.id === reply1Id && row.status === "working") &&
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           agent.id,
@@ -841,14 +889,17 @@ describe("interrupted turn continuation integration", {
       "send",
       { conversationId: chat.id, text: "dead broker irreversible interrupt" },
     );
-    const reply2Id = t2.replies[0]!.id;
+    const reply2Id = expectPresent(t2.replies[0]).id;
     await until(
       () => {
-        const row = host2.store.get<{ status: string; data: string }>(
+        const row = host2.store.readOne(
+          rowOf({ status: sqlText, data: sqlText }),
           "SELECT status, data FROM message WHERE id = ?",
           reply2Id,
         );
-        if (row === undefined || row.status !== "working") return false;
+        if (row === undefined || row.status !== "working") {
+          return false;
+        }
         const parsed = JSON.parse(row.data) as Record<string, unknown>;
         return typeof parsed.runFrom === "number";
       },
@@ -856,7 +907,8 @@ describe("interrupted turn continuation integration", {
       15_000,
     );
 
-    const brokerPid = host2.localDaemon!.program!.hello.pid;
+    const brokerPid = expectPresent(expectPresent(host2.localDaemon).program)
+      .hello.pid;
     c2.client.close();
     await host2.stop();
     // Kill the detached broker abruptly while host is stopped (simulating OOM / machine reboot).
@@ -865,7 +917,9 @@ describe("interrupted turn continuation integration", {
     } catch {
       // Already dead.
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 150);
+    });
 
     const host3 = await startHost({
       dataDir,
@@ -906,9 +960,11 @@ describe("interrupted turn continuation integration", {
           (row) => row.data.event === INTERRUPTED_TURN_CONTINUATION_EVENT,
         ),
     ).toHaveLength(1);
-    const contReply = c3
-      .timeline(chat.id)
-      .find((row) => row.author === "agent" && row.replyToId === contId)!;
+    const contReply = expectPresent(
+      c3
+        .timeline(chat.id)
+        .find((row) => row.author === "agent" && row.replyToId === contId),
+    );
     expect(String(contReply.text)).toContain("continue");
 
     // Case B2: Broker SIGKILLed mid-task-run (zero SQL tampering!) -> settles taskRun1Id and
@@ -924,30 +980,39 @@ describe("interrupted turn continuation integration", {
         },
       ],
     });
-    const taskId = madeTask.tasks[0]!.id;
+    const taskId = expectPresent(madeTask.tasks[0]).id;
     await until(
       () =>
-        host3.store.value<string>(
+        host3.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
           taskId,
         ) === "running" &&
-        host3.store.value<string>(
+        host3.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM task_run r JOIN session s ON s.id = r.session_id WHERE r.task_id = ? ORDER BY r.created_at DESC LIMIT 1",
           taskId,
         ) != null,
       "task run running on broker with native_id",
       20_000,
     );
-    const taskRun1Id = host3.store.value<string>(
-      "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
-      taskId,
-    )!;
-    const taskSession1Id = host3.store.value<string>(
-      "SELECT session_id FROM task_run WHERE id = ?",
-      taskRun1Id,
-    )!;
+    const taskRun1Id = expectPresent(
+      host3.store.readValue(
+        sqlText,
+        "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+        taskId,
+      ),
+    );
+    const taskSession1Id = expectPresent(
+      host3.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM task_run WHERE id = ?",
+        taskRun1Id,
+      ),
+    );
 
-    const broker3Pid = host3.localDaemon!.program!.hello.pid;
+    const broker3Pid = expectPresent(expectPresent(host3.localDaemon).program)
+      .hello.pid;
     c3.client.close();
     await host3.stop();
     try {
@@ -955,7 +1020,9 @@ describe("interrupted turn continuation integration", {
     } catch {
       // Already dead.
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 150);
+    });
 
     const host4 = await startHost({
       dataDir,
@@ -971,7 +1038,8 @@ describe("interrupted turn continuation integration", {
     const contRunId = interruptedTurnContinuationId(taskRun1Id);
     await until(
       () =>
-        host4.store.value<string>(
+        host4.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE id = ?",
           contRunId,
         ) === "running",
@@ -979,26 +1047,31 @@ describe("interrupted turn continuation integration", {
       25_000,
     );
     expect(
-      host4.store.value<string>(
+      host4.store.readValue(
+        sqlText,
         "SELECT status FROM task_run WHERE id = ?",
         taskRun1Id,
       ),
     ).toBe("failed");
     expect(
-      host4.store.value<string>(
+      host4.store.readValue(
+        sqlNullableText,
         "SELECT session_id FROM task_run WHERE id = ?",
         contRunId,
       ),
     ).toBe(taskSession1Id);
 
-    const broker4Pid = host4.localDaemon!.program!.hello.pid;
+    const broker4Pid = expectPresent(expectPresent(host4.localDaemon).program)
+      .hello.pid;
     await host4.stop();
     try {
       process.kill(broker4Pid, "SIGKILL");
     } catch {
       // Already dead.
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 150);
+    });
 
     // Start host5: crashed continuation run settles as failed and MUST NOT spawn a 3rd run!
     const host5 = await startHost({
@@ -1014,15 +1087,19 @@ describe("interrupted turn continuation integration", {
     });
     await until(
       () =>
-        host5.store.value<string>(
+        host5.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE id = ?",
           contRunId,
         ) === "failed",
       "crashed continuation task run settles as failed",
       15_000,
     );
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const allRuns = host5.store.all<{ id: string }>(
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    const allRuns = host5.store.readAll(
+      rowOf({ id: sqlText }),
       "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at",
       taskId,
     );
@@ -1049,7 +1126,9 @@ describe("interrupted turn continuation integration", {
       "-m",
       "init",
     ]);
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
 
     const seenInputs: string[] = [];
     const makeRuntime = () =>
@@ -1057,9 +1136,9 @@ describe("interrupted turn continuation integration", {
         runtimeOf("claude", async (turn) => {
           seenInputs.push(turn.input);
           turn.say("working on task");
-          await new Promise<void>((resolve) =>
-            turn.signal.addEventListener("abort", () => resolve()),
-          );
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve());
+          });
         }),
       );
 
@@ -1095,21 +1174,25 @@ describe("interrupted turn continuation integration", {
         },
       ],
     });
-    const taskId = created.tasks[0]!.id;
+    const taskId = expectPresent(created.tasks[0]).id;
     // The host marks the run as running before the runtime receives the brief.
     await until(
       () =>
-        w1.host.store.value<string>(
+        w1.host.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
           taskId,
         ) === "running" && seenInputs.length > 0,
       "the runtime to receive the brief for the first running task",
       15_000,
     );
-    const run1Id = w1.host.store.value<string>(
-      "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
-      taskId,
-    )!;
+    const run1Id = expectPresent(
+      w1.host.store.readValue(
+        sqlText,
+        "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+        taskId,
+      ),
+    );
     expect(seenInputs).toHaveLength(1);
     expect(seenInputs[0]).toContain("UniqueTaskBriefTitle");
 
@@ -1131,17 +1214,21 @@ describe("interrupted turn continuation integration", {
     try {
       await until(
         () =>
-          w2.host.store.value<string>(
+          w2.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE id = ?",
             run1Id,
           ) === "failed",
         "in-process run1 settled as failed",
         15_000,
       );
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
       expect(seenInputs).toHaveLength(1);
       expect(
-        w2.host.store.all<{ id: string }>(
+        w2.host.store.readAll(
+          rowOf({ id: sqlText }),
           "SELECT id FROM task_run WHERE task_id = ?",
           taskId,
         ),
@@ -1192,57 +1279,63 @@ describe("interrupted turn continuation integration", {
       await h1.stop().catch(() => undefined);
       rmSync(daemonDir, { recursive: true, force: true });
     });
-    await h1.localDaemon!.ensureConnected();
+    await expectPresent(h1.localDaemon).ensureConnected();
     const c1 = connect(`ws://127.0.0.1:${h1.port}/ws`);
     await c1.greeted;
-    cleanups.push(() => c1.close());
-    const { project: dProj } = await c1.wire.call<ProjectResults["add"]>(
+    cleanups.push(() => {
+      c1.close();
+    });
+    const { project: dProj } = await c1.call<ProjectResults["add"]>(
       "projects",
       "add",
       { path: daemonRepo, name: "DaemonTaskCont" },
     );
-    const { agent: dAgent } = await c1.wire.call<AgentResults["create"]>(
+    const { agent: dAgent } = await c1.call<AgentResults["create"]>(
       "agents",
       "create",
       { name: "DaemonContWorker", runtime: "scripted" },
     );
-    const dCreated = await c1.wire.call<TaskResults["create"]>(
-      "tasks",
-      "create",
-      {
-        projectId: dProj.id,
-        tasks: [
-          {
-            title: "NeverReplayTaskTitle",
-            description: "Do side-effect work once on broker.",
-            assignee: dAgent.id,
-          },
-        ],
-      },
-    );
-    const dTaskId = dCreated.tasks[0]!.id;
+    const dCreated = await c1.call<TaskResults["create"]>("tasks", "create", {
+      projectId: dProj.id,
+      tasks: [
+        {
+          title: "NeverReplayTaskTitle",
+          description: "Do side-effect work once on broker.",
+          assignee: dAgent.id,
+        },
+      ],
+    });
+    const dTaskId = expectPresent(dCreated.tasks[0]).id;
     await until(
       () =>
-        h1.store.value<string>(
+        h1.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
           dTaskId,
         ) === "running" &&
-        h1.store.value<string>(
+        h1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM task_run r JOIN session s ON s.id = r.session_id WHERE r.task_id = ? ORDER BY r.created_at DESC LIMIT 1",
           dTaskId,
         ) != null,
       "daemon task run running",
       20_000,
     );
-    const dRun1Id = h1.store.value<string>(
-      "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
-      dTaskId,
-    )!;
-    const dSession1Id = h1.store.value<string>(
-      "SELECT session_id FROM task_run WHERE id = ?",
-      dRun1Id,
-    )!;
-    const pid = h1.localDaemon!.program!.hello.pid;
+    const dRun1Id = expectPresent(
+      h1.store.readValue(
+        sqlText,
+        "SELECT id FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+        dTaskId,
+      ),
+    );
+    const dSession1Id = expectPresent(
+      h1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM task_run WHERE id = ?",
+        dRun1Id,
+      ),
+    );
+    const pid = expectPresent(expectPresent(h1.localDaemon).program).hello.pid;
     c1.close();
     await h1.stop();
     try {
@@ -1250,7 +1343,9 @@ describe("interrupted turn continuation integration", {
     } catch {
       // Already dead.
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 150);
+    });
 
     const h2 = await startHost({
       dataDir: daemonData,
@@ -1266,7 +1361,8 @@ describe("interrupted turn continuation integration", {
     const dContRunId = interruptedTurnContinuationId(dRun1Id);
     await until(
       () =>
-        h2.store.value<string>(
+        h2.store.readValue(
+          sqlText,
           "SELECT status FROM task_run WHERE id = ?",
           dContRunId,
         ) === "completed",
@@ -1274,20 +1370,23 @@ describe("interrupted turn continuation integration", {
       25_000,
     );
     expect(
-      h2.store.value<string>(
+      h2.store.readValue(
+        sqlText,
         "SELECT status FROM task_run WHERE id = ?",
         dRun1Id,
       ),
     ).toBe("failed");
     expect(
-      h2.store.value<string>(
+      h2.store.readValue(
+        sqlNullableText,
         "SELECT session_id FROM task_run WHERE id = ?",
         dContRunId,
       ),
     ).toBe(dSession1Id);
     // Verify the continuation run sent literal `"continue"` (NOT the original task brief!).
     const entries = h2.store
-      .all<{ message: string }>(
+      .readAll(
+        rowOf({ message: sqlText }),
         "SELECT message FROM session_entry WHERE session_id = ? ORDER BY seq",
         dSession1Id,
       )

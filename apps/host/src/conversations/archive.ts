@@ -4,10 +4,10 @@ import {
   type ChatArchiveSettings,
   type ChatRetentionDays,
 } from "@yuki/client-contracts";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Settings } from "../settings";
-import { messageOf } from "../store";
-import { op, Refusal } from "../wire";
+import { messageOf } from "@yuki/host-core/store";
+import { op, Refusal } from "@yuki/host-core/wire";
 import type { Conversations } from "./store";
 
 const KEY = "conversations.deleteAfterDays";
@@ -19,8 +19,9 @@ function isDays(value: unknown): value is ChatRetentionDays {
 
 export function chatArchiveSettings(settings: Settings): ChatArchiveSettings {
   const value = settings.get(KEY);
-  if (value === undefined && !settings.has(KEY))
+  if (value === undefined && !settings.has(KEY)) {
     return { deleteAfterDays: DEFAULT_CHAT_RETENTION_DAYS };
+  }
   // If the saved preference cannot be read, keep the archive intact.
   return { deleteAfterDays: isDays(value) ? value : null };
 }
@@ -36,37 +37,47 @@ export function registerChatArchive(deps: {
   removed: (ids: string[]) => void;
 }): () => void {
   const { wire, conversations, settings } = deps;
-  const due = (days: ChatRetentionDays | null) =>
+  const due = (days: ChatRetentionDays | null): string[] =>
     days === null
       ? []
       : conversations.deleteArchived({
           through: deps.now() - days * 24 * HOUR,
         });
-  function sweep() {
+  function sweep(): void {
     try {
       const deleted = due(chatArchiveSettings(settings).deleteAfterDays);
-      if (deleted.length) deps.removed(deleted);
+      if (deleted.length) {
+        deps.removed(deleted);
+      }
     } catch (error) {
       deps.warn(`[conversations] archive cleanup failed: ${messageOf(error)}`);
     }
   }
   const save = op(wire, "conversations", "setArchiveSettings", (args) => {
     const days = args.nullableInteger("deleteAfterDays");
-    if (days !== null && !isDays(days))
+    if (days !== null && !isDays(days)) {
       throw new Refusal("bad_args", "Choose a chat retention period or null.");
+    }
     const deleted = settings.transaction(() => {
       settings.set(KEY, days);
       return due(days);
     });
-    if (deleted.length) deps.removed(deleted);
-    else wire.pushNow("conversations");
+    if (deleted.length) {
+      deps.removed(deleted);
+    } else {
+      wire.pushNow("conversations");
+    }
     return { settings: { deleteAfterDays: days } };
   });
   const remove = op(wire, "conversations", "deleteArchived", (args) => {
     const ids = args.strings("conversationIds");
-    if (!ids.length) throw new Refusal("bad_args", "Choose archived chats.");
+    if (!ids.length) {
+      throw new Refusal("bad_args", "Choose archived chats.");
+    }
     const deleted = conversations.deleteArchived({ ids });
-    if (deleted.length) deps.removed(deleted);
+    if (deleted.length) {
+      deps.removed(deleted);
+    }
     return { deleted };
   });
   let timer: ReturnType<typeof setInterval> | undefined;

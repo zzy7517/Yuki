@@ -1,9 +1,14 @@
-import type { SteerAttempt } from "../sessions";
+import type {
+  SteerAttempt,
+  Live,
+  RunOutcome,
+  SessionRecord,
+  Sessions,
+} from "../sessions";
 import type { AttachmentOwner } from "../attachments";
 import type { MessageRecord } from "./store";
 import type { InputImage } from "@botiverse/oar";
 import type { AgentSnapshot } from "../agents";
-import type { Live, RunOutcome, SessionRecord, Sessions } from "../sessions";
 
 /** Optional scheduling for a conversation whose replies must wait for
  * admission. Ordinary chats reserve their own replies immediately. */
@@ -30,6 +35,14 @@ export type TurnStop = "interrupt" | "closing" | "failed";
 export const withdrawsSteers = (stop: TurnStop | undefined): boolean =>
   stop !== undefined && stop !== "closing";
 
+interface PreparedSteer {
+  text: string;
+  images?: readonly InputImage[] | undefined;
+  current?: () => boolean;
+  beforeSend?: (() => SteerAttempt | undefined) | undefined;
+  accepted?: () => boolean;
+}
+
 /** A turn owns its controls. A late steer or stop must never reach a later turn
  * that happens to reuse the same session. */
 export class Running {
@@ -37,6 +50,7 @@ export class Running {
   #stopped = false;
   #started: PromiseWithResolvers<boolean> | undefined;
   #steering = Promise.resolve();
+  #preparing: PromiseWithResolvers<undefined> | undefined;
 
   constructor(
     private readonly sessions: Pick<Sessions, "steer" | "stop">,
@@ -59,9 +73,12 @@ export class Running {
 
   /** Stop taking input before the runtime can safely be interrupted. */
   markStopping(): void {
-    if (this.#closed || this.#stopped) return;
+    if (this.#closed || this.#stopped) {
+      return;
+    }
     this.options?.withdraw?.(this.replyId);
     this.#stopped = true;
+    this.#preparing?.resolve(undefined);
   }
 
   get #accepting(): boolean {
@@ -70,17 +87,25 @@ export class Running {
 
   /** Signal that the runtime has accepted this turn's prompt and steers may be delivered. */
   markStarted(sessionId?: string): void {
-    if (sessionId !== undefined) this.sessionId = sessionId;
+    if (sessionId !== undefined) {
+      this.sessionId = sessionId;
+    }
     const gate = this.#started;
-    if (gate === undefined) return;
+    if (gate === undefined) {
+      return;
+    }
     this.#started = undefined;
     gate.resolve(this.#accepting);
   }
 
   /** Wait until this turn is live on the runtime, or return false if it closed before starting. */
   waitStarted(): Promise<boolean> {
-    if (!this.#accepting) return Promise.resolve(false);
-    if (this.#started === undefined) return Promise.resolve(true);
+    if (!this.#accepting) {
+      return Promise.resolve(false);
+    }
+    if (this.#started === undefined) {
+      return Promise.resolve(true);
+    }
     return this.#started.promise.then((ok) => ok && this.#accepting);
   }
 
@@ -89,24 +114,68 @@ export class Running {
     images?: readonly InputImage[],
     beforeSend?: () => SteerAttempt | undefined,
   ): Promise<boolean> {
-    if (!this.#accepting) return Promise.resolve(false);
-    const send = (): Promise<boolean> | boolean => {
-      if (!this.#accepting) return false;
-      if (!beforeSend) return this.sessions.steer(this.sessionId, text, images);
-      const attempt = beforeSend();
-      if (!attempt) return false;
-      return this.sessions.steer(
-        this.sessionId,
-        text,
-        images,
-        undefined,
-        attempt,
-      );
-    };
+    return this.#enqueue(() => this.#send({ text, images, beforeSend }));
+  }
+
+  /** Reserve the position before opening files. Cancelling preparation cannot
+   * withdraw an RPC that already reached the runtime, whose receipt we drain. */
+  steerPrepared(
+    prepare: () => Promise<PreparedSteer | undefined>,
+  ): Promise<boolean> {
+    return this.#enqueue(async () => {
+      const cancelled = Promise.withResolvers<undefined>();
+      this.#preparing = cancelled;
+      let input: PreparedSteer | undefined;
+      try {
+        input = await Promise.race([prepare(), cancelled.promise]);
+      } finally {
+        this.#preparing = undefined;
+      }
+      if (!input || !this.#accepting || input.current?.() === false) {
+        return false;
+      }
+      if (!(await this.#send(input))) {
+        return false;
+      }
+      return input.accepted?.() ?? true;
+    });
+  }
+
+  #send({
+    text,
+    images,
+    beforeSend,
+  }: PreparedSteer): Promise<boolean> | boolean {
+    if (!beforeSend) {
+      return this.sessions.steer(this.sessionId, text, images);
+    }
+    const attempt = beforeSend();
+    if (!attempt) {
+      return false;
+    }
+    return this.sessions.steer(
+      this.sessionId,
+      text,
+      images,
+      undefined,
+      attempt,
+    );
+  }
+
+  #enqueue(send: () => Promise<boolean> | boolean): Promise<boolean> {
+    if (!this.#accepting) {
+      return Promise.resolve(false);
+    }
     const sent = this.#steering.then(() => {
-      if (!this.#accepting) return false;
-      if (this.#started === undefined) return send();
-      return this.waitStarted().then((ok) => (ok ? send() : false));
+      if (!this.#accepting) {
+        return false;
+      }
+      if (this.#started === undefined) {
+        return send();
+      }
+      return this.waitStarted().then((ok) =>
+        ok && this.#accepting ? send() : false,
+      );
     });
     this.#steering = sent.then(
       () => {},
@@ -116,8 +185,12 @@ export class Running {
   }
 
   stop(reason: TurnStop = "interrupt"): void {
-    if (this.#closed) return;
-    if (withdrawsSteers(reason)) this.markStopping();
+    if (this.#closed) {
+      return;
+    }
+    if (withdrawsSteers(reason)) {
+      this.markStopping();
+    }
     this.#close();
     void this.sessions.stop(this.sessionId);
   }
@@ -130,8 +203,11 @@ export class Running {
 
   #close(): void {
     this.#closed = true;
+    this.#preparing?.resolve(undefined);
     const gate = this.#started;
-    if (gate === undefined) return;
+    if (gate === undefined) {
+      return;
+    }
     this.#started = undefined;
     gate.resolve(false);
   }

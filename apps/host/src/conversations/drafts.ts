@@ -50,7 +50,9 @@ export class ConversationDrafts {
   forTask(taskId: string): ConversationDraft[] {
     const out: ConversationDraft[] = [];
     for (const draft of this.#drafts.values()) {
-      if (draft.chat.workspaceTaskId === taskId) out.push(draft);
+      if (draft.chat.workspaceTaskId === taskId) {
+        out.push(draft);
+      }
     }
     return out;
   }
@@ -83,9 +85,13 @@ export class ConversationDrafts {
     attachmentId: string,
   ): Promise<boolean> {
     const draft = this.#drafts.get(conversationId);
-    if (!draft) return false;
+    if (!draft) {
+      return false;
+    }
     const entry = draft.uploads.get(attachmentId);
-    if (!entry) return false;
+    if (!entry) {
+      return false;
+    }
     draft.uploads.delete(attachmentId);
     await entry.cleanup().catch(() => undefined);
     return true;
@@ -94,12 +100,15 @@ export class ConversationDrafts {
   /** Discard one unsaved draft, unpublishing its target and removing staged upload bytes. */
   discard(id: string, options?: { taskId?: string }): boolean {
     const draft = this.#drafts.get(id);
-    if (!draft) return false;
+    if (!draft) {
+      return false;
+    }
     if (
       options?.taskId !== undefined &&
       draft.chat.workspaceTaskId !== options.taskId
-    )
+    ) {
       return false;
+    }
     this.#drafts.delete(id);
     for (const entry of draft.uploads.values()) {
       void entry.cleanup().catch(() => undefined);
@@ -114,7 +123,9 @@ export class ConversationDrafts {
     let removed = 0;
     for (const draft of [...this.#drafts.values()]) {
       if (draft.chat.workspaceTaskId === taskId) {
-        if (this.discard(draft.chat.id)) removed += 1;
+        if (this.discard(draft.chat.id)) {
+          removed += 1;
+        }
       }
     }
     return removed;
@@ -128,7 +139,9 @@ export class ConversationDrafts {
     let removed = 0;
     for (const draft of [...this.#drafts.values()]) {
       if (draft.chat.createdAt < cutoff && !isWatched(draft.chat.id)) {
-        if (this.discard(draft.chat.id)) removed += 1;
+        if (this.discard(draft.chat.id)) {
+          removed += 1;
+        }
       }
     }
     return removed;

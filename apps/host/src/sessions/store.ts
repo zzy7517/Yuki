@@ -12,7 +12,16 @@ import { bindParticipantSession } from "../conversations/participant-session";
 import { charge, reconcileRequests } from "../usage/requests";
 import { RETENTION_MS } from "../usage";
 import { modelAskedFor } from "./model-id";
-import { newId, type Row, type Store } from "../store";
+import {
+  newId,
+  type Row,
+  type Store,
+  sqlText,
+  rowOf,
+  sqlNullableText,
+  sqlNullableNumber,
+  sqlNumber,
+} from "@yuki/host-core/store";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import type { PriceCatalog } from "../usage/pricing";
 import {
@@ -113,7 +122,9 @@ function contextOf(saved: ContextSaved | null): (string | number | null)[] {
  */
 function withoutPictures<T extends { type: string }>(parts: readonly T[]): T[] {
   return parts.map((part) => {
-    if (part.type !== "image") return part;
+    if (part.type !== "image") {
+      return part;
+    }
     const picture = part as T & { data: string; bytes?: number };
     return picture.data.length <= INLINE_IMAGE_CHARS
       ? part
@@ -127,10 +138,12 @@ function withoutPictures<T extends { type: string }>(parts: readonly T[]): T[] {
 
 /** A message as a client is sent it. */
 export function viewOf(message: AgentMessage): AgentMessage {
-  if (message.role === "toolResult")
+  if (message.role === "toolResult") {
     return { ...message, content: withoutPictures(message.content) };
-  if (message.role === "user" && Array.isArray(message.content))
+  }
+  if (message.role === "user" && Array.isArray(message.content)) {
     return { ...message, content: withoutPictures(message.content) };
+  }
   return message;
 }
 
@@ -200,7 +213,7 @@ export class SessionStore {
   }
 
   get(id: string): SessionRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM session WHERE id = ?`,
       id,
     );
@@ -209,7 +222,7 @@ export class SessionStore {
 
   instancesOf(projectId: string, agentId: string): SessionRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND purpose = 'chat' AND retired = 0 ORDER BY created_at, id`,
         projectId,
         agentId,
@@ -224,7 +237,7 @@ export class SessionStore {
   }
 
   of(agentId: string, conversationId: string): SessionRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND purpose = 'chat' AND retired = 0
        ORDER BY id IS (SELECT p.session_id FROM participant p WHERE p.agent_id = session.agent_id AND p.conversation_id = session.conversation_id) DESC, created_at DESC, rowid DESC LIMIT 1`,
       agentId,
@@ -283,18 +296,22 @@ export class SessionStore {
     entryId: string,
     index: number,
   ): { mimeType: string; data: string } | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       "SELECT message FROM session_entry WHERE session_id = ? AND entry_id = ?",
       record.id,
       entryId,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     const message = JSON.parse(row.message as string) as AgentMessage;
     const content =
       message.role === "user" || message.role === "toolResult"
         ? message.content
         : undefined;
-    if (!Array.isArray(content)) return undefined;
+    if (!Array.isArray(content)) {
+      return undefined;
+    }
     const part = content[index] as
       | { type?: string; mimeType?: string; data?: string }
       | undefined;
@@ -323,7 +340,8 @@ export class SessionStore {
 
   turnRows(sessionId: string, runFrom: number): AgentMessage[] {
     return this.#store
-      .all<{ message: string }>(
+      .readAll(
+        rowOf({ message: sqlText }),
         "SELECT message FROM session_entry WHERE session_id = ? AND seq > ? ORDER BY seq",
         sessionId,
         runFrom,
@@ -344,13 +362,14 @@ export class SessionStore {
   }
 
   loadManualChildren(sessionId: string): ChildView[] {
-    const rows = this.#store.all<{
-      id: string;
-      runtime: string;
-      task: string;
-      state: string;
-      report_json: string | null;
-    }>(
+    const rows = this.#store.readAll(
+      rowOf({
+        id: sqlText,
+        runtime: sqlText,
+        task: sqlText,
+        state: sqlText,
+        report_json: sqlNullableText,
+      }),
       "SELECT id, runtime, task, state, report_json FROM session_manual_child WHERE session_id = ? ORDER BY updated_at ASC",
       sessionId,
     );
@@ -436,8 +455,9 @@ export class SessionStore {
     expectedNativeId: string | null = record.nativeId,
   ): number {
     const verifiedAt = this.#now();
-    if (expectedNativeId === null || record.nativeId !== expectedNativeId)
+    if (expectedNativeId === null || record.nativeId !== expectedNativeId) {
       return verifiedAt;
+    }
     const changed = this.#store.run(
       "UPDATE session SET native_session_file = ?, native_file_verified_at = ? WHERE id = ? AND native_id = ?",
       path,
@@ -474,13 +494,15 @@ export class SessionStore {
           JSON.stringify(row),
           row.timestamp,
         );
-        if (row.role === "assistant") this.#noteModel(record, row);
+        if (row.role === "assistant") {
+          this.#noteModel(record, row);
+        }
       }
       for (const [i, delta] of requests.entries()) {
         usageWritten =
           charge(this.#store, this.#pricing, record, {
             ...delta,
-            source: delta.aggregate ? "delta" : "live",
+            source: delta.aggregate === true ? "delta" : "live",
             key: [fold.id, delta.seq, i].join(":"),
             runId: taskRunId,
           }) > 0 || usageWritten;
@@ -508,10 +530,16 @@ export class SessionStore {
       );
       record.lastSeq = seq;
       record.updatedAt = now;
-      if (remoteSeq !== null) record.remoteSeq = remoteSeq;
-      if (nextBaseline !== null) record.chargedUsage = nextBaseline;
+      if (remoteSeq !== null) {
+        record.remoteSeq = remoteSeq;
+      }
+      if (nextBaseline !== null) {
+        record.chargedUsage = nextBaseline;
+      }
     });
-    if (usageWritten) this.#onUsage?.(record);
+    if (usageWritten) {
+      this.#onUsage?.(record);
+    }
   }
 
   readPersistedContext(recordId: string): {
@@ -519,11 +547,12 @@ export class SessionStore {
     breakdown: ContextBreakdown | null;
     breakdownAt: number | null;
   } {
-    const row = this.#store.get<{
-      context_sources_json: string | null;
-      context_breakdown_json: string | null;
-      context_breakdown_at: number | null;
-    }>(
+    const row = this.#store.readOne(
+      rowOf({
+        context_sources_json: sqlNullableText,
+        context_breakdown_json: sqlNullableText,
+        context_breakdown_at: sqlNullableNumber,
+      }),
       "SELECT context_sources_json, context_breakdown_json, context_breakdown_at FROM session WHERE id = ?",
       recordId,
     );
@@ -621,12 +650,12 @@ export class SessionStore {
     limit: number,
   ): Row[] {
     return beforeSeq === undefined
-      ? this.#store.all<Row>(
+      ? this.#store.all(
           "SELECT seq, entry_id, message FROM session_entry WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
           sessionId,
           limit,
         )
-      : this.#store.all<Row>(
+      : this.#store.all(
           "SELECT seq, entry_id, message FROM session_entry WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
           sessionId,
           beforeSeq,
@@ -657,7 +686,7 @@ export class SessionStore {
       this.#now(),
     );
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM session WHERE retired = 0 AND purpose != 'naming'`,
       )
       .map(recordOf);
@@ -665,7 +694,7 @@ export class SessionStore {
 
   projectChats(projectId: string, agentId: string): SessionRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND purpose = 'chat' AND retired = 0`,
         projectId,
         agentId,
@@ -673,16 +702,18 @@ export class SessionStore {
       .map(recordOf);
   }
 
-  currentId(projectId: string, agentId: string) {
-    return this.#store.value<string>(
+  currentId(projectId: string, agentId: string): string | undefined {
+    return this.#store.readValue(
+      sqlText,
       "SELECT session_id FROM agent_context WHERE project_id = ? AND agent_id = ?",
       projectId,
       agentId,
     );
   }
-  seen(id: string, conversationId: string) {
+  seen(id: string, conversationId: string): number {
     return (
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT last_seq FROM session_seen WHERE session_id = ? AND conversation_id = ?",
         id,
         conversationId,
@@ -695,15 +726,18 @@ export class SessionStore {
     isNew: boolean,
     current: SessionRecord | undefined,
     input: ProjectTurn,
-  ) {
+  ): Map<string, { from: number; upTo: number }> {
     const carried = new Map<string, { from: number; upTo: number }>();
     this.#store.transaction(() => {
-      if (isNew) this.insert(record);
+      if (isNew) {
+        this.insert(record);
+      }
       const marks = input.marks();
       if (current) {
         for (const mark of marks) {
-          if (mark.sessionId === current.id)
+          if (mark.sessionId === current.id) {
             this.#saveSeen(current.id, mark.conversationId, mark.lastSeq);
+          }
         }
       }
       for (const { conversationId, lastSeq, from = 0 } of marks) {
@@ -715,8 +749,9 @@ export class SessionStore {
           sessionId: record.id,
           lastSeq: shown,
         });
-        if (lastSeq > shown)
+        if (lastSeq > shown) {
           carried.set(conversationId, { from: shown, upTo: lastSeq });
+        }
       }
       this.#store.run(
         "INSERT INTO agent_context (project_id, agent_id, session_id) VALUES (?, ?, ?) ON CONFLICT (project_id, agent_id) DO UPDATE SET session_id = excluded.session_id",
@@ -734,7 +769,9 @@ export class SessionStore {
   }
 
   #bindFreshSession({ id, agentId, conversationId }: SessionRecord): void {
-    if (conversationId === null) return;
+    if (conversationId === null) {
+      return;
+    }
     bindParticipantSession(this.#store, {
       conversationId,
       agentId,
@@ -759,7 +796,7 @@ export class SessionStore {
       commit(record.id);
       // Only retire the private sessions. Project-wide sessions may still
       // serve other topics and never have a conversation_id.
-      const rows = this.#store.all<Row>(
+      const rows = this.#store.all(
         "UPDATE session SET retired = 1, updated_at = ? WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0 RETURNING id",
         this.#now(),
         conversationId,
@@ -792,7 +829,8 @@ export class SessionStore {
 
   conversationIds(conversationId: string): string[] {
     const ids = this.#store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         "SELECT id FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0",
         conversationId,
       )
@@ -805,14 +843,16 @@ export class SessionStore {
     conversationId: string,
     sessionIds?: readonly string[],
   ): SessionRecord[] {
-    if (sessionIds !== undefined && sessionIds.length === 0) return [];
+    if (sessionIds !== undefined && sessionIds.length === 0) {
+      return [];
+    }
     const records = (
       sessionIds === undefined
-        ? this.#store.all<Row>(
+        ? this.#store.all(
             `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0`,
             conversationId,
           )
-        : this.#store.all<Row>(
+        : this.#store.all(
             `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0 AND id IN (${sessionIds.map(() => "?").join(", ")})`,
             conversationId,
             ...sessionIds,
@@ -847,7 +887,7 @@ export class SessionStore {
 
   clearContext(projectId: string, agentId: string): SessionRecord[] {
     const records = this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND retired = 0`,
         projectId,
         agentId,
@@ -879,7 +919,7 @@ export class SessionStore {
   retireAgent(agentId: string, working: readonly string[]): SessionRecord[] {
     const { sql, ids } = except(working);
     const records = this.#store
-      .all<Row>(
+      .all(
         `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND retired = 0${sql}`,
         agentId,
         ...ids,
@@ -933,13 +973,14 @@ export class SessionStore {
     this.#store.transaction(() => {
       this.retire(record.id);
       // Late retirement must not detach a replacement or reset its progress.
-      if (conversationId !== null)
+      if (conversationId !== null) {
         this.#store.run(
           "UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ? AND agent_id = ? AND session_id = ?",
           conversationId,
           agentId,
           record.id,
         );
+      }
     });
   }
 
@@ -951,7 +992,9 @@ export class SessionStore {
     launch: Omit<StoredLaunchContextSources, "observedAt">,
   ): void {
     const next = { ...record, usageSeq: null };
-    if (next.runtime === "codex") next.chargedUsage = null;
+    if (next.runtime === "codex") {
+      next.chargedUsage = null;
+    }
     this.#store.transaction(() => {
       this.#saveStream(next, nativeId, remoteSeq);
       this.#saveLaunchContextSources(next.id, {
@@ -990,7 +1033,9 @@ export class SessionStore {
       openRemoteSeq,
       record.id,
     );
-    if (!changes) throw new Error("Session removed during launch");
+    if (!changes) {
+      throw new Error("Session removed during launch");
+    }
   }
 
   replace(record: SessionRecord): SessionRecord {
@@ -1055,7 +1100,7 @@ export class SessionStore {
         end.status === "failed" ? "error" : "aborted",
         end.status === "failed" ? end.error : null,
         id,
-        foldId + ":%",
+        `${foldId}:%`,
       );
     }
   }

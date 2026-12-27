@@ -1,10 +1,11 @@
+import { expectPresent } from "../../../test/expect-present";
 import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { offered } from "@yuki/runtimes";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { Sessions, type TaskToolServer } from "../src/sessions";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { puppet, registryOf } from "./world";
 
 function opening(browserTools?: () => Promise<TaskToolServer>) {
@@ -75,6 +76,7 @@ function opening(browserTools?: () => Promise<TaskToolServer>) {
   return {
     db,
     sessions,
+    session,
     record,
     result,
     tools,
@@ -86,10 +88,53 @@ function opening(browserTools?: () => Promise<TaskToolServer>) {
       await result;
       await sessions.closeAll();
       wire.dispose();
-      if (db.isOpen) db.close();
+      if (db.isOpen) {
+        db.close();
+      }
     },
   };
 }
+
+it("records a late steer receipt without reopening the finished turn's transcript", async () => {
+  const f = opening();
+  const accepted = Promise.withResolvers<void>();
+  const sending = Promise.withResolvers<void>();
+  const receipt = vi.fn();
+  try {
+    Object.assign(f.session, {
+      steer: async () => {
+        sending.resolve();
+        await accepted.promise;
+        return { kind: "accepted", requestId: "receipt" };
+      },
+    });
+    f.ready();
+    expect(await f.result).toBe("opened");
+    const live = expectPresent(f.sessions.live(f.record.id));
+    const started = Promise.withResolvers<void>();
+    const turn = live.prompt("begin", () => {
+      started.resolve();
+    });
+    await started.promise;
+    const steer = live.steer("arrived late", [], undefined, {
+      inputId: "input",
+      receipt,
+    });
+    await sending.promise;
+    await live.abort();
+    const outcome = await turn;
+    const finalSeq = live.record.lastSeq;
+    const finalRows = [...outcome.rows];
+    accepted.resolve();
+    expect(await steer).toBe(true);
+    expect(receipt).toHaveBeenCalledExactlyOnceWith("receipt", "accepted");
+    expect(live.record.lastSeq).toBe(finalSeq);
+    expect(outcome.rows).toEqual(finalRows);
+  } finally {
+    accepted.resolve();
+    await f.close();
+  }
+});
 
 it.each(["session", "task", "agent", "host"])(
   "prevents a late open from reviving a closed %s",
@@ -107,18 +152,26 @@ it.each(["session", "task", "agent", "host"])(
               : f.sessions.letGo(f.record.id);
       const reason = await Promise.race([
         Promise.all([close, f.result]).then(([, result]) => result),
-        new Promise<string>((resolve) =>
-          setTimeout(() => resolve("blocked"), 100),
-        ),
+        new Promise<string>((resolve) => {
+          setTimeout(() => {
+            resolve("blocked");
+          }, 100);
+        }),
       ]);
-      expect(reason).toMatch(/closed|stopping/);
+      expect(reason).toMatch(/closed|stopping/u);
       expect(f.tools).toHaveBeenCalledOnce();
-      if (owner === "host") f.db.close();
+      if (owner === "host") {
+        f.db.close();
+      }
       f.ready();
-      await vi.waitFor(() => expect(f.dispose).toHaveBeenCalledOnce());
+      await vi.waitFor(() => {
+        expect(f.dispose).toHaveBeenCalledOnce();
+      });
       expect(f.tools).toHaveBeenCalledOnce();
       expect(f.sessions.live(f.record.id)).toBeUndefined();
-      if (f.db.isOpen) expect(f.sessions.get(f.record.id)?.nativeId).toBeNull();
+      if (f.db.isOpen) {
+        expect(f.sessions.get(f.record.id)?.nativeId).toBeNull();
+      }
     } finally {
       await f.close();
     }
@@ -163,7 +216,9 @@ it("releases both servers once if cancellation races browser startup", async () 
       server: { name: "yuki-browser", type: "http", url: "http://localhost" },
       close,
     });
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await vi.waitFor(() => {
+      expect(close).toHaveBeenCalledOnce();
+    });
     expect(f.tools).toHaveBeenCalledOnce();
     expect(f.sessions.live(f.record.id)).toBeUndefined();
   } finally {

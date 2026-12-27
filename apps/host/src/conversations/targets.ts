@@ -7,8 +7,8 @@ import { type Sessions } from "../sessions";
 import { type ConversationDrafts } from "../conversations/drafts";
 import { type Settings } from "../settings";
 import { type UsageLedger } from "../usage";
-import { publish } from "../wire";
-import { type Wire } from "../pipe/wire-service";
+import { publish } from "@yuki/host-core/wire";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 
 interface ConversationTargetsDeps {
   views: Views;
@@ -53,7 +53,8 @@ export function registerConversationTargets({
     const agentId = chat.stewardId ?? chat.directAgentId ?? null;
     return {
       ...views.summary(chat),
-      participants: agentId ? [draftMember(agentId)] : [],
+      participants:
+        agentId !== null && agentId !== "" ? [draftMember(agentId)] : [],
     };
   };
   const hideConversation = (id: string): void => {
@@ -61,13 +62,17 @@ export function registerConversationTargets({
     shown.delete(id);
   };
   const showConversation = (id: string): void => {
-    if (shown.has(id)) return;
+    if (shown.has(id)) {
+      return;
+    }
     shown.set(
       id,
       publish(wire, `conversations.${id}`, {
         info: () => {
           const draft = drafts.get(id);
-          if (draft) return views.info(draft.chat);
+          if (draft) {
+            return views.info(draft.chat);
+          }
           const conversation = engine.conversations.get(id);
           return conversation === undefined ? null : views.info(conversation);
         },
@@ -76,7 +81,9 @@ export function registerConversationTargets({
           if (draft) {
             const agentId =
               draft.chat.stewardId ?? draft.chat.directAgentId ?? null;
-            return agentId ? [draftMember(agentId)] : [];
+            return agentId !== null && agentId !== ""
+              ? [draftMember(agentId)]
+              : [];
           }
           return views.membersOf(id);
         },
@@ -86,10 +93,13 @@ export function registerConversationTargets({
     );
   };
   offs.push(() => {
-    for (const id of shown.keys()) hideConversation(id);
+    for (const id of shown.keys()) {
+      hideConversation(id);
+    }
   });
-  for (const conversation of engine.conversations.list())
+  for (const conversation of engine.conversations.list()) {
     showConversation(conversation.id);
+  }
   offs.push(
     registerChatArchive({
       wire,
@@ -99,7 +109,9 @@ export function registerConversationTargets({
       now: deps.now ?? Date.now,
       warn: deps.warn,
       removed: (ids) => {
-        for (const id of ids) hideConversation(id);
+        for (const id of ids) {
+          hideConversation(id);
+        }
         onRemovedConversations?.(ids);
         pushChats();
         wire.pushNow("projects");

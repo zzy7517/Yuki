@@ -4,6 +4,7 @@
  * told them again; one that keeps them only until its next compaction, or says nothing, is. A
  * runtime that refuses an option at open names it, and the open is tried again without it.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   UnsupportedOptionError,
   type ResumedSessionOptions,
@@ -51,7 +52,9 @@ function opens(runtime: Runtime, into: Opens): Runtime {
 function talking(
   into: Opens,
   id: string,
-  turn: Turn = (one) => one.say("hello"),
+  turn: Turn = (one) => {
+    one.say("hello");
+  },
 ): Runtime {
   return scriptedRuntime({
     id,
@@ -80,11 +83,12 @@ function refusing(
     ...runtime,
     session: async (...args: Parameters<Runtime["session"]>) => {
       const option = refusal(args[1]);
-      if (option !== null)
+      if (option !== null) {
         throw new UnsupportedOptionError(
           option,
           `${runtime.id} will not take ${option} here`,
         );
+      }
       return runtime.session(...args);
     },
   } as unknown as Runtime;
@@ -133,7 +137,9 @@ async function said(
   text: string,
 ): Promise<string> {
   const { replies } = await world.send({ conversationId, text });
-  return (await world.settled(conversationId, replies[0]!.id, "done")).text;
+  return (
+    await world.settled(conversationId, expectPresent(replies[0]).id, "done")
+  ).text;
 }
 
 describe("what a session continuing another is told", () => {
@@ -164,7 +170,7 @@ describe("what a session continuing another is told", () => {
       expect(into.seen.at(-1)?.resume).not.toBeUndefined();
       expect(into.seen.at(-1)?.appendSystemPrompt).toBeUndefined();
       expect(into.inputs.at(-1)).not.toContain("[instructions");
-      expect(again.logs.join("\n")).not.toMatch(/would not take/);
+      expect(again.logs.join("\n")).not.toMatch(/would not take/u);
     } finally {
       await again.stop();
     }
@@ -255,7 +261,7 @@ describe("a session an option was refused at open", () => {
       expect(await said(again, conversation.id, "two")).toBe("hello");
       // Refused once, opened again without it: the turn runs, and the words are its own.
       expect(again.logs.join("\n")).toMatch(
-        /would not take the agent's instructions again/,
+        /would not take the agent's instructions again/u,
       );
       expect(into.inputs.at(-1)).not.toContain("[instructions");
       // The refused open, then the one that took it: two opens, one turn.
@@ -288,7 +294,7 @@ describe("a session an option was refused at open", () => {
     try {
       expect(await said(world, conversation.id, "one")).toBe("hello");
       // Already once: the model was given a level it would not take.
-      expect(world.logs.join("\n")).toMatch(/would not take effort low/);
+      expect(world.logs.join("\n")).toMatch(/would not take effort low/u);
     } finally {
       await world.halt();
     }
@@ -297,8 +303,8 @@ describe("a session an option was refused at open", () => {
     try {
       expect(await said(again, conversation.id, "two")).toBe("hello");
       const logs = again.logs.join("\n");
-      expect(logs).toMatch(/would not take the agent's instructions again/);
-      expect(logs).toMatch(/would not take effort low/);
+      expect(logs).toMatch(/would not take the agent's instructions again/u);
+      expect(logs).toMatch(/would not take effort low/u);
       const resumed = into.seen.filter((open) => open.resume !== undefined);
       // Three opens: as asked, then without the instructions, then without the effort too.
       expect(resumed).toMatchObject([
@@ -340,14 +346,14 @@ describe("a session an option was refused at open", () => {
       });
       const row = await again.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "failed",
       );
       expect(row.text).toMatch(
-        /opencode could not open the session: opencode will not take appendSystemPrompt here/,
+        /opencode could not open the session: opencode will not take appendSystemPrompt here/u,
       );
       expect(again.logs.join("\n")).toMatch(
-        /would not take the agent's instructions again/,
+        /would not take the agent's instructions again/u,
       );
       // Tried once with them, once without: no third open.
       expect(
@@ -375,7 +381,7 @@ it("delivers the style once under each built-in runtime's declared prompt suppor
       const agent = await world.agent(id, id);
       const conversation = await world.workerChat(project.id, agent.id);
       const answer = await said(world, conversation.id, "hello");
-      expect(answer.match(/i-have-adhd/g), id).toHaveLength(1);
+      expect(answer.match(/i-have-adhd/gu), id).toHaveLength(1);
     }
   } finally {
     await world.stop();
@@ -385,7 +391,10 @@ it("delivers the style once under each built-in runtime's declared prompt suppor
 it("keeps commands verbatim and gives the first ordinary turn the style when the runtime refuses system prompts", async () => {
   const into: Opens = { seen: [], inputs: [] };
   const runtime = refusing(talking(into, "claude"), (options) =>
-    options.appendSystemPrompt ? "appendSystemPrompt" : null,
+    options.appendSystemPrompt !== undefined &&
+    options.appendSystemPrompt !== ""
+      ? "appendSystemPrompt"
+      : null,
   );
   const world = await World.start({ runtimes: registryOf(runtime) });
   try {
@@ -411,7 +420,10 @@ describe("Leader launch policy", () => {
       const into: Opens = { seen: [], inputs: [] };
       const runtime = opens(
         refusing(talking(into, id), (options) =>
-          options.appendSystemPrompt ? "appendSystemPrompt" : null,
+          options.appendSystemPrompt !== undefined &&
+          options.appendSystemPrompt !== ""
+            ? "appendSystemPrompt"
+            : null,
         ),
         into,
       );
@@ -492,7 +504,7 @@ describe("Leader launch policy", () => {
       });
       const result = await world.settled(
         globalLeader.conversationId,
-        sent.replies[0]!.id,
+        expectPresent(sent.replies[0]).id,
         "failed",
       );
       expect(result.text).toContain(key);
@@ -524,7 +536,7 @@ describe("Leader launch policy", () => {
       });
       const result = await world.settled(
         globalLeader.conversationId,
-        sent.replies[0]!.id,
+        expectPresent(sent.replies[0]).id,
         "failed",
       );
       expect(result.text).toContain("Leader restrictions unavailable");

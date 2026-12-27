@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it, vi } from "vitest";
 import type { RawEvent } from "@botiverse/oar";
 import { sessionTitle } from "../src/sessions/title";
@@ -94,7 +95,7 @@ describe("native session titles", () => {
       "[UI] 修复 登录？",
     );
     expect(cleanSessionTitle("...")).toBeUndefined();
-    expect(cleanSessionTitle("𠮷".repeat(62))).toBe("𠮷".repeat(60) + "…");
+    expect(cleanSessionTitle("𠮷".repeat(62))).toBe(`${"𠮷".repeat(60)}…`);
   });
 });
 
@@ -122,7 +123,11 @@ describe("following a session in the chat list", () => {
         conversationId: conversation.id,
         text: "Find the bug",
       });
-      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await one.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       expect(
         one.conversations().find((item) => item.id === conversation.id)?.name,
       ).toBe("Native name");
@@ -158,13 +163,13 @@ describe("following a session in the chat list", () => {
         conversationId: id,
         text: "Fix the login bug",
       });
-      await one.settled(id, sent.replies[0]!.id, "done");
+      await one.settled(id, expectPresent(sent.replies[0]).id, "done");
       expect(chat()).toMatchObject({
         name: "Fix the login bug",
         nameSource: "derived",
       });
       expect(launch).toHaveBeenCalledTimes(1);
-      expect(launch.mock.calls[0]![1].name).toBeUndefined();
+      expect(expectPresent(launch.mock.calls[0])[1].name).toBeUndefined();
       report(claudeTitle("Login repair"));
       await until(() => chat()?.name === "Login repair", "the session title");
       expect(chat()?.nameSource).toBe("session");
@@ -200,7 +205,7 @@ describe("following a session in the chat list", () => {
     const original = p.session.rawEvents;
     let later!: () => void;
     vi.spyOn(p.session, "rawEvents").mockImplementation((receive, cursor) => {
-      if (cursor?.afterSeq === -1 && cursor.sessionId === p.session.id)
+      if (cursor?.afterSeq === -1 && cursor.sessionId === p.session.id) {
         receive(
           frame(
             "thread/resume",
@@ -208,7 +213,8 @@ describe("following a session in the chat list", () => {
             p.session.id,
           ),
         );
-      later = () =>
+      }
+      later = () => {
         receive(
           frame(
             "thread/name/updated",
@@ -216,6 +222,7 @@ describe("following a session in the chat list", () => {
             p.session.id,
           ),
         );
+      };
       return original(receive, cursor);
     });
     const one = await World.start({ runtimes: registryOf(p.runtime) });
@@ -231,7 +238,7 @@ describe("following a session in the chat list", () => {
         conversationId: id,
         text: "First message",
       });
-      await one.settled(id, sent.replies[0]!.id, "done");
+      await one.settled(id, expectPresent(sent.replies[0]).id, "done");
       expect(one.conversations().find((c) => c.id === id)?.name).toBe(
         "Existing thread",
       );
@@ -269,7 +276,7 @@ describe("following a session in the chat list", () => {
         text: "Hi",
         mentions: [ada.id],
       });
-      await one.settled(topic.id, sent.replies[0]!.id, "done");
+      await one.settled(topic.id, expectPresent(sent.replies[0]).id, "done");
       await until(
         () =>
           one.conversations().find((c) => c.id === topic.id)?.name ===
@@ -297,7 +304,11 @@ describe("following a session in the chat list", () => {
           conversationId: conversation.id,
           text: "First message",
         });
-        await one.settled(conversation.id, sent.replies[0]!.id, "done");
+        await one.settled(
+          conversation.id,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
         expect(
           one.conversations().find((c) => c.id === conversation.id)?.name,
         ).toBe(mode === "off" ? conversation.name : "First message");

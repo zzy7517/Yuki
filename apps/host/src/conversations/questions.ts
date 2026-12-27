@@ -6,7 +6,7 @@ import type {
   InteractionView,
 } from "@yuki/client-contracts";
 import type { Sessions } from "../sessions";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import { ENDED } from "./message-queries";
 import type { Conversations, MessageRecord, Timeline } from "./store";
 
@@ -45,7 +45,9 @@ export class ConversationQuestions {
     const held = [...this.#pending.entries()].find(
       ([, one]) => one.view.id === id,
     );
-    if (held === undefined) return undefined;
+    if (held === undefined) {
+      return undefined;
+    }
     const [messageId, one] = held;
     const row = this.deps.timeline.get(messageId);
     const answered = await this.#answer(
@@ -82,8 +84,9 @@ export class ConversationQuestions {
       held === undefined ||
       held.ask.requestId !== input.requestId ||
       row?.conversationId !== input.conversationId
-    )
+    ) {
       return { answered: false };
+    }
     return {
       answered: await this.#answer(
         input.conversationId,
@@ -100,7 +103,9 @@ export class ConversationQuestions {
       return;
     }
     const row = this.deps.timeline.get(replyId);
-    if (row === undefined || ENDED.has(row.status)) return;
+    if (row === undefined || ENDED.has(row.status)) {
+      return;
+    }
     const previous = this.#pending.get(replyId);
     const createdAt =
       previous?.ask.requestId === ask.requestId
@@ -112,8 +117,9 @@ export class ConversationQuestions {
         ? ""
         : (this.deps.sessionId(conversationId, row.agentId) ?? "");
     this.deps.timeline.setData(replyId, { ...row.data, ask });
-    if (row.status === "working")
+    if (row.status === "working") {
       this.deps.timeline.transition(replyId, ["working"], "waiting_for_input");
+    }
     this.#pending.set(replyId, {
       ask,
       view: askView(row, ask, {
@@ -140,8 +146,9 @@ export class ConversationQuestions {
       held === undefined ||
       row.conversationId !== conversationId ||
       row.status !== "waiting_for_input"
-    )
+    ) {
       return false;
+    }
     const requestId = held.ask.requestId;
     const sessionId =
       row.agentId === null
@@ -165,8 +172,9 @@ export class ConversationQuestions {
     } finally {
       this.#answering.delete(held.view.id);
     }
-    if (outcome === null)
+    if (outcome === null) {
       throw new Refusal("unavailable", "the session cannot take an answer now");
+    }
     if (outcome.kind === "rejected") {
       if (
         outcome.code === "already_resolved" ||
@@ -188,8 +196,9 @@ export class ConversationQuestions {
       expectedRequestId !== undefined &&
       current !== undefined &&
       current.ask.requestId !== expectedRequestId
-    )
+    ) {
       return;
+    }
     const row = this.deps.timeline.get(messageId);
     if (
       expectedRequestId !== undefined &&
@@ -199,38 +208,46 @@ export class ConversationQuestions {
       row.data.ask !== null &&
       "requestId" in row.data.ask &&
       row.data.ask.requestId !== expectedRequestId
-    )
+    ) {
       return;
+    }
     const had = this.#pending.delete(messageId);
     if (row !== undefined && row.data.ask !== undefined) {
       const data = { ...row.data };
       delete data.ask;
       this.deps.timeline.setData(messageId, data);
     }
-    if (row?.status === "waiting_for_input")
+    if (row?.status === "waiting_for_input") {
       this.deps.timeline.transition(
         messageId,
         ["waiting_for_input"],
         "working",
       );
-    if (row !== undefined && (had || row.data.ask !== undefined))
+    }
+    if (row !== undefined && (had || row.data.ask !== undefined)) {
       this.deps.changed([row.conversationId]);
-    if (had) this.deps.onAsks?.();
+    }
+    if (had) {
+      this.deps.onAsks?.();
+    }
   }
 
   /** The turn ended with a question still up: the inbox drops it. The row's own write drops `ask`. */
   drop(messageId: string): void {
-    if (!this.#pending.delete(messageId)) return;
+    if (!this.#pending.delete(messageId)) {
+      return;
+    }
     this.deps.onAsks?.();
   }
 }
 
 /** The person's answer, limited to the questions the runtime actually asked. */
 function runtimeAnswer(ask: ChatAsk, answer: ChatAnswer): UserQuestionAnswer {
-  if (answer.kind === "declined")
+  if (answer.kind === "declined") {
     return answer.reason === undefined
       ? { kind: "declined" }
       : { kind: "declined", reason: answer.reason };
+  }
   const ids = new Set(ask.questions.map((question) => question.id));
   return {
     kind: "answered",
@@ -245,16 +262,21 @@ function inboxAnswer(
   ask: ChatAsk,
   response: InboxResponse,
 ): UserQuestionAnswer {
-  if (response.kind === "none") return { kind: "declined" };
+  if (response.kind === "none") {
+    return { kind: "declined" };
+  }
   const target =
     ask.questions.find((question) => (question.options?.length ?? 0) > 0) ??
     ask.questions[0];
-  if (target === undefined) return { kind: "declined" };
-  if (response.kind === "freeform")
+  if (target === undefined) {
+    return { kind: "declined" };
+  }
+  if (response.kind === "freeform") {
     return {
       kind: "answered",
       answers: { [target.id]: { text: response.text } },
     };
+  }
   const comment = response.comment?.trim() ?? "";
   return {
     kind: "answered",
@@ -286,7 +308,7 @@ function askView(
   return {
     id: `ask:${messageId}:${ask.requestId}`,
     ask,
-    ...(taskId ? { taskId } : {}),
+    ...(taskId !== undefined && taskId !== "" ? { taskId } : {}),
     sessionId,
     questionId: ask.requestId,
     agentId,

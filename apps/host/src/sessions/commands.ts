@@ -3,29 +3,38 @@ import type { CommandEntry, RawEvent } from "@botiverse/oar";
 const MAX_SESSION_COMMANDS = 512;
 
 function object(value: unknown): Record<string, unknown> | undefined {
-  if (value !== null && typeof value === "object" && !Array.isArray(value))
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
+  }
   return undefined;
 }
 
 function cleanText(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== "string") {
+    return undefined;
+  }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function cleanCommandName(value: unknown): string | undefined {
   const raw = cleanText(value);
-  if (raw === undefined || /[\r\n]/u.test(raw)) return undefined;
-  const name = raw.replace(/^\/+/, "");
+  if (raw === undefined || /[\r\n]/u.test(raw)) {
+    return undefined;
+  }
+  const name = raw.replace(/^\/+/u, "");
   return name.length > 0 ? name : undefined;
 }
 
 function parseAcpCommand(raw: unknown): CommandEntry | undefined {
   const entry = object(raw);
-  if (!entry) return undefined;
+  if (!entry) {
+    return undefined;
+  }
   const name = cleanCommandName(entry.name);
-  if (name === undefined) return undefined;
+  if (name === undefined) {
+    return undefined;
+  }
   const description = cleanText(entry.description);
   const input = object(entry.input);
   const argumentHint = cleanText(entry.inputHint) ?? cleanText(input?.hint);
@@ -43,12 +52,18 @@ function parseList<T>(
   raw: unknown,
   parse: (entry: unknown) => T | undefined,
 ): readonly T[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
   const items: T[] = [];
   for (const entry of raw) {
-    if (items.length >= MAX_SESSION_COMMANDS) break;
+    if (items.length >= MAX_SESSION_COMMANDS) {
+      break;
+    }
     const parsed = parse(entry);
-    if (parsed !== undefined) items.push(parsed);
+    if (parsed !== undefined) {
+      items.push(parsed);
+    }
   }
   // Explicit `[]` means zero commands; a non-empty array with zero parseable entries is unknown.
   return raw.length > 0 && items.length === 0 ? undefined : items;
@@ -71,11 +86,14 @@ export function sessionCommands(
     record.kind !== "frame" ||
     record.agentPath.length > 0 ||
     record.sessionId !== sessionId
-  )
+  ) {
     return undefined;
+  }
   const { type, native } = record.body;
   const data = object(native);
-  if (!data) return undefined;
+  if (!data) {
+    return undefined;
+  }
 
   if (runtime === "claude") {
     if (
@@ -92,10 +110,13 @@ export function sessionCommands(
   }
 
   if (type === "available_commands_update") {
-    if (data.sessionId !== undefined && data.sessionId !== sessionId)
+    if (data.sessionId !== undefined && data.sessionId !== sessionId) {
       return undefined;
+    }
     const update = object(data.update);
-    if (update?.sessionUpdate !== "available_commands_update") return undefined;
+    if (update?.sessionUpdate !== "available_commands_update") {
+      return undefined;
+    }
     return parseList(update.availableCommands, parseAcpCommand);
   }
 

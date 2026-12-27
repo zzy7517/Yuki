@@ -131,6 +131,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 076  | 2026-12-27 | [工作区差异转义后超出远端帧上限](076-workspace-diff-frame.md)                                                         | 本地排查          |
 | 077  | 2026-12-27 | [任务汇报回滚后客户端仍收到审核通知](077-task-report-before-commit.md)                                                | 本地排查          |
 | 078  | 2026-12-27 | [工作区检查结束后，已结束的 Worker 还能委派任务](078-delegation-after-probe.md)                                       | 本地排查          |
+| 079  | 2026-12-27 | [先发的附件被后发的文字越过](079-steer-order-and-receipts.md)                                                         | 本地排查          |
 | 085  | 2026-12-27 | [工作树错误在 SSH 和任务消息之间丢了来源](085-worktree-failure-source.md)                                             | 本地排查          |
 | 086  | 2026-12-27 | [技能预览沿父目录软链接越界](086-skill-preview-directory-link.md)                                                     | 本地排查          |
 | 087  | 2026-12-27 | [Cursor 清理临时目录误删同名前缀的数据](087-cursor-home-ownership.md)                                                 | 本地排查          |

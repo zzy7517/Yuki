@@ -92,19 +92,22 @@ it("closes a local process whose launch crossed shutdown and refuses later start
   const opened = lifecycle.open(late.record, async (signal) => {
     entered.resolve();
     await ready.promise;
-    if (signal.aborted) await late.release();
-    else lifecycle.register(late);
+    if (signal.aborted) {
+      await late.release();
+    } else {
+      lifecycle.register(late);
+    }
     return late;
   });
   await entered.promise;
   const stopped = lifecycle.closeAll();
-  await expect(opened).rejects.toThrow(/stopping/);
+  await expect(opened).rejects.toThrow(/stopping/u);
   await stopped;
   ready.resolve();
   await Promise.resolve();
   expect(late.release).toHaveBeenCalledOnce();
   expect(lifecycle.active.size).toBe(0);
   const retry = vi.fn(async () => late);
-  await expect(lifecycle.open(late.record, retry)).rejects.toThrow(/stopping/);
+  await expect(lifecycle.open(late.record, retry)).rejects.toThrow(/stopping/u);
   expect(retry).not.toHaveBeenCalled();
 });

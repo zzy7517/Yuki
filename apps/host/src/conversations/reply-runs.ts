@@ -8,7 +8,7 @@ import type {
   StoredTurnContextSources,
   TurnOptions,
 } from "../sessions";
-import { laneKey } from "../store";
+import { laneKey } from "@yuki/host-core/store";
 import { Running, type Execution } from "./execution";
 import type { ConversationQuestions } from "./questions";
 import type { SteerDeliveries } from "./steers";

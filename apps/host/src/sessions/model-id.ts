@@ -7,15 +7,21 @@
  * the ids these CLIs take do not.
  */
 export function modelAskedFor(value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return null;
+  if (value === null || value === undefined) {
+    return null;
+  }
   const id = value.trim();
-  if (id === "" || /\s/u.test(id)) return null;
+  if (id === "" || /\s/u.test(id)) {
+    return null;
+  }
   return id;
 }
 
 /** The model's own name out of an agent's `runtime:modelId`. */
 export function modelIdOf(model: string | null): string | null {
-  if (model === null) return null;
+  if (model === null) {
+    return null;
+  }
   const cut = model.indexOf(":");
   return cut <= 0 ? model : model.slice(cut + 1);
 }

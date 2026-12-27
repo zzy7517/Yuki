@@ -39,9 +39,13 @@ export function runtimeSlash(
   reserved?: ReadonlySet<string>,
 ): string | undefined {
   const line = text.trim();
-  if (line.includes("\n")) return undefined;
+  if (line.includes("\n")) {
+    return undefined;
+  }
   const match = /^\/(\S+)(?:\s+\S.*)?$/u.exec(line);
-  if (match === null || !usableSlashName(match[1]!, reserved)) return undefined;
+  if (match === null || !usableSlashName(match[1]!, reserved)) {
+    return undefined;
+  }
   return line;
 }
 
@@ -53,13 +57,21 @@ export function pluginSlash(
   text: string,
   pluginSlashes: ReadonlySet<string>,
 ): { name: string; args: string } | undefined {
-  if (pluginSlashes.size === 0) return undefined;
+  if (pluginSlashes.size === 0) {
+    return undefined;
+  }
   const line = text.trim();
-  if (line.includes("\n")) return undefined;
+  if (line.includes("\n")) {
+    return undefined;
+  }
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/u.exec(line);
-  if (match === null) return undefined;
+  if (match === null) {
+    return undefined;
+  }
   const name = match[1]!.toLowerCase();
-  if (!pluginSlashes.has(name)) return undefined;
+  if (!pluginSlashes.has(name)) {
+    return undefined;
+  }
   return { name, args: match[2]?.trim() ?? "" };
 }
 
@@ -100,13 +112,15 @@ export function slashCatalog(
   const listed: SlashEntry[] = [];
   const names = new Set<string>();
   const add = (entry: SlashEntry): void => {
-    const name = entry.name.trim().replace(/^\/+/, "");
+    const name = entry.name.trim().replace(/^\/+/u, "");
     const key = name.toLowerCase();
-    if (!usableSlashName(name) || names.has(key)) return;
+    if (!usableSlashName(name) || names.has(key)) {
+      return;
+    }
     names.add(key);
     listed.push({
       name,
-      ...(entry.uncertain ? { uncertain: true } : {}),
+      ...(entry.uncertain === true ? { uncertain: true } : {}),
       ...(entry.description === undefined
         ? {}
         : { description: entry.description }),
@@ -115,12 +129,19 @@ export function slashCatalog(
         : { argumentHint: entry.argumentHint }),
     });
   };
-  for (const pluginCommand of pluginCommands) add(pluginCommand);
-  for (const command of commands) add(command);
-  for (const command of commands)
+  for (const pluginCommand of pluginCommands) {
+    add(pluginCommand);
+  }
+  for (const command of commands) {
+    add(command);
+  }
+  for (const command of commands) {
     for (const alias of command.aliases ?? []) add({ ...command, name: alias });
+  }
   for (const skill of skills) {
-    if (skill.enabled === false || skill.userInvocable === false) continue;
+    if (skill.enabled === false || skill.userInvocable === false) {
+      continue;
+    }
     add({
       name: skill.name,
       ...(skill.userInvocable === undefined ? { uncertain: true } : {}),

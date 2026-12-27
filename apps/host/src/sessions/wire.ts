@@ -1,9 +1,9 @@
 import { type GlobalLeaderView } from "@yuki/client-contracts";
 import { type Agents, type AgentSnapshot } from "../agents";
-import { type Args, op, Refusal } from "../wire";
+import { type Args, op, Refusal } from "@yuki/host-core/wire";
 import { type Engine } from "../conversations/engine";
 import { type ConversationRecord } from "../conversations/store";
-import { ThinRuntime } from "../ssh/runtimes";
+import { ThinRuntime } from "../ssh/thin-runtime";
 import { type MachineRecord } from "../machines";
 import {
   type DirectoryRecord,
@@ -19,7 +19,7 @@ import { type ConversationDrafts } from "../conversations/drafts";
 import { structuredRequest } from "../sessions/structured";
 import { type SshHosts } from "../ssh/hosts";
 import { type Tasks } from "../tasks";
-import { type Wire } from "../pipe/wire-service";
+import { type Wire } from "@yuki/host-core/pipe/wire-service";
 
 interface SessionWireDeps {
   sessions: Sessions;
@@ -62,7 +62,7 @@ export function registerSessionWire({
   membersOn,
   showConversation,
   hideConversation,
-}: SessionWireDeps) {
+}: SessionWireDeps): void {
   const sessionOf = (args: Args): SessionRecord =>
     sessions.require(args.string("session"));
   /**
@@ -74,13 +74,18 @@ export function registerSessionWire({
   const sessionChat = (
     source: SessionRecord,
   ): ConversationRecord | undefined => {
-    if (source.conversationId !== null)
+    if (source.conversationId !== null) {
       return engine.conversations.get(source.conversationId);
-    if (source.projectId === null) return undefined;
+    }
+    if (source.projectId === null) {
+      return undefined;
+    }
     const speaking = sessions.chatOf(source);
     const spoken =
       speaking === null ? undefined : engine.conversations.get(speaking);
-    if (spoken !== undefined) return spoken;
+    if (spoken !== undefined) {
+      return spoken;
+    }
     const direct = engine.conversations.directOf(
       source.projectId,
       source.agentId,
@@ -89,8 +94,9 @@ export function registerSessionWire({
       direct !== undefined &&
       engine.conversations.participant(direct.id, source.agentId)?.sessionId ===
         source.id
-    )
+    ) {
       return direct;
+    }
     const mark = engine.conversations
       .participantsOfProject(source.projectId, source.agentId)
       .find((one) => one.sessionId === source.id);
@@ -106,11 +112,13 @@ export function registerSessionWire({
       source.purpose !== "chat" ||
       (source.conversationId === null && source.projectId === null) ||
       source.taskId !== null
-    )
+    ) {
       throw new Refusal("inactive_session", "Choose an active chat session");
+    }
     const found = sessionChat(source);
-    if (found === undefined)
+    if (found === undefined) {
       throw new Refusal("inactive_session", "Choose an active chat session");
+    }
     const chat = found;
     const member = engine.conversations.participant(chat.id, source.agentId);
     const agent = agents.require(source.agentId);
@@ -118,15 +126,20 @@ export function registerSessionWire({
       chat.archived ||
       member?.sessionId !== source.id ||
       agent.runtime !== source.runtime
-    )
+    ) {
       throw new Refusal("inactive_session", "The chat session has changed");
+    }
     const bound = [projects.require(chat.projectId)];
     const policy = describeConversation(chat, bound[0], {
       globalLeaderId: globalLeader()?.conversationId,
     });
     if (policy.workspace.kind !== "task_workspace") {
       membersOn(bound, [agent.id]);
-    } else if (agent.machineId && agent.machineId !== primary.id) {
+    } else if (
+      agent.machineId !== null &&
+      agent.machineId !== "" &&
+      agent.machineId !== primary.id
+    ) {
       ssh.requireRuntimes(agent.machineId);
     }
     return { source, chat, agent, bound, policy };
@@ -136,23 +149,27 @@ export function registerSessionWire({
       wire,
       "sessions",
       "subagent",
-      async (args) => {
+      async (args): Promise<{ id: string }> => {
         const { source, chat, agent } = sourceOf(args);
         const live = sessions.live(source.id);
-        if (!live || live.gone)
+        if (!live || live.gone) {
           throw new Refusal(
             "inactive_session",
             "Send a message to reopen the chat first",
           );
+        }
         const action = args.string("action");
         if (action === "spawn") {
           const task = args.string("text").trim();
-          if (task.length > 64000)
+          if (task.length > 64_000) {
             throw new Refusal("task_too_long", "Task too long");
+          }
           const machine = agent.machineId ?? primary.id;
           const runtimeId = args.optionalString("runtime") ?? source.runtime;
           const runtime = await sessions.runtimeForSubagent(machine, runtimeId);
-          if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+          if (!runtime) {
+            throw new Refusal("unknown_runtime", "Unknown runtime");
+          }
           let remoteProfile:
             | { readonly id: string; readonly sharedHostAssets?: boolean }
             | undefined;
@@ -160,7 +177,12 @@ export function registerSessionWire({
           let localProfileEnv:
             | import("@yuki/runtimes").ProfileEnvOverlay
             | undefined;
-          if (agent.profileId && runtimeId === source.runtime) {
+          if (
+            agent.profileId !== undefined &&
+            agent.profileId !== null &&
+            agent.profileId !== "" &&
+            runtimeId === source.runtime
+          ) {
             const profile = runtimeProfiles.requireFor(
               agent.profileId,
               machine,
@@ -188,7 +210,7 @@ export function registerSessionWire({
                     installation: Parameters<R["session"]>[0],
                     options: Parameters<R["session"]>[1],
                   ) =>
-                    await base.session(installation, {
+                    base.session(installation, {
                       ...options,
                       env: applyProfileEnvOverlay(options.env, localProfileEnv),
                     }),
@@ -206,7 +228,8 @@ export function registerSessionWire({
                         `subagent:${source.id}:${childId}`,
                         remoteProfile
                           ? { profile: remoteProfile }
-                          : localProfileId
+                          : localProfileId !== undefined &&
+                              localProfileId !== ""
                             ? { profileId: localProfileId }
                             : undefined,
                       ),
@@ -243,17 +266,19 @@ export function registerSessionWire({
       "exportVoyage",
       async (args) => {
         const { source } = sourceOf(args);
-        if (args.optionalBoolean("confirmed") !== true)
+        if (args.optionalBoolean("confirmed") !== true) {
           throw new Refusal(
             "confirmation_required",
             "Confirm the export first",
           );
+        }
         const live = sessions.live(source.id);
-        if (!live || live.gone)
+        if (!live || live.gone) {
           throw new Refusal(
             "inactive_session",
             "Send a message to reopen the chat first",
           );
+        }
         return exportVoyage(deps.dataDir, source, live.session);
       },
       { unordered: true },
@@ -281,8 +306,9 @@ export function registerSessionWire({
         const { source, agent, chat } = sourceOf(args);
         const request = structuredRequest(args.string("schema"));
         const prompt = args.string("prompt");
-        if (prompt.length > 64_000)
+        if (prompt.length > 64_000) {
           throw new Refusal("question_too_long", "Prompt too long");
+        }
         const result = await sessions.oneshot(agent, {
           conversationId: chat.id,
           cwd: source.cwd,
@@ -291,13 +317,14 @@ export function registerSessionWire({
           name: "JSON",
           timeoutMs: 120_000,
         });
-        if (result.end.status !== "completed")
+        if (result.end.status !== "completed") {
           throw new Refusal(
             "structured_failed",
             result.timedOut
               ? "The JSON request timed out"
               : "The JSON request failed",
           );
+        }
         return {
           json: request.result(
             result.structuredOutput,
@@ -312,19 +339,26 @@ export function registerSessionWire({
   offs.push(
     op(wire, "sessions", "fork", async (args) => {
       const { source, chat, agent, bound, policy } = sourceOf(args);
-      if (!policy.canFork)
+      if (!policy.canFork) {
         throw new Refusal(
           "fork_unavailable",
           "This conversation cannot be forked.",
         );
+      }
       const name = args.string("name").trim();
-      if (name.length > 160 || name.includes("\0"))
+      if (name.length > 160 || name.includes("\0")) {
         throw new Refusal("invalid_name", "Use a name of up to 160 characters");
-      if (!source.nativeId || sessions.live(source.id)?.running)
+      }
+      if (
+        source.nativeId === null ||
+        source.nativeId === "" ||
+        sessions.live(source.id)?.running === true
+      ) {
         throw new Refusal(
           "session_busy",
           "Wait for the current reply to finish",
         );
+      }
       const messageId = args.optionalString("messageId");
       let forkThrough: string | undefined;
       if (messageId !== undefined) {
@@ -337,19 +371,21 @@ export function registerSessionWire({
           row.data.forkSession !== source.id ||
           typeof row.data.forkAnchor !== "string" ||
           !row.data.forkAnchor.trim()
-        )
+        ) {
           throw new Refusal(
             "fork_unavailable",
             "This reply has no fork point in the current session",
           );
+        }
         forkThrough = row.data.forkAnchor;
       }
       const available = await sessions.nativeActions(source, agent);
-      if (!available.fork)
+      if (!available.fork) {
         throw new Refusal(
           "fork_unavailable",
           "This runtime does not support forking sessions.",
         );
+      }
       let resolvedCwd = source.cwd;
       if (policy.workspace.kind === "task_workspace") {
         const loc = await tasks.workspaceLocation(
@@ -425,7 +461,9 @@ export function registerSessionWire({
       showConversation(child.id);
       drafts.register({
         chat: child,
-        close: () => hideConversation(child.id),
+        close: () => {
+          hideConversation(child.id);
+        },
         fork: {
           sourceSessionId: source.id,
           forkFrom: source.nativeId,
@@ -492,7 +530,7 @@ export function registerSessionWire({
       "sessions",
       "breakdown",
       async (args) =>
-        await sessions.breakdownReport(sessionOf(args).id, {
+        sessions.breakdownReport(sessionOf(args).id, {
           includeRuntime: args.optionalBoolean("includeRuntime") ?? true,
         }),
       { unordered: true },
@@ -530,11 +568,12 @@ export function registerSessionWire({
           args.string("entryId"),
           args.optionalInteger("index") ?? -1,
         );
-        if (image === undefined)
+        if (image === undefined) {
           throw new Refusal(
             "not_found",
             "there is no such picture in that message",
           );
+        }
         return image;
       },
       { unordered: true },

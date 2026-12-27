@@ -25,6 +25,10 @@
 - [ReplyRecovery](../../apps/host/src/conversations/reply-recovery.ts)在启动事务中区分待排队、可接回和已中断的回复。事务提交后，同一机器上的回复共享上线结果，每条回复仍在各自的回合队列中等候。等待期间收到停止请求会阻止续跑。见[并发与接回测试](../../apps/host/test/conversation-concurrency.test.ts)。
 - [运行时选择](../../apps/host/src/conversations/runtimes.ts) 让命令查询使用聊天所在机器和目录。[ConversationQuestions](../../apps/host/src/conversations/questions.ts) 让聊天和收件箱共用一份待答记录。回答结束时核对请求 ID，保留等待期间出现的追问。见[并发回归](../../apps/host/test/conversation-concurrency.test.ts)。
 
+同一轮引导消息按接受顺序准备和投递。前一条仍在加载附件时，后到的纯文字也排队等待。停止、换轮和重连时仅处理属于当前执行实例的回执。见[引导投递复盘](../../postmortem/079-steer-order-and-receipts.md)。
+
+[插件激活](../../apps/host/src/plugins/manager.ts)为每次启用单独持有回调和释放函数。停用、卸载和部分启用失败时撤销资源并使旧上下文失效，再启用时不会接受前一次的迟到回调。见[生命周期测试](../../apps/host/test/plugin-lifetime.test.ts)。
+
 ## 主机装配与恢复
 
 [产品装配](../../apps/host/src/product.ts)先创建聊天记录和时间线，记忆、共享汇报和引擎读取同一份数据。引擎就绪后创建任务板，随后通过 `Engine.connectProduct` 连接任务调度、工作区查询和会话事件。[任务注册](../../apps/host/src/tasks/index.ts)时才接入定时计划、协作工具和聊天目标。

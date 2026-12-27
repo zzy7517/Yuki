@@ -3,10 +3,14 @@ import {
   interruptedTurnContinuationId,
   planChatInterruptedContinuation,
 } from "../sessions/interrupted-turn-continuation";
-import { messageOf } from "../store";
+import { messageOf } from "@yuki/host-core/store";
 import { filesOfRow } from "./briefing";
-import type { Engine, EngineDeps } from "./engine";
-import type { ConversationSchedule } from "./execution";
+import type { EngineDeps } from "./dependencies";
+import type { ConversationQuestions } from "./questions";
+import type { ConversationQueue } from "./queue";
+import type { TurnDestination, TurnInput } from "./reply-runs";
+import type { RunOutcome } from "../sessions";
+import type { ConversationSchedule, Execution } from "./execution";
 import { joinedReplyOf } from "./joined-replies";
 import { ENDED } from "./message-queries";
 import { directRecipient, isSoloChat } from "./scope";
@@ -29,6 +33,23 @@ interface RecoveryDeps
   ended(replyId: string): void;
 }
 
+interface RecoveryContext
+  extends Pick<EngineDeps, "timeline" | "conversations"> {
+  readonly closing: boolean;
+  readonly queue: ConversationQueue;
+  readonly questions: ConversationQuestions;
+  inSequence(
+    conversationId: string,
+    agentId: string,
+    work: () => Promise<void>,
+  ): Promise<void>;
+  turn(
+    work: Execution,
+    input: TurnInput,
+    destination: TurnDestination,
+  ): Promise<RunOutcome>;
+}
+
 interface AwayReply {
   replyId: string;
   conversationId: string;
@@ -44,16 +65,7 @@ export class ReplyRecovery {
   readonly #waiting = new Map<string, PromiseWithResolvers<Standing>>();
 
   constructor(
-    private readonly engine: Pick<
-      Engine,
-      | "closing"
-      | "timeline"
-      | "conversations"
-      | "queue"
-      | "questions"
-      | "inSequence"
-      | "turn"
-    >,
+    private readonly engine: RecoveryContext,
     private readonly deps: RecoveryDeps,
   ) {}
 

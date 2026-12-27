@@ -1,5 +1,14 @@
 import type { SendResult } from "@yuki/client-contracts";
-import { newId, type Store } from "../store";
+import {
+  newId,
+  type Store,
+  sqlNumber,
+  sqlText,
+  rowOf,
+  sqlNullableText,
+  sqlNullableNumber,
+  sqlLiteral,
+} from "@yuki/host-core/store";
 import type { SteerAttempt } from "../sessions";
 import type { ConversationQueue } from "./queue";
 import type { Conversations, MessageRecord, Timeline } from "./store";
@@ -53,7 +62,8 @@ export class SteerDeliveries {
 
   pending(messageId: string): boolean {
     return (
-      this.store.value<number>(
+      this.store.readValue(
+        sqlNumber,
         "SELECT 1 FROM steer_intent WHERE message_id=?",
         messageId,
       ) === 1
@@ -62,7 +72,8 @@ export class SteerDeliveries {
 
   deferred(conversationId: string, agentId: string): string[] {
     return this.store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         `SELECT i.message_id AS id FROM steer_intent i
        JOIN message m ON m.id=i.message_id
        WHERE i.agent_id=? AND m.conversation_id=?`,
@@ -202,12 +213,13 @@ export class SteerDeliveries {
     messageId: string,
     agentId: string,
   ): "accepted" | "pending" | "unknown" | "withdrawn" {
-    const intent = this.store.get<{
-      reply_id: string;
-      input_id: string | null;
-      seen: number | null;
-      outcome: "accepted" | "rejected" | null;
-    }>(
+    const intent = this.store.readOne(
+      rowOf({
+        reply_id: sqlText,
+        input_id: sqlNullableText,
+        seen: sqlNullableNumber,
+        outcome: sqlLiteral(null, "accepted", "rejected"),
+      }),
       "SELECT reply_id,input_id,seen,outcome FROM steer_intent WHERE message_id=? AND agent_id=?",
       messageId,
       agentId,
@@ -240,11 +252,12 @@ export class SteerDeliveries {
   /** Run before the task scheduler evaluates interrupted runs and before
    * ordinary chat recovery, so both can observe the recovered queue. */
   recover(): void {
-    const intents = this.store.all<{
-      message_id: string;
-      agent_id: string;
-      task_id: string | null;
-    }>(
+    const intents = this.store.readAll(
+      rowOf({
+        message_id: sqlText,
+        agent_id: sqlText,
+        task_id: sqlNullableText,
+      }),
       `SELECT i.message_id,i.agent_id,c.task_id FROM steer_intent i
        JOIN message m ON m.id=i.message_id
        JOIN conversation c ON c.id=m.conversation_id ORDER BY i.seq`,

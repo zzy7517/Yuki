@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   Event,
   Runtime,
@@ -22,6 +23,150 @@ function firstReply(send: ConversationResults["send"]): string {
 }
 
 describe("conversation engine concurrency invariants", () => {
+  it("orders steers separately for each recipient of a historical group", async () => {
+    const slow = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const received: string[] = [];
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (turn) => {
+          turn.say("working");
+          await finish.promise;
+        }),
+        runtimeOf("codex", async (turn) => {
+          turn.say("working");
+          await finish.promise;
+          received.push(...turn.steered);
+        }),
+      ),
+    });
+    try {
+      const a = await world.agent("First", "claude");
+      const b = await world.agent("Second", "codex");
+      const { project } = await world.project();
+      const mentions = [a.id, b.id];
+      const { id: conversationId } = await world.legacyGroup(
+        project.id,
+        mentions,
+      );
+      const initial = await world.send({
+        conversationId,
+        text: "begin",
+        mentions,
+      });
+      expect(initial.replies).toHaveLength(2);
+      for (const reply of initial.replies) {
+        await world.settled(conversationId, reply.id, "working");
+      }
+      const { engine } = world.host.product;
+      const prepare = engine.messageFor.bind(engine);
+      vi.spyOn(engine, "messageFor").mockImplementation(async (...args) => {
+        if (args[1] === a.id) {
+          slow.resolve();
+          await resume.promise;
+        }
+        return prepare(...args);
+      });
+      const earlier = engine.send({
+        conversationId,
+        text: "for both",
+        mentions,
+        mode: "steer",
+      });
+      await slow.promise;
+      const later = await engine.send({
+        conversationId,
+        text: "for one",
+        mentions: [b.id],
+        mode: "steer",
+      });
+      expect(later.joined).toEqual([b.id]);
+      resume.resolve();
+      expect((await earlier).joined).toHaveLength(2);
+      finish.resolve();
+      for (const reply of initial.replies) {
+        await world.settled(conversationId, reply.id, "done");
+      }
+      expect(received).toEqual([
+        expect.stringContaining("for both"),
+        expect.stringContaining("for one"),
+      ]);
+    } finally {
+      resume.resolve();
+      finish.resolve();
+      await world.stop();
+    }
+  });
+
+  it("delivers an attachment steer before a later plain-text steer on the same reply", async () => {
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const received: string[] = [];
+    const runtime = runtimeOf("claude", async (turn) => {
+      turn.say("working");
+      await finish.promise;
+      received.push(...turn.steered);
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const {
+        conversation: { id: conversationId },
+      } = await world.chat();
+      const { engine, attachments } = world.host.product;
+      const first = await world.send({ conversationId, text: "begin" });
+      await world.settled(conversationId, firstReply(first), "working");
+      const picture = await attachments.put(
+        { kind: "conversation", id: conversationId },
+        {
+          uploadId: "slow-picture",
+          index: 0,
+          last: true,
+          name: "diagram.png",
+          contentType: "image/png",
+          data: Buffer.from("png-bytes").toString("base64"),
+        },
+      );
+      assert.isNotNull(picture);
+      const tell = attachments.tell.bind(attachments);
+      vi.spyOn(attachments, "tell").mockImplementationOnce(async (...args) => {
+        preparing.resolve();
+        await resume.promise;
+        return tell(...args);
+      });
+      const pictureSend = engine.send({
+        conversationId,
+        text: "picture first",
+        mode: "steer",
+        attachments: [picture.id],
+      });
+      await preparing.promise;
+      const textSend = engine.send({
+        conversationId,
+        text: "then text",
+        mode: "steer",
+      });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      resume.resolve();
+      const [one, two] = await Promise.all([pictureSend, textSend]);
+      expect(one.joined).toHaveLength(1);
+      expect(two.joined).toEqual(one.joined);
+      finish.resolve();
+      await world.settled(conversationId, firstReply(first), "done");
+      expect(received).toEqual([
+        expect.stringContaining("picture first"),
+        expect.stringContaining("then text"),
+      ]);
+    } finally {
+      resume.resolve();
+      finish.resolve();
+      await world.stop();
+    }
+  });
+
   // V-03: deliverNow must not delete newer messages/replies appended during await sendHeld
   it("preserves concurrent messages and replies appended while deliverNow awaits sendHeld", async () => {
     const gate = Promise.withResolvers<void>();
@@ -29,7 +174,9 @@ describe("conversation engine concurrency invariants", () => {
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
       turn.say("working");
-      if (inputs.length === 1) await gate.promise;
+      if (inputs.length === 1) {
+        await gate.promise;
+      }
       turn.say("done");
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
@@ -97,7 +244,9 @@ describe("conversation engine concurrency invariants", () => {
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
       turn.say("working");
-      if (inputs.length === 1) await gate.promise;
+      if (inputs.length === 1) {
+        await gate.promise;
+      }
       turn.say("done");
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
@@ -132,7 +281,7 @@ describe("conversation engine concurrency invariants", () => {
         .mockImplementationOnce(async (...args) => {
           filesStarted.resolve();
           await filesGate.promise;
-          return await origTell(...args);
+          return origTell(...args);
         });
       try {
         const sending = world.host.product.engine.send({
@@ -158,7 +307,9 @@ describe("conversation engine concurrency invariants", () => {
 
       gate.resolve();
       await world.settled(conversationId, firstReply(first), "stopped");
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 60);
+      });
       // The stopped queued turn must never have executed in the runtime.
       expect(inputs).toHaveLength(1);
     } finally {
@@ -175,8 +326,12 @@ describe("conversation engine concurrency invariants", () => {
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
       turn.say("working");
-      if (inputs.length === 1) await gate.promise;
-      if (turn.input.includes("hold-for-recall")) await gate2.promise;
+      if (inputs.length === 1) {
+        await gate.promise;
+      }
+      if (turn.input.includes("hold-for-recall")) {
+        await gate2.promise;
+      }
       turn.say("done");
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
@@ -304,9 +459,13 @@ describe("conversation engine concurrency invariants", () => {
             seq: 1,
             receivedAt: Date.now(),
           } as Event;
-          for (const obs of observers) obs(ev);
+          for (const obs of observers) {
+            obs(ev);
+          }
         };
-        emitSecondQuestion = () => emitAsk("q-2");
+        emitSecondQuestion = () => {
+          emitAsk("q-2");
+        };
         const wrapped = new Proxy(base, {
           get(target, prop, receiver) {
             if (prop === "prompt") {
@@ -345,7 +504,9 @@ describe("conversation engine concurrency invariants", () => {
             if (prop === "records") {
               return () => {
                 const rows = target.records();
-                if (!currentPending) return rows;
+                if (!currentPending) {
+                  return rows;
+                }
                 return [
                   ...rows,
                   {
@@ -485,8 +646,10 @@ describe("conversation engine concurrency invariants", () => {
         .spyOn(sessions, "steer")
         .mockImplementation(async (sessionId, text, images) => {
           steerCalls += 1;
-          if (steerCalls === 1) await steerGate.promise;
-          return await origSteer(sessionId, text, images);
+          if (steerCalls === 1) {
+            await steerGate.promise;
+          }
+          return origSteer(sessionId, text, images);
         });
       try {
         const s1 = world.host.product.engine.send({
@@ -541,7 +704,7 @@ describe("conversation engine concurrency invariants", () => {
         .mockImplementationOnce(async (convId) => {
           clearStarted.resolve();
           await clearRelease.promise;
-          return await origClear(convId);
+          return origClear(convId);
         });
 
       const resetting = world.host.product.engine.resetContext(conversationId);
@@ -552,7 +715,9 @@ describe("conversation engine concurrency invariants", () => {
         text: "after-reset",
       });
       // Give send a chance to progress; it should wait for resetContext rather than racing it.
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 25);
+      });
       clearRelease.resolve();
 
       const [resetResult, sendResult] = await Promise.all([
@@ -677,7 +842,9 @@ describe("conversation engine concurrency invariants", () => {
         engine.recover();
 
         // V-16: While machine is still "trying", R2 must NOT start concurrently with away R1!
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 60);
+        });
         expect(engine.timeline.get(r1.id)?.status).toBe("working");
         expect(engine.timeline.get(r2.id)?.status).toBe("queued");
 
@@ -733,7 +900,7 @@ describe("conversation engine concurrency invariants", () => {
           openStarted.resolve();
           await openRelease.promise;
         }
-        return await inner.session(installation, options, context);
+        return inner.session(installation, options, context);
       },
     };
 
@@ -778,7 +945,9 @@ describe("conversation engine concurrency invariants", () => {
         mentions: [agent.id],
         mode: "steer",
       });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
 
       // Now finish opening Turn 1; both waiting steers must land in Turn 1 in order after prompt starts.
       openRelease.resolve();
@@ -806,13 +975,19 @@ describe("conversation engine concurrency invariants", () => {
       // Both steers must land mid-turn cleanly in order without replaying Turn 1 or each other as background.
       expect(steered).toHaveLength(1);
       expect(steered[0]).toHaveLength(2);
-      expect(steered[0]![0]).toContain("first-steer-alpha");
-      expect(steered[0]![0]).not.toContain("Since you last looked:");
-      expect(steered[0]![0]).not.toContain("The conversation so far:");
-      expect(steered[0]![0]).not.toContain("screenshot.png");
-      expect(steered[0]![1]).toContain("second-steer-beta");
-      expect(steered[0]![1]).not.toContain("Since you last looked:");
-      expect(steered[0]![1]).not.toContain("first-steer-alpha");
+      expect(expectPresent(steered[0])[0]).toContain("first-steer-alpha");
+      expect(expectPresent(steered[0])[0]).not.toContain(
+        "Since you last looked:",
+      );
+      expect(expectPresent(steered[0])[0]).not.toContain(
+        "The conversation so far:",
+      );
+      expect(expectPresent(steered[0])[0]).not.toContain("screenshot.png");
+      expect(expectPresent(steered[0])[1]).toContain("second-steer-beta");
+      expect(expectPresent(steered[0])[1]).not.toContain(
+        "Since you last looked:",
+      );
+      expect(expectPresent(steered[0])[1]).not.toContain("first-steer-alpha");
     } finally {
       openRelease.resolve();
       turnGate.resolve();
@@ -842,7 +1017,7 @@ describe("conversation engine concurrency invariants", () => {
           await openRelease.promise;
           throw new Error("transient open failure");
         }
-        return await inner.session(installation, options, context);
+        return inner.session(installation, options, context);
       },
     };
 
@@ -866,7 +1041,9 @@ describe("conversation engine concurrency invariants", () => {
         mentions: [agent.id],
         mode: "steer",
       });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
 
       openRelease.resolve();
       const steerResult = await steerSend;
@@ -927,7 +1104,9 @@ describe("conversation engine concurrency invariants", () => {
           text: "steer during slow memoryNote",
           mode: "steer",
         });
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 40);
+        });
 
         memoryRelease.resolve();
         const steerResult = await steerSend;
@@ -943,8 +1122,10 @@ describe("conversation engine concurrency invariants", () => {
         expect(prompts[0]).not.toContain("steer during slow memoryNote");
         expect(steered).toHaveLength(1);
         expect(steered[0]).toHaveLength(1);
-        expect(steered[0]![0]).toContain("steer during slow memoryNote");
-        expect(steered[0]![0]).not.toContain("Past preferences:");
+        expect(expectPresent(steered[0])[0]).toContain(
+          "steer during slow memoryNote",
+        );
+        expect(expectPresent(steered[0])[0]).not.toContain("Past preferences:");
       } finally {
         spy.mockRestore();
       }

@@ -24,87 +24,92 @@
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
-import { ENDED, IN_FLIGHT } from "./message-queries";
-import type { ChatAbilities } from "@yuki/client-contracts";
-import type { InputImage, InputOrigin } from "@botiverse/oar";
+import type { InputOrigin, InputImage } from "@botiverse/oar";
 import {
-  isPictureType,
-  messageArtifactCitationsOf,
-  type MessageArtifactCitation,
-  type MessageView,
-  type SendResult,
-} from "@yuki/client-contracts";
-import type { ProjectWorkspace } from "@yuki/reposcan";
-import { basename } from "node:path";
-import { fileSize, MAX_IMAGES, type Attachments } from "../attachments";
-import type { Artifacts } from "../artifacts";
-import { AgentFiles } from "../agent-files";
-import { Agents, type AgentSnapshot } from "../agents";
-import { hasPendingRequestFrom } from "../collab/requests";
+  WAKE_BUDGET,
+  type MessageRecord,
+  type Conversations,
+  type Timeline,
+  type ConversationRecord,
+  RESTART_TEXT,
+} from "./store";
+import type {
+  EngineDeps,
+  ConversationProduct,
+  SendInput,
+} from "./dependencies";
+import { type Store, messageOf, newId, laneKey } from "@yuki/host-core/store";
+import { ConversationRecipients } from "./recipients";
+import { ConversationQueue } from "./queue";
+import { SteerDeliveries } from "./steers";
+import type { Agents, AgentSnapshot } from "../agents";
 import {
-  agentOtherMachine,
-  effectiveDirectoriesOf,
-  machineCheckoutMissing,
-  type DirectoryRecord,
-  type ProjectRecord,
   type Projects,
+  type ProjectRecord,
+  effectiveDirectoriesOf,
+  type DirectoryRecord,
+  machineCheckoutMissing,
+  agentOtherMachine,
 } from "../projects";
 import {
-  Sessions,
-  Unavailable,
+  type Sessions,
+  type RunOutcome,
+  type HeldTurn,
   type HeldLanding,
+  Unavailable,
+  type StoredTurnContextSources,
   type SessionRecord,
 } from "../sessions";
 import {
-  INTERRUPTED_TURN_CONTINUATION_TEXT,
-  isInterruptedTurnContinuationMessage,
-} from "../sessions/interrupted-turn-continuation";
-import { explain } from "../sessions/failure";
+  type Attachments,
+  type AttachmentOwner,
+  MAX_IMAGES,
+  fileSize,
+} from "../attachments";
+import type { Artifacts } from "../artifacts";
+import { ReplyRecovery } from "./reply-recovery";
+import { AgentFiles } from "../agent-files";
+import { TurnQueue } from "./turn-queue";
+import { ReplyRuns, type TurnInput, type TurnDestination } from "./reply-runs";
+import type { ForkDraftSpec, ConversationDraft } from "./drafts";
+import { ConversationQuestions } from "./questions";
 import {
-  HeldRecalls,
-  QUEUED_EDIT_LEASE_MS,
   QueuedEditLocks,
+  QUEUED_EDIT_LEASE_MS,
+  HeldRecalls,
   type QueuedEditLease,
   type ReleasedQueuedEdit,
 } from "./recall";
-import type {
-  HeldTurn,
-  RunOutcome,
-  StoredTurnContextSources,
-} from "../sessions";
-import { laneKey, messageOf, newId, type Store } from "../store";
-import { Refusal } from "../wire";
-import { briefing, type Briefing, filesOfRow } from "./briefing";
-import type { SharedReports } from "../tasks/shared-reports";
+import type { ConversationSchedule, Running, Execution } from "./execution";
+import { directRecipient, describeConversation, isSoloChat } from "./scope";
 import type { LeaderFactsDigest } from "../tasks/leader-facts-delta";
 import {
-  contextHandoff,
-  messageHandoff,
-  projectHandoff,
-  SWITCH_HISTORY_ROWS,
-} from "./handoff";
-import { bareCompact, pluginSlash, runtimeSlash } from "./slash";
-import { describeConversation, directRecipient, isSoloChat } from "./scope";
-import type { ConversationDraft, ForkDraftSpec } from "./drafts";
-
-import { ConversationQuestions } from "./questions";
-import { ConversationQueue } from "./queue";
-import { TurnQueue } from "./turn-queue";
-import { ConversationRecipients } from "./recipients";
-import { joinedReplyOf } from "./joined-replies";
-import { SteerDeliveries } from "./steers";
-import type { Running, ConversationSchedule, Execution } from "./execution";
-import { ReplyRuns, type TurnDestination, type TurnInput } from "./reply-runs";
-import { ReplyRecovery } from "./reply-recovery";
-import { replyOf } from "./reply";
+  type SendResult,
+  type MessageView,
+  type ChatAbilities,
+  messageArtifactCitationsOf,
+  isPictureType,
+} from "@yuki/client-contracts";
+import { Refusal } from "@yuki/host-core/wire";
+import { pluginSlash, runtimeSlash, bareCompact } from "./slash";
+import type { SteerAttempt } from "../sessions/live";
+import { type Briefing, filesOfRow, briefing } from "./briefing";
+import { IN_FLIGHT, ENDED } from "./message-queries";
+import { hasPendingRequestFrom } from "../collab/requests";
 import {
-  type ConversationRecord,
-  type Conversations,
-  type MessageRecord,
-  RESTART_TEXT,
-  type Timeline,
-  WAKE_BUDGET,
-} from "./store";
+  isInterruptedTurnContinuationMessage,
+  INTERRUPTED_TURN_CONTINUATION_TEXT,
+} from "../sessions/interrupted-turn-continuation";
+import {
+  contextHandoff,
+  SWITCH_HISTORY_ROWS,
+  projectHandoff,
+  messageHandoff,
+} from "./handoff";
+import { basename } from "node:path";
+import { explain } from "../sessions/failure";
+import { replyOf } from "./reply";
+import { joinedReplyOf } from "./joined-replies";
 
 /** A person typed this. Only a one-seat chat says so (`InputOrigin`). */
 const USER_ORIGIN: InputOrigin = { kind: "user" };
@@ -137,7 +142,9 @@ const contextKey = (projectId: string, agentId: string): string =>
  * after that a mention is only context, until the user speaks again and starts a new budget.
  */
 export function judgeMention(spent: number): BudgetVerdict {
-  if (spent > WAKE_BUDGET) return "capped";
+  if (spent > WAKE_BUDGET) {
+    return "capped";
+  }
   return spent === WAKE_BUDGET ? "wake_last" : "wake";
 }
 
@@ -155,153 +162,28 @@ export function namedIn(
   const ids: string[] = [];
   for (const line of text.split("\n")) {
     const trimmed = line.trimStart();
-    if (!trimmed.startsWith("@")) continue;
+    if (!trimmed.startsWith("@")) {
+      continue;
+    }
     const rest = trimmed.slice(1);
     const found = byLength.find(
       (member) =>
         member.id !== self && member.name !== "" && names(rest, member.name),
     );
-    if (found !== undefined && !ids.includes(found.id)) ids.push(found.id);
+    if (found !== undefined && !ids.includes(found.id)) {
+      ids.push(found.id);
+    }
   }
   return ids;
 }
 
 /** Whether a text begins with a name, in any case, ending at a word boundary (space, punctuation, the end). */
 function names(text: string, name: string): boolean {
-  if (!text.toLowerCase().startsWith(name.toLowerCase())) return false;
+  if (!text.toLowerCase().startsWith(name.toLowerCase())) {
+    return false;
+  }
   const after = text.charAt(name.length);
   return after === "" || !/[\p{L}\p{N}_]/u.test(after);
-}
-
-interface SendInput {
-  /** The chat this is said in. */
-  conversationId?: string;
-  expectedAgentId?: string | undefined;
-  text: string;
-  mentions?: readonly string[] | undefined;
-  /**
-   * How it meets a reply in flight: `steer` (the default, ADR-0001) joins it; `queue` waits and
-   * gets a reply of its own.
-   */
-  mode?: "queue" | "steer" | undefined;
-  clientId?: string | undefined;
-  blocks?: readonly (readonly [number, number])[] | undefined;
-  attachments?: readonly string[] | undefined;
-  /** Optional `@artifact` citations attached via the composer menu. */
-  artifactRefs?: readonly MessageArtifactCitation[] | undefined;
-  /**
-   * Set when a chat platform wrote this message. Kept on the row so the reply that answers it
-   * can be sent back to that person (`channels/`).
-   */
-  channel?: import("../channels/mark").ChannelMark | undefined;
-}
-
-interface ConversationProduct {
-  tasks: {
-    scheduleFor(
-      conversation: ConversationRecord,
-    ): ConversationSchedule | undefined;
-    workspaceLocation(
-      taskId: string,
-      directoryId: string | undefined,
-      agent: AgentSnapshot,
-    ): Promise<{ cwd: string; machineId: string }>;
-  };
-  overview(who: {
-    agentId: string;
-    conversationId: string | null;
-    projectId: string | null;
-  }): string | undefined;
-  onCreated(conversationId: string): void;
-  onWorking(reply: MessageRecord, conversation: ConversationRecord): void;
-  onReply(reply: MessageRecord, conversation: ConversationRecord): void;
-  onEnd(reply: MessageRecord): void;
-  onUserMessage(conversationId: string, messageId: string): void;
-}
-
-export interface EngineDeps {
-  /** Active host-intercepted plugin slash command names (lowercased, without `/`). */
-  pluginSlashNames?: () => ReadonlySet<string>;
-  memoryNote?: (
-    conversationId: string,
-    agentId: string,
-    messageId?: string,
-    options?: { fresh?: boolean },
-  ) => Promise<string>;
-  projectWorkspace(
-    project: ProjectRecord,
-    machineId?: string,
-  ): Promise<ProjectWorkspace>;
-  conversations: Conversations;
-  timeline: Timeline;
-  store: Store;
-  agents: Agents;
-  projects: Projects;
-  sessions: Sessions;
-  /** The files a message carries: what it claims, and what its readers are told of them. */
-  attachments: Attachments;
-  /** Persistent artifacts store for expanding `@artifact` citations into turn briefings. */
-  artifacts?: Artifacts | undefined;
-  /** Push cited binary/image artifacts to an SSH remote machine's cache directory. */
-  pushArtifactToRemote?:
-    | ((
-        machineId: string,
-        cacheFilename: string,
-        bytes: Buffer,
-      ) => Promise<string | undefined>)
-    | undefined;
-  warn: (message: string) => void;
-  /** What a runtime is called in a sentence (a failed reply names it), as the machine it runs on says of it. */
-  label: (runtimeId: string, machineId?: string | null) => string;
-  /** The machine an agent runs on, as a failed reply's sentence names it when it is not this one (`sessions/failure.ts`). */
-  elsewhere?: ((machineId?: string | null) => string | null) | undefined;
-  /** The conversations whose lists or timelines moved. */
-  changed: (conversationIds: readonly string[]) => void;
-  /** How long a closing host waits for the replies it stopped to end. */
-  stopGraceMs?: number;
-  now?: () => number;
-  /**
-   * The machines: this one, and how an SSH one stands. A message for a conversation on an SSH
-   * host wakes agents there, so it is refused (`machine_offline`) while the host is not linked,
-   * before it is written.
-   */
-  machines?:
-    | {
-        primaryId: string;
-        online(machineId: string): boolean;
-        standing?(machineId: string): "online" | "trying" | "down";
-        daemonHosted?(machineId: string | null): boolean;
-      }
-    | undefined;
-  /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
-  onAsks?: (() => void) | undefined;
-  /**
-   * The global Leader's free chat, if one is bound (`ADR-0004`, `ADR-0005`): used to tell the
-   * agent in that door that it coordinates across projects rather than editing repos directly.
-   */
-  globalLeader?:
-    | (() => { conversationId: string; agentId: string } | null)
-    | undefined;
-  /** User-configured global Leader standing instructions (`leader.instructions`), injected statically via `appendSystemPrompt`. */
-  leaderInstructions?: (() => string) | undefined;
-  /**
-   * Bounded incremental task facts delta (`tasks/leader-facts-delta.ts`) injected at the start of
-   * a Leader's user-triggered turn, with cursor advancement deferred until the runtime starts the
-   * turn (`commit()`).
-   */
-  factsDelta?:
-    | ((who: {
-        agentId: string;
-        conversationId: string;
-        projectId: string | null;
-        upToSeq: number;
-      }) => LeaderFactsDigest | undefined)
-    | undefined;
-  /**
-   * The recent task reports a project shares with its agents (`tasks/shared-reports.ts`): what a
-   * turn of an agent of the project is told, as reference, in front of its words.
-   */
-  reports?: Pick<SharedReports, "for" | "told"> | undefined;
 }
 
 /** Whether a stopped reply produced no text, thinking, tool calls, or process steps. */
@@ -310,11 +192,15 @@ function isEmptyStoppedReply(row: MessageRecord): boolean {
     row.author !== "agent" ||
     row.kind !== "message" ||
     row.status !== "stopped"
-  )
+  ) {
     return false;
-  if (row.text.trim() !== "" || row.thinking.trim() !== "") return false;
-  if (Array.isArray(row.data.activity) && row.data.activity.length > 0)
+  }
+  if (row.text.trim() !== "" || row.thinking.trim() !== "") {
     return false;
+  }
+  if (Array.isArray(row.data.activity) && row.data.activity.length > 0) {
+    return false;
+  }
   if (
     Array.isArray(row.data.process) &&
     row.data.process.some(
@@ -323,8 +209,9 @@ function isEmptyStoppedReply(row: MessageRecord): boolean {
         step !== null &&
         (step as { type?: unknown }).type !== "steer",
     )
-  )
+  ) {
     return false;
+  }
   return true;
 }
 
@@ -379,9 +266,9 @@ export class Engine {
   readonly #onLaneSettled = new Set<
     (conversationId: string, agentId?: string) => void
   >();
-  readonly #chatTurns = new TurnQueue((conversationId, agentId) =>
-    this.#notifyLaneSettled(conversationId, agentId),
-  );
+  readonly #chatTurns = new TurnQueue((conversationId, agentId) => {
+    this.#notifyLaneSettled(conversationId, agentId);
+  });
   readonly #collaborationTurns = new TurnQueue();
   /** The session of each turn that speaks for an agent outside any chat (`speakFor`), by what it answers. */
   readonly #speaking = new Map<string, string>();
@@ -452,9 +339,9 @@ export class Engine {
     this.#pushArtifactToRemote = deps.pushArtifactToRemote;
     this.#warn = deps.warn;
     this.#label = deps.label;
-    this.#elsewhere = deps.elsewhere ?? (() => null);
+    this.#elsewhere = deps.elsewhere ?? ((): null => null);
     this.#changed = deps.changed;
-    this.#stopGraceMs = deps.stopGraceMs ?? 8_000;
+    this.#stopGraceMs = deps.stopGraceMs ?? 8000;
     this.#machines = deps.machines;
     this.#files = new AgentFiles({
       primary: () => deps.machines?.primaryId,
@@ -481,24 +368,31 @@ export class Engine {
 
   /** Tasks need the engine to construct their scheduler. Connect it before recovery. */
   connectProduct(product: ConversationProduct): () => void {
-    if (this.#product)
+    if (this.#product) {
       throw new Error("Conversation product already connected");
+    }
     this.#product = product;
     return () => {
-      if (this.#product === product) this.#product = undefined;
+      if (this.#product === product) {
+        this.#product = undefined;
+      }
     };
   }
 
-  #scheduleFor(conversation: ConversationRecord) {
+  #scheduleFor(
+    conversation: ConversationRecord,
+  ): ConversationSchedule | undefined {
     if (
       !this.#product &&
-      (conversation.taskId || conversation.scope === "task")
-    )
+      ((conversation.taskId !== undefined && conversation.taskId !== "") ||
+        conversation.scope === "task")
+    ) {
       throw new Error("Task scheduler not connected");
+    }
     return this.#product?.tasks.scheduleFor(conversation);
   }
 
-  attachmentOwner(conversation: ConversationRecord) {
+  attachmentOwner(conversation: ConversationRecord): AttachmentOwner {
     return (
       this.#scheduleFor(conversation)?.owner ?? {
         kind: "conversation" as const,
@@ -507,7 +401,7 @@ export class Engine {
     );
   }
 
-  #scheduleOf(row: MessageRecord) {
+  #scheduleOf(row: MessageRecord): ConversationSchedule | undefined {
     const conversation = this.#conversations.get(row.conversationId);
     return conversation && this.#scheduleFor(conversation);
   }
@@ -521,7 +415,7 @@ export class Engine {
     agentId: string,
     messageId?: string,
     options?: { fresh?: boolean },
-  ) {
+  ): Promise<string> {
     try {
       return (
         (await this.#memoryNote?.(
@@ -553,7 +447,9 @@ export class Engine {
    */
   busyAnywhere(projectId: string, agentId: string): HeldElsewhere | undefined {
     const answering = this.#answering.get(contextKey(projectId, agentId));
-    if (answering === undefined) return undefined;
+    if (answering === undefined) {
+      return undefined;
+    }
     return {
       conversationId: answering.conversationId,
       name:
@@ -620,7 +516,9 @@ export class Engine {
 
   /** Whether `deliver()` can currently write a host system row and wake `agentId` in this chat. */
   canDeliver(conversationId: string, agentId: string): boolean {
-    if (this.#closing) return false;
+    if (this.#closing) {
+      return false;
+    }
     const conversation = this.#conversations.get(conversationId);
     const agent = this.#agents.get(agentId);
     if (
@@ -629,14 +527,17 @@ export class Engine {
       (conversation.directAgentId !== undefined &&
         directRecipient(conversation) !== agentId) ||
       conversation.archived
-    )
+    ) {
       return false;
+    }
     const project = this.#projects.get(conversation.projectId);
     return describeConversation(conversation, project).scope !== "task";
   }
 
   #notifyLaneSettled(conversationId: string, agentId?: string): void {
-    if (this.#closing || this.#onLaneSettled.size === 0) return;
+    if (this.#closing || this.#onLaneSettled.size === 0) {
+      return;
+    }
     for (const listener of [...this.#onLaneSettled]) {
       try {
         listener(conversationId, agentId);
@@ -659,7 +560,9 @@ export class Engine {
     data: Record<string, unknown>,
   ): MessageRecord | undefined {
     const conversation = this.#conversations.get(conversationId);
-    if (conversation === undefined || conversation.archived) return undefined;
+    if (conversation === undefined || conversation.archived) {
+      return undefined;
+    }
     const row = this.#timeline.system(conversationId, text, data);
     this.#changed([conversationId]);
     return row;
@@ -677,7 +580,9 @@ export class Engine {
     row: { text: string; data: Record<string, unknown> },
     commitDelivery?: (system: MessageRecord) => void,
   ): { row: MessageRecord; reply: MessageRecord } | undefined {
-    if (!this.canDeliver(conversationId, agentId)) return undefined;
+    if (!this.canDeliver(conversationId, agentId)) {
+      return undefined;
+    }
     const placed = this.#store.transaction(() => {
       this.#conversations.touch(conversationId, agentId);
       const system = this.#timeline.system(conversationId, row.text, row.data);
@@ -702,7 +607,9 @@ export class Engine {
   /** Stop the turn that speaks for an agent outside any chat (`speakFor`), while one is under way for what it answers. */
   stopSpoken(privateId: string): void {
     const sessionId = this.#speaking.get(privateId);
-    if (sessionId !== undefined) void this.#sessions.stop(sessionId);
+    if (sessionId !== undefined) {
+      void this.#sessions.stop(sessionId);
+    }
   }
 
   /**
@@ -722,27 +629,40 @@ export class Engine {
         ? this.#conversations.require(where.conversation)
         : undefined;
     const projectId = "project" in where ? where.project.id : chat!.projectId;
-    const answer = () =>
+    const answer = (): Promise<
+      (RunOutcome & { failureText?: string }) | undefined
+    > =>
       this.inContext(projectId, agentId, async () => {
         const project = this.#projects.get(projectId);
-        if (!project) return undefined;
-        if (!chat) this.#projects.requireEffectivePrimary(project);
+        if (!project) {
+          return undefined;
+        }
+        if (!chat) {
+          this.#projects.requireEffectivePrimary(project);
+        }
         const directories = chat
           ? this.#directoriesOf(chat, project)
           : effectiveDirectoriesOf(project);
-        if (!directories.length) return undefined;
+        if (!directories.length) {
+          return undefined;
+        }
         const location = await this.#location(
           project,
           directories,
-          !chat || !!chat.directAgentId,
+          !chat ||
+            (chat.directAgentId !== undefined && chat.directAgentId !== ""),
           agent,
         );
-        if (!turn.go()) return undefined;
+        if (!turn.go()) {
+          return undefined;
+        }
         const gotten = this.#sessions.forTurn(agent, projectId, {
           cwd: location.cwd,
           marks: () => this.#marksIn(project, agent),
         });
-        if (gotten.reason !== "current") this.#letGoOthers(gotten);
+        if (gotten.reason !== "current") {
+          this.#letGoOthers(gotten);
+        }
         const carried = this.#carryOver(
           project,
           agent,
@@ -789,12 +709,18 @@ export class Engine {
     const key = contextKey(projectId, agentId);
     const mine = { request, projectId, agentId, conversationId };
     this.#answering.set(key, mine);
-    if (conversationId !== null) this.#changed([conversationId]);
+    if (conversationId !== null) {
+      this.#changed([conversationId]);
+    }
     try {
       return await work();
     } finally {
-      if (this.#answering.get(key) === mine) this.#answering.delete(key);
-      if (conversationId !== null) this.#changed([conversationId]);
+      if (this.#answering.get(key) === mine) {
+        this.#answering.delete(key);
+      }
+      if (conversationId !== null) {
+        this.#changed([conversationId]);
+      }
     }
   }
 
@@ -833,7 +759,9 @@ export class Engine {
     project: ProjectRecord,
     upToSeq: number,
   ): LeaderFactsDigest | undefined {
-    if (this.#factsDelta === undefined) return undefined;
+    if (this.#factsDelta === undefined) {
+      return undefined;
+    }
     try {
       return this.#factsDelta({
         agentId: agent.id,
@@ -854,7 +782,10 @@ export class Engine {
    * runs happen after it. A `steer` joins an agent that is already answering instead of starting a
    * second reply, and a retry with the same `clientId` is the same message.
    */
-  async send(input: SendInput, draft?: ConversationDraft): Promise<SendResult> {
+  async send(
+    input: SendInput,
+    draft?: Omit<ConversationDraft, "close">,
+  ): Promise<SendResult> {
     let conversation =
       draft?.chat ?? this.#conversations.require(input.conversationId!);
     const files = input.attachments ?? [];
@@ -862,8 +793,9 @@ export class Engine {
     // Absent and blank are the same complaint: there is nothing to say. Files or artifact
     // citations alone are something to say, though.
     const text = (input.text ?? "").trim();
-    if (text === "" && files.length === 0 && artifactRefs.length === 0)
+    if (text === "" && files.length === 0 && artifactRefs.length === 0) {
       throw new Refusal("empty", "there is nothing in the message to send");
+    }
     while (this.#clearing.has(conversation.id)) {
       await this.#clearing.get(conversation.id);
     }
@@ -872,21 +804,23 @@ export class Engine {
     }
     this.#recipients.wakeThere(conversation);
     if (input.clientId !== undefined) {
-      if (input.clientId === "" || input.clientId.length > 128)
+      if (input.clientId === "" || input.clientId.length > 128) {
         throw new Refusal(
           "bad_client_id",
           "clientId must be 1 to 128 characters",
         );
+      }
       const earlier = this.#timeline.get(input.clientId);
       if (earlier !== undefined) {
         if (
           earlier.conversationId !== conversation.id ||
           earlier.author !== "user"
-        )
+        ) {
           throw new Refusal(
             "client_id_taken",
             `clientId ${input.clientId} is taken`,
           );
+        }
         return this.#steers.result(earlier);
       }
     }
@@ -896,11 +830,12 @@ export class Engine {
         (pair) =>
           pair.length === 2 && pair.every((n) => Number.isInteger(n) && n >= 0),
       )
-    )
+    ) {
       throw new Refusal(
         "bad_blocks",
         "blocks are [start, end) pairs of integers",
       );
+    }
 
     const id = input.clientId ?? newId();
     const scheduler = this.#scheduleFor(conversation);
@@ -939,12 +874,14 @@ export class Engine {
           ? this.#joinable(conversation.id, agentId)
           : undefined,
     }));
-    const write = () => {
+    const write = (): MessageView => {
       // Same transaction as the user row and the queued reply. On refusal the
       // draft (including staged uploads) stays available for another attempt.
       if (draft) {
         this.#conversations.insertDraft(conversation);
-        for (const entry of draft.uploads.values()) entry.register();
+        for (const entry of draft.uploads.values()) {
+          entry.register();
+        }
       }
       const carried = this.#attachments.claim(
         this.attachmentOwner(conversation),
@@ -972,7 +909,9 @@ export class Engine {
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
           ...(blocks.length === 0 ? {} : { blocks }),
           // Activity consumers use the original client correlation id when supplied.
-          ...(scheduler && input.clientId ? { clientId: id } : {}),
+          ...(scheduler && input.clientId !== undefined && input.clientId !== ""
+            ? { clientId: id }
+            : {}),
           ...(input.mode === "queue" ? { delivery: "queue" } : {}),
           // Who on a chat platform wrote it, so the reply can be sent back there.
           ...(input.channel === undefined ? {} : { channel: input.channel }),
@@ -982,17 +921,25 @@ export class Engine {
     const replies: MessageRecord[] = [];
     // All input is recorded once. A scheduler reserves the reply later,
     // after its gates have passed. Either path queues the original row.
-    const reserve = (row: MessageRecord, agentId: string) => {
-      if (scheduler) return this.queue.add(row);
+    const reserve = (row: MessageRecord, agentId: string): void => {
+      if (scheduler) {
+        this.queue.add(row);
+        return;
+      }
       const reply = this.#timeline.reply(conversation.id, agentId, row);
-      if (solo && input.mode === "queue") this.queue.add(row, reply);
+      if (solo && input.mode === "queue") {
+        this.queue.add(row, reply);
+      }
       replies.push(reply);
     };
-    const record = () => {
+    const record = (): MessageView => {
       const row = write();
       for (const target of planned) {
-        if (!target.join) reserve(row, target.agentId);
-        else this.#steers.plan(row.id, target.agentId, target.join.replyId);
+        if (!target.join) {
+          reserve(row, target.agentId);
+        } else {
+          this.#steers.plan(row.id, target.agentId, target.join.replyId);
+        }
       }
       return row;
     };
@@ -1000,37 +947,63 @@ export class Engine {
       ? scheduler.record(record)
       : this.#store.transaction(() => {
           const row = record();
-          for (const target of planned)
+          for (const target of planned) {
             this.#conversations.touch(conversation.id, target.agentId);
+          }
           return row;
         });
-    if (draft?.fork !== undefined)
+    if (draft?.fork !== undefined) {
       this.#pendingForks.set(conversation.id, draft.fork);
+    }
     draft?.accepted();
+    // Reserve all turns synchronously. A slow recipient cannot let a later
+    // message addressed to a different member of the same topic overtake this one.
+    const deliveries = planned.flatMap(({ agentId, join }) =>
+      join
+        ? [
+            {
+              agentId,
+              running: join,
+              sent: this.trySteer(join, message, agentId, true),
+            },
+          ]
+        : [],
+    );
     let steered = false;
-    for (const { agentId, join: running } of planned) {
-      if (!running) continue;
-      if (await this.trySteer(running, message, agentId, true)) {
-        steered = true;
-      } else if (!running.stopped) {
-        const reply = this.#steers.fallback(message.id, agentId, !!scheduler);
-        if (reply) replies.push(reply);
+    if (deliveries.length > 0) {
+      const results = await Promise.all(deliveries.map(({ sent }) => sent));
+      for (const [index, { agentId, running }] of deliveries.entries()) {
+        if (results[index] === true) {
+          steered = true;
+        } else if (!running.stopped) {
+          const reply = this.#steers.fallback(message.id, agentId, !!scheduler);
+          if (reply) {
+            replies.push(reply);
+          }
+        }
       }
     }
-    if (scheduler && !steered) scheduler.pump();
+    if (scheduler && !steered) {
+      scheduler.pump();
+    }
     const queueText = command ?? message.text;
     for (const reply of replies) {
       const agentId = reply.agentId ?? "";
       const held =
         input.mode === "queue" &&
         (await this.#enqueueReply(conversation, reply, queueText));
-      if (held) this.#scheduleHeld(conversation.id, agentId, reply.id, held);
-      else this.#schedule(conversation.id, agentId, reply.id);
+      if (held) {
+        this.#scheduleHeld(conversation.id, agentId, reply.id, held);
+      } else {
+        this.#schedule(conversation.id, agentId, reply.id);
+      }
     }
     this.#changed([conversation.id]);
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
-    if (!scheduler) this.#product?.onUserMessage(conversation.id, message.id);
+    if (!scheduler) {
+      this.#product?.onUserMessage(conversation.id, message.id);
+    }
     return this.#steers.result(this.#timeline.get(message.id) ?? message);
   }
 
@@ -1038,20 +1011,26 @@ export class Engine {
    * runtime is finishing its last output. */
   #joinable(conversationId: string, agentId: string): Running | undefined {
     const running = this.#runs.current(conversationId, agentId);
-    if (!running || running.stopped) return;
+    if (!running || running.stopped) {
+      return;
+    }
     const reply = this.#timeline.get(running.replyId);
     // Steering a local follow-up into a mirrored reply would send it off the host.
     if (
-      reply?.rootMessageId &&
+      reply?.rootMessageId !== undefined &&
+      reply?.rootMessageId !== null &&
+      reply?.rootMessageId !== "" &&
       this.#timeline.get(reply.rootMessageId)?.data.channel
-    )
+    ) {
       return;
+    }
     if (
       reply &&
       reply.status !== "stopping" &&
-      !this.#scheduleOf(reply)?.reported(reply)
-    )
+      this.#scheduleOf(reply)?.reported(reply) !== true
+    ) {
       return running;
+    }
     return;
   }
 
@@ -1070,51 +1049,72 @@ export class Engine {
     input: MessageRecord | { text: string },
     agentId: string,
     tracked = false,
-  ) {
+  ): Promise<boolean> {
     let sending = false;
     try {
-      if (!("conversationId" in input)) return await running.steer(input.text);
-      if (!(await running.waitStarted())) return false;
-      const conversation = this.#conversations.require(input.conversationId);
-      if (running !== this.#joinable(conversation.id, agentId)) return false;
-      const prepared = await this.messageFor(conversation, agentId, input, {
-        sessionId: running.sessionId,
-        replyId: running.replyId,
-      });
-      if (running !== this.#joinable(conversation.id, agentId)) return false;
-      // Enter the uncertain interval inside Running's serialized lane, only
-      // when the previous steer has settled and this one is going on the wire.
-      const taken = await running.steer(
-        prepared.text,
-        prepared.images,
-        tracked
-          ? () => {
-              const attempt = this.#steers.sending(
-                input.id,
+      if (!("conversationId" in input)) {
+        return await running.steer(input.text);
+      }
+      const current = (): boolean =>
+        running === this.#joinable(input.conversationId, agentId);
+      return await running.steerPrepared(async () => {
+        if (!current()) {
+          return undefined;
+        }
+        const conversation = this.#conversations.require(input.conversationId);
+        const prepared = await this.messageFor(conversation, agentId, input, {
+          sessionId: running.sessionId,
+          replyId: running.replyId,
+        });
+        return {
+          text: prepared.text,
+          images: prepared.images,
+          current,
+          // Record an attempt only when it is about to go on the wire.
+          beforeSend: tracked
+            ? (): SteerAttempt | undefined => {
+                const attempt = this.#steers.sending(
+                  input.id,
+                  agentId,
+                  prepared.seen,
+                );
+                sending = !!attempt;
+                return attempt;
+              }
+            : undefined,
+          accepted: () => {
+            const joined = this.#store.transaction(() => {
+              if (
+                !this.#steers.confirm(
+                  input.id,
+                  agentId,
+                  running.replyId,
+                  tracked,
+                )
+              ) {
+                return false;
+              }
+              this.#conversations.setSeen(
+                conversation.id,
                 agentId,
                 prepared.seen,
               );
-              sending = !!attempt;
-              return attempt;
+              return true;
+            });
+            if (joined) {
+              this.#changed([conversation.id]);
             }
-          : undefined,
-      );
-      if (!taken) return false;
-      const joined = this.#store.transaction(() => {
-        if (!this.#steers.confirm(input.id, agentId, running.replyId, tracked))
-          return false;
-        this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
-        return true;
+            return joined;
+          },
+        };
       });
-      if (!joined) return false;
-      this.#changed([conversation.id]);
-      return true;
     } catch (error) {
       this.#warn(
         `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
       );
-      if (tracked && sending && "conversationId" in input)
+      if (tracked && sending && "conversationId" in input) {
         return this.#steers.reconcile(input.id, agentId) === "accepted";
+      }
       return false;
     }
   }
@@ -1122,7 +1122,9 @@ export class Engine {
   /** Record that a board/tool comment did not steer an active turn, distinguishing it from legacy rows. */
   markNotJoined(messageId: string): void {
     const current = this.#timeline.get(messageId);
-    if (!current || current.data.joined !== undefined) return;
+    if (!current || current.data.joined !== undefined) {
+      return;
+    }
     this.#timeline.setData(messageId, { ...current.data, joined: [] });
     this.#changed([current.conversationId]);
   }
@@ -1137,13 +1139,15 @@ export class Engine {
       images?: boolean | undefined;
       replyId?: string | undefined;
     },
-  ) {
+  ): Promise<Briefing & { images: readonly InputImage[] }> {
     const agent = this.#agents.require(agentId);
     const participant = this.#conversations.participant(
       conversation.id,
       agentId,
     );
-    if (!participant) throw new Error("The agent left this conversation.");
+    if (!participant) {
+      throw new Error("The agent left this conversation.");
+    }
     return this.#briefingFor(
       conversation,
       participant,
@@ -1176,10 +1180,14 @@ export class Engine {
       const pendingStopped =
         (await this.#scheduleFor(conversation)?.stopPending?.()) ?? [];
       for (const row of pendingStopped) {
-        if (!stopped.some((one) => one.id === row.id)) stopped.push(row);
+        if (!stopped.some((one) => one.id === row.id)) {
+          stopped.push(row);
+        }
       }
     }
-    if (stopped.length > 0) this.#changed([conversationId]);
+    if (stopped.length > 0) {
+      this.#changed([conversationId]);
+    }
     return stopped;
   }
 
@@ -1192,7 +1200,7 @@ export class Engine {
   abilities(conversation: ConversationRecord): ChatAbilities {
     const project = this.#projects.get(conversation.projectId);
     const policy = describeConversation(conversation, project);
-    if (policy.scope === "task")
+    if (policy.scope === "task") {
       return {
         edit: false,
         reset: "none",
@@ -1201,6 +1209,7 @@ export class Engine {
         switchAgent: false,
         address: false,
       };
+    }
     return {
       edit: !conversation.archived,
       reset: "chat",
@@ -1209,10 +1218,14 @@ export class Engine {
       switchAgent:
         policy.scope === "free"
           ? !conversation.archived
-          : !!conversation.directAgentId &&
-            !!directRecipient(conversation) &&
+          : conversation.directAgentId !== undefined &&
+            conversation.directAgentId !== "" &&
+            (directRecipient(conversation) ?? "") !== "" &&
             !conversation.archived,
-      address: policy.scope === "project" && !conversation.directAgentId,
+      address:
+        policy.scope === "project" &&
+        (conversation.directAgentId === undefined ||
+          conversation.directAgentId === ""),
     };
   }
 
@@ -1252,11 +1265,12 @@ export class Engine {
     _scope?: "project",
   ): Promise<{ cleared: number; conversations: string[] }> {
     const conversation = this.#conversations.require(conversationId);
-    if (this.#contextBusy(conversation))
+    if (this.#contextBusy(conversation)) {
       throw new Refusal(
         "busy",
         "a reply is still running here; stop it before clearing the context",
       );
+    }
     const cleared = await this.#whileClearing(conversation.id, async () => {
       const retired = await this.#sessions.clearConversation(conversation.id);
       this.#store.transaction(() => {
@@ -1288,7 +1302,9 @@ export class Engine {
     keepMessage?: boolean | undefined;
   }): { retracted: boolean; message?: MessageView } {
     const conversation = this.#conversations.require(input.conversationId);
-    if (this.#contextBusy(conversation)) return { retracted: false };
+    if (this.#contextBusy(conversation)) {
+      return { retracted: false };
+    }
     const message = this.#timeline.get(input.messageId);
     if (
       message === undefined ||
@@ -1296,16 +1312,18 @@ export class Engine {
       message.author !== "user" ||
       message.kind !== "message" ||
       message.data.channel !== undefined
-    )
+    ) {
       return { retracted: false };
+    }
     const tail = this.#timeline.after(conversation.id, message.seq);
     if (
       tail.length === 0 ||
       !tail.every(
         (row) => row.replyToId === message.id && isEmptyStoppedReply(row),
       )
-    )
+    ) {
       return { retracted: false };
+    }
     this.#store.transaction(() => {
       if (input.keepMessage === true) {
         this.#timeline.deleteAfter(conversation.id, message.seq);
@@ -1340,8 +1358,9 @@ export class Engine {
       failed.conversationId !== conversationId ||
       failed.status !== "failed" ||
       failed.author !== "agent" ||
-      !failed.agentId ||
-      scheduler?.reported(failed) ||
+      failed.agentId === null ||
+      failed.agentId === "" ||
+      scheduler?.reported(failed) === true ||
       failed.data.event === "task_result" ||
       !source ||
       source.conversationId !== conversationId ||
@@ -1358,25 +1377,29 @@ export class Engine {
         conversationId,
         scheduler ? (conversation.stewardId ?? "") : failed.agentId,
       )
-    )
+    ) {
       throw new Refusal("unknown_message", "This reply cannot be retried.");
+    }
     if (
       this.#timeline
         .repliesTo(source.id)
         .some((reply) => reply.seq > failed.seq) ||
-      scheduler?.retried?.(failed)
-    )
+      scheduler?.retried?.(failed) === true
+    ) {
       return this.#steers.result(source);
+    }
     if (
       this.#clearing.has(conversationId) ||
       conversation.lastSeq !== failed.seq ||
       this.#timeline.active(conversationId).length ||
-      scheduler?.busy?.()
-    )
+      scheduler?.busy?.() === true
+    ) {
       throw new Refusal("busy", "Only the latest failed reply can be retried.");
+    }
     this.#recipients.wakeThere(conversation);
-    if (scheduler) scheduler.retry(failed, source);
-    else {
+    if (scheduler) {
+      scheduler.retry(failed, source);
+    } else {
       const agentId = failed.agentId;
       this.#agents.require(agentId);
       const reply = this.#store.transaction(() => {
@@ -1407,18 +1430,20 @@ export class Engine {
       message.conversationId !== conversation.id ||
       message.author !== "user" ||
       message.kind !== "message"
-    )
+    ) {
       throw new Refusal(
         "unknown_message",
         `no user message is ${input.messageId}`,
       );
+    }
 
     this.#recipients.wakeThere(conversation);
 
     const text = (input.text ?? message.text).trim();
     const carried = filesOfRow(message);
-    if (text === "" && carried.length === 0)
+    if (text === "" && carried.length === 0) {
       throw new Refusal("empty", "there is nothing in the message to send");
+    }
 
     const routing = this.#recipients.rewind(conversation, message, text);
     const planned = routing.targets.map((agentId) => ({
@@ -1432,18 +1457,21 @@ export class Engine {
       this.#chatTurns.drain(conversation.id),
       this.#stopGraceMs,
     );
-    if (this.#contextBusy(conversation))
+    if (this.#contextBusy(conversation)) {
       throw new Refusal(
         "busy",
         "a reply is still running here; stop it before rewinding",
       );
+    }
 
     await this.#whileClearing(conversation.id, async () => {
       this.#editLocks.clearConversation(conversation.id);
       const next: MessageRecord[] = [];
       this.#store.transaction(() => {
         this.#timeline.deleteAfter(conversation.id, message.seq);
-        if (text !== message.text) this.#timeline.setText(message.id, text);
+        if (text !== message.text) {
+          this.#timeline.setText(message.id, text);
+        }
         const current = this.#timeline.get(message.id) ?? message;
         this.#timeline.setData(message.id, {
           ...current.data,
@@ -1468,8 +1496,9 @@ export class Engine {
       this.#conversations.resetSeen(conversation.id, 0);
       // Register rewind replies on their lanes before releasing `#clearing` so concurrent sends
       // waiting on `#clearing` always enqueue behind them.
-      for (const reply of next)
+      for (const reply of next) {
         this.#schedule(conversation.id, reply.agentId ?? "", reply.id);
+      }
     });
 
     this.#changed([conversation.id]);
@@ -1479,13 +1508,16 @@ export class Engine {
   /** Aborting a turn can immediately deliver the next held input. Withdraw those first. */
   async #stopRows(rows: MessageRecord[]): Promise<MessageRecord[]> {
     for (const row of rows) {
-      if (row.replyToId) this.#editLocks.release(row.replyToId);
+      if (row.replyToId !== null && row.replyToId !== "") {
+        this.#editLocks.release(row.replyToId);
+      }
     }
     const withdrawals: Promise<boolean>[] = [];
     const queued = new Map<string, MessageRecord[]>();
     for (const row of rows) {
-      if (row.status === "queued")
+      if (row.status === "queued") {
         queued.set(row.id, this.#stopRow(row, withdrawals));
+      }
     }
     if (withdrawals.length) {
       // A steer can be rejected while the runtime takes back held inputs. The
@@ -1510,18 +1542,23 @@ export class Engine {
       row.author !== "agent" ||
       row.agentId === null ||
       !IN_FLIGHT.includes(row.status)
-    )
+    ) {
       return [];
-    if (row.status === "stopping") return [row];
+    }
+    if (row.status === "stopping") {
+      return [row];
+    }
     const schedule = this.#scheduleOf(row);
-    if (schedule) schedule.stop(row);
-    else if (row.status === "queued") {
+    if (schedule) {
+      schedule.stop(row);
+    } else if (row.status === "queued") {
       const sessionId = this.#conversations.participant(
         row.conversationId,
         row.agentId,
       )?.sessionId;
-      if (sessionId != null)
+      if (sessionId != null) {
         withdrawals.push(this.#sessions.withdrawHold(sessionId, row.id));
+      }
       this.#timeline.transition(row.id, ["queued"], "stopped");
       return [this.#timeline.get(row.id) ?? row];
     }
@@ -1546,33 +1583,44 @@ export class Engine {
     reply: MessageRecord,
     text: string,
   ): Promise<HeldTurn | undefined> {
-    if (reply.agentId === null) return;
+    if (reply.agentId === null) {
+      return;
+    }
     const participant = this.#conversations.participant(
       conversation.id,
       reply.agentId,
     );
-    if (participant?.sessionId == null) return;
+    if (participant?.sessionId == null) {
+      return;
+    }
     const agentId = reply.agentId;
     const agent = this.#agents.get(agentId);
     const trigger = this.#timeline.get(reply.replyToId ?? "");
-    if (!agent || !trigger) return;
+    if (!agent || !trigger) {
+      return;
+    }
     // A withdrawal may need to deliver its turn here. Native queueing would
     // let this newer input bypass that turn as soon as the runtime is idle.
-    if (this.#recalls.pending(laneKey(conversation.id, agentId))) return;
+    if (this.#recalls.pending(laneKey(conversation.id, agentId))) {
+      return;
+    }
     const files = (
       await this.#filesFor(conversation, [trigger], agent, {
         sessionId: participant.sessionId,
       })
     ).get(trigger.id);
-    if (this.#closing || this.#timeline.get(reply.id)?.status !== "queued")
+    if (this.#closing || this.#timeline.get(reply.id)?.status !== "queued") {
       return;
+    }
     const input = [
       text,
       ...(files?.lines ?? []),
       ...(files?.artifactLines ?? []),
     ].join("\n");
     const images = files?.images ?? [];
-    if (input.trim() === "" && images.length === 0) return;
+    if (input.trim() === "" && images.length === 0) {
+      return;
+    }
     const direct = isSoloChat(
       conversation,
       this.#projects.get(conversation.projectId),
@@ -1603,7 +1651,9 @@ export class Engine {
           this.#runs.startHeld(key, reply.id, sessionId);
           this.#changed([conversation.id]);
         },
-        onAsk: (ask) => this.questions.observe(conversation.id, reply.id, ask),
+        onAsk: (ask) => {
+          this.questions.observe(conversation.id, reply.id, ask);
+        },
       },
       images,
     );
@@ -1641,23 +1691,37 @@ export class Engine {
     void this.inSequence(conversationId, agentId, async () => {
       try {
         const outcome = await held.done;
-        if (this.#editLocks.consumeWithdrawal(replyId)) return;
+        if (this.#editLocks.consumeWithdrawal(replyId)) {
+          return;
+        }
         const retry = this.#recalls.retry(key, replyId);
-        if (retry && (await retry)) return await this.#execute(replyId);
+        if (retry && (await retry)) {
+          await this.#execute(replyId);
+          return;
+        }
         const row = this.#timeline.get(replyId);
-        if (row === undefined || ENDED.has(row.status)) return;
-        if (outcome.detached && outcome.end.status === "aborted") return;
-        if (this.#closing && this.queue.pending(replyId)) return;
+        if (row === undefined || ENDED.has(row.status)) {
+          return;
+        }
+        if (outcome.detached === true && outcome.end.status === "aborted") {
+          return;
+        }
+        if (this.#closing && this.queue.pending(replyId)) {
+          return;
+        }
         if (outcome.end.status === "aborted" && outcome.rows.length === 0) {
           this.#timeline.transition(replyId, ["queued", "working"], "stopped");
           return;
         }
         const agent = this.#agents.get(agentId);
         const conversation = this.#conversations.get(conversationId);
-        if (agent === undefined || conversation === undefined) return;
-        const trigger = row.replyToId
-          ? this.#timeline.get(row.replyToId)
-          : undefined;
+        if (agent === undefined || conversation === undefined) {
+          return;
+        }
+        const trigger =
+          row.replyToId !== null && row.replyToId !== ""
+            ? this.#timeline.get(row.replyToId)
+            : undefined;
         this.#conversations.setSeen(
           conversationId,
           agentId,
@@ -1682,15 +1746,18 @@ export class Engine {
    * message held an active editing lease.
    */
   #rescheduleReleasedEdit(released: ReleasedQueuedEdit): void {
-    if (this.#closing) return;
+    if (this.#closing) {
+      return;
+    }
     for (const replyId of released.repliesToReschedule) {
       const reply = this.#timeline.get(replyId);
       if (
         reply === undefined ||
         reply.status !== "queued" ||
         reply.agentId === null
-      )
+      ) {
         continue;
+      }
       this.#schedule(released.conversationId, reply.agentId, reply.id);
     }
     this.#changed([released.conversationId]);
@@ -1706,8 +1773,9 @@ export class Engine {
       message === undefined ||
       message.conversationId !== conversationId ||
       message.author !== "user"
-    )
+    ) {
       return undefined;
+    }
     const replies = this.#timeline.repliesTo(messageId);
     if (
       replies.length === 0 ||
@@ -1717,8 +1785,9 @@ export class Engine {
           reply.agentId === null ||
           this.#startingReplies.has(reply.id),
       )
-    )
+    ) {
       return undefined;
+    }
     return { message, replies };
   }
 
@@ -1732,7 +1801,9 @@ export class Engine {
     messageId: string,
   ): Promise<{ locked: boolean; expiresAt?: number }> {
     const editable = this.#editableQueuedReplies(conversationId, messageId);
-    if (editable === undefined) return { locked: false };
+    if (editable === undefined) {
+      return { locked: false };
+    }
 
     // Fast path: renewing an active lease does not re-withdraw from runtimes.
     if (
@@ -1742,23 +1813,31 @@ export class Engine {
       const renewed = this.#editLocks.lock(
         conversationId,
         messageId,
-        (released) => this.#rescheduleReleasedEdit(released),
+        (released) => {
+          this.#rescheduleReleasedEdit(released);
+        },
       );
       this.#changed([conversationId]);
       return { locked: true, expiresAt: renewed.expiresAt };
     }
 
-    if (this.#lockingEdits.has(messageId)) return { locked: false };
+    if (this.#lockingEdits.has(messageId)) {
+      return { locked: false };
+    }
     this.#lockingEdits.add(messageId);
     const withdrawn: MessageRecord[] = [];
     try {
       for (const reply of editable.replies) {
-        if (!this.#nativeHeldReplies.has(reply.id)) continue;
+        if (!this.#nativeHeldReplies.has(reply.id)) {
+          continue;
+        }
         const sessionId = this.#conversations.participant(
           conversationId,
           reply.agentId ?? "",
         )?.sessionId;
-        if (!sessionId) return { locked: false };
+        if (sessionId === undefined || sessionId === null || sessionId === "") {
+          return { locked: false };
+        }
         // Mark withdrawing before awaiting so `#scheduleHeld` preserves `queued` status when `held.done` settles.
         this.#editLocks.beginWithdrawal(reply.id);
         const ok = await this.#sessions.withdrawHold(sessionId, reply.id);
@@ -1766,8 +1845,9 @@ export class Engine {
           this.#editLocks.consumeWithdrawal(reply.id);
           // Re-schedule any earlier recipients we already withdrew so their turns are not lost.
           for (const prev of withdrawn) {
-            if (prev.agentId)
+            if (prev.agentId !== null && prev.agentId !== "") {
               this.#schedule(conversationId, prev.agentId, prev.id);
+            }
           }
           return { locked: false };
         }
@@ -1781,7 +1861,8 @@ export class Engine {
       ) {
         for (const prev of withdrawn) {
           if (
-            prev.agentId &&
+            prev.agentId !== null &&
+            prev.agentId !== "" &&
             this.#timeline.get(prev.id)?.status === "queued"
           ) {
             this.#schedule(conversationId, prev.agentId, prev.id);
@@ -1793,7 +1874,9 @@ export class Engine {
       const lease = this.#editLocks.lock(
         conversationId,
         messageId,
-        (released) => this.#rescheduleReleasedEdit(released),
+        (released) => {
+          this.#rescheduleReleasedEdit(released);
+        },
         withdrawn.map((reply) => reply.id),
       );
       this.#changed([conversationId]);
@@ -1805,9 +1888,13 @@ export class Engine {
 
   /** Cancel an in-place edit and immediately release the lease, resuming any deferred replies. */
   unlockQueuedEdit(conversationId: string, messageId: string): boolean {
-    if (!this.#editLocks.belongsTo(conversationId, messageId)) return false;
+    if (!this.#editLocks.belongsTo(conversationId, messageId)) {
+      return false;
+    }
     const released = this.#editLocks.release(messageId);
-    if (!released) return false;
+    if (!released) {
+      return false;
+    }
     this.#rescheduleReleasedEdit(released);
     return true;
   }
@@ -1825,7 +1912,9 @@ export class Engine {
     const editable = this.#editableQueuedReplies(conversationId, messageId);
     if (editable === undefined) {
       const released = this.#editLocks.release(messageId);
-      if (released) this.#rescheduleReleasedEdit(released);
+      if (released) {
+        this.#rescheduleReleasedEdit(released);
+      }
       return { saved: false };
     }
     const { message } = editable;
@@ -1839,9 +1928,11 @@ export class Engine {
       this.#timeline.setText(messageId, input.text);
       const current = this.#timeline.get(messageId) ?? message;
       const nextData = { ...current.data };
-      if (input.blocks && input.blocks.length > 0)
+      if (input.blocks && input.blocks.length > 0) {
         nextData.blocks = input.blocks;
-      else delete nextData.blocks;
+      } else {
+        delete nextData.blocks;
+      }
       this.#timeline.setData(messageId, nextData);
     });
     const released = this.#editLocks.release(messageId);
@@ -1864,15 +1955,24 @@ export class Engine {
       message === undefined ||
       message.conversationId !== conversationId ||
       message.author !== "user"
-    )
+    ) {
       return false;
-    if (!this.#timeline.coversTail(messageId)) return false;
+    }
+    if (!this.#timeline.coversTail(messageId)) {
+      return false;
+    }
     const replies = this.#timeline.repliesTo(messageId);
     if (
       replies.length === 0 ||
-      replies.some((reply) => reply.status !== "queued" || !reply.agentId)
-    )
+      replies.some(
+        (reply) =>
+          reply.status !== "queued" ||
+          reply.agentId === null ||
+          reply.agentId === "",
+      )
+    ) {
       return false;
+    }
     // If this tail message was already withdrawn by an active editing lease, drop it directly.
     if (
       this.#editLocks.belongsTo(conversationId, messageId) &&
@@ -1880,18 +1980,28 @@ export class Engine {
     ) {
       this.#editLocks.release(messageId);
       const dropped = this.#timeline.dropTail(messageId);
-      if (dropped) this.#changed([conversationId]);
+      if (dropped) {
+        this.#changed([conversationId]);
+      }
       return dropped;
     }
     const withdrawals = [];
     for (const reply of replies) {
-      if (reply.status !== "queued" || !reply.agentId) return false;
+      if (
+        reply.status !== "queued" ||
+        reply.agentId === null ||
+        reply.agentId === ""
+      ) {
+        return false;
+      }
       const lane = laneKey(conversationId, reply.agentId);
       const sessionId = this.#conversations.participant(
         conversationId,
         reply.agentId,
       )?.sessionId;
-      if (!sessionId) return false;
+      if (sessionId === undefined || sessionId === null || sessionId === "") {
+        return false;
+      }
       withdrawals.push({ lane, sessionId, id: reply.id });
     }
     const recalled = await this.#recalls.recall(
@@ -1923,24 +2033,27 @@ export class Engine {
         this.#projects.get(target.projectId),
         this.#conversations.participants(target.id).length,
       )
-    )
+    ) {
       return "rejected";
+    }
     const message = this.#timeline.get(messageId);
     if (
       message === undefined ||
       message.conversationId !== conversationId ||
       message.author !== "user" ||
       !this.#timeline.coversTail(messageId)
-    )
+    ) {
       return "rejected";
+    }
     const replies = this.#timeline.repliesTo(messageId);
     if (
       replies.length === 0 ||
       replies.some(
         (reply) => reply.status !== "queued" || reply.agentId === null,
       )
-    )
+    ) {
       return "rejected";
+    }
     let landed: HeldLanding = "rejected";
     for (const reply of replies) {
       const agentId = reply.agentId ?? "";
@@ -1948,10 +2061,16 @@ export class Engine {
         conversationId,
         agentId,
       )?.sessionId;
-      if (sessionId == null) return "rejected";
+      if (sessionId == null) {
+        return "rejected";
+      }
       landed = await this.#sessions.sendHeld(sessionId, reply.id);
-      if (landed === "rejected") return "rejected";
-      if (landed !== "steered") continue;
+      if (landed === "rejected") {
+        return "rejected";
+      }
+      if (landed !== "steered") {
+        continue;
+      }
       const running = this.#runs.current(conversationId, agentId);
       if (running !== undefined && running.replyId !== reply.id) {
         const current = this.#timeline.get(message.id) ?? message;
@@ -1977,15 +2096,17 @@ export class Engine {
           await this.#clearing.get(conversationId);
         }
         const retry = this.#recalls.retry(key, replyId);
-        if (retry) await retry;
+        if (retry) {
+          await retry;
+        }
         await this.#execute(replyId);
       } finally {
         this.#nativeHeldReplies.delete(replyId);
         this.#recalls.finish(key, replyId);
       }
-    }).catch((error: unknown) =>
-      this.#warn(`[conversations] a reply could not run: ${messageOf(error)}`),
-    );
+    }).catch((error: unknown) => {
+      this.#warn(`[conversations] a reply could not run: ${messageOf(error)}`);
+    });
   }
 
   /** Queue work behind this member's previous turn. A failure belongs to that
@@ -2019,8 +2140,9 @@ export class Engine {
         conversation,
         this.#projects.get(conversation.projectId),
       ).scope === "project"
-    )
+    ) {
       return false;
+    }
     await this.#halt(conversationId, agentId);
     return this.#conversations.remove(conversationId, agentId);
   }
@@ -2030,11 +2152,12 @@ export class Engine {
       this.#timeline.active(id).length ||
       hasPendingRequestFrom(this.#store, id) ||
       [...this.#answering.values()].some((one) => one.conversationId === id)
-    )
+    ) {
       throw new Refusal(
         "leader_busy",
         "Wait for the reply to finish before switching.",
       );
+    }
   }
 
   /** Launching can take seconds. Recheck the recipient and this chat's pending
@@ -2047,37 +2170,43 @@ export class Engine {
     const chat = this.#conversations.require(id);
     const project = this.#projects.require(chat.projectId);
     const agent = this.#agents.require(next);
-    if (agent.systemRole)
+    if (agent.systemRole) {
       throw new Refusal("unknown_agent", "Choose a project agent.");
-    const check = () => {
+    }
+    const check = (): void => {
       const current = this.#conversations.require(id);
       const here = this.#projects.require(current.projectId);
       if (
-        !current.directAgentId ||
+        current.directAgentId === undefined ||
+        current.directAgentId === "" ||
         describeConversation(current, here).scope !== "project" ||
         current.archived ||
         here.archived
-      )
+      ) {
         throw new Refusal(
           "not_addressable_here",
           "Choose an active project chat.",
         );
+      }
       if (
         directRecipient(current) !== previous ||
-        !this.#agents.nameOf(previous) ||
+        (this.#agents.nameOf(previous) ?? "") === "" ||
         current.lastSeq !== chat.lastSeq ||
         here.updatedAt !== project.updatedAt ||
         this.#agents.require(next).updatedAt !== agent.updatedAt
-      )
+      ) {
         throw new Refusal(
           "leader_changed",
           "The chat changed. Select the agent again.",
         );
+      }
       this.#recipients.addressableIn(here, next);
       this.requireIdleProjectChat(id);
     };
     check();
-    if (previous === next) return;
+    if (previous === next) {
+      return;
+    }
     this.#projects.requireEffectivePrimary(project);
     const location = await this.#location(
       project,
@@ -2110,8 +2239,9 @@ export class Engine {
         },
       );
     } catch (error) {
-      if (error instanceof Unavailable)
+      if (error instanceof Unavailable) {
         throw new Refusal("unavailable", error.message);
+      }
       throw error;
     }
   }
@@ -2132,11 +2262,12 @@ export class Engine {
     const project = this.#projects.require(conversation.projectId);
     const policy = describeConversation(conversation, project);
     // Legacy setSteward cannot check which recipient the caller saw.
-    if (policy.scope === "project")
+    if (policy.scope === "project") {
       throw new Refusal(
         "leader_is_project_wide",
         "Every chat of this project has the agent it was made with. The project's default is set in its settings.",
       );
+    }
     // A seat of one, handed to an agent who is not in it: the bot changes agent, and the session
     // the one leaving held there goes with it.
     const replacing =
@@ -2147,28 +2278,32 @@ export class Engine {
     let nextProject: ProjectRecord | undefined;
     if (replacing && agentId !== null) {
       const next = agentId;
-      if (this.#agents.get(next) === undefined)
+      if (this.#agents.get(next) === undefined) {
         throw new Refusal("unknown_agent", `no agent is ${next}`, {
           id: next,
         });
+      }
       // Unbound (`agent_home`) free chats migrate to the incoming agent's own `agent_home`.
       // Task-workspace free chats stay bound to their task's project and workspace directory.
-      if (policy.migratesAgentHome && next !== project.ownerAgentId)
+      if (policy.migratesAgentHome && next !== project.ownerAgentId) {
         nextProject = this.#agents.ensureHome(next);
+      }
       if (mode === "idleOnly") {
         // No await between checking the binding, checking the lane and replacing the participant.
         if (
           this.#clearing.has(conversationId) ||
           this.#timeline.active(conversationId).length ||
           this.#chatTurns.has(conversationId)
-        )
+        ) {
           throw new Refusal(
             "leader_busy",
             "Wait for the Leader to finish replying before switching.",
           );
+        }
       } else {
-        for (const member of this.#conversations.participants(conversationId))
+        for (const member of this.#conversations.participants(conversationId)) {
           await this.#halt(conversationId, member.agentId);
+        }
         while (this.#clearing.has(conversationId)) {
           await this.#clearing.get(conversationId);
         }
@@ -2214,15 +2349,22 @@ export class Engine {
   async #execute(replyId: string): Promise<void> {
     const reply = this.#timeline.get(replyId);
     // Stopped before its turn, or gone with its conversation: nothing to run.
-    if (reply === undefined || reply.status !== "queued") return;
-    if (reply.replyToId && this.#editLocks.isLocked(reply.replyToId)) {
+    if (reply === undefined || reply.status !== "queued") {
+      return;
+    }
+    if (
+      reply.replyToId !== null &&
+      reply.replyToId !== "" &&
+      this.#editLocks.isLocked(reply.replyToId)
+    ) {
       // Skip locked queued items while user edits in place so later unlocked items can run.
       this.#editLocks.markDeferred(reply.replyToId, reply.id);
       return;
     }
     this.#startingReplies.add(replyId);
     try {
-      return await this.#runReply(replyId);
+      await this.#runReply(replyId);
+      return;
     } finally {
       this.#startingReplies.delete(replyId);
     }
@@ -2232,7 +2374,9 @@ export class Engine {
   async #runReply(replyId: string): Promise<void> {
     const reply = this.#timeline.get(replyId);
     // Stopped before its turn, or gone with its conversation: nothing to run.
-    if (reply === undefined || reply.status !== "queued") return;
+    if (reply === undefined || reply.status !== "queued") {
+      return;
+    }
     const { conversationId } = reply;
     const fail = (code: string, text: string): void => {
       this.#timeline.finish(replyId, {
@@ -2242,8 +2386,11 @@ export class Engine {
       });
     };
     if (this.#closing) {
-      if (this.queue.pending(replyId)) return;
-      return fail("restart", RESTART_TEXT);
+      if (this.queue.pending(replyId)) {
+        return;
+      }
+      fail("restart", RESTART_TEXT);
+      return;
     }
 
     const conversation = this.#conversations.get(conversationId);
@@ -2257,14 +2404,20 @@ export class Engine {
       conversation === undefined ||
       agent === undefined ||
       participant === undefined
-    )
-      return fail("gone", "The agent is no longer part of this conversation.");
+    ) {
+      fail("gone", "The agent is no longer part of this conversation.");
+      return;
+    }
     const project = this.#projects.get(conversation.projectId);
-    if (project === undefined)
-      return fail("unavailable", "The conversation's project is gone.");
+    if (project === undefined) {
+      fail("unavailable", "The conversation's project is gone.");
+      return;
+    }
     const trigger = this.#timeline.get(reply.replyToId ?? "");
-    if (trigger === undefined)
-      return fail("gone", "The message this reply answers is gone.");
+    if (trigger === undefined) {
+      fail("gone", "The message this reply answers is gone.");
+      return;
+    }
 
     const policy = describeConversation(conversation, project);
     const direct = isSoloChat(
@@ -2273,21 +2426,28 @@ export class Engine {
       this.#conversations.participants(conversation.id).length,
     );
     const directories = this.#directoriesOf(conversation, project);
-    if (policy.workspace.kind !== "task_workspace" && !directories.length)
-      return fail(
+    if (policy.workspace.kind !== "task_workspace" && !directories.length) {
+      fail(
         "no_directory",
         "This chat's project works in no directory: add one to the project before sending a message.",
       );
+      return;
+    }
     try {
       const ws = policy.workspace;
       const location =
         ws.kind === "task_workspace"
-          ? await (async () => {
-              if (!this.#product)
+          ? await (async (): Promise<{
+              cwd: string;
+              additionalDirectories: string[];
+              note: string;
+            }> => {
+              if (!this.#product) {
                 throw new Refusal(
                   "no_workspace",
                   "This workspace is unavailable",
                 );
+              }
               const resolved = await this.#product.tasks.workspaceLocation(
                 ws.taskId,
                 ws.directoryId,
@@ -2305,16 +2465,19 @@ export class Engine {
               policy.followsProjectDirectories,
               agent,
             );
-      if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing)
+      if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing) {
         return;
+      }
       // A changed working directory (project workspace, legacy topic directory change, or task
       // worktree) needs a fresh session at the new cwd.
       if (
         policy.scope !== "task" &&
-        participant.sessionId &&
+        participant.sessionId !== null &&
+        participant.sessionId !== "" &&
         this.#sessions.get(participant.sessionId)?.cwd !== location.cwd
-      )
+      ) {
         await this.#sessions.clearConversation(conversation.id);
+      }
       const session = this.#sessions.ensure(
         agent,
         conversation.id,
@@ -2324,7 +2487,9 @@ export class Engine {
         session.nativeId === null
           ? this.#pendingForks.get(conversation.id)
           : undefined;
-      if (session.nativeId !== null) this.#pendingForks.delete(conversation.id);
+      if (session.nativeId !== null) {
+        this.#pendingForks.delete(conversation.id);
+      }
       const shown = this.#conversations.participant(conversation.id, agent.id);
       const fresh = shown?.sessionId == null || shown.lastSeq === 0;
       const isContinuation = isInterruptedTurnContinuationMessage(trigger);
@@ -2456,12 +2621,13 @@ export class Engine {
             (this.#reports === undefined || reports?.seen === undefined) &&
             factsDelta === undefined
               ? undefined
-              : () => {
+              : (): void => {
                   if (
                     this.#reports !== undefined &&
                     reports?.seen !== undefined
-                  )
+                  ) {
                     this.#reports.told(project.id, agent.id, reports.seen);
+                  }
                   factsDelta?.commit();
                 },
           // A chat told in full was told up to the message that woke it; its own reply to that
@@ -2519,7 +2685,9 @@ export class Engine {
             agent.machineId,
             session.id,
           );
-          if (knownImages !== undefined) eager = await compose(knownImages);
+          if (knownImages !== undefined) {
+            eager = await compose(knownImages);
+          }
         }
       }
 
@@ -2527,7 +2695,8 @@ export class Engine {
         {
           session,
           agent: this.#snapshot(
-            conversation.modelOverride
+            conversation.modelOverride !== undefined &&
+              conversation.modelOverride !== ""
               ? { ...agent, modelOverride: conversation.modelOverride }
               : agent,
             conversation,
@@ -2585,8 +2754,9 @@ export class Engine {
           seen: eager?.seen,
         },
       );
-      if (this.#sessions.get(session.id)?.nativeId !== null)
+      if (this.#sessions.get(session.id)?.nativeId !== null) {
         this.#pendingForks.delete(conversation.id);
+      }
     } catch (error) {
       // A failure in the turn is recorded on the reply as it happens. One thrown before the turn
       // began, while its session or its prompt was put together, is recorded here, and the
@@ -2602,12 +2772,15 @@ export class Engine {
    * chat of the project when this one was accepted).
    */
   #letGoOthers(gotten: { record: SessionRecord }): void {
-    if (gotten.record.projectId === null) return;
+    if (gotten.record.projectId === null) {
+      return;
+    }
     for (const open of this.#sessions.openOf(
       gotten.record.projectId,
       gotten.record.agentId,
-    ))
+    )) {
       if (open !== gotten.record.id) void this.#sessions.letGo(open);
+    }
   }
 
   /**
@@ -2639,12 +2812,18 @@ export class Engine {
     session: SessionRecord,
     carried: ReadonlyMap<string, { from: number; upTo: number }> | undefined,
   ): string | undefined {
-    if (carried === undefined || carried.size === 0) return undefined;
+    if (carried === undefined || carried.size === 0) {
+      return undefined;
+    }
     const topics = [];
     for (const [id, { from, upTo }] of carried) {
-      if (id === conversationId) continue;
+      if (id === conversationId) {
+        continue;
+      }
       const chat = this.#conversations.get(id);
-      if (chat === undefined || chat.archived) continue;
+      if (chat === undefined || chat.archived) {
+        continue;
+      }
       topics.push({
         name: chat.name,
         // From where this instance had got in that chat, and never from before a clearing of the
@@ -2653,7 +2832,9 @@ export class Engine {
       });
       this.#sessions.markTold(session.id, id, upTo);
     }
-    if (topics.length === 0) return undefined;
+    if (topics.length === 0) {
+      return undefined;
+    }
     return contextHandoff({ project: project.name, me: agent.name, topics });
   }
 
@@ -2702,7 +2883,7 @@ export class Engine {
         !this.#closing
       ) {
         const prompt = input.finalAnswerPrompt(outcome.rows);
-        if (prompt) {
+        if (prompt !== undefined && prompt !== "") {
           live.watchAsk(onAsk);
           const answer = await live.prompt(
             prompt,
@@ -2715,15 +2896,16 @@ export class Engine {
         }
       }
       if (
-        (work.live?.detached || outcome.detached) &&
+        (work.live?.detached === true || outcome.detached === true) &&
         outcome.end.status === "aborted"
-      )
+      ) {
         return outcome;
+      }
       const failure =
         outcome.end.status === "failed"
           ? this.#failure(outcome.end, work.agent)
           : undefined;
-      if (target)
+      if (target) {
         this.#settle(
           target.reply,
           outcome,
@@ -2731,9 +2913,12 @@ export class Engine {
           target.conversation,
           failure,
         );
+      }
       return failure ? { ...outcome, failureText: failure.text } : outcome;
     } catch (error) {
-      if (target) this.#failed(target.reply, error);
+      if (target) {
+        this.#failed(target.reply, error);
+      }
       throw error;
     } finally {
       await this.#runs.finish(turn);
@@ -2749,7 +2934,12 @@ export class Engine {
     project: ProjectRecord,
   ): DirectoryRecord[] {
     const all = effectiveDirectoriesOf(project);
-    if (conversation.directAgentId) return all;
+    if (
+      conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== ""
+    ) {
+      return all;
+    }
     const held = new Map(all.map((one) => [one.id, one]));
     return conversation.directoryIds
       .map((id) => held.get(id))
@@ -2763,17 +2953,23 @@ export class Engine {
     directories: readonly DirectoryRecord[],
     direct: boolean,
     agent: AgentSnapshot,
-  ) {
+  ): Promise<{ cwd: string; additionalDirectories: string[]; note: string }> {
     const machineId = agent.machineId ?? this.#machines?.primaryId;
     if (project.mode === "git") {
-      const bound = machineId
-        ? this.#projects.directoriesOnMachine(project.id, machineId)
-        : [];
+      const bound =
+        machineId !== undefined && machineId !== ""
+          ? this.#projects.directoriesOnMachine(project.id, machineId)
+          : [];
       if (bound.length === 0) {
         const isLeader = this.#globalLeader?.()?.agentId === agent.id;
         if (isLeader) {
           const home = this.#projects.homeOf(agent.id);
-          if (!home || (machineId && home.machineId !== machineId)) {
+          if (
+            !home ||
+            (machineId !== undefined &&
+              machineId !== "" &&
+              home.machineId !== machineId)
+          ) {
             throw machineCheckoutMissing(
               project,
               machineId ?? "",
@@ -2814,10 +3010,15 @@ export class Engine {
             : `[directories in this chat: ${bound.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`,
       };
     }
-    if (machineId && machineId !== project.machineId) {
+    if (
+      machineId !== undefined &&
+      machineId !== "" &&
+      machineId !== project.machineId
+    ) {
       const home = this.#projects.homeOf(agent.id);
-      if (!home || home.machineId !== machineId)
+      if (!home || home.machineId !== machineId) {
         throw agentOtherMachine(agent, project.machineId);
+      }
       // This session is keyed by project, even though it starts in the Leader's home.
       // Never resolve, link, or grant the other machine's paths to this runtime.
       return {
@@ -2871,7 +3072,9 @@ export class Engine {
     const current = this.#timeline.get(reply.id);
     this.questions.drop(reply.id);
     // Ended by something else on the way (the host closing): what the run says then is nobody's.
-    if (current === undefined || ENDED.has(current.status)) return;
+    if (current === undefined || ENDED.has(current.status)) {
+      return;
+    }
     const base = { ...current.data };
     delete base.ask;
     const scheduler = this.#scheduleFor(conversation);
@@ -2882,17 +3085,20 @@ export class Engine {
     // What the run did with tools, and the order of its steps, stay on the row, so the page draws
     // it after the run as it did during it.
     const kept = replyOf(outcome.rows);
-    if (outcome.controlText !== undefined) kept.text = outcome.controlText;
+    if (outcome.controlText !== undefined) {
+      kept.text = outcome.controlText;
+    }
     const reported = scheduler?.reported(current);
     // Activity and Leader reads use the original report in row.text. The same
     // reply carries the assistant's final Markdown at the end of its process.
-    if (reported && kept.text && kept.text !== current.text)
+    if (reported === true && kept.text && kept.text !== current.text) {
       kept.process.push({ type: "text", text: kept.text });
+    }
     const activity = {
       ...(kept.activity.length === 0 ? {} : { activity: kept.activity }),
       ...(kept.process.length === 0 ? {} : { process: kept.process }),
     };
-    if (reported) {
+    if (reported === true) {
       this.#timeline.finish(reply.id, {
         status: "done",
         thinking: kept.thinking,
@@ -2940,19 +3146,21 @@ export class Engine {
   #failed(reply: MessageRecord, error: unknown): void {
     const current = this.#timeline.get(reply.id);
     this.questions.drop(reply.id);
-    if (current === undefined || ENDED.has(current.status)) return;
+    if (current === undefined || ENDED.has(current.status)) {
+      return;
+    }
     const base = { ...current.data };
     delete base.ask;
     const said = messageOf(error);
-    if (this.#scheduleOf(current)?.reported(current))
+    if (this.#scheduleOf(current)?.reported(current) === true) {
       this.#timeline.finish(reply.id, { status: "done" });
-    else if (error instanceof Unavailable)
+    } else if (error instanceof Unavailable) {
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: said,
         data: { ...base, code: "unavailable" },
       });
-    else {
+    } else {
       this.#warn(`[conversations] a reply could not start: ${said}`);
       // The same rule as a run that failed (`sessions/failure.ts`): a sentence on the row, the
       // host's own words in the log and the row's data.
@@ -2973,8 +3181,9 @@ export class Engine {
       if (
         finished.agentId !== null &&
         !this.isLaneBusy(finished.conversationId, finished.agentId)
-      )
+      ) {
         this.#notifyLaneSettled(finished.conversationId, finished.agentId);
+      }
     }
   }
 
@@ -2988,11 +3197,13 @@ export class Engine {
     conversation: ConversationRecord,
   ): void {
     if (
-      conversation.directAgentId ||
+      (conversation.directAgentId !== undefined &&
+        conversation.directAgentId !== "") ||
       reply.status !== "done" ||
       reply.rootMessageId === null
-    )
+    ) {
       return;
+    }
     const root = reply.rootMessageId;
     const project = this.#projects.get(conversation.projectId);
     const policy = describeConversation(conversation, project);
@@ -3008,23 +3219,31 @@ export class Engine {
                 : [{ id: agent.id, name: agent.name }];
             });
     const named = namedIn(reply.text, members, self.id);
-    if (named.length === 0) return;
+    if (named.length === 0) {
+      return;
+    }
     let verdict: BudgetVerdict = "capped";
     const woken: MessageRecord[] = [];
     this.#store.transaction(() => {
       verdict = judgeMention(
         this.#timeline.countWakes(conversation.id, root) + 1,
       );
-      if (verdict === "capped") return;
+      if (verdict === "capped") {
+        return;
+      }
       const free = named;
-      if (free.length === 0) return;
+      if (free.length === 0) {
+        return;
+      }
       // Each one woken is recorded as having taken part here, as a message that names it does:
       // its turn in this chat is a turn of its own there.
-      for (const id of free) this.#conversations.touch(conversation.id, id);
+      for (const id of free) {
+        this.#conversations.touch(conversation.id, id);
+      }
       // Who it woke, for the next briefing ("to Alice; Alice replied").
       this.#timeline.setMentions(reply.id, free);
       this.#timeline.setData(reply.id, { ...reply.data, woke: free });
-      for (const id of free)
+      for (const id of free) {
         woken.push(
           this.#timeline.append({
             conversationId: conversation.id,
@@ -3037,15 +3256,18 @@ export class Engine {
             data: { wokeBy: "mention" },
           }),
         );
-      if (verdict === "wake_last")
+      }
+      if (verdict === "wake_last") {
         this.#timeline.system(
           conversation.id,
           `This thread has used its ${WAKE_BUDGET} wake-ups; later mentions stay in the conversation but wake nobody until the user writes again.`,
           { event: "wake_budget", budget: WAKE_BUDGET },
         );
+      }
     });
-    for (const row of woken)
+    for (const row of woken) {
       this.#schedule(conversation.id, row.agentId ?? "", row.id);
+    }
     this.#changed([conversation.id]);
   }
 
@@ -3059,7 +3281,16 @@ export class Engine {
       sessionId?: string | null | undefined;
       images?: boolean | undefined;
     },
-  ) {
+  ): Promise<
+    Map<
+      string,
+      {
+        lines: readonly string[];
+        artifactLines: readonly string[];
+        images: readonly InputImage[];
+      }
+    >
+  > {
     const handed = new Map<
       string,
       {
@@ -3072,7 +3303,9 @@ export class Engine {
     for (const row of shown) {
       const files = filesOfRow(row);
       const citations = messageArtifactCitationsOf(row.data);
-      if (files.length === 0 && citations.length === 0) continue;
+      if (files.length === 0 && citations.length === 0) {
+        continue;
+      }
       handing ??= await this.#files.handedTo(me, options);
       const told =
         files.length > 0
@@ -3147,7 +3380,7 @@ export class Engine {
               );
             } else {
               artifactLines.push(
-                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)})${placedPath ? `: open at ${placedPath}` : ""}. Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) if needed.`,
+                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)})${placedPath !== undefined && placedPath !== "" ? `: open at ${placedPath}` : ""}. Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) if needed.`,
               );
             }
           } else {
@@ -3202,7 +3435,9 @@ export class Engine {
           ));
     if (handedOff) {
       const background = this.handoffBefore(conversation.id, trigger.seq);
-      if (!background) return undefined;
+      if (!background) {
+        return undefined;
+      }
       const files = (
         await this.#filesFor(conversation, [trigger], me, options)
       ).get(trigger.id);
@@ -3222,7 +3457,9 @@ export class Engine {
     const history = this.#timeline
       .after(conversation.id, 0)
       .filter((row) => row.seq < trigger.seq);
-    if (!history.length) return undefined;
+    if (!history.length) {
+      return undefined;
+    }
     const shown = [...history, trigger];
     const handed = await this.#filesFor(conversation, shown, me, options);
     const transferred = messageHandoff({
@@ -3236,7 +3473,9 @@ export class Engine {
         return [...(entry?.lines ?? []), ...(entry?.artifactLines ?? [])];
       },
     });
-    if (transferred === undefined) return undefined;
+    if (transferred === undefined) {
+      return undefined;
+    }
     return {
       ...transferred,
       images: handed.get(trigger.id)?.images ?? [],
@@ -3282,20 +3521,26 @@ export class Engine {
         )
         .map((row) => row.replyToId),
     );
-    for (const id of this.#steers.deferred(conversation.id, me.id))
+    for (const id of this.#steers.deferred(conversation.id, me.id)) {
       if (id !== trigger.id) deferred.add(id);
+    }
     // Messages slated to steer this turn (later pending steers while a cold session opens, or
     // earlier sibling steers already joining the same reply) are delivered by `trySteer`,
     // never replayed as earlier background of this turn.
     const sameTurnSteer = (row: MessageRecord): boolean => {
-      if (row.id === trigger.id) return false;
+      if (row.id === trigger.id) {
+        return false;
+      }
       if (
         row.seq > trigger.seq &&
         Array.isArray(row.data.joined) &&
         row.data.joined.includes(me.id)
-      )
+      ) {
         return true;
-      if (options?.replyId === undefined) return false;
+      }
+      if (options?.replyId === undefined) {
+        return false;
+      }
       return joinedReplyOf(row.data, me.id) === options.replyId;
     };
     const rows = unseen.filter(
@@ -3335,8 +3580,12 @@ export class Engine {
   }
 
   #nameOf(message: MessageView): string {
-    if (message.author === "user") return "the user";
-    if (message.author === "system") return "system";
+    if (message.author === "user") {
+      return "the user";
+    }
+    if (message.author === "system") {
+      return "system";
+    }
     return this.#agents.get(message.agentId ?? "")?.name ?? "another agent";
   }
 
@@ -3375,7 +3624,10 @@ export class Engine {
           .join("\n\n"),
       };
     }
-    if (conversation.directAgentId) {
+    if (
+      conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== ""
+    ) {
       const boundProject = this.#projects.require(conversation.projectId);
       return {
         ...agent,
@@ -3406,7 +3658,9 @@ export class Engine {
     if (isGlobalDoor) {
       header.push(GLOBAL_LEADER_ROLE);
       const customLeader = this.#leaderInstructions?.().trim() ?? "";
-      if (customLeader !== "") header.push(customLeader);
+      if (customLeader !== "") {
+        header.push(customLeader);
+      }
     } else {
       if (policy.scope === "project" && project !== undefined) {
         const first =
@@ -3452,7 +3706,9 @@ export class Engine {
         )?.sessionId;
         return sessionId == null ? [] : [{ sessionId, replyId: row.id }];
       });
-    if (held.length === 0) return;
+    if (held.length === 0) {
+      return;
+    }
     await settlesWithin(
       Promise.all(
         held.map((one) =>
@@ -3486,13 +3742,17 @@ export class Engine {
       if (!this.#recovery.shouldStop(row)) {
         continue;
       }
-      if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
+      if (this.#stopRow(row).length > 0) {
+        touched.add(row.conversationId);
+      }
     }
     await settlesWithin(this.#chatTurns.drain(), this.#stopGraceMs);
     for (const id of this.#recovery.failInterrupted()) {
       touched.add(id);
     }
-    if (touched.size > 0) this.#changed([...touched]);
+    if (touched.size > 0) {
+      this.#changed([...touched]);
+    }
     await this.#sessions.closeAll();
   }
 }

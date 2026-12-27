@@ -22,7 +22,9 @@ export class HeldRecalls {
   }
 
   finish(lane: string, id: string): void {
-    if (this.#pending.get(lane)?.id === id) this.#pending.delete(lane);
+    if (this.#pending.get(lane)?.id === id) {
+      this.#pending.delete(lane);
+    }
   }
 
   async recall(
@@ -30,21 +32,28 @@ export class HeldRecalls {
     withdraw: (sessionId: string, id: string) => Promise<boolean>,
     removeTail: () => boolean,
   ): Promise<boolean> {
-    if (!recipients.length || recipients.some(({ lane }) => this.pending(lane)))
+    if (
+      !recipients.length ||
+      recipients.some(({ lane }) => this.pending(lane))
+    ) {
       return false;
+    }
     const attempts = recipients.map((recipient) => ({
       ...recipient,
       withdrawn: false,
       decision: Promise.withResolvers<boolean>(),
     }));
-    for (const { lane, id, decision } of attempts)
+    for (const { lane, id, decision } of attempts) {
       this.#pending.set(lane, { id, retry: decision.promise });
+    }
 
     let recalled = false;
     try {
       for (const attempt of attempts) {
         attempt.withdrawn = await withdraw(attempt.sessionId, attempt.id);
-        if (!attempt.withdrawn) return false;
+        if (!attempt.withdrawn) {
+          return false;
+        }
       }
       // New messages can arrive during withdrawal.
       recalled = removeTail();
@@ -53,7 +62,9 @@ export class HeldRecalls {
       for (const { lane, id, withdrawn, decision } of attempts) {
         const retry = withdrawn && !recalled;
         decision.resolve(retry);
-        if (!retry) this.finish(lane, id);
+        if (!retry) {
+          this.finish(lane, id);
+        }
       }
     }
   }
@@ -110,8 +121,12 @@ export class QueuedEditLocks {
   /** Active lease metadata if the message is currently locked and unexpired. */
   leaseOf(messageId: string): QueuedEditLease | undefined {
     const entry = this.#entries.get(messageId);
-    if (entry === undefined) return undefined;
-    if (this.#now() >= entry.expiresAt) return undefined;
+    if (entry === undefined) {
+      return undefined;
+    }
+    if (this.#now() >= entry.expiresAt) {
+      return undefined;
+    }
     return {
       editingStartedAt: entry.editingStartedAt,
       expiresAt: entry.expiresAt,
@@ -145,15 +160,23 @@ export class QueuedEditLocks {
       pendingReplies: new Set(),
       timer: undefined,
     };
-    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+    }
     entry.expiresAt = expiresAt;
     if (initialPendingReplies) {
-      for (const id of initialPendingReplies) entry.pendingReplies.add(id);
+      for (const id of initialPendingReplies) {
+        entry.pendingReplies.add(id);
+      }
     }
     entry.timer = setTimeout(() => {
-      if (this.#entries.get(messageId) !== entry) return;
+      if (this.#entries.get(messageId) !== entry) {
+        return;
+      }
       const released = this.release(messageId);
-      if (released) onExpire(released);
+      if (released) {
+        onExpire(released);
+      }
     }, this.#leaseMs);
     this.#entries.set(messageId, entry);
     return {
@@ -180,8 +203,12 @@ export class QueuedEditLocks {
   /** Release a lease and return all reply ids that need to be rescheduled. */
   release(messageId: string): ReleasedQueuedEdit | undefined {
     const entry = this.#entries.get(messageId);
-    if (entry === undefined) return undefined;
-    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry === undefined) {
+      return undefined;
+    }
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+    }
     this.#entries.delete(messageId);
     return {
       conversationId: entry.conversationId,
@@ -193,8 +220,12 @@ export class QueuedEditLocks {
   /** Release every lease held inside `conversationId` (e.g. on stop or rewind). */
   clearConversation(conversationId: string): void {
     for (const [messageId, entry] of [...this.#entries]) {
-      if (entry.conversationId !== conversationId) continue;
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      if (entry.conversationId !== conversationId) {
+        continue;
+      }
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
       this.#entries.delete(messageId);
     }
   }
@@ -202,7 +233,9 @@ export class QueuedEditLocks {
   /** Cancel all pending lease timers on host shutdown. */
   dispose(): void {
     for (const entry of this.#entries.values()) {
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
     }
     this.#entries.clear();
     this.#withdrawingReplies.clear();

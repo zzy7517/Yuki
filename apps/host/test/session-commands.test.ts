@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AvailableInstallation,
   InventoryResult,
@@ -15,8 +16,9 @@ import { puppet, registryOf, World, type Say } from "./world";
 
 const tempDirs: string[] = [];
 afterEach(() => {
-  for (const dir of tempDirs.splice(0))
+  for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const UNSUPPORTED = {
@@ -328,7 +330,11 @@ describe("live ACP command discovery end-to-end", () => {
         conversationId: conversation.id,
         text: "hi",
       });
-      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await one.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
 
       const expected = {
         status: "ok",

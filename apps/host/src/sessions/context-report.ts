@@ -6,7 +6,13 @@ import type {
   RuntimeBreakdownStatus,
 } from "@yuki/client-contracts";
 import { bugReviewRuntimeOptions } from "@yuki/runtimes";
-import { messageOf, type Store } from "../store";
+import {
+  messageOf,
+  type Store,
+  sqlNullableText,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
 import { replyStyle } from "../reply-style";
 import { Settings } from "../settings";
 import {
@@ -66,13 +72,17 @@ export async function contextReport(
       defaultRuntimeSupportsBreakdown(record.runtime);
     return fallback(supports ? "dormant" : "unsupported");
   }
-  if (live.session.contextBreakdown === undefined)
+  if (live.session.contextBreakdown === undefined) {
     return fallback("unsupported");
-  if (!options.includeRuntime) return fallback("available");
+  }
+  if (!options.includeRuntime) {
+    return fallback("available");
+  }
   try {
     const fresh = await live.breakdown();
-    if (!fresh || !isValidContextBreakdown(fresh))
+    if (!fresh || !isValidContextBreakdown(fresh)) {
       return fallback("unsupported");
+    }
     const observedAt = options.now();
     records.saveBreakdownSnapshot(record.id, fresh, observedAt);
     return {
@@ -103,14 +113,16 @@ export function baselineContextSources(
   let projectId = record.projectId;
   if (projectId === null && record.conversationId !== null) {
     projectId =
-      store.value<string | null>(
+      store.readValue(
+        sqlNullableText,
         "SELECT project_id FROM conversation WHERE id = ?",
         record.conversationId,
       ) ?? null;
   }
   if (projectId === null && record.taskId !== null) {
     projectId =
-      store.value<string | null>(
+      store.readValue(
+        sqlNullableText,
         "SELECT project_id FROM task WHERE id = ?",
         record.taskId,
       ) ?? null;
@@ -128,12 +140,15 @@ export function baselineContextSources(
   );
   const additionalDirectories: string[] = [];
   if (projectId !== null) {
-    const dirs = store.all<{ path: string }>(
+    const dirs = store.readAll(
+      rowOf({ path: sqlText }),
       "SELECT d.path FROM project_directory link JOIN directory d ON d.id = link.directory_id WHERE link.project_id = ? ORDER BY link.position ASC",
       projectId,
     );
     for (const dir of dirs) {
-      if (dir.path !== record.cwd) additionalDirectories.push(dir.path);
+      if (dir.path !== record.cwd) {
+        additionalDirectories.push(dir.path);
+      }
     }
   }
 

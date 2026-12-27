@@ -33,19 +33,24 @@ const TASK_PAGE_BYTES = 2 * 1024 * 1024;
 
 /** Page rows are fresh copies. Keep the order, steer boundaries, folded
  * call labels, public assistant text and inline widgets. Defer private details. */
-function foldTaskProcess(row: MessageView) {
+function foldTaskProcess(row: MessageView): void {
   const { activity, process } = row.data;
-  if (taskMessageMeta(row.data).taskRunId === null || row.author !== "agent")
+  if (taskMessageMeta(row.data).taskRunId === null || row.author !== "agent") {
     return;
-  if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process))
+  }
+  if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process)) {
     return;
+  }
   row.data.processDeferred = true;
-  if (row.thinking) row.thinking = "…";
-  if (Array.isArray(process))
+  if (row.thinking) {
+    row.thinking = "…";
+  }
+  if (Array.isArray(process)) {
     row.data.process = process.map((step) =>
       step?.type === "thinking" ? { type: step.type, text: "" } : step,
     );
-  if (Array.isArray(activity))
+  }
+  if (Array.isArray(activity)) {
     row.data.activity = activity.map((call) => {
       if (!call || typeof call !== "object") return call;
       const { id, name, status, input, details } = call;
@@ -75,6 +80,7 @@ function foldTaskProcess(row: MessageView) {
         ...(isGenerativeUiTool(name) ? { details } : {}),
       };
     });
+  }
 }
 
 export interface WorkspaceTaskMeta {
@@ -170,16 +176,22 @@ export class Views {
       ...(policy.scope === "task" ? {} : { type: policy.scope }),
       ...(workspaceTask === undefined ? {} : { workspaceTask }),
       isMain: inProject && conversation.main,
-      ...(conversation.directAgentId && leaderId
+      ...(conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== "" &&
+      leaderId !== null &&
+      leaderId !== ""
         ? { directAgentId: leaderId }
         : {}),
-      ...(conversation.directAgentId && conversation.directAgentId !== leaderId
+      ...(conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== "" &&
+      conversation.directAgentId !== leaderId
         ? { projectEntryAgentId: conversation.directAgentId }
         : {}),
       ownContext: inProject,
       leaderId,
       // For a client older than `leaderId`: the same agent, so it shows who will answer.
-      ...(conversation.modelOverride
+      ...(conversation.modelOverride !== undefined &&
+      conversation.modelOverride !== ""
         ? { modelOverride: conversation.modelOverride }
         : {}),
       stewardId: inProject ? leaderId : conversation.stewardId,
@@ -214,7 +226,9 @@ export class Views {
         sessionId: member.sessionId,
         lastSeq: member.lastSeq,
         status,
-        ...(live?.activeReplyId ? { activeReplyId: live.activeReplyId } : {}),
+        ...(live?.activeReplyId !== undefined && live?.activeReplyId !== ""
+          ? { activeReplyId: live.activeReplyId }
+          : {}),
       };
     });
   }
@@ -329,7 +343,11 @@ export class Views {
     const { messages, hasMore } = this.history(conversationId, {});
     const repliesByTrigger = new Map<string, MessageView[]>();
     for (const row of messages) {
-      if (row.author === "agent" && row.replyToId) {
+      if (
+        row.author === "agent" &&
+        row.replyToId !== null &&
+        row.replyToId !== ""
+      ) {
         const list = repliesByTrigger.get(row.replyToId) ?? [];
         list.push(row);
         repliesByTrigger.set(row.replyToId, list);
@@ -341,15 +359,17 @@ export class Views {
         row.author !== "user" ||
         row.kind !== "message" ||
         row.data.delivery !== "queue"
-      )
+      ) {
         continue;
+      }
       const replies = repliesByTrigger.get(row.id);
       if (
         !replies ||
         replies.length === 0 ||
         replies.some((reply) => reply.status !== "queued")
-      )
+      ) {
         continue;
+      }
       const lease = this.#queuedEditLease?.(row.id);
       held.push(
         lease
@@ -387,14 +407,16 @@ export class Views {
       direction: "before" | "after",
       cursor: number | undefined,
       count: number,
-    ) => {
+    ): boolean => {
       const page = this.#timeline.page(
         conversationId,
         cursor,
         count,
         direction,
         (row) => {
-          if (task && !detail) foldTaskProcess(row);
+          if (task && detail !== true) {
+            foldTaskProcess(row);
+          }
           const first = remaining === budget;
           remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
           return first || remaining >= 0;
@@ -403,16 +425,18 @@ export class Views {
       for (const message of page.messages) {
         // A DingTalk reply address is a signed webhook. Only the host needs it.
         const mark = message.data.channel;
-        if (mark && typeof mark === "object" && "replyTo" in mark)
+        if (mark && typeof mark === "object" && "replyTo" in mark) {
           message.data.channel = { ...mark, replyTo: undefined };
+        }
         messages.push(message);
       }
       return page.hasMore;
     };
     if (request.aroundMessageId !== undefined) {
       const anchor = this.#timeline.get(request.aroundMessageId);
-      if (anchor?.conversationId !== conversationId)
+      if (anchor?.conversationId !== conversationId) {
         return { conversationId, messages, hasMore: false, hasNewer: false };
+      }
       const hasMore = take("before", anchor.seq + 1, Math.ceil(size / 2));
       const hasNewer = take("after", anchor.seq, size - messages.length);
       return { conversationId, messages, hasMore, hasNewer };
@@ -437,8 +461,9 @@ export class Views {
       const prompt = messages.findIndex(
         (row) => row.author === "user" && !row.data.into,
       );
-      if (prompt > 0 && prompt < 5 && prompt < messages.length / 2)
+      if (prompt > 0 && prompt < 5 && prompt < messages.length / 2) {
         messages.splice(0, prompt);
+      }
     }
     return { conversationId, messages, hasMore };
   }

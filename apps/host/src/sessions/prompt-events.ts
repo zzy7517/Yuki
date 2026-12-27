@@ -16,8 +16,9 @@ export function promptEvents(
   cursor?: Cursor,
   onObserved?: EventObserver,
 ): () => void {
-  if (runtime !== "claude" && !onObserved)
+  if (runtime !== "claude" && !onObserved) {
     return session.events(observe, cursor ? { cursor } : undefined);
+  }
   let waiting: string | undefined;
   // The initial replay runs synchronously. Without a cursor the transcript
   // consumes only future events, but the work observer needs the entire prefix.
@@ -31,13 +32,15 @@ export function promptEvents(
         event.sessionId === session.id &&
         !event.agentPath.length
       ) {
-        if (event.kind === "input_queued") waiting ??= event.inputId;
+        if (event.kind === "input_queued") {
+          waiting ??= event.inputId;
+        }
         if (waiting !== undefined) {
           if (event.kind === "input_dropped" && event.inputId === waiting) {
             // A cancelled input never gets a native turn. Settle the host's
             // pending turn just as OAR's input-scoped awaitTurnEnd does.
             waiting = undefined;
-            if (publish)
+            if (publish) {
               observe({
                 ...event,
                 kind: "turn_ended",
@@ -52,15 +55,18 @@ export function promptEvents(
                           "Claude Code refused the queued input.",
                       },
               });
+            }
             return;
           }
           if (
             event.kind === "exited" ||
             (event.kind === "turn_active" && event.inputId === waiting) ||
             (event.kind === "turn_ended" &&
-              (event.inputIds?.includes(waiting) || event.inputId === waiting))
-          )
+              (event.inputIds?.includes(waiting) === true ||
+                event.inputId === waiting))
+          ) {
             waiting = undefined;
+          }
           // Session observers still need background task updates, approvals
           // and model changes while this prompt is waiting its turn.
           else if (
@@ -73,11 +79,14 @@ export function promptEvents(
             event.kind !== "goal_changed" &&
             event.kind !== "model" &&
             event.kind !== "input_queued"
-          )
+          ) {
             return;
+          }
         }
       }
-      if (publish) observe(event);
+      if (publish) {
+        observe(event);
+      }
     },
     cursor || onObserved
       ? { cursor: { sessionId: session.id, afterSeq: -1 } }

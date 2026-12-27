@@ -8,14 +8,12 @@
  *   before it is the process, in the order it happened.
  * - A call is one entry of `activity`, named by its call id; the process steps point at it.
  */
-import type {
-  AgentMessage,
-  JsonValue,
-  ProcessStep,
-  RunBlock,
-  ToolActivity,
-} from "@yuki/client-contracts";
 import {
+  type AgentMessage,
+  type JsonValue,
+  type ProcessStep,
+  type RunBlock,
+  type ToolActivity,
   isGenerativeUiTool,
   isRenderUiTool,
   isShowWidgetTool,
@@ -23,13 +21,13 @@ import {
 } from "@yuki/client-contracts";
 
 /** A tool result's text: its text parts joined. */
-const MAX_OUTPUT = 4_000;
+const MAX_OUTPUT = 4000;
 /** How much of one string in a call's arguments is kept. */
 const MAX_VALUE = 600;
 /** How many items of one list in a call's arguments are kept. */
 const MAX_ITEMS = 100;
 /** A call's arguments, kept whole, up to this; past it only their shape is said. */
-const MAX_INPUT = 8_000;
+const MAX_INPUT = 8000;
 
 /** A reply as it is kept on its row: `text`, `thinking`, `data.process`, `data.activity`. */
 interface ReplyText {
@@ -52,8 +50,13 @@ function resultText(
 
 /** The exit status a result carries, when it carries one. */
 function exitCodeOf(details: JsonValue | undefined): number | undefined {
-  if (typeof details !== "object" || details === null || Array.isArray(details))
+  if (
+    typeof details !== "object" ||
+    details === null ||
+    Array.isArray(details)
+  ) {
     return undefined;
+  }
   const code = (details as Record<string, JsonValue | undefined>).exitCode;
   return typeof code === "number" ? code : undefined;
 }
@@ -63,8 +66,13 @@ function widgetDetailsOf(
   name: string,
   details: JsonValue | undefined,
 ): Record<string, JsonValue> | undefined {
-  if (typeof details !== "object" || details === null || Array.isArray(details))
+  if (
+    typeof details !== "object" ||
+    details === null ||
+    Array.isArray(details)
+  ) {
     return undefined;
+  }
   const rec = details as Record<string, JsonValue | undefined>;
   const out: Record<string, JsonValue> = {};
   if (isShowWidgetTool(name) && typeof rec.widget_code === "string") {
@@ -73,7 +81,9 @@ function widgetDetailsOf(
   if (isRenderUiTool(name) && typeof rec.code === "string") {
     out.code = rec.code;
   }
-  if (typeof rec.title === "string") out.title = rec.title;
+  if (typeof rec.title === "string") {
+    out.title = rec.title;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -100,15 +110,16 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     briefing = false;
     if (row.role === "assistant") {
       for (const part of row.content) {
-        if (part.type === "thinking")
+        if (part.type === "thinking") {
           blocks.push({
             type: "thinking",
             id: `step${at++}`,
             text: part.thinking,
           });
-        else if (part.type === "text") {
-          if (part.text !== "")
+        } else if (part.type === "text") {
+          if (part.text !== "") {
             blocks.push({ type: "text", id: `step${at++}`, text: part.text });
+          }
         } else {
           // A call the run ended before the result of stays failed (see `fold.ts`).
           if (isGenerativeUiTool(part.name)) {
@@ -116,7 +127,9 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
               part.name,
               part.arguments as JsonValue,
             );
-            if (rawWidget !== undefined) widgetInputs.set(part.id, rawWidget);
+            if (rawWidget !== undefined) {
+              widgetInputs.set(part.id, rawWidget);
+            }
           }
           const call: ToolActivity = {
             id: part.id,
@@ -136,11 +149,17 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
       }
       continue;
     }
-    if (row.role !== "toolResult") continue;
+    if (row.role !== "toolResult") {
+      continue;
+    }
     const call = calls.get(row.toolCallId);
-    if (call === undefined) continue;
+    if (call === undefined) {
+      continue;
+    }
     const output = resultText(row);
-    if (output !== "") call.output = output.slice(0, MAX_OUTPUT);
+    if (output !== "") {
+      call.output = output.slice(0, MAX_OUTPUT);
+    }
     call.status = row.isError ? "failed" : "completed";
     const exitCode = exitCodeOf(row.details);
     const widgetDetails = isGenerativeUiTool(call.name)
@@ -156,13 +175,14 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     const index = blocks.findIndex(
       (block) => block.type === "tool" && block.id === call.id,
     );
-    if (index >= 0)
+    if (index >= 0) {
       blocks[index] = {
         type: "tool",
         ...call,
         input: call.input ?? {},
         output: call.output,
       };
+    }
   }
   const { steps: process, answer } = splitReply(blocks);
   return {
@@ -194,11 +214,14 @@ function shown(arguments_: Record<string, unknown>): unknown {
 
 /** A call's arguments with long values cut: enough to see what it asked for. */
 function compact(value: unknown, depth = 0): unknown {
-  if (depth > 12) return "…";
-  if (typeof value === "string")
+  if (depth > 12) {
+    return "…";
+  }
+  if (typeof value === "string") {
     return value.length > MAX_VALUE
       ? `${value.slice(0, MAX_VALUE)}… (${value.length} characters)`
       : value;
+  }
   if (Array.isArray(value)) {
     const kept = value
       .slice(0, MAX_ITEMS)
@@ -207,12 +230,13 @@ function compact(value: unknown, depth = 0): unknown {
       ? [...kept, `… (${value.length - MAX_ITEMS} more)`]
       : kept;
   }
-  if (typeof value === "object" && value !== null)
+  if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
         key,
         compact(item, depth + 1),
       ]),
     );
+  }
   return value;
 }

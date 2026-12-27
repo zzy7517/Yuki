@@ -31,7 +31,7 @@ import type {
 import { UNATTENDED_SESSION_MS } from "@yuki/remote-protocol";
 import { promptEvents } from "./prompt-events";
 import type { Taken } from "../ssh/runtimes";
-import { messageOf, newId } from "../store";
+import { messageOf, newId } from "@yuki/host-core/store";
 import type { StoredTurnContextSources } from "./context-sources";
 import {
   NativeChildren,
@@ -61,7 +61,7 @@ const ABORT_GRACE_MS = 15_000;
 const FIRST_RATE_AFTER = 250;
 
 /** The longest wait between two estimates of a generation in flight. */
-const RATE_INTERVAL = 1_000;
+const RATE_INTERVAL = 1000;
 
 /** What the runtime said about a message that makes it longer: text, a thought, a call's input. */
 const OUTPUT: ReadonlySet<string> = new Set([
@@ -139,17 +139,24 @@ export interface Turn {
 function estimateTokens(message: AssistantMessage): number {
   let chars = 0;
   for (const block of message.content) {
-    if (block.type === "text") chars += block.text.length;
-    else if (block.type === "thinking") chars += block.thinking.length;
-    else if (block.type === "toolCall")
+    if (block.type === "text") {
+      chars += block.text.length;
+    } else if (block.type === "thinking") {
+      chars += block.thinking.length;
+    } else if (block.type === "toolCall") {
       chars += block.name.length + JSON.stringify(block.arguments).length;
+    }
   }
   return Math.ceil(chars / 4);
 }
 
 function endOf(outcome: TurnOutcome): RunEnd {
-  if (outcome.kind === "completed") return { status: "completed" };
-  if (outcome.kind === "aborted") return { status: "aborted" };
+  if (outcome.kind === "completed") {
+    return { status: "completed" };
+  }
+  if (outcome.kind === "aborted") {
+    return { status: "aborted" };
+  }
   return {
     status: "failed",
     error: `${outcome.failure}: ${outcome.reason}`,
@@ -174,10 +181,13 @@ function questionOfRecord(record: RawEvent): ChatAsk | null {
     record.kind !== "request" ||
     record.direction !== "toApp" ||
     record.body.kind !== "native"
-  )
+  ) {
     return null;
+  }
   const prompt = userQuestionOf(record.body.type, record.body.native);
-  if (prompt === null) return null;
+  if (prompt === null) {
+    return null;
+  }
   return {
     requestId: record.id,
     questions: prompt.questions.map((question) => ({
@@ -203,13 +213,20 @@ function questionOfRecord(record: RawEvent): ChatAsk | null {
 
 /** The question a runtime→app request is, in the shape a reply row keeps (`data.ask`). */
 function questionOf(session: Session, event: Event): ChatAsk | null {
-  if (event.kind !== "app_request") return null;
+  if (event.kind !== "app_request") {
+    return null;
+  }
   for (const record of session.records()) {
-    if (record.kind !== "request" || record.id !== event.requestId) continue;
-    if (record.direction !== "toApp" || record.body.kind !== "native")
+    if (record.kind !== "request" || record.id !== event.requestId) {
+      continue;
+    }
+    if (record.direction !== "toApp" || record.body.kind !== "native") {
       return null;
+    }
     const prompt = userQuestionOf(event.type, record.body.native);
-    if (prompt === null) return null;
+    if (prompt === null) {
+      return null;
+    }
     return {
       requestId: event.requestId,
       questions: prompt.questions.map((question) => ({
@@ -305,7 +322,9 @@ const ACTIVE_WORK_KINDS = new Set<Event["kind"]>([
 
 /** True when a session event indicates the agent is actively doing work in a turn. */
 function isActiveWorkEvent(event: Event): boolean {
-  if (event.kind === "text_delta") return event.text.length > 0;
+  if (event.kind === "text_delta") {
+    return event.text.length > 0;
+  }
   return ACTIVE_WORK_KINDS.has(event.kind);
 }
 
@@ -578,8 +597,12 @@ export class Live {
         readonly observedAt: string;
       }
     | undefined {
-    if (this.#commands === undefined || this.#commandsObservedAt === undefined)
+    if (
+      this.#commands === undefined ||
+      this.#commandsObservedAt === undefined
+    ) {
       return undefined;
+    }
     return {
       commands: this.#commands,
       observedAt: this.#commandsObservedAt,
@@ -629,7 +652,10 @@ export class Live {
       reattaching: options.skipBefore !== undefined,
       replayFromSeq: options.replayFromSeq,
     });
-    if (options.persistedNativeChildren?.length) {
+    if (
+      options.persistedNativeChildren?.length !== undefined &&
+      Boolean(options.persistedNativeChildren?.length)
+    ) {
       this.nativeChildren.hydrate(options.persistedNativeChildren);
     }
     this.directories = [...(options.directories ?? [])];
@@ -662,19 +688,24 @@ export class Live {
     // one's alone is something made. (Told of any one's, as this was, every session of the machine
     // took the first to end for its own end, and ended its turn as failed.)
     this.#offClosed = options.closed?.((sessionId, reason) => {
-      if (sessionId === options.session.id) this.closed(reason);
+      if (sessionId === options.session.id) {
+        this.closed(reason);
+      }
     });
     this.#offGap = options.gapped?.((sessionId) => {
-      if (sessionId === options.session.id) this.noteGap();
+      if (sessionId === options.session.id) {
+        this.noteGap();
+      }
     });
     this.#warn = options.warn;
     this.#chargedUnknown =
       this.#charged === undefined &&
       options.record.chargedUsageUnreadable === true;
-    if (this.#chargedUnknown)
+    if (this.#chargedUnknown) {
       this.#warn(
         `[sessions] what was counted of ${options.record.id}'s usage before now could not be read: the next report is taken as where the count stands, and nothing before it is counted again`,
       );
+    }
     this.#onCommit = options.onCommit;
     this.#onSpan = options.onSpan;
     this.#onEnd = options.onEnd;
@@ -691,7 +722,9 @@ export class Live {
       runtime: record.runtime,
       model: () => `${record.runtime}:${this.#model ?? "default"}`,
       saved: record.context,
-      save: (saved) => options.onContext(this, saved),
+      save: (saved) => {
+        options.onContext(this, saved);
+      },
     });
     // A session taken up again replays what the machine said since the transcript stood: the
     // turn under way there is this host's before the first of it arrives, or it would be read by
@@ -700,8 +733,9 @@ export class Live {
       this.#skipBefore === null
         ? undefined
         : { sessionId: options.session.id, afterSeq: this.#skipBefore };
-    if (cursor !== undefined && options.underWay === true)
+    if (cursor !== undefined && options.underWay === true) {
       this.#rejoined = this.#outcome(this.#begin(options.taskRunId ?? null));
+    }
     // Claude Code's reading is in its turn's result frame: its frames are read, and before the
     // events oar read out of them (observers hear a record in the order they came). An instance
     // of an agent's context in a project is titled too: the title names the chat of the turn the
@@ -716,17 +750,21 @@ export class Live {
         | { commands: readonly CommandEntry[]; receivedAt: number }
         | undefined;
       for (const past of options.session.records()) {
-        if (past.seq > this.#skipBefore) break;
+        if (past.seq > this.#skipBefore) {
+          break;
+        }
         const cmds = sessionCommands(
           this.record.runtime,
           this.session.id,
           past,
         );
-        if (cmds !== undefined)
+        if (cmds !== undefined) {
           latest = { commands: cmds, receivedAt: past.receivedAt };
+        }
       }
-      if (latest !== undefined)
+      if (latest !== undefined) {
         this.#recordCommands(latest.commands, onCommands, latest.receivedAt);
+      }
     }
     // An open/resume reply or startup notification may be the only frame with a title or
     // available commands. With no cursor oar only delivers future frames. Keep the separate
@@ -743,16 +781,21 @@ export class Live {
         ? options.session.rawEvents((frame) => {
             // As below: a reader must not be taken down by what it told.
             try {
-              if (this.#skipBefore !== null && frame.seq <= this.#skipBefore)
+              if (this.#skipBefore !== null && frame.seq <= this.#skipBefore) {
                 return;
-              if (this.record.runtime === "claude") this.#context.frame(frame);
+              }
+              if (this.record.runtime === "claude") {
+                this.#context.frame(frame);
+              }
               if (onTitle) {
                 const title = sessionTitle(
                   this.record.runtime,
                   this.session.id,
                   frame,
                 );
-                if (title !== undefined) onTitle(this.record, title);
+                if (title !== undefined) {
+                  onTitle(this.record, title);
+                }
               }
               if (onCommands) {
                 const cmds = sessionCommands(
@@ -760,8 +803,9 @@ export class Live {
                   this.session.id,
                   frame,
                 );
-                if (cmds !== undefined)
+                if (cmds !== undefined) {
                   this.#recordCommands(cmds, onCommands, frame.receivedAt);
+                }
               }
             } catch (error) {
               options.warn(
@@ -770,8 +814,9 @@ export class Live {
             }
           }, frameCursor)
         : undefined;
-    for (const event of options.nativeWorkPrefix ?? [])
+    for (const event of options.nativeWorkPrefix ?? []) {
       this.#observeWorkPrefix(event);
+    }
     this.#replaying = true;
     try {
       this.#off = promptEvents(
@@ -808,7 +853,9 @@ export class Live {
     ) {
       for (let i = options.pendingRequests.length - 1; i >= 0; i--) {
         const req = options.pendingRequests[i];
-        if (req === undefined) continue;
+        if (req === undefined) {
+          continue;
+        }
         const ask = questionOfRecord(req);
         if (ask !== null) {
           this.#asking = ask.requestId;
@@ -822,8 +869,9 @@ export class Live {
       this.#turn !== undefined &&
       this.#asking === undefined &&
       this.#stopping !== this.#turn
-    )
+    ) {
       this.#emitTaskOutput(this.#turn, "active");
+    }
     this.#armIdle();
   }
 
@@ -848,10 +896,13 @@ export class Live {
     argument: string,
   ): Promise<{ objective: string } | { controlText: string }> {
     const goal = this.session.goal;
-    if (!goal)
+    if (!goal) {
       throw new Unavailable("This session does not support native goals");
-    function check(outcome: ControlOutcome) {
-      if (outcome.kind !== "accepted") throw new Unavailable(outcome.reason);
+    }
+    function check(outcome: ControlOutcome): void {
+      if (outcome.kind !== "accepted") {
+        throw new Unavailable(outcome.reason);
+      }
     }
     const command = argument.toLowerCase();
     if (command === "clear") {
@@ -861,7 +912,9 @@ export class Live {
     if (!command || command === "pause" || command === "resume") {
       check(await goal.read());
       const current = this.nativeGoal();
-      if (!current) return { controlText: "No goal set" };
+      if (!current) {
+        return { controlText: "No goal set" };
+      }
       let status = current.status;
       if (command) {
         status = command === "pause" ? "paused" : "active";
@@ -869,27 +922,33 @@ export class Live {
           await goal.set({
             objective: current.objective,
             status,
-            ...(current.tokenBudget
+            ...(current.tokenBudget !== undefined &&
+            current.tokenBudget !== null &&
+            Boolean(current.tokenBudget)
               ? { tokenBudget: current.tokenBudget }
               : {}),
           }),
         );
       }
-      const budget = current.tokenBudget
-        ? " · " + current.tokenBudget + " tokens"
-        : "";
-      return { controlText: current.objective + " · " + status + budget };
+      const budget =
+        current.tokenBudget !== undefined &&
+        current.tokenBudget !== null &&
+        Boolean(current.tokenBudget)
+          ? ` · ${current.tokenBudget} tokens`
+          : "";
+      return { controlText: `${current.objective} · ${status}${budget}` };
     }
-    const budget = /^--tokens\s+(\d+)\s+(.+)$/i.exec(argument);
+    const budget = /^--tokens\s+(\d+)\s+(.+)$/iu.exec(argument);
     if (
-      /^--tokens(?:\s|$)/i.test(argument) &&
+      /^--tokens(?:\s|$)/iu.test(argument) &&
       (!budget ||
         !Number.isSafeInteger(Number(budget[1])) ||
         Number(budget[1]) < 1)
-    )
+    ) {
       throw new Unavailable(
         "Use /goal --tokens <positive integer> <objective>",
       );
+    }
     const objective = budget?.[2] ?? argument;
     check(
       await goal.set({
@@ -915,7 +974,9 @@ export class Live {
 
   /** The runtime's session file, read once. Null when it has none or cannot say. */
   async nativeFile(): Promise<string | null> {
-    if (this.session.nativeSessionFile === undefined) return null;
+    if (this.session.nativeSessionFile === undefined) {
+      return null;
+    }
     try {
       return await this.session.nativeSessionFile();
     } catch {
@@ -930,13 +991,17 @@ export class Live {
 
   /** What fills the context window, read once from the runtime. Null when it cannot say. */
   async breakdown(): Promise<ContextBreakdown | null> {
-    if (this.session.contextBreakdown === undefined) return null;
-    return await this.session.contextBreakdown();
+    if (this.session.contextBreakdown === undefined) {
+      return null;
+    }
+    return this.session.contextBreakdown();
   }
 
   /** Stop one native task. False when this runtime cannot, or it refused. */
   async stopTask(taskId: string): Promise<boolean> {
-    if (this.session.stopTask === undefined) return false;
+    if (this.session.stopTask === undefined) {
+      return false;
+    }
     try {
       const outcome = await this.session.stopTask(taskId);
       return outcome.kind === "accepted";
@@ -956,9 +1021,13 @@ export class Live {
     } = {},
     images: readonly InputImage[] = [],
   ): Promise<HeldTurn | undefined> {
-    if (this.#gone || this.session.queue === undefined) return;
+    if (this.#gone || this.session.queue === undefined) {
+      return;
+    }
     const existing = this.#holds.find((hold) => hold.id === holdId);
-    if (existing) return { done: existing.done };
+    if (existing) {
+      return { done: existing.done };
+    }
     const { promise: done, resolve: settle } =
       Promise.withResolvers<RunOutcome>();
     this.#holds.push({
@@ -991,11 +1060,15 @@ export class Live {
   /** Take a held input back before its turn starts. False when it is already running or gone. */
   async withdrawHold(holdId: string): Promise<boolean> {
     const hold = this.#holds.find((one) => one.id === holdId);
-    if (hold === undefined || hold.turn !== undefined) return false;
+    if (hold === undefined || hold.turn !== undefined) {
+      return false;
+    }
     if (this.session.withdraw !== undefined) {
       try {
         const outcome = await this.session.withdraw(holdId);
-        if (outcome.kind !== "accepted") return false;
+        if (outcome.kind !== "accepted") {
+          return false;
+        }
       } catch {
         return false;
       }
@@ -1012,11 +1085,17 @@ export class Live {
    */
   async sendHeld(holdId: string): Promise<HeldLanding> {
     const hold = this.#holds.find((one) => one.id === holdId);
-    if (hold === undefined || hold.turn !== undefined) return "rejected";
-    if (this.session.withdraw === undefined) return "rejected";
+    if (hold === undefined || hold.turn !== undefined) {
+      return "rejected";
+    }
+    if (this.session.withdraw === undefined) {
+      return "rejected";
+    }
     try {
       const withdrawn = await this.session.withdraw(holdId);
-      if (withdrawn.kind !== "accepted") return "rejected";
+      if (withdrawn.kind !== "accepted") {
+        return "rejected";
+      }
     } catch {
       return "rejected";
     }
@@ -1029,7 +1108,7 @@ export class Live {
         ...extras,
       });
     } catch {
-      return await this.#restoreHold(hold);
+      return this.#restoreHold(hold);
     }
     if (delivered.landed === "steered") {
       const turn = this.#turn;
@@ -1042,9 +1121,10 @@ export class Live {
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
       return "steered";
     }
-    if (delivered.landed === "prompted" || delivered.landed === "queued")
+    if (delivered.landed === "prompted" || delivered.landed === "queued") {
       return delivered.landed;
-    return await this.#restoreHold(hold);
+    }
+    return this.#restoreHold(hold);
   }
 
   /** Put a withdrawn input back on the queue. The hold is dropped when that fails. */
@@ -1054,7 +1134,9 @@ export class Live {
         inputId: hold.id,
         ...inputExtras(this.#images ? hold.images : [], hold.origin),
       });
-      if (again.kind === "accepted") return "queued";
+      if (again.kind === "accepted") {
+        return "queued";
+      }
     } catch {
       // The words are no longer held. The caller is told, and the wait ends.
     }
@@ -1140,10 +1222,15 @@ export class Live {
     taskRunId: string | null = null,
   ): Promise<RunOutcome> {
     const runFrom = this.record.lastSeq;
-    if (this.#gone) throw new Gone();
-    if (this.#detached) return { end: { status: "aborted" }, rows: [] };
-    if (this.#turn !== undefined)
+    if (this.#gone) {
+      throw new Gone();
+    }
+    if (this.#detached) {
+      return { end: { status: "aborted" }, rows: [] };
+    }
+    if (this.#turn !== undefined) {
       throw new Unavailable("the session already has a turn under way");
+    }
     this.#disarmIdle();
     const fold = new Fold(
       this.record.runtime,
@@ -1152,7 +1239,9 @@ export class Live {
       this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
-    const done = new Promise<RunEnd>((resolve) => (settle = resolve));
+    const done = new Promise<RunEnd>((resolve) => {
+      settle = resolve;
+    });
     const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
     // Persist any prior turn's remote cursor that advanced in memory (e.g. a trailing
     // `turn_ended` on a tool-only turn) before dispatching the new prompt, without ever
@@ -1165,8 +1254,12 @@ export class Live {
     this.#emitTaskOutput(turn, "active");
     // The briefing waits in the fold: it is written only once the runtime has taken it.
     // A host request for a missing answer is not a user interjection.
-    if (origin?.kind !== "automation" || origin.source !== "task-final-answer")
+    if (
+      origin?.kind !== "automation" ||
+      origin.source !== "task-final-answer"
+    ) {
       fold.user(text);
+    }
     this.#onChange(this);
     let taken: ControlOutcome;
     try {
@@ -1177,15 +1270,19 @@ export class Live {
         inputOptions(this.#images ? images : [], origin),
       );
     } catch (error) {
-      if (this.#detached) return await this.#outcome(turn);
+      if (this.#detached) {
+        return this.#outcome(turn);
+      }
       fold.take();
       this.#finish(turn, {
         status: "failed",
         error: `the runtime could not be reached: ${messageOf(error)}`,
       });
-      return await this.#outcome(turn);
+      return this.#outcome(turn);
     }
-    if (this.#detached) return await this.#outcome(turn);
+    if (this.#detached) {
+      return this.#outcome(turn);
+    }
     if (taken.kind === "rejected") {
       fold.take();
       this.#finish(turn, {
@@ -1198,7 +1295,7 @@ export class Live {
       this.#emitTaskOutput(turn, "active");
       onStart?.({ runFrom, sessionId: this.record.id });
     }
-    return await this.#outcome(turn);
+    return this.#outcome(turn);
   }
 
   /**
@@ -1211,13 +1308,19 @@ export class Live {
     onStart?: (start: { runFrom: number; sessionId: string }) => void,
     origin?: InputOrigin,
   ): Promise<RunOutcome> {
-    if (this.session.compact === undefined)
+    if (this.session.compact === undefined) {
       return this.prompt(text, onStart, [], origin);
+    }
     const runFrom = this.record.lastSeq;
-    if (this.#gone) throw new Gone();
-    if (this.#detached) return { end: { status: "aborted" }, rows: [] };
-    if (this.#turn !== undefined)
+    if (this.#gone) {
+      throw new Gone();
+    }
+    if (this.#detached) {
+      return { end: { status: "aborted" }, rows: [] };
+    }
+    if (this.#turn !== undefined) {
       throw new Unavailable("the session already has a turn under way");
+    }
     this.#disarmIdle();
     const fold = new Fold(
       this.record.runtime,
@@ -1226,7 +1329,9 @@ export class Live {
       this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
-    const done = new Promise<RunEnd>((resolve) => (settle = resolve));
+    const done = new Promise<RunEnd>((resolve) => {
+      settle = resolve;
+    });
     const turn: Turn = {
       id: newId(),
       fold,
@@ -1247,13 +1352,13 @@ export class Live {
         status: "failed",
         error: `the runtime could not be reached: ${messageOf(error)}`,
       });
-      return await this.#outcome(turn);
+      return this.#outcome(turn);
     }
     // The stream may already have ended the turn (a compaction boundary is a turn). Finishing
     // again would settle a promise that has settled.
     if (this.#turn !== turn) {
       onStart?.({ runFrom, sessionId: this.record.id });
-      return await this.#outcome(turn);
+      return this.#outcome(turn);
     }
     if (outcome.kind === "rejected") {
       fold.take();
@@ -1261,7 +1366,7 @@ export class Live {
         status: "failed",
         error: `the runtime did not compact (${outcome.code}): ${outcome.reason}`,
       });
-      return await this.#outcome(turn);
+      return this.#outcome(turn);
     }
     this.#context.start(turn.id);
     this.#commit(turn);
@@ -1281,7 +1386,7 @@ export class Live {
               error: `the runtime did not compact (${outcome.kind}): ${reason}`,
             },
     );
-    return await this.#outcome(turn);
+    return this.#outcome(turn);
   }
 
   /**
@@ -1295,8 +1400,9 @@ export class Live {
     attempt?: SteerAttempt,
   ): Promise<boolean> {
     const turn = this.#turn;
-    if (this.#gone || turn === undefined || this.session.steer === undefined)
+    if (this.#gone || turn === undefined || this.session.steer === undefined) {
       return false;
+    }
     // A missing acknowledgement cannot prove the runtime rejected the input.
     const options = inputOptions(this.#images ? images : [], origin);
     const taken = await this.session.steer(
@@ -1310,11 +1416,19 @@ export class Live {
         body?.kind === "steer" &&
         body.inputId !== undefined &&
         body.inputId !== attempt.inputId
-      )
+      ) {
         throw new Error("Mismatched steer input ID");
+      }
       attempt.receipt(taken.requestId, taken.kind);
     }
-    if (taken.kind === "rejected") return false;
+    if (taken.kind === "rejected") {
+      return false;
+    }
+    // An acknowledgement is still authoritative after the turn ends. Never append to a
+    // finished transcript or mark the old task active again when the session is reused.
+    if (this.#gone || this.#turn !== turn || this.#stopping === turn) {
+      return true;
+    }
     turn.fold.user(text);
     this.#commit(turn);
     this.#onChange(this);
@@ -1325,15 +1439,21 @@ export class Live {
   /** Stop the turn under way; it ends `aborted`. A session with no turn is left alone. */
   async abort(): Promise<void> {
     const turn = this.#turn;
-    if (turn === undefined) return;
+    if (turn === undefined) {
+      return;
+    }
     // Asked already: once is enough, and the second ask would be refused as nothing to stop.
-    if (this.#stopping === turn) return;
+    if (this.#stopping === turn) {
+      return;
+    }
     this.#stopping = turn;
     this.#emitTaskOutput(turn, "idle");
     let code: string | undefined;
     try {
       const outcome = await this.session.abort();
-      if (outcome.kind === "rejected") code = outcome.code;
+      if (outcome.kind === "rejected") {
+        code = outcome.code;
+      }
     } catch (error) {
       code = error instanceof Error ? error.name : "error";
     }
@@ -1342,13 +1462,16 @@ export class Live {
       this.#finish(turn, { status: "aborted" });
       return;
     }
-    if (code !== undefined)
+    if (code !== undefined) {
       this.#warn(
         `[sessions] the runtime did not confirm the stop (${code}); waiting for the turn to end`,
       );
+    }
     // A stop nobody confirms must not hold the reply (and its lane) forever.
     setTimeout(() => {
-      if (this.#turn === turn) this.#finish(turn, { status: "aborted" });
+      if (this.#turn === turn) {
+        this.#finish(turn, { status: "aborted" });
+      }
     }, ABORT_GRACE_MS).unref();
   }
 
@@ -1361,11 +1484,12 @@ export class Live {
   closed(reason: string): void {
     void this.children.close();
     this.#gone = true;
-    if (this.#turn !== undefined)
+    if (this.#turn !== undefined) {
       this.#finish(this.#turn, {
         status: "failed",
         error: `the session was ended on the machine (${reason})`,
       });
+    }
     this.settleNativeChildren("stopped", "all");
   }
 
@@ -1391,11 +1515,15 @@ export class Live {
     }
     this.#turn = undefined;
     const tools = this.#tools;
-    if (tools === undefined) return undefined;
+    if (tools === undefined) {
+      return undefined;
+    }
     const closeTools = (): void => {
       void tools.close().catch(() => undefined);
     };
-    if (options?.deferToolClose === true) return closeTools;
+    if (options?.deferToolClose === true) {
+      return closeTools;
+    }
     closeTools();
     return undefined;
   }
@@ -1411,7 +1539,9 @@ export class Live {
   /** A turn of this host's, for one that is under way on the machine already: what it says from here is folded into it. */
   #begin(taskRunId: string | null = null): Turn {
     let settle!: (end: RunEnd) => void;
-    const done = new Promise<RunEnd>((resolve) => (settle = resolve));
+    const done = new Promise<RunEnd>((resolve) => {
+      settle = resolve;
+    });
     const turn: Turn = {
       id: newId(),
       fold: new Fold(
@@ -1439,9 +1569,10 @@ export class Live {
    */
   releasing(): void {
     this.#releasing = true;
-    for (const hold of [...this.#holds])
+    for (const hold of [...this.#holds]) {
       if (hold.turn === undefined)
         this.#dropHold(hold.id, { end: { status: "aborted" }, rows: [] });
+    }
   }
 
   /** Let the runtime's process go, after the turn under way (if any) is stopped, and its tools stop being served. */
@@ -1462,16 +1593,12 @@ export class Live {
     // "running" window while the CLI process winds down (and no late event can reopen it).
     this.settleNativeChildren("stopped", "all");
     // The host's shutdown sequence says what it could not do; a session's own teardown does too.
-    await this.session
-      .dispose()
-      .catch((error: unknown) =>
-        this.#warn(`[sessions] session dispose failed: ${messageOf(error)}`),
-      );
-    await this.#tools
-      ?.close()
-      .catch((error: unknown) =>
-        this.#warn(`[sessions] tools close failed: ${messageOf(error)}`),
-      );
+    await this.session.dispose().catch((error: unknown) => {
+      this.#warn(`[sessions] session dispose failed: ${messageOf(error)}`);
+    });
+    await this.#tools?.close().catch((error: unknown) => {
+      this.#warn(`[sessions] tools close failed: ${messageOf(error)}`);
+    });
   }
 
   /**
@@ -1484,7 +1611,9 @@ export class Live {
     at = Date.now(),
   ): void {
     const changes = this.nativeChildren.settleActive(status, { scope, at });
-    if (changes.length === 0) return;
+    if (changes.length === 0) {
+      return;
+    }
     this.#syncTasksFromNativeChildren(changes);
     for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
@@ -1493,13 +1622,17 @@ export class Live {
   }
 
   #syncTasksFromNativeChildren(changes: readonly NativeChildChange[]): void {
-    if (this.#tasks.size === 0 || changes.length === 0) return;
+    if (this.#tasks.size === 0 || changes.length === 0) {
+      return;
+    }
     const views = new Map(
       this.nativeChildren.view().map((view) => [view.id, view]),
     );
     for (const [taskId, shown] of this.#tasks) {
       const view = views.get(JSON.stringify([this.session.id, taskId]));
-      if (view === undefined) continue;
+      if (view === undefined) {
+        continue;
+      }
       const nextStatus = shownTaskStatus(view.status, shown.status);
       if (nextStatus !== shown.status) {
         this.#tasks.set(taskId, { ...shown, status: nextStatus });
@@ -1512,7 +1645,9 @@ export class Live {
     for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
     }
-    if (changes.length > 0) this.#onChange(this);
+    if (changes.length > 0) {
+      this.#onChange(this);
+    }
   }
 
   #observeWorkPrefix(event: Event): void {
@@ -1520,33 +1655,46 @@ export class Live {
     const change = this.nativeChildren.seePrefix(observed, this.session.id);
     if (change !== null) {
       this.#onNativeChildChange?.(this, change);
-      if (change.summaryChanged) this.#onChange(this);
+      if (change.summaryChanged) {
+        this.#onChange(this);
+      }
     }
   }
 
   #observeWork(event: Event): void {
     const observed = this.#work.see(event);
     const changes = this.nativeChildren.observeAll(observed, this.session.id);
-    if (changes.length > 0) this.#syncTasksFromNativeChildren(changes);
+    if (changes.length > 0) {
+      this.#syncTasksFromNativeChildren(changes);
+    }
     let summaryChanged = false;
     for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
-      if (change.summaryChanged) summaryChanged = true;
+      if (change.summaryChanged) {
+        summaryChanged = true;
+      }
     }
-    if (summaryChanged) this.#onChange(this);
+    if (summaryChanged) {
+      this.#onChange(this);
+    }
   }
 
   #see(event: Event): void {
     // What the transcript stands at already (a session taken up again): folded once, not twice.
-    if (this.#skipBefore !== null && event.seq <= this.#skipBefore) return;
+    if (this.#skipBefore !== null && event.seq <= this.#skipBefore) {
+      return;
+    }
     const before = this.#remoteSeq;
     this.#remoteSeq = event.seq;
-    if (event.kind === "usage" && event.seq <= this.#replayedUsage) return;
+    if (event.kind === "usage" && event.seq <= this.#replayedUsage) {
+      return;
+    }
     const active = this.#turn;
     if (this.record.runtime === "codex") {
       if (event.sessionId !== this.session.id) {
-        if (!active || (event.kind !== "model" && event.kind !== "usage"))
+        if (!active || (event.kind !== "model" && event.kind !== "usage")) {
           return;
+        }
         const edges = this.session.graph().edges;
         const parents = new Map(edges.map((edge) => [edge.child, edge.parent]));
         const seen = new Set<string>();
@@ -1555,21 +1703,28 @@ export class Live {
           seen.add(root);
           root = parents.get(root)!;
         }
-        if (root !== this.session.id) return;
+        if (root !== this.session.id) {
+          return;
+        }
         this.#span(active, event);
         active.fold.child(event, parents.get(event.sessionId)!);
         this.#emitTaskOutput(active, "active");
         this.#commit(active);
         return;
       }
-      if (active) this.#span(active, event);
+      if (active) {
+        this.#span(active, event);
+      }
     }
     // Only the root agent is the transcript; a subagent's steps ride on the call they work in.
     if (event.agentPath.length > 0) {
       this.#turn?.fold.see(event);
-      if (active !== undefined && isActiveWorkEvent(event))
+      if (active !== undefined && isActiveWorkEvent(event)) {
         this.#emitTaskOutput(active, "active");
-      if (active && event.kind === "usage") this.#commit(active);
+      }
+      if (active && event.kind === "usage") {
+        this.#commit(active);
+      }
       return;
     }
     this.#notice(event);
@@ -1587,8 +1742,9 @@ export class Live {
     if (event.kind === "exited") {
       // The process is gone; whatever it was doing ended with it.
       this.#gone = true;
-      if (this.#turn !== undefined)
+      if (this.#turn !== undefined) {
         this.#finish(this.#turn, { status: "failed", error: exitText(event) });
+      }
       this.settleNativeChildren("stopped", "all");
       return;
     }
@@ -1606,24 +1762,31 @@ export class Live {
       if (hold !== undefined) {
         hold.turn = turn;
         this.#holdTurn = turn;
-        if (hold.onAsk !== undefined) this.#onAsk = hold.onAsk;
+        if (hold.onAsk !== undefined) {
+          this.#onAsk = hold.onAsk;
+        }
         hold.onStart?.({
           runFrom: this.record.lastSeq,
           sessionId: this.record.id,
         });
       }
     }
-    if (turn === undefined) return;
+    if (turn === undefined) {
+      return;
+    }
     const openBefore = turn.fold.open;
     // What the runtime says about the conversation itself (a report, a compaction) is not a row:
     // it is the context reading.
     if (event.kind === "usage") {
-      if (this.record.runtime === "antigravity") turn.lookupWaveSeq = event.seq;
+      if (this.record.runtime === "antigravity") {
+        turn.lookupWaveSeq = event.seq;
+      }
       this.#context.sample(event.usage.context, event.receivedAt, event.seq);
-    } else if (event.kind === "compaction_started")
+    } else if (event.kind === "compaction_started") {
       this.#context.compacted(event.receivedAt, false);
-    else if (event.kind === "compaction_ended")
+    } else if (event.kind === "compaction_ended") {
       this.#context.compacted(event.receivedAt, event.outcome === "completed");
+    }
     if (event.kind === "turn_ended") {
       // The reading first: the turn's own result is part of what it said about the context.
       this.#context.ended(
@@ -1633,30 +1796,43 @@ export class Live {
       );
       if (event.outcome.kind === "completed") {
         turn.structuredOutput = event.outcome.structuredOutput;
-        if (event.forkAnchor)
+        if (event.forkAnchor !== undefined && event.forkAnchor !== "") {
           turn.forkPoint = {
             session: this.record.id,
             anchor: event.forkAnchor,
           };
+        }
       }
       this.#finish(turn, endOf(event.outcome));
       return;
     }
     turn.fold.see(event);
-    if (isActiveWorkEvent(event)) this.#emitTaskOutput(turn, "active");
+    if (isActiveWorkEvent(event)) {
+      this.#emitTaskOutput(turn, "active");
+    }
     // A message opened with this record: the transcript stands at the one before it, as the
     // next commit says.
-    if (turn.fold.open !== undefined && turn.fold.open !== openBefore)
+    if (turn.fold.open !== undefined && turn.fold.open !== openBefore) {
       this.#beforeOpen = before;
+    }
     this.#commit(turn);
     this.#pace(turn, event);
     this.#onChange(this);
   }
 
   #span(turn: Turn, event: Event): void {
-    if (!turn.taskRunId || !event.spanId) return;
+    if (
+      turn.taskRunId === null ||
+      turn.taskRunId === "" ||
+      event.spanId === undefined ||
+      event.spanId === ""
+    ) {
+      return;
+    }
     const key = JSON.stringify([event.sessionId, event.spanId]);
-    if (this.#spans.has(key)) return;
+    if (this.#spans.has(key)) {
+      return;
+    }
     this.#onSpan?.(event.sessionId, event.spanId, turn.taskRunId);
     this.#spans.add(key);
   }
@@ -1666,15 +1842,18 @@ export class Live {
     const rows = turn.fold.take();
     const requests = turn.fold.takeRequests();
     // A message that committed is over: how fast it was written is a fact now, not an estimate.
-    for (const row of rows)
+    for (const row of rows) {
       if (row.role === "assistant" && row === this.#measuring)
         this.#measure(turn.fold, row);
+    }
     const open = turn.fold.open;
     if (open !== this.#measuring) {
       // Another message is being written: its rate is measured anew. Until one is, the last
       // message's measured rate stands.
       this.#measuring = open;
-      if (open !== undefined) this.#restart();
+      if (open !== undefined) {
+        this.#restart();
+      }
     }
     const cursorSeq =
       turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen;
@@ -1682,8 +1861,9 @@ export class Live {
       flushRemoteSeq &&
       cursorSeq !== null &&
       cursorSeq !== this.record.remoteSeq;
-    if (rows.length === 0 && requests.length === 0 && !remoteSeqAdvanced)
+    if (rows.length === 0 && requests.length === 0 && !remoteSeqAdvanced) {
       return;
+    }
     turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
@@ -1694,14 +1874,18 @@ export class Live {
 
   #dropHold(holdId: string, outcome: RunOutcome): void {
     const index = this.#holds.findIndex((hold) => hold.id === holdId);
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     const [hold] = this.#holds.splice(index, 1);
     hold?.settle(outcome);
   }
 
   /** The runtime's own goal, when it reports one. */
   #goalOf(event: Event): void {
-    if (event.kind !== "goal_changed") return;
+    if (event.kind !== "goal_changed") {
+      return;
+    }
     this.#goal =
       event.goal === null
         ? null
@@ -1718,16 +1902,22 @@ export class Live {
   /** A native task beside the turn, as the step list draws it. Ambient work is left out. */
   #taskOf(event: Event): void {
     if (event.kind === "task_started") {
-      if (event.ambient === true) return;
+      if (event.ambient === true) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         id: event.taskId,
         content:
-          event.description?.trim() || event.nativeType || event.taskType,
+          (event.description?.trim() ?? "") ||
+          (event.nativeType ?? "") ||
+          event.taskType,
         status: "in_progress",
       });
     } else if (event.kind === "task_updated") {
       const current = this.#tasks.get(event.taskId);
-      if (current === undefined) return;
+      if (current === undefined) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         ...current,
         ...(event.description === undefined || event.description.trim() === ""
@@ -1737,7 +1927,9 @@ export class Live {
       });
     } else if (event.kind === "task_ended") {
       const current = this.#tasks.get(event.taskId);
-      if (current === undefined) return;
+      if (current === undefined) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         ...current,
         ...(event.summary === undefined || event.summary.trim() === ""
@@ -1745,28 +1937,38 @@ export class Live {
           : { content: event.summary }),
         status: event.status === "completed" ? "completed" : "cancelled",
       });
-    } else return;
+    } else {
+      return;
+    }
     this.#onChange(this);
   }
 
   /** A runtime→app request that is a question for the person, or the runtime taking one back. */
   #notice(event: Event): void {
     const tell = this.#onAsk;
-    if (this.#turn === undefined) return;
+    if (this.#turn === undefined) {
+      return;
+    }
     if (
       event.kind === "app_request_cancelled" ||
       event.kind === "app_answered"
     ) {
-      if (this.#asking !== event.requestId) return;
+      if (this.#asking !== event.requestId) {
+        return;
+      }
       this.#asking = undefined;
       this.#pendingAsk = null;
       this.#emitTaskOutput(this.#turn, "active");
       tell?.(null);
       return;
     }
-    if (event.kind !== "app_request") return;
+    if (event.kind !== "app_request") {
+      return;
+    }
     const ask = questionOf(this.session, event);
-    if (ask === null) return;
+    if (ask === null) {
+      return;
+    }
     this.#asking = event.requestId;
     this.#pendingAsk = ask;
     this.#emitTaskOutput(this.#turn, "idle");
@@ -1774,16 +1976,21 @@ export class Live {
   }
 
   #emitTaskOutput(turn: Turn | undefined, state: "active" | "idle"): void {
-    if (this.#replaying) return;
+    if (this.#replaying) {
+      return;
+    }
     if (
       state === "active" &&
       (this.#asking !== undefined ||
         (turn !== undefined && this.#stopping === turn))
-    )
+    ) {
       return;
+    }
     const taskId = this.record.taskId;
     const runId = turn?.taskRunId ?? null;
-    if (taskId === null || runId === null) return;
+    if (taskId === null || runId === null) {
+      return;
+    }
     this.#onTaskOutput?.({ taskId, runId, state });
   }
 
@@ -1795,25 +2002,38 @@ export class Live {
     // A turn the user asked to stop is stopped, however the machine ends it: by its own abort,
     // by the runtime going with its session (as from the SSH host's page), or by an error on the
     // way to either. Never failed: nothing was left for the model to fail at.
-    if (end.status === "failed" && this.#stopping === turn)
+    if (end.status === "failed" && this.#stopping === turn) {
       end = { status: "aborted" };
+    }
     turn.fold.end(end);
     this.#commit(turn, true);
-    if (this.#stopping === turn) this.#stopping = undefined;
-    if (this.#turn !== turn) return;
+    if (this.#stopping === turn) {
+      this.#stopping = undefined;
+    }
+    if (this.#turn !== turn) {
+      return;
+    }
     this.#turn = undefined;
     this.#charged = turn.fold.chargedBaseline;
     // A turn that said where the count stands ended not knowing: the turns after count from there.
-    if (this.#charged !== undefined) this.#chargedUnknown = false;
+    if (this.#charged !== undefined) {
+      this.#chargedUnknown = false;
+    }
     this.#context.end();
     this.#restart();
     const accounting = this.#onEnd?.(this, turn, end);
-    if (accounting)
+    if (accounting) {
       void accounting.then(
-        () => turn.settle(end),
-        () => turn.settle(end),
+        () => {
+          turn.settle(end);
+        },
+        () => {
+          turn.settle(end);
+        },
       );
-    else turn.settle(end);
+    } else {
+      turn.settle(end);
+    }
     if (this.#holdTurn === turn) {
       const hold = this.#holds[0];
       if (hold !== undefined && hold.turn === turn) {
@@ -1848,7 +2068,9 @@ export class Live {
   /** The generation in flight: an estimate of its rate, once it has written for a moment. */
   #pace(turn: Turn, event: Event): void {
     const open = turn.fold.open;
-    if (open === undefined || !OUTPUT.has(event.kind)) return;
+    if (open === undefined || !OUTPUT.has(event.kind)) {
+      return;
+    }
     const now = Date.now();
     this.#lastOutputAt = now;
     if (this.#firstOutputAt === undefined) {
@@ -1856,7 +2078,9 @@ export class Live {
       this.#nextEstimateAt = now + FIRST_RATE_AFTER;
       return;
     }
-    if (now < this.#nextEstimateAt) return;
+    if (now < this.#nextEstimateAt) {
+      return;
+    }
     // Each estimate waits as long again as the window it was measured over, up to a second, so
     // every new number rests on at least twice the output of the last one.
     const window = now - this.#firstOutputAt;
@@ -1869,10 +2093,14 @@ export class Live {
 
   /** A message ended that had written: what the runtime reported says how fast it was. */
   #measure(fold: Fold, message: AssistantMessage): void {
-    if (this.#firstOutputAt === undefined) return;
+    if (this.#firstOutputAt === undefined) {
+      return;
+    }
     const elapsed = this.#lastOutputAt - this.#firstOutputAt;
     this.#firstOutputAt = undefined;
-    if (elapsed <= 0) return;
+    if (elapsed <= 0) {
+      return;
+    }
     // A runtime that reported no output leaves the generation counted from its text.
     const output = fold.reported(message) ? message.usage.output : 0;
     this.#rate =
@@ -1894,17 +2122,24 @@ export class Live {
   /** Count the idle time from now, until the process is let go. */
   #armIdle(): void {
     this.#disarmIdle();
-    if (this.#gone) return;
+    if (this.#gone) {
+      return;
+    }
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
-      if (this.hasWork) this.#armIdle();
-      else this.#onIdle(this);
+      if (this.hasWork) {
+        this.#armIdle();
+      } else {
+        this.#onIdle(this);
+      }
     }, this.#idleMs);
     this.#idle.unref();
   }
 
   #disarmIdle(): void {
-    if (this.#idle === undefined) return;
+    if (this.#idle === undefined) {
+      return;
+    }
     clearTimeout(this.#idle);
     this.#idle = undefined;
   }
@@ -1914,10 +2149,18 @@ function shownTaskStatus(
   status: string | undefined,
   current: ShownTask["status"],
 ): ShownTask["status"] {
-  if (status === undefined) return current;
-  if (status === "completed") return "completed";
-  if (status === "failed" || status === "stopped") return "cancelled";
-  if (status === "pending") return "pending";
+  if (status === undefined) {
+    return current;
+  }
+  if (status === "completed") {
+    return "completed";
+  }
+  if (status === "failed" || status === "stopped") {
+    return "cancelled";
+  }
+  if (status === "pending") {
+    return "pending";
+  }
   return "in_progress";
 }
 
