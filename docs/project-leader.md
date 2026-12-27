@@ -61,7 +61,7 @@
 | 发送、占用、恢复、私有轮   | `apps/host/src/conversations/engine.ts`（`send`、`#claimInProject`、`busyAnywhere`、`recover`、`speakFor`、`deliver`、`#leaderNote`）                      |
 | 上下文实例与每轮的工具归属 | `apps/host/src/sessions/index.ts`（`forTurn`、`context()`、`#toolsFor`、`chatOf`、`requestOf`）                                                            |
 | 交接与简报                 | `apps/host/src/conversations/handoff.ts`、`briefing.ts`                                                                                                    |
-| 项目与运行配置             | `apps/host/src/projects.ts`（`setRuntime`、`shareReports`）；操作在 `apps/host/src/product.ts`                                                             |
+| 项目与运行配置             | [项目生命周期](../apps/host/src/project-lifecycle.ts)管理汇报共享、归档和删除，[项目操作](../apps/host/src/project-ops.ts)负责注册                         |
 | 智能体之间的请求           | `apps/host/src/collab/requests.ts`、`tools.ts`、`index.ts`                                                                                                 |
 | Leader 的在办视野          | `apps/host/src/tasks/standing.ts`、`tasks/conversation-tools.ts` 的 `list_tasks`、`Tasks.overview()`                                                       |
 | 共享最近任务汇报           | `apps/host/src/tasks/shared-reports.ts`（`SharedReports`）                                                                                                 |
