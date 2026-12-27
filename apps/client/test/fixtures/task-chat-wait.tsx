@@ -255,7 +255,12 @@ function Fixture() {
         tasks: { ...version, sections: { list: [taskState] } },
         "tasks.review": {
           ...version,
-          sections: { task: taskState, activity },
+          sections: {
+            task: taskState,
+            ...(legacy239
+              ? { activity }
+              : { runStarts: pending ? {} : { run: started } }),
+          },
         },
         projects: {
           ...version,

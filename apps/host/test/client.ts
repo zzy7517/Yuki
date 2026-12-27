@@ -25,6 +25,7 @@ export interface Client {
 export function connect(
   url: string,
   headers: Record<string, string> = {},
+  compactState?: (target: string) => boolean,
 ): Client {
   let state = initialWireState();
   const store = {
@@ -47,6 +48,7 @@ export function connect(
         events,
       ),
     store,
+    ...(compactState === undefined ? {} : { compactState }),
     observer: { hello: saidHello },
   });
   wire.connect();

@@ -662,6 +662,7 @@ export function createHost(options: HostOptions = {}) {
     cache = preview;
     const mobile = nativeRelay(next);
     const connection = new Wire({
+      compactState: (target): boolean => taskTarget.test(target),
       ...(mobile ? { retryDelayMs: relayRetryDelay } : {}),
       open: (events) => {
         const current = untracked(address) ?? next;

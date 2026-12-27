@@ -93,7 +93,12 @@ export interface Wire {
   onSocketDrop: (handler: (socketId: number) => void) => () => void;
   descriptors: () => OpDescriptor[];
   snapshot: (target: string) => StateSnapshot | undefined;
-  subscribe: (socketId: number, target: string, filter?: string) => void;
+  subscribe: (
+    socketId: number,
+    target: string,
+    filter?: string,
+    compact?: boolean,
+  ) => void;
   unsubscribe: (socketId: number, target: string) => void;
   dispatch: (
     call: Parameters<TargetRegistry["dispatch"]>[0],
@@ -116,7 +121,7 @@ export function createWire(options: WireOptions = {}): Wire {
   const warn = options.warn ?? (() => undefined);
   const registry = createTargetRegistry();
   const state = createStateSender({
-    snapshot: (target) => registry.snapshot(target),
+    snapshot: (target, compact) => registry.snapshot(target, compact),
     warn,
     ...(options.warnOnMissingState === undefined
       ? {}
@@ -258,7 +263,7 @@ export function createWire(options: WireOptions = {}): Wire {
     snapshot: (target) => registry.snapshot(target),
     // Subscribing is one path for everybody — a real socket, a test with a made-up id: the
     // sender decides what is owed, and the pipe is told where to put it.
-    subscribe: (socketId, target, filter) => {
+    subscribe: (socketId, target, filter, compact) => {
       // Asking again, the same way, is idempotent: no second snapshot, and no second replay of
       // the ring. A *changed* filter is a different question and does re-replay.
       const replay =
@@ -267,7 +272,7 @@ export function createWire(options: WireOptions = {}): Wire {
       // A client that holds nothing gets the snapshot *now*: there is no floor to respect when
       // the alternative is an empty panel. It still counts against the budget, so a client that
       // just arrived does not immediately collect a burst behind it.
-      for (const owed of state.subscribe(socketId, target, filter)) {
+      for (const owed of state.subscribe(socketId, target, filter, compact)) {
         sink?.({ frame: owed, socketId, target });
         pacerFor(socketId, target).spent(JSON.stringify(owed).length);
       }

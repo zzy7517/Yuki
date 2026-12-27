@@ -101,6 +101,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 任务聊天时间线
 
+[客户端连接](../../apps/client/src/services/host.ts)订阅 `tasks.<id>` 时请求 [compact](../../packages/client-wire-proto/src/index.ts)，重连时复用该选择。[主机](../../apps/host/src/tasks/index.ts)保留任务、运行记录和用量，用 [TaskStore.runStarts](../../apps/host/src/tasks/store.ts) 按写入顺序读取每轮的 `run_started` 时间，避免为详情联查全部评论。运行表的 `started_at` 包含准备工作，不能替代该时间。旧主机仍返回 `activity`，客户端从中提取相同的映射。未请求精简视图的连接继续收到完整日志。两种视图独立计算差异，同一视图的多个窗口可以共享读取。
+
+有执行会话时，聊天正文走 `conversations.<id>` 和 `conversations.history`。无执行会话的旧任务保留只读 `timeline`。见[新旧订阅对照及翻页回归](../../apps/host/test/task-runs.test.ts)和[重连回归](../../packages/client-contracts/test/wire.test.ts)。
+
 [工作区](../../apps/client/src/app/workspace.tsx)把当前聊天宽度和对话索引设置传给 `ChatColumn`。[任务详情](../../apps/client/src/pages/tasks/task-detail.tsx)的主会话、临时会话和[子智能体记录](../../apps/client/src/pages/chat/center-subagent-tab.tsx)都从这里读取[阅读栏布局](../DESIGN.md#2-视觉主题)。调整外观后，已打开的任务也随之调整。任务页头、任务总览和文件面板不受影响。见[任务打开期间的宽度切换测试](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 `task_run` 拥有排队与启动前状态，`message` 表只持久化真实因果顺序的消息，不再在 `run_queued` 时提前写入 `queued` 回复行。[任务对话](../../apps/host/src/tasks/conversation.ts)在完成初始提示与记忆装配（并在进入串行队列后合并等待期间新到达的开工前输入）后，同步调用 [TaskChats.reserveReply](../../apps/host/src/tasks/chats.ts) 在时间线末尾创建执行者回复行，由 [Engine.turn](../../apps/host/src/conversations/engine.ts) 转为 `working` 并注册 `work.active` 后再触发 `run_started`，避免推送未就绪的中间帧，并确保开工前到达的所有消息（Leader `record` / `steer` / `queue`、用户消息、跨 Worker 留言和系统提示）在持久化 `seq` 上严格早于执行回复。SSH 重连复挂（`resume`）时复用已有进行中的回复行；在 `queued`/`starting` 阶段即失败或被带原因中断时，[TaskChats.runEvent](../../apps/host/src/tasks/chats.ts)在清空待处理输入前于末尾补写终态回复行并保留 `inputIds`，静默撤回不留空行。排队与启动中的成员状态由 [TaskSchedule.pendingMemberStatus](../../apps/host/src/tasks/schedule.ts) 经 [Views.membersOf](../../apps/host/src/conversations/views.ts) 投影，重试幂等、并发写入守卫与无 `messageId` 停止由 [ConversationSchedule](../../apps/host/src/conversations/execution.ts) 协同 `task_run` 完成。

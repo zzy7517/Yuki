@@ -177,3 +177,34 @@ it("finishes the current delivery before pushing a reentrant change back to the 
   expect(sent).toHaveLength(2);
   wire.dispose();
 });
+
+it("keeps complete and compact subscribers separate across pushes and view changes", () => {
+  const wire = createWire();
+  let value = 1;
+  const read = vi.fn(() => value);
+  publishRaw(wire, "items", (compact) =>
+    compact ? { summary: read } : { detail: read },
+  );
+  for (const id of [1, 2, 3, 4]) {
+    wire.subscribe(id, "items", undefined, id % 2 === 0);
+  }
+  const sent: ServerFrame[] = [];
+  wire.attachSink(({ frame }) => {
+    sent.push(frame);
+  });
+  read.mockClear();
+  value++;
+  wire.pushNow("items");
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(sent).toMatchObject([
+    { patch: { sections: { detail: 2 } } },
+    { patch: { sections: { summary: 2 } } },
+    { patch: { sections: { detail: 2 } } },
+    { patch: { sections: { summary: 2 } } },
+  ]);
+  sent.length = 0;
+  wire.subscribe(1, "items", undefined, true);
+  wire.subscribe(1, "items", undefined, true);
+  expect(sent).toMatchObject([{ snapshot: { sections: { summary: 2 } } }]);
+  wire.dispose();
+});

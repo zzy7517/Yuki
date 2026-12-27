@@ -20,6 +20,7 @@ import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
   MemberStatus,
+  TaskActivityView,
   TaskDispatchTier,
   TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
@@ -2036,13 +2037,15 @@ export class Tasks {
         reviews.get(id)?.();
         reviews.delete(id);
       });
-      closeTask = publish(wire, `tasks.${id}`, {
+      closeTask = publish(wire, `tasks.${id}`, (compact) => ({
         task: () => board.detail(id)!,
         ...(chatId ? {} : { timeline: () => this.#chats.snapshot(id) }),
-        activity: () => board.activity(id),
+        ...(compact
+          ? { runStarts: (): Record<string, number> => board.runStarts(id) }
+          : { activity: (): TaskActivityView[] => board.activity(id) }),
         usage: () =>
           computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
-      });
+      }));
     };
     // Every task has its page, archived or not.
     for (const task of board.list({ archived: "include" }))

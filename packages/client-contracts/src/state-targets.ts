@@ -130,7 +130,7 @@ export const STATE_TARGET_SECTIONS = {
 export const DYNAMIC_STATE_TARGET_SECTIONS = {
   "artifacts.*": ["meta", "versions"],
   "conversations.*": ["info", "members", "timeline", "usage"],
-  "tasks.*": ["task", "timeline", "activity", "usage"],
+  "tasks.*": ["task", "timeline", "activity", "runStarts", "usage"],
   "sessions.*": [
     "core",
     "transcript",
@@ -327,6 +327,7 @@ export interface DynamicStateSectionPayloads {
     task: BoardTaskDetail;
     timeline: TimelineSection;
     activity: TaskActivityView[];
+    runStarts: Record<string, number>;
     usage: TaskUsageView;
   };
   "sessions.*": {
@@ -472,7 +473,7 @@ export type DefaultListStateTarget = {
 
 /** Optional sections on dynamic targets (`tasks.<id>.timeline` is omitted once a task chat exists). */
 type OptionalSectionOf<T extends KnownStateTarget> = T extends `tasks.${string}`
-  ? "timeline"
+  ? "timeline" | "activity" | "runStarts"
   : never;
 
 export type StateSectionReaders<T extends KnownStateTarget> = {
