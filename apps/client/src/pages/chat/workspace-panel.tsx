@@ -327,10 +327,12 @@ export function WorkspacePanel(props: {
   }
 
   const canOpenCenter = () => props.center && host.can("taskWorkspace.file");
-  const openFile = (path: string) =>
+  const openFile = (path: string, line?: number, column?: number): void =>
     props.center?.openFile({
       target: props.target,
       path,
+      line,
+      column,
       rootPath: state.status()?.path,
       mode: "file",
     });

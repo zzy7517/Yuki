@@ -1,3 +1,7 @@
+import type {
+  WorkspaceSearch,
+  WorkspaceSearchResult,
+} from "./workspace-search";
 import type { ChatNameSource } from "./product";
 import type {
   BrowserBackendMode,
@@ -456,6 +460,7 @@ export interface TaskWorkspaceArgs {
   };
   file: WorkspaceTarget & { path: string; image?: boolean };
   tree: WorkspaceTarget;
+  search: WorkspaceTarget & WorkspaceSearch;
   save: WorkspaceTarget & { path: string; version: string; text: string };
   commit: {
     taskId: string;
@@ -566,6 +571,7 @@ export interface TaskWorkspaceResults {
   file: WorkspaceFileView;
   save: WorkspaceFileView;
   tree: TaskWorkspaceTreeResult;
+  search: WorkspaceSearchResult;
   commit: TaskWorkspaceCommitResult;
   terminalOpen: { terminalId: string };
   terminalList: { terminals: WorkspaceTerminalInfo[] };

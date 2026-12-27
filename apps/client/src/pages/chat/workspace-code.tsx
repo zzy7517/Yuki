@@ -1,8 +1,17 @@
 import type { WorkspaceFileView } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, type ViewStyle } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  type ViewStyle,
+} from "nsh";
 import {
   Editor,
   type EditorDecoration,
+  type EditorDefinitionRequest,
+  type EditorPosition,
   type EditorRef,
   type EditorStyles,
 } from "nsh/base";
@@ -20,6 +29,7 @@ import {
   leaveCodeEditorFocus,
 } from "../../ui/behaviors/code-editor-scope";
 import type { FileViewState } from "./workspace-diff";
+import type { CodeLocation } from "./workspace-state";
 import { baseName } from "./workspace-tree";
 
 /** How many lines a text has: one more than its line breaks. */
@@ -56,6 +66,11 @@ export function WorkspaceCode(props: {
   state?: FileViewState;
   /** The line (from 1) a reference named: the editor opens on it and marks it. */
   line?: number;
+  position?: () => CodeLocation | undefined;
+  active?: (() => boolean) | undefined;
+  onEditorFocus?: (focused: boolean) => void;
+  onCaret?: (point: EditorPosition) => void;
+  onDefinition?: ((point: EditorPosition) => void) | undefined;
   /** The editor takes the focus when it is made. */
   autoFocus?: boolean;
   style?: ViewStyle;
@@ -68,23 +83,25 @@ export function WorkspaceCode(props: {
   // The cited line, from 0. A reference may name a line the file no longer has, and for a line
   // past the end the editor keeps its place and logs a warning.
   const named = props.line;
-  const cited =
+  const initial =
     named !== undefined && named >= 1
       ? Math.min(named, linesOf(text())) - 1
       : undefined;
-  const marks = computed((): EditorDecoration[] =>
-    cited === undefined
+  const cited = signal(initial);
+  const marks = computed((): EditorDecoration[] => {
+    const line = cited();
+    return line === undefined
       ? []
       : [
           {
             range: {
-              start: { line: cited, column: 0 },
-              end: { line: cited, column: 0 },
+              start: { line, column: 0 },
+              end: { line, column: 0 },
             },
             lineStyle: { backgroundColor: c().selected },
           },
-        ],
-  );
+        ];
+  });
   /** How many editors were made here: the first shows the text it opened on, each one after
    * it a text the panel set from elsewhere. */
   const made = signal(0);
@@ -107,6 +124,26 @@ export function WorkspaceCode(props: {
     known = now;
     made.update((count) => count + 1);
   });
+  function reveal(ref: EditorRef, location: CodeLocation): void {
+    const lines = untracked(text).split("\n");
+    const line = Math.min(location.line, lines.length) - 1;
+    const point = {
+      line,
+      column: Math.min(location.column, lines[line]?.length ?? 0),
+    };
+    cited.set(line);
+    ref.setSelections([{ anchor: point, head: point }]);
+    ref.revealPosition(point, true);
+    if (!props.active || untracked(props.active)) {
+      ref.focus();
+    }
+  }
+  effect(() => {
+    const location = props.position?.();
+    if (editor && location) {
+      reveal(editor, location);
+    }
+  });
   const opened = (ref: EditorRef) => {
     const replaced = made() > 0;
     // A view opens on the line a reference named, else where the reader last was in this file.
@@ -114,8 +151,11 @@ export function WorkspaceCode(props: {
     // that are gone.
     const back = props.state?.place("file");
     const last = linesOf(text()) - 1;
-    if (!replaced && cited !== undefined) {
-      ref.goToLine(cited);
+    const location = props.position?.();
+    if (!replaced && location) {
+      reveal(ref, location);
+    } else if (!replaced && initial !== undefined) {
+      ref.goToLine(initial);
       if (props.autoFocus) ref.focus();
     } else if (back !== undefined && back > 0)
       ref.goToLine(Math.min(back, last));
@@ -150,6 +190,25 @@ export function WorkspaceCode(props: {
             known = value;
             props.onChange?.(value);
           }}
+          onSelectionChange={({ selections }) => {
+            const point = selections.at(-1)?.head;
+            if (point) {
+              props.onCaret?.(point);
+            }
+          }}
+          onDefinitionRequest={
+            props.onDefinition
+              ? (event: EditorDefinitionRequest): void => {
+                  if (event.trigger === "hover") {
+                    // Only an explicit jump searches the workspace.
+                    editor?.presentDefinitionLink(event.id, event.range);
+                  } else if (event.trigger === "press") {
+                    // Keyboard jumps, including F12, follow the device's shortcut settings.
+                    props.onDefinition?.(event.position);
+                  }
+                }
+              : undefined
+          }
           onScroll={({ offset, size }) => {
             if (!props.state) return;
             const version = made();
@@ -171,12 +230,14 @@ export function WorkspaceCode(props: {
           onFocus={() => {
             if (!focused) {
               focused = true;
+              props.onEditorFocus?.(true);
               enterCodeEditorFocus();
             }
           }}
           onBlur={() => {
             if (focused) {
               focused = false;
+              props.onEditorFocus?.(false);
               leaveCodeEditorFocus();
             }
           }}

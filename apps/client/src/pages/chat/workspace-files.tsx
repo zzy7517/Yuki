@@ -18,6 +18,12 @@ import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { SearchField } from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
+import {
+  bindWorkspaceShortcut,
+  shortcutHint,
+} from "../../ui/behaviors/workspace-shortcuts";
+import { Segmented } from "../../ui/tabs";
+import { createCodeSearch, SearchResults } from "./workspace-search";
 import { hint } from "../../ui/tooltip";
 import { failedWords, readingWords } from "./workspace-failure";
 import {
@@ -33,6 +39,10 @@ export type FilesState = ListState &
   Pick<
     WorkspaceState,
     | "files"
+    | "canSearch"
+    | "search"
+    | "searchScope"
+    | "goTo"
     | "filesFailure"
     | "open"
     | "partial"
@@ -103,12 +113,39 @@ export function FilesPane(props: {
   state: FilesState;
   repoTitle?: string | undefined;
   repoPath?: string | undefined;
-  onOpenCenter?: ((path: string) => void) | undefined;
+  onOpenCenter?:
+    | ((path: string, line?: number, column?: number) => void)
+    | undefined;
 }) {
   const state = props.state;
   const c = colors();
   const tree = computed(() => treeOf(state.shown().map((path) => ({ path }))));
   const searchOpen = signal(false);
+  const contents = signal(false);
+  const focusRequest = signal(0);
+  const inContents = (): boolean => state.canSearch() && contents();
+  const search = createCodeSearch(state);
+  const submit = (): void => {
+    if (inContents() && !search.busy()) {
+      void search.run({ query: state.query(), mode: "text" });
+    }
+  };
+  function showSearch(full: boolean): void {
+    search.clear();
+    contents.set(full);
+    searchOpen.set(true);
+    focusRequest.update((value) => value + 1);
+  }
+  effect(() => {
+    bindWorkspaceShortcut("files", () => {
+      showSearch(false);
+    });
+    if (state.canSearch()) {
+      bindWorkspaceShortcut("workspaceSearch", () => {
+        showSearch(true);
+      });
+    }
+  });
   const searchVisible = () => searchOpen() || state.query().length > 0;
   const heading = () => {
     if (props.repoTitle) return props.repoTitle;
@@ -116,6 +153,8 @@ export function FilesPane(props: {
     return raw ? baseName(raw) || raw : uiText("workspaceFilesTab");
   };
   const closeSearch = () => {
+    search.clear();
+    contents.set(false);
     state.query.set("");
     searchOpen.set(false);
   };
@@ -143,7 +182,11 @@ export function FilesPane(props: {
         </View>
         <Button
           label={uiText("workspaceSearchFiles")}
-          tooltip={uiText("workspaceSearchFiles")}
+          tooltip={
+            state.canSearch()
+              ? `${shortcutHint("files")} / ${shortcutHint("workspaceSearch")}`
+              : shortcutHint("files")
+          }
           icon="search"
           iconOnly
           tone="ghost"
@@ -178,80 +221,127 @@ export function FilesPane(props: {
         />
       </View>
       <If when={searchVisible()}>
-        <FilesSearchBar
-          value={state.query()}
-          onChange={state.query.set}
-          onClose={closeSearch}
-        />
-      </If>
-      <If
-        when={state.files() === undefined && state.filesFailure() === undefined}
-      >
-        <EmptyState
-          size="page"
-          status="loading"
-          loading={readingWords()}
-          error={null}
-          empty={{ title: failedWords() }}
-        />
-      </If>
-      <If
-        when={state.files() === undefined && state.filesFailure() !== undefined}
-      >
-        <EmptyState
-          size="page"
-          status="error"
-          loading={null}
-          error={{
-            title: failedWords(),
-            retry: () => void state.readFiles(),
-            problem: state.filesFailure(),
-          }}
-          empty={{ title: failedWords() }}
-        />
-      </If>
-      <If when={state.files() !== undefined && state.shown().length === 0}>
-        <EmptyState
-          size="page"
-          status="empty"
-          loading={null}
-          error={null}
-          announce
-          empty={{
-            title: uiText(
-              state.query().trim() === ""
-                ? "workspaceNoFiles"
-                : "workspaceNoFilesMatch",
-            ),
-          }}
-        />
-      </If>
-      <If when={state.partial()}>
-        <Label
-          variant="caption"
-          tone="muted"
-          style={{ paddingHorizontal: space[12], paddingBottom: space[4] }}
-        >
-          {uiText("workspacePartial")}
-        </Label>
-      </If>
-      <If when={state.shown().length > 0}>
-        <WorkspaceList
-          state={state}
-          tab="files"
-          nodes={tree()}
-          query={state.query}
-          render={(node, depth) => (
-            <PathRow
-              path={node().path}
-              depth={depth()}
-              onOpen={
-                props.onOpenCenter ?? ((path) => void state.open(path, null))
-              }
-              onPrefetch={state.prefetchFile}
+        <If when={state.canSearch()}>
+          <View
+            style={{ paddingHorizontal: space[8], paddingBottom: space[4] }}
+          >
+            <Segmented
+              options={[
+                { value: "files", label: uiText("workspaceFileNames") },
+                { value: "contents", label: uiText("workspaceSearchContents") },
+              ]}
+              value={inContents() ? "contents" : "files"}
+              onChange={(mode) => {
+                showSearch(mode === "contents");
+              }}
+            />
+          </View>
+        </If>
+        <Each of={[focusRequest()]}>
+          {() => (
+            <FilesSearchBar
+              contents={inContents()}
+              busy={search.busy()}
+              value={state.query()}
+              onChange={(value) => {
+                search.clear();
+                state.query.set(value);
+              }}
+              onSubmit={submit}
+              onClose={closeSearch}
             />
           )}
+        </Each>
+      </If>
+      <If when={inContents()}>
+        <SearchResults
+          search={search}
+          onOpen={(hit) => {
+            if (props.onOpenCenter) {
+              props.onOpenCenter(hit.path, hit.line, hit.column);
+            } else {
+              state.goTo(hit);
+            }
+          }}
         />
+      </If>
+      <If when={!inContents()}>
+        <If
+          when={
+            state.files() === undefined && state.filesFailure() === undefined
+          }
+        >
+          <EmptyState
+            size="page"
+            status="loading"
+            loading={readingWords()}
+            error={null}
+            empty={{ title: failedWords() }}
+          />
+        </If>
+        <If
+          when={
+            state.files() === undefined && state.filesFailure() !== undefined
+          }
+        >
+          <EmptyState
+            size="page"
+            status="error"
+            loading={null}
+            error={{
+              title: failedWords(),
+              retry: () => void state.readFiles(),
+              problem: state.filesFailure(),
+            }}
+            empty={{ title: failedWords() }}
+          />
+        </If>
+        <If when={state.files() !== undefined && state.shown().length === 0}>
+          <EmptyState
+            size="page"
+            status="empty"
+            loading={null}
+            error={null}
+            announce
+            empty={{
+              title: uiText(
+                state.query().trim() === ""
+                  ? "workspaceNoFiles"
+                  : "workspaceNoFilesMatch",
+              ),
+            }}
+          />
+        </If>
+        <If when={state.partial()}>
+          <Label
+            variant="caption"
+            tone="muted"
+            style={{ paddingHorizontal: space[12], paddingBottom: space[4] }}
+          >
+            {uiText("workspacePartial")}
+          </Label>
+        </If>
+        <If when={state.shown().length > 0}>
+          <WorkspaceList
+            state={state}
+            tab="files"
+            nodes={tree()}
+            query={state.query}
+            render={(node, depth) => (
+              <PathRow
+                path={node().path}
+                depth={depth()}
+                onOpen={
+                  props.onOpenCenter ??
+                  ((path): void => {
+                    void state.open(path, null);
+                  })
+                }
+                onPrefetch={state.prefetchFile}
+              />
+            )}
+          />
+        </If>
       </If>
     </View>
   );
@@ -259,6 +349,9 @@ export function FilesPane(props: {
 
 /** Mounted only while open so Escape closes the search bar without blocking outer overlays. */
 function FilesSearchBar(props: {
+  contents: boolean;
+  busy: boolean;
+  onSubmit: () => void;
   value: string;
   onChange: (value: string) => void;
   onClose: () => void;
@@ -267,19 +360,37 @@ function FilesSearchBar(props: {
   return (
     <View
       style={{
+        ...row,
+        alignItems: "center",
+        gap: space[4],
         paddingHorizontal: space[8],
         paddingBottom: space[8],
         flexShrink: 0,
       }}
     >
       <SearchField
-        label={uiText("workspaceFilterFiles")}
-        placeholder={uiText("workspaceFilterFiles")}
+        style={{ flex: 1 }}
+        label={uiText(
+          props.contents ? "workspaceSearchQuery" : "workspaceFilterFiles",
+        )}
+        onSubmit={props.contents ? props.onSubmit : undefined}
         compact
         autoFocus
         value={props.value}
         onChange={props.onChange}
       />
+      <If when={props.contents}>
+        <Button
+          label={uiText("search")}
+          icon="arrowRight"
+          iconOnly
+          tone="plain"
+          size={control.md}
+          disabled={!props.value.trim()}
+          busy={props.busy}
+          onPress={props.onSubmit}
+        />
+      </If>
     </View>
   );
 }

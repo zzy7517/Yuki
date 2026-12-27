@@ -9,6 +9,7 @@ import {
   formatComparisonSnapshot,
   parseComparisonSnapshot,
   workspaceImageMime,
+  workspaceMatches,
   workspaceImageSource,
   WORKSPACE_IMAGE_BYTES,
   type ComparisonSnapshotParts,
@@ -119,4 +120,31 @@ it("round-trips workspace comparison snapshots and rejects malformed tokens (缝
   ]) {
     expect(parseComparisonSnapshot(invalid)).toBeNull();
   }
+});
+
+it("finds common declaration forms without jumping to imports, comments or longer identifiers", () => {
+  const lines = [
+    "import type Builder from './types';",
+    "import { type Builder } from './types';",
+    "// class Builder",
+    "class BuilderFactory {}",
+    "export type Builder = () => void;",
+    "pub fn Builder() {}",
+    "func (ctx *Context) Builder() {}",
+    "async def Builder(value):",
+    "  public void Builder() {",
+    "const Builder = () => {};",
+  ];
+  expect(
+    workspaceMatches("source", lines, {
+      query: "Builder",
+      mode: "definition",
+    }).map((hit) => hit.line),
+  ).toEqual([5, 6, 7, 8, 9, 10]);
+  expect(
+    workspaceMatches("source", ["run(a.b)", "run(axb)"], {
+      query: "a.b",
+      mode: "text",
+    }),
+  ).toEqual([{ path: "source", line: 1, column: 4, text: "run(a.b)" }]);
 });

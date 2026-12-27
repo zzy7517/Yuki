@@ -39,6 +39,21 @@ export function CenterFileTabView(props: {
     stayInEditorOnSave: true,
     skipInitialRead: true,
     initialRootPath: props.tab.rootPath,
+    history: props.controller.record.codeHistory,
+    openLocation: ({ path, line, column, editing }) => {
+      props.controller.openFile(
+        {
+          target: props.tab.target,
+          rootPath: resolvedRoot(),
+          mode: "file",
+          path,
+          line,
+          column,
+          editing,
+        },
+        "editor",
+      );
+    },
   });
 
   // If no status snapshot was cached yet (e.g. opened directly from a chat file link),
@@ -79,7 +94,25 @@ export function CenterFileTabView(props: {
       return;
     }
     // Preserve any existing unsaved draft; preview when opened on a cited line without a draft.
-    void state.edit(tab.path, tab.line, tab.line !== undefined);
+    if (
+      tab.column !== undefined &&
+      tab.line !== undefined &&
+      state.file()?.path === tab.path
+    ) {
+      state.reveal({
+        path: tab.path,
+        line: tab.line,
+        column: tab.column,
+        editing: tab.editing,
+      });
+      return;
+    }
+    void state.edit(
+      tab.path,
+      tab.line,
+      tab.line !== undefined && tab.editing !== true,
+      tab.column,
+    );
   }
 
   // Initial load and subsequent mode switches / line jumps for the same open file tab.
@@ -102,6 +135,10 @@ export function CenterFileTabView(props: {
   });
 
   // Register dirty & discard hooks with the central tabs controller.
+  props.controller.hooks.rememberLocation.set(
+    props.tab.id,
+    state.rememberLocation,
+  );
   props.controller.hooks.refreshFile.set(
     props.tab.id,
     () => void state.refresh({ includeFiles: false }),
@@ -115,6 +152,7 @@ export function CenterFileTabView(props: {
   );
   cleanup(() => {
     props.controller.hooks.refreshFile.delete(props.tab.id);
+    props.controller.hooks.rememberLocation.delete(props.tab.id);
     props.controller.hooks.isFileDirty.delete(props.tab.id);
     props.controller.hooks.discardFileDraft.delete(props.tab.id);
   });

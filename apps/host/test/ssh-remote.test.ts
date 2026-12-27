@@ -998,6 +998,16 @@ esac
         data,
       });
       expect(picture.edit).toBeUndefined();
+      expect(
+        await world.call("taskWorkspace", "search", {
+          ...target,
+          mode: "text",
+          query: "disk",
+        }),
+      ).toEqual({
+        matches: [{ path: "README.md", line: 1, column: 0, text: "disk" }],
+        truncated: false,
+      });
       const status = await world.call<WorkspaceStatusView>(
         "taskWorkspace",
         "status",

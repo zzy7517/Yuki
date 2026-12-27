@@ -143,6 +143,32 @@ const git = (cwd: string, ...args: string[]): string =>
     { encoding: "utf8", env: gitEnv(process.env) },
   ).trim();
 
+it("marks a walk partial when a directory is unreadable and still searches its siblings", async () => {
+  const root = tmpdir();
+  const result = await walkProjectFiles(
+    {
+      ...workspaceFilesFs,
+      async readdirEntries(path) {
+        if (path === root) {
+          return [
+            { name: "denied", kind: "directory" },
+            { name: "readable", kind: "directory" },
+          ];
+        }
+        if (path === join(root, "denied")) {
+          throw new Error("permission denied");
+        }
+        return [{ name: "good.ts", kind: "file" }];
+      },
+    },
+    root,
+  );
+  expect(result).toEqual({
+    files: [join("readable", "good.ts")],
+    truncated: true,
+  });
+});
+
 describe("unified SKIPPED_PROJECT_DIRS across scanNested, walkProjectFiles, and findInstallPoints", () => {
   it("shares the exact same skipped directory source and skips all VCS + build/cache/IDE folders", async () => {
     expect(PROJECT_FILES_SKIPPED).toBe(SKIPPED_PROJECT_DIRS);

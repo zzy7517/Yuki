@@ -23,6 +23,30 @@
 
 [编辑器测试](../../apps/client/test/workspace-editor.test.tsx)可用 `pnpm --filter @yuki/client test test/workspace-editor.test.tsx` 运行。
 
+## 搜索和跳转代码
+
+在「文件」页签点放大镜，可以切换「文件名」和「全局搜索」。文件名按路径即时筛选。全局搜索在按 Enter 或点箭头后，按原样查找当前工作目录中的文本，区分大小写。点结果打开对应行，光标落在这一行的首个匹配处。
+
+在「设置 → 此设备 → 快捷键」中点选操作右边的输入框，按下新的组合键或功能键即可保存。按 Esc 退出录入，按退格键清空绑定。每个操作可以单独恢复默认，也可以点「全部恢复默认」。如果快捷键已分配给另一项操作，先清空那一项再重新录入。如果保存的配置损坏，设置页会提示并暂停编辑。此时「全部恢复默认」会先在本机备份原配置，备份失败时保留原配置。
+
+每项操作可自定义一个快捷键，替换该操作的全部默认按键。工具栏按钮和按住修饰键单击仍可用。设置仅保存在当前设备上。默认键位跟随 IntelliJ IDEA 的 [macOS 默认设置](https://www.jetbrains.com/help/idea/reference-keymap-mac-default.html)和 [Windows 默认设置](https://www.jetbrains.com/help/idea/reference-keymap-win-default.html)。Mac 上也可用[官方速查卡](https://resources.jetbrains.com/storage/products/intellij-idea/docs/IntelliJIDEA_ReferenceCard.pdf)中的 `⌘⌥←` 回退。
+
+| 操作                   | macOS                   | Windows 和 Linux               |
+| ---------------------- | ----------------------- | ------------------------------ |
+| 在「文件」页签筛选路径 | `⌘⇧O`                   | `Ctrl+Shift+N`                 |
+| 在「文件」页签全局搜索 | `⌘⇧F`                   | `Ctrl+Shift+F`                 |
+| 编辑器中跳到定义       | `⌘B`、F12 或按住 ⌘ 单击 | `Ctrl+B`、F12 或按住 Ctrl 单击 |
+| 查找引用               | `⌥F7`                   | `Alt+F7`                       |
+| 回退到上一步           | `⌘[` 或 `⌘⌥←`           | `Ctrl+Alt+←`                   |
+
+[代码跳转](../../apps/client/src/pages/chat/workspace-navigation.tsx)在预览和编辑时都可用，工具栏也有相应按钮。比如从 A 跳到 B，再从 B 跳到 C，按两次回退，依次回到 B 和 A 发起跳转的行、列。回退不会撤销编辑。打开全局搜索结果会记录起点，普通文件切换不占回退步骤。[中央标签](../../apps/client/src/pages/chat/center-tabs-state.ts)在同一聊天或任务内保留最近 60 个跳转起点，回退只取当前工作目录的记录。
+
+先在当前文件查找定义，没有命中再查整个目录。只有本次查找完整且命中一处时才直接跳转。多处命中或范围不完整时，列出路径、行号和片段供选择。引用按完整名称列出，排除识别为声明的位置。[匹配规则](../../packages/client-contracts/src/workspace-search.ts)识别常见的函数、类型和变量声明，不解析导入别名或类型关系，注释和字符串也可能出现在引用中。[工作区状态](../../apps/client/src/pages/chat/workspace-state.ts)在客户端用未保存的草稿替换对应文件的磁盘结果。移动光标、切换文件、弹出对话框、关闭搜索或切换分支后，旧查询不能自动跳走。
+
+[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行，范围或结果有截断时提示。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
+
+用 `pnpm test:client test/workspace-navigation.test.tsx test/workspace-shortcuts.test.tsx --offline` 验证[搜索、连续跳转与回退](../../apps/client/test/workspace-navigation.test.tsx)和[快捷键设置](../../apps/client/test/workspace-shortcuts.test.tsx)。默认测试引擎只派发已绑定的命令。要验证录入框接收原始按键，在有 GTK 和 Xvfb 的 Linux 环境运行 `pnpm test:client test/workspace-shortcuts.test.tsx --target linux --headless --offline`。用 `pnpm exec vitest run apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts -t "searches only|compares a remote project"` 检查本机和 SSH。
+
 ## 查看图片
 
 点聊天中的图片文件引用，或从「文件」打开 PNG、JPEG、静态 GIF 和 WebP，可以等比查看。点图片进入大图，再点切换到原始大小，可以滚动查看细节。即使 Git 列出了改动，「文件」也先显示当前图片。「更改」仍显示原有的二进制差异提示。

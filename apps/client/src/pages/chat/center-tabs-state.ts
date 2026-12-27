@@ -15,13 +15,14 @@ import type {
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
-import { signal, type Signal } from "nsh";
+import { batch, signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import type { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { browserTabDisplayTitle } from "./browser-session";
+import type { CodeVisit } from "./workspace-state";
 import type { WorkspaceReviewDraft } from "./workspace-review-draft";
 import {
   baseName,
@@ -38,6 +39,8 @@ export interface CenterFileTab {
   path: string;
   rootPath?: string | undefined;
   line?: number | undefined;
+  column?: number | undefined;
+  editing?: boolean | undefined;
   /** Whether the tab opened on the file's Git diff or on the file's contents. */
   mode?: "file" | "diff" | undefined;
   from?: string | null | undefined;
@@ -137,17 +140,11 @@ export type CenterTab =
   | CenterSubagentTab
   | CenterArtifactTab;
 
+type OpenFileInput = Omit<CenterFileTab, "kind" | "id" | "jumpSeq">;
+
 export interface CenterOpenActions {
   reviewDraft?: WorkspaceReviewDraft["forTarget"] | undefined;
-  openFile: (input: {
-    target: WorkspaceTarget;
-    path: string;
-    rootPath?: string | undefined;
-    line?: number | undefined;
-    mode?: "file" | "diff" | undefined;
-    from?: string | null | undefined;
-    committed?: string | undefined;
-  }) => void;
+  openFile: (input: OpenFileInput) => void;
   openChanges: (input: OpenChangesInput) => void;
   openArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   refreshActive: (target: WorkspaceTarget) => void;
@@ -171,6 +168,7 @@ export interface CenterTabsStoreRecord {
   subagentNumbers: Map<string, number>;
   everSubagents: number;
   rootPaths: Map<string, string>;
+  codeHistory: Signal<CodeVisit[]>;
 }
 
 const stores = new WeakMap<object, Map<string, CenterTabsStoreRecord>>();
@@ -302,15 +300,7 @@ export function artifactTabLabel(
 /** Pure upsert for opening a file tab: deduplicates by canonical (target, path). */
 export function upsertFileTab(
   tabs: readonly CenterTab[],
-  input: {
-    target: WorkspaceTarget;
-    path: string;
-    rootPath?: string | undefined;
-    line?: number | undefined;
-    mode?: "file" | "diff" | undefined;
-    from?: string | null | undefined;
-    committed?: string | undefined;
-  },
+  input: OpenFileInput,
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
   const id = fileTabId(input.target, input.path);
   const existing = tabs.find((one) => one.id === id);
@@ -328,6 +318,8 @@ export function upsertFileTab(
       ...(input.line !== undefined || input.mode !== undefined
         ? {
             line: input.line,
+            column: input.column,
+            editing: input.editing,
             jumpSeq: existing.jumpSeq + 1,
           }
         : {}),
@@ -345,6 +337,9 @@ export function upsertFileTab(
     path: input.path,
     ...(input.rootPath ? { rootPath: input.rootPath } : {}),
     ...(input.line !== undefined ? { line: input.line } : {}),
+    ...(input.column !== undefined
+      ? { column: input.column, editing: input.editing }
+      : {}),
     ...(input.mode !== undefined ? { mode: input.mode } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.committed !== undefined ? { committed: input.committed } : {}),
@@ -661,6 +656,7 @@ export function getCenterTabsRecord(
       subagentNumbers: new Map(),
       everSubagents: 0,
       rootPaths: new Map(),
+      codeHistory: signal<CodeVisit[]>([]),
     };
     hostMap.set(scopeKey, record);
   }
@@ -714,6 +710,7 @@ export function numberForSubagent(
 }
 
 export interface CenterTabRuntimeHooks {
+  rememberLocation: Map<string, () => void>;
   refreshFile: Map<string, () => void>;
   isFileDirty: Map<string, () => boolean>;
   discardFileDraft: Map<string, () => void>;
@@ -729,6 +726,7 @@ export function createCenterTabsController(
 ) {
   const record = getCenterTabsRecord(host, scopeKey);
   const hooks: CenterTabRuntimeHooks = {
+    rememberLocation: new Map(),
     refreshFile: new Map(),
     isFileDirty: new Map(),
     discardFileDraft: new Map(),
@@ -765,20 +763,28 @@ export function createCenterTabsController(
     return record.rootPaths.get(targetKey(target));
   }
 
-  function openFile(input: {
-    target: WorkspaceTarget;
-    path: string;
-    rootPath?: string | undefined;
-    line?: number | undefined;
-    mode?: "file" | "diff" | undefined;
-    from?: string | null | undefined;
-    committed?: string | undefined;
-  }) {
+  function openFile(
+    input: OpenFileInput,
+    source: "workspace" | "editor" = "workspace",
+  ): string {
+    // A workspace search supplies an exact position. Editors already own their jumps and Back.
+    if (source === "workspace" && input.column !== undefined) {
+      const current = record.tabs().find((tab) => tab.id === record.activeId());
+      if (
+        current?.kind === "file" &&
+        targetKey(current.target) === targetKey(input.target)
+      ) {
+        hooks.rememberLocation.get(current.id)?.();
+      }
+    }
     const rootPath = input.rootPath ?? knownRootPath(input.target);
     if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
     const next = upsertFileTab(record.tabs(), { ...input, rootPath });
-    record.tabs.set(next.tabs);
-    record.activeId.set(next.activeId);
+    // An existing editor must see its tab as active when it reveals and focuses the new position.
+    batch(() => {
+      record.tabs.set(next.tabs);
+      record.activeId.set(next.activeId);
+    });
     return next.activeId;
   }
 

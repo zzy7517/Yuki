@@ -29,6 +29,7 @@ export function createStoredSignal<T>(options: {
   serialize?: (value: T) => string;
   eager?: boolean;
   onApply?: (value: T) => void;
+  onError?: (operation: "read" | "write") => void;
 }): StoredSignal<T> {
   const value = signal<T>(options.initial);
   const ready = signal(false);
@@ -40,18 +41,30 @@ export function createStoredSignal<T>(options: {
     options.onApply?.(next);
   };
 
+  async function load(): Promise<void> {
+    try {
+      const raw = await readStored(options.key);
+      // A choice made before storage answered is newer than what it held.
+      if (dirty || raw === null || raw === "") {
+        return;
+      }
+      const parsed = options.parse(raw);
+      if (parsed !== undefined) {
+        apply(parsed);
+      }
+    } catch {
+      if (!dirty) {
+        options.onError?.("read");
+      }
+    } finally {
+      ready.set(true);
+    }
+  }
+
   const hydrate = (): void => {
     if (requested) return;
     requested = true;
-    void readStored(options.key)
-      .then((raw) => {
-        // A choice made before storage answered is newer than what it held.
-        if (dirty || raw === null || raw === "") return;
-        const parsed = options.parse(raw);
-        if (parsed !== undefined) apply(parsed);
-      })
-      .catch(() => {})
-      .finally(() => ready.set(true));
+    void load();
   };
 
   if (options.eager) hydrate();
@@ -60,6 +73,14 @@ export function createStoredSignal<T>(options: {
     options.serialize ??
     ((next: T): string =>
       typeof next === "string" ? next : JSON.stringify(next));
+
+  async function save(next: T): Promise<void> {
+    try {
+      await Storage.setItem(options.key, serialize(next));
+    } catch {
+      options.onError?.("write");
+    }
+  }
 
   return {
     get() {
@@ -75,7 +96,7 @@ export function createStoredSignal<T>(options: {
       dirty = true;
       ready.set(true);
       apply(next);
-      void Storage.setItem(options.key, serialize(next)).catch(() => {});
+      void save(next);
     },
   };
 }

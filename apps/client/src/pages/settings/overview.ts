@@ -173,6 +173,13 @@ export const sections = [
     hint: "appearanceSettingsHint",
   },
   {
+    name: "Keyboard shortcuts",
+    icon: "key",
+    title: "keyboardShortcuts",
+    group: "settingsDevice",
+    hint: "keyboardShortcutsHint",
+  },
+  {
     name: "Notifications",
     icon: "bell",
     title: "notifications",
@@ -480,6 +487,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           ),
         };
       }
+      case "Keyboard shortcuts":
       case "Notifications":
       case "Beta":
         return { text: "" };

@@ -4,19 +4,26 @@ import {
   type WorkspaceImage,
 } from "@yuki/client-contracts";
 import { Lightbox } from "../../components/picture-viewer";
-import { Image, keymap, signal, View } from "nsh";
+import { Image, type JSX, keymap, signal, View } from "nsh";
 import { Button, grow, Label, row, Screen } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { shortcuts } from "../../ui/behaviors";
 import { ConfirmDialog } from "../../ui";
 import { WorkspaceCode } from "./workspace-code";
+import {
+  CodeActions,
+  CodeResults,
+  createCodeNavigation,
+  type NavigationState,
+} from "./workspace-navigation";
 import type { FileViewState } from "./workspace-diff";
 import { FailureLine } from "./workspace-failure";
 import { opensOnDiff, workspaceProblem } from "./workspace-policy";
 import { content, type WorkspaceState } from "./workspace-state";
 
 export type EditorState = FileViewState &
+  NavigationState &
   Pick<
     WorkspaceState,
     | "activeStatus"
@@ -100,28 +107,39 @@ function ReadOnlyNote(props: { file: WorkspaceFileView }) {
 }
 
 /** Above a file's words in the preview: the way in to edit it, or why there is none. */
-function PreviewHead(props: { file: WorkspaceFileView; onEdit?: () => void }) {
+function PreviewHead(props: {
+  file: WorkspaceFileView;
+  onEdit?: () => void;
+  navigation: ReturnType<typeof createCodeNavigation>;
+}): JSX.Element {
   return (
-    <If
-      when={props.file.edit && props.onEdit}
-      else={<ReadOnlyNote file={props.file} />}
-    >
-      <View
-        style={{
-          ...row,
-          justifyContent: "flex-end",
-          paddingHorizontal: space[8],
-        }}
-      >
-        <Button
-          label={uiText("edit")}
-          icon="pencil"
-          tone="plain"
-          size={control.md}
-          onPress={() => props.onEdit?.()}
-        />
+    <View style={{ ...row, alignItems: "center", paddingHorizontal: space[8] }}>
+      <If when={props.navigation.enabled()}>
+        <CodeActions navigation={props.navigation} />
+      </If>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <If
+          when={props.file.edit && props.onEdit}
+          else={<ReadOnlyNote file={props.file} />}
+        >
+          <View
+            style={{
+              ...row,
+              justifyContent: "flex-end",
+              paddingHorizontal: space[8],
+            }}
+          >
+            <Button
+              label={uiText("edit")}
+              icon="pencil"
+              tone="plain"
+              size={control.md}
+              onPress={() => props.onEdit?.()}
+            />
+          </View>
+        </If>
       </View>
-    </If>
+    </View>
   );
 }
 
@@ -151,6 +169,7 @@ export function WorkspaceEditor(props: {
   active?: () => boolean;
 }) {
   const { state } = props;
+  const navigation = createCodeNavigation(state, props.active);
   const layout = Screen();
   const confirm = signal(false);
   const comparing = signal(false);
@@ -180,7 +199,13 @@ export function WorkspaceEditor(props: {
       <If when={!picture()}>
         <If
           when={editing()}
-          else={<PreviewHead file={file()} onEdit={state.startEditing} />}
+          else={
+            <PreviewHead
+              file={file()}
+              onEdit={state.startEditing}
+              navigation={navigation}
+            />
+          }
         >
           <View
             style={{
@@ -191,8 +216,12 @@ export function WorkspaceEditor(props: {
               flexShrink: 0,
             }}
           >
+            <If when={navigation.enabled()}>
+              <CodeActions navigation={navigation} />
+            </If>
             <Label
               variant="caption"
+              lines={1}
               tone={state.dirty() ? "warning" : "muted"}
               style={{ flex: 1 }}
             >
@@ -272,6 +301,9 @@ export function WorkspaceEditor(props: {
           </If>
         </If>
         <If when={file().kind === "text"}>
+          <If when={navigation.enabled() && navigation.search.visible()}>
+            <CodeResults navigation={navigation} />
+          </If>
           <WorkspaceCode
             file={file()}
             editable={editing() && !state.saving()}
@@ -280,6 +312,13 @@ export function WorkspaceEditor(props: {
             label={editing() ? uiText("workspaceEditor") : undefined}
             testID="workspace-file"
             state={state}
+            position={state.position}
+            active={props.active}
+            onCaret={navigation.track}
+            onEditorFocus={navigation.onFocus}
+            onDefinition={
+              navigation.enabled() ? navigation.definition : undefined
+            }
             line={state.opened()?.line}
             autoFocus={editing() && cited() > 1}
           />

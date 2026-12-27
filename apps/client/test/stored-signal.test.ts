@@ -1,6 +1,7 @@
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import { createStoredSignal } from "../src/services/stored";
+import { test as asyncTest } from "./async-test";
 import {
   clock24,
   elapsedMinutesSeconds,
@@ -31,6 +32,43 @@ test("createStoredSignal prevents slow storage reads from overwriting a newer se
   expect(pref.get()).toBe("user-choice");
   expect(await Storage.getItem(key)).toBe("user-choice");
 });
+
+asyncTest(
+  "stored preferences surface failed reads and writes without replacing the last choice",
+  async () => {
+    const key = "yuki.test.stored-signal-errors";
+    await Storage.setItem(key, "unreadable");
+    const failures: string[] = [];
+    let finishRead: (() => void) | null = null;
+    const read = new Promise<void>((resolve) => {
+      finishRead = resolve;
+    });
+    const pref = createStoredSignal<string>({
+      key,
+      initial: "default",
+      parse: () => {
+        throw new Error("bad input");
+      },
+      serialize: () => {
+        throw new Error("bad output");
+      },
+      onError: (operation) => {
+        failures.push(operation);
+        if (operation === "read") {
+          finishRead?.();
+        }
+      },
+    });
+    expect(pref.get()).toBe("default");
+    await read;
+    expect(failures).toEqual(["read"]);
+    expect(pref.loaded()).toBe(true);
+    pref.set("choice");
+    expect(failures).toEqual(["read", "write"]);
+    expect(pref.get()).toBe("choice");
+    expect(await Storage.getItem(key)).toBe("unreadable");
+  },
+);
 
 test("time-format helpers format compact dates and durations consistently", () => {
   expect(elapsedMinutesSeconds(10_000, 75_000)).toBe("1:05");

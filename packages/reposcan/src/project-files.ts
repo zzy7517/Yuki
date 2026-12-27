@@ -6,7 +6,7 @@
  *
  * A walk of the directory, not of what git tracks, so it is the same for a project that keeps no
  * repository; the directories a project holds without being it are left out (`SKIPPED_PROJECT_DIRS`,
- * unified with `scan.ts`). What cannot be read is skipped, as a walk of this machine's always skipped it.
+ * unified with `scan.ts`). An unreadable entry leaves the rest of the walk usable but incomplete.
  */
 import { lstat, readdir, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -111,6 +111,7 @@ export async function walkProjectFiles(
   let level: string[] = [""];
   let looked = 0;
   let truncated = false;
+  let unreadable = false;
   while (level.length > 0 && !truncated) {
     const found: { path: string; kind: ProjectFileEntry["kind"] }[] = [];
     for (let at = 0; at < level.length; at += LEVEL_CONCURRENCY) {
@@ -136,7 +137,10 @@ export async function walkProjectFiles(
         }),
       );
       for (const item of lists) {
-        if (item === undefined) continue;
+        if (item === undefined) {
+          unreadable = true;
+          continue;
+        }
         for (const entry of item.entries) {
           if (SKIPPED_PROJECT_DIRS.has(entry.name)) continue;
           found.push({
@@ -164,6 +168,7 @@ export async function walkProjectFiles(
         try {
           directory = await fs.isDirectory(join(root, entry.path));
         } catch {
+          unreadable = true;
           continue;
         }
       }
@@ -177,5 +182,5 @@ export async function walkProjectFiles(
     }
     level = deeper;
   }
-  return { files: files.slice(0, max), truncated };
+  return { files: files.slice(0, max), truncated: truncated || unreadable };
 }

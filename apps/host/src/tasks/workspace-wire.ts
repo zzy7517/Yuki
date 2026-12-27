@@ -358,8 +358,25 @@ export function registerWorkspaceOps(
         ),
       { unordered: true },
     ),
+    op(
+      wire,
+      "taskWorkspace",
+      "search",
+      async (args): Promise<TaskWorkspaceResults["search"]> => {
+        const mode = args.string("mode");
+        if (mode !== "text" && mode !== "definition" && mode !== "references") {
+          throw new Refusal("bad_args", "Unknown search mode");
+        }
+        const result = await services.workspacePanel.search(
+          workspaceOwner(args),
+          { query: args.string("query"), mode },
+          panelDirectory(args),
+        );
+        return result;
+      },
+      { unordered: true },
+    ),
   );
-
   offs.push(
     op(wire, "taskWorkspace", "save", (args) => {
       const text = args.optionalString("text");
