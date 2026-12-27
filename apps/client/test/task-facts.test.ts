@@ -1,6 +1,8 @@
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
-import { dependentsOf, stepOf } from "../src/pages/tasks/facts";
+import { dependentsOf, stepOf, taskHint } from "../src/pages/tasks/facts";
+import { statusName } from "../src/services/task-facts";
+import { uiText } from "../src/i18n";
 
 const task = (id: string, change: Partial<BoardTaskView> = {}) =>
   ({ id, number: 0, title: id, status: "todo", ...change }) as BoardTaskView;
@@ -22,6 +24,27 @@ test("the tasks that wait for one are those not over, each once", () => {
     task("f", { dependsOn: [{ taskId: "a" }] } as never),
   ];
   expect(dependentsOf(tasks[0]!, next).map((t) => t.id)).toEqual(["b", "f"]);
+});
+
+test("a review only counts dependencies the host has released", () => {
+  const upstream = task("a", { status: "in_review" });
+  const edge = {
+    taskId: upstream.id,
+    number: upstream.number,
+    title: upstream.title,
+    status: upstream.status,
+  };
+  const strict = task("b", {
+    dependsOn: [{ ...edge, requireDone: true, state: "waiting" }],
+  });
+  const ready = task("c", {
+    dependsOn: [{ ...edge, requireDone: false, state: "resolved" }],
+  });
+  const label = statusName(upstream.status);
+  expect(taskHint(upstream, [upstream, strict])).toBe(label);
+  expect(taskHint(upstream, [upstream, strict, ready])).toBe(
+    `${label} · ${uiText("taskLetGo", { count: 1 })}`,
+  );
 });
 
 test("a subtask's step counts among its siblings only, and a cycle is cut", () => {

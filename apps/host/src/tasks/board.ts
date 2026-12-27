@@ -1331,26 +1331,50 @@ export class TaskBoard {
     event?: {
       kind: TaskActivityKind;
       runId: string;
+      reviewReplyId?: string | undefined;
       body?: string | undefined;
       data?: Record<string, unknown> | undefined;
       actor?: TaskActor | undefined;
     },
   ): void {
-    if (this.#deps.tasks.get(taskId) === undefined) return;
-    this.#commit(taskId, "changed", () => {
-      if (event === undefined) return;
-      const activity = this.#deps.tasks.record(
-        taskId,
-        event.kind,
-        event.actor ?? { kind: "system", agentId: null },
-        {
-          runId: event.runId,
-          ...(event.body === undefined ? {} : { body: event.body }),
-          ...(event.data === undefined ? {} : { data: event.data }),
-        },
-      );
-      if (activity) this.#deps.chats.runEvent(taskId, activity);
-    });
+    const task = this.#deps.tasks.get(taskId);
+    if (task === undefined) {
+      return;
+    }
+    // A user move during execution takes priority. The runner checks the
+    // queue after this commit, with the new task and parent statuses.
+    const review =
+      event?.kind === "run_completed" &&
+      event.reviewReplyId !== undefined &&
+      task.status === "in_progress" &&
+      task.archivedAt === null &&
+      !this.isPlan(taskId);
+    this.#commit(
+      taskId,
+      "changed",
+      () => {
+        if (event === undefined) {
+          return;
+        }
+        if (review) {
+          this.#deps.tasks.update(
+            taskId,
+            { status: "in_review", reviewReplyId: event.reviewReplyId },
+            SYSTEM,
+          );
+        }
+        const activity = this.#deps.tasks.record(
+          taskId,
+          event.kind,
+          event.actor ?? SYSTEM,
+          event,
+        );
+        if (activity !== undefined) {
+          this.#deps.chats.runEvent(taskId, activity);
+        }
+      },
+      review ? [task.parentId] : [],
+    );
   }
 
   /** The worktree a run made for the task in one of its directories. */

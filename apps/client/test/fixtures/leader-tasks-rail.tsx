@@ -167,28 +167,28 @@ function initialTasks(): BoardTaskView[] {
   if (scenario === "empty") return otherChatTasks(20);
   if (scenario === "alignment") {
     return [
-      makeTask("a-rev-now", 240, "验证待验收刚刚更新时的图标对齐", {
+      makeTask("a-rev-now", 240, "验证审核中刚刚更新时的图标对齐", {
         status: "in_review",
         assigneeAgentId: "a-claude",
         projectId: "p-setsuna",
         runStatus: "completed",
         lastActivityAt: now - 20_000,
       }),
-      makeTask("a-rev-min", 239, "验证待验收双位数分钟前的图标对齐", {
+      makeTask("a-rev-min", 239, "验证审核中双位数分钟前的图标对齐", {
         status: "in_review",
         assigneeAgentId: "a-codex",
         projectId: "p-setsuna",
         runStatus: "completed",
         lastActivityAt: now - 59 * minute,
       }),
-      makeTask("a-rev-hr", 238, "验证待验收小时前的图标对齐", {
+      makeTask("a-rev-hr", 238, "验证审核中小时前的图标对齐", {
         status: "in_review",
         assigneeAgentId: "a-cursor",
         projectId: "p-layerfs",
         runStatus: "completed",
         lastActivityAt: now - 2 * hour,
       }),
-      makeTask("a-rev-day", 237, "验证待验收多天前的图标对齐", {
+      makeTask("a-rev-day", 237, "验证审核中多天前的图标对齐", {
         status: "in_review",
         assigneeAgentId: "a-claude",
         projectId: "p-orca",

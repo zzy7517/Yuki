@@ -289,10 +289,11 @@ export function reviewFromTask(task: InboxTaskFacts): InboxReview | undefined {
     }
     if (entry.kind === "status" && entry !== move) break;
   }
+  const summary = (report?.body ?? move.body ?? "").trim();
   return {
     id: `review:${move.id}:${report?.id ?? ""}`,
     taskId: task.id,
-    summary: report?.body?.trim() || task.title,
+    summary: summary === "" ? task.title : summary,
     at: Math.max(move.at, report?.at ?? 0),
   };
 }

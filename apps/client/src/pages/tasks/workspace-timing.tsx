@@ -86,7 +86,7 @@ export function TimingStrip(props: {
       {
         id: "pending",
         filter: "in_review",
-        label: uiText("timingPending"),
+        label: uiText("taskInReview"),
         value: String(pendingCount),
         tone: "ink",
         note:

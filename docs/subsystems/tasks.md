@@ -66,8 +66,12 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
-3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task(in_review)` 默认把任务送进待验收，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker（透传 `chainDepth` 与消息子类型），否则经纯内存的 [`LeaderReportBatcher`](../../apps/host/src/tasks/leader-report-batcher.ts) 按目标全局 Leader 会话执行 2 秒合批（透传批次最大 `chainDepth`）、3 次/60 秒滑动窗口限流、忙 Leader 保护（待目标会话本轮结算后再投递）、全局 Leader 调用 `get_task(detail="full")` 完整阅读后自动已读去重（`consumeReports`，仅消费已完成轮次的 `worker_report` 并保留历史汇报与 `worker_question`）与刷新前陈旧旧轮/已归档/已取消丢弃，再单次调用 `Engine.deliver` 投递并唤醒全局 Leader（合批中每条 `report_to_leader` 仍在收件箱保持独立行，主机关闭时清理全部定时器）。
+3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。正式汇报 `finish_task(in_review)` 默认把任务送进「审核中」，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker（透传 `chainDepth` 与消息子类型），否则经纯内存的 [`LeaderReportBatcher`](../../apps/host/src/tasks/leader-report-batcher.ts) 按目标全局 Leader 会话执行 2 秒合批（透传批次最大 `chainDepth`）、3 次/60 秒滑动窗口限流、忙 Leader 保护（待目标会话本轮结算后再投递）、全局 Leader 调用 `get_task(detail="full")` 完整阅读后自动已读去重（`consumeReports`，仅消费已完成轮次的 `worker_report` 并保留历史汇报与 `worker_question`）与刷新前陈旧旧轮/已归档/已取消丢弃，再单次调用 `Engine.deliver` 投递并唤醒全局 Leader（合批中每条 `report_to_leader` 仍在收件箱保持独立行，主机关闭时清理全部定时器）。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
+
+[任务会话](../../apps/host/src/tasks/conversation.ts)在普通答复正常结束且有正文时返回回复 ID。[执行器](../../apps/host/src/tasks/runner.ts)确认运行成功后，[看板](../../apps/host/src/tasks/board.ts)在记录运行结束的同时将仍在进行中的独立执行任务转入「审核中」。状态记录引用原回复，供收件箱展示。正式汇报、等待答复的提问、评审者回复、失败和中断各走原流程。后续追问启动时回到「进行中」。见 [ADR-0002](../adr/0002-task-conversations.md)。
+
+[任务列表](../../apps/client/src/pages/tasks/facts.ts)的「放行」数量只统计主机已标为 `resolved` 的直接依赖。要求验收通过的下游任务仍需等待。见[依赖计数测试](../../apps/client/test/task-facts.test.ts)。
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。
 
@@ -103,8 +107,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [附属记录](../../apps/host/src/migrations/0068-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
 
-- [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均转入主任务待验收，保留结论或告警。
-- 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入待验收或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
+- [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均将主任务转入「审核中」，保留结论或告警。
+- 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入「审核中」或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
 - [宿主快照](../../packages/reposcan/src/workspace-guard.ts)用临时 Git 索引保存 HEAD、分支、原索引、工作区字节和未忽略的新文件，LayerFS 在前后保存检查点。启动与还原都核对工作树专用的 Git 索引路径，允许仓库内的项目子目录，拒绝同仓库的另一棵工作树。发现改写时还原并向主任务写入系统告警。忽略的缓存、工作区外的文件与外部服务不在还原范围内。
 
 定向验证可运行 `pnpm exec vitest run apps/host/test/bug-review.test.ts apps/host/test/task-runs.test.ts apps/host/test/ssh-agents-worktrees.test.ts packages/reposcan/test/workspace-guard.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
@@ -214,13 +218,13 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 任务统计
 
-[总览](../../apps/client/src/pages/tasks/workspace-overview.tsx)的「统计」复用任务列表。项目、执行者和父任务限定顶部读数的范围，搜索和状态筛选只改变下方时间轴、验收卡和执行者排行。点「待我验收」或「晚点再看」即按对应状态筛选，再点恢复全部状态。
+[总览](../../apps/client/src/pages/tasks/workspace-overview.tsx)的「统计」复用任务列表。项目、执行者和父任务限定顶部读数的范围，搜索和状态筛选只改变下方时间轴、验收卡和执行者排行。点「审核中」或「晚点再看」即按对应状态筛选，再点恢复全部状态。
 
 [SELECT_TASK](../../apps/host/src/tasks/store.ts) 按创建时间和写入顺序取最近一轮执行者运行，排除独立的审查运行。`runStartedAt` 在排队时可能是入队时间，只有真正启动过才下发 `runFinishedAt`。[客户端任务列表](../../apps/host/src/tasks/task-wire.ts)请求计时投影时，[看板](../../apps/host/src/tasks/board.ts)调用 `TaskStore.waitPeriods` 一次批量读取选中任务的状态记录。按写入顺序从进入 `in_review` 或 `later` 算到离开该状态，当前段保留开放的结束时间。评论、编辑、后台运行和归档不改变分段。从完成或取消状态重开后重新累计。区间随 [BoardTaskView.waitPeriods](../../packages/client-contracts/src/tasks.ts) 下发，无需新增操作或数据库迁移。
 
-[计时模型](../../apps/client/src/pages/tasks/timing-model.ts)只汇总未归档任务，跳过仅汇总子任务进度的父任务。每项交付最多贡献一次最近已完成的执行时长。每项任务先加总所有待验收段，再按当前待验收、已完成两组分别求平均。「晚点再看」显示当前数量，累计时长包括已恢复任务的搁置记录。例如先等 52 分钟，晚点再看 16 小时，再等 8 分钟，验收等待合计 60 分钟，搁置合计 16 小时。缺失、逆序、重叠或超出有效范围的区间不参与相应统计。旧主机没有计时字段时保留任务和已知数量。
+[计时模型](../../apps/client/src/pages/tasks/timing-model.ts)只汇总未归档任务，跳过仅汇总子任务进度的父任务。每项交付最多贡献一次最近已完成的执行时长。每项任务先加总所有处于「审核中」的时段，再按当前处于「审核中」和「已完成」的两组任务分别求平均。「晚点再看」显示当前数量，累计时长包括已恢复任务的搁置记录。例如先等 52 分钟，晚点再看 16 小时，再等 8 分钟，验收等待合计 60 分钟，搁置合计 16 小时。缺失、逆序、重叠或超出有效范围的区间不参与相应统计。旧主机没有计时字段时保留任务和已知数量。
 
-[时间轴](../../apps/client/src/pages/tasks/workspace-timing.tsx)按待我处理、运行中、等待中、晚点再看、历史排列，组内保留总览顺序。晚点再看默认收起，搜索或按状态筛选时自动展开。后台运行中的搁置任务只在该组出现一次。验收卡优先显示累计等待最久的可操作交付，点其他交付行切换。执行者按各自待验收任务的平均等待降序排列。交付操作复用[待我处理](../task-reports.md#全局-leader-右栏的待我处理)的事件与[能力检查](client-capabilities.md#任务统计与验收)。
+[时间轴](../../apps/client/src/pages/tasks/workspace-timing.tsx)按待我处理、运行中、等待中、晚点再看、历史排列，组内保留总览顺序。晚点再看默认收起，搜索或按状态筛选时自动展开。后台运行中的搁置任务只在该组出现一次。验收卡优先显示累计等待最久的可操作交付，点其他交付行切换。执行者按各自审核中任务的平均等待降序排列。交付操作复用[待我处理](../task-reports.md#全局-leader-右栏的待我处理)的事件与[能力检查](client-capabilities.md#任务统计与验收)。
 
 验证见[主机看板](../../apps/host/test/tasks.test.ts)、[执行轮次](../../apps/host/test/task-runs.test.ts)、[计时和日期边界](../../apps/client/test/task-overview-model.test.ts)与[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
@@ -244,7 +248,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - **用户唤醒**：只有用户手动改状态、在任务聊天发送非 `record` 消息或回答挂起提问（含选择「不回答」，见[复盘 046](../../postmortem/046-parked-question-skip-stalled.md)）时（[`board.ts`](../../apps/host/src/tasks/board.ts) `recordMessage` / [`questions.ts`](../../apps/host/src/tasks/questions.ts) `answer`），才会自动转为 `in_progress` 并恢复执行；其他智能体或系统消息不改变 `later` 状态。
 - **权限与父子关系**：Agent 工具不能将任务设为 `later`；子任务切入 `later` 不改写纯计划父任务的状态（[`board.ts`](../../apps/host/src/tasks/board.ts) `update`、[`graph.ts`](../../apps/host/src/tasks/graph.ts) `derive`）。
 - **排序与时间边界**：纯状态切入 `later`、`done` 或 `cancelled` 时保留原 `updated_at` 且不抬升 `lastActivityAt`（[`store.ts`](../../apps/host/src/tasks/store.ts) `TaskStore.update` 与 `SELECT_TASK`），避免老任务或其所属项目在搁置/关闭时跳到列表顶部；时间线 `task_activity` 记录、`completedAt`、收件箱清理、实时同步及 `archiveStale` 自动归档静默期仍按实际状态变更时间正常生效。离开上述状态或产生真实进展（编辑内容、评论、新运行等）时照常刷新 `updated_at` 与 `lastActivityAt`。
-- **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；左侧栏「任务」视图（[`task-tree.ts`](../../apps/client/src/navigation/task-tree.ts)）默认不再因当前选中态滞留无活跃子任务的 `done` / `cancelled` 任务，标为完成或取消后即从活跃列表移出（勾选「历史」或存在活跃子任务时仍可见且不跳顶）；任务详情顶栏与「待我处理」待验收卡片提供一键切入 `later` 入口。
+- **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；左侧栏「任务」视图（[`task-tree.ts`](../../apps/client/src/navigation/task-tree.ts)）默认不再因当前选中态滞留无活跃子任务的 `done` / `cancelled` 任务，标为完成或取消后即从活跃列表移出（勾选「历史」或存在活跃子任务时仍可见且不跳顶）；任务详情顶栏与「待我处理」审核卡片提供一键切入 `later` 入口。
 
 可选内置宿主插件 `yuki.triage`（[triage/index.ts](../../apps/host/src/plugins/triage/index.ts)、[triage/analyzer.ts](../../apps/host/src/plugins/triage/analyzer.ts)）在收件箱与任务顶栏、`Cmd/Ctrl+K` 及 `/triage` 提供按需只读分诊扫描，结合任务列表、`workspace-comparison` 与 `cleanup` 事实标出重复、已被覆盖、基线严重漂移的可关闭/可清理候选并附原因说明，绝不自动关闭任务或删除 worktree。
 
