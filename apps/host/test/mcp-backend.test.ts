@@ -1,0 +1,131 @@
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { isRecord } from "@yuki/json";
+import {
+  BackendPool,
+  systemClock,
+  type McpChild,
+} from "@yuki/machine-library/mcp/backend";
+import { Catalog } from "@yuki/machine-library/mcp/catalog";
+import { OAuth } from "@yuki/machine-library/mcp/oauth";
+import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { Store } from "@yuki/host-core/store";
+
+const migrations = fileURLToPath(
+  new URL("../src/migrations/", import.meta.url),
+);
+const dispose: (() => void)[] = [];
+afterEach(() => {
+  for (const close of dispose.splice(0)) close();
+  vi.useRealTimers();
+});
+
+function fixture(
+  fetchImpl: typeof fetch = () => {
+    throw new Error("Unexpected HTTP request");
+  },
+) {
+  const db = openDatabase(":memory:");
+  applyMigrations(db, loadMigrations(migrations));
+  const catalog = new Catalog(new Store(db));
+  const entry = catalog.add({
+    name: "local",
+    transport: "stdio",
+    command: "fake",
+    agents: ["alpha"],
+  });
+  const row = catalog.require(entry.id);
+  const kill = vi.fn();
+  const spawn = vi.fn((): McpChild => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const reader = new FrameReader();
+    stdin.on("data", (chunk: Buffer) => {
+      for (const req of reader.push(chunk)) {
+        if (!isRecord(req) || typeof req.id !== "number") continue;
+        const result = req.method === "initialize" ? {} : { tools: [] };
+        stdout.write(encodeFrame({ id: req.id, result }));
+      }
+    });
+    return { stdin, stdout, kill, onExit: () => undefined };
+  });
+  const pool = new BackendPool({
+    catalog,
+    oauth: new OAuth(fetchImpl),
+    spawn,
+    fetch: fetchImpl,
+    clock: systemClock,
+    idleMs: 200,
+    cwd: "",
+  });
+  dispose.push(() => {
+    pool.stopAll();
+    db.close();
+  });
+  return { catalog, pool, row, kill, spawn };
+}
+
+describe("MCP backend lifetime", () => {
+  it.each(["stopAll", "drop", "retain"])(
+    "%s stops a process being initialized and releases its slot",
+    async (operation) => {
+      const { pool, row, spawn, kill } = fixture();
+      const first = pool.use(row, (backend) => backend.list());
+      if (operation === "drop") pool.drop(row);
+      else if (operation === "retain") pool.retain(new Set());
+      else pool.stopAll();
+      const next = pool.use(row, (backend) => backend.list());
+      await expect(first).rejects.toMatchObject({ why: "stopped" });
+      await expect(next).resolves.toEqual([]);
+      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(kill).toHaveBeenCalledTimes(1);
+      expect(pool.held(row)).toBe(true);
+    },
+  );
+
+  it("cancels a pending SSE connection before it announces an endpoint", async () => {
+    const opened = Promise.withResolvers<void>();
+    const cancelled = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ cancel: cancelled });
+    const { pool, catalog } = fixture(() => {
+      opened.resolve();
+      return Promise.resolve(new Response(stream));
+    });
+    const added = catalog.add({
+      name: "events",
+      transport: "sse",
+      url: "http://127.0.0.1/events",
+      agents: ["alpha"],
+    });
+    const row = catalog.require(added.id);
+    const pending = pool
+      .use(row, (backend) => backend.list())
+      .catch((error: unknown) => error);
+    await opened.promise;
+    await Promise.resolve();
+    pool.stopAll();
+    await Promise.resolve();
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    expect(await pending).toMatchObject({ why: "stopped" });
+  });
+
+  it("starts the idle timer only after all concurrent users finish", async () => {
+    vi.useFakeTimers();
+    const { pool, row, kill, spawn } = fixture();
+    const release = Promise.withResolvers<void>();
+    const pending = pool.use(row, () => release.promise);
+    try {
+      await pool.use(row, (backend) => backend.list());
+      vi.advanceTimersByTime(201);
+      expect(kill).not.toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    vi.advanceTimersByTime(201);
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
+});

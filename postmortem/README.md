@@ -130,4 +130,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 075  | 2026-12-27 | [切换配置目录后 MCP 误认同名条目](075-mcp-config-ownership.md)                                                        | 本地排查          |
 | 086  | 2026-12-27 | [技能预览沿父目录软链接越界](086-skill-preview-directory-link.md)                                                     | 本地排查          |
 | 089  | 2026-12-27 | [客户端把不完整的下载当作成功](089-incomplete-client-download.md)                                                     | 本地排查          |
+| 091  | 2026-12-27 | [MCP 连接池漏掉初始化中的服务](091-mcp-backend-lifetime.md)                                                           | 本地排查          |
 | 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |
