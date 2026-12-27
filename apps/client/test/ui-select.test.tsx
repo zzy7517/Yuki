@@ -4,6 +4,18 @@ import { type Platform, expect, open, test } from "nsh/test";
 const fixture = "./fixtures/ui-select.tsx";
 const platforms: Platform[] = ["ios", "android", "web", "linux"];
 
+test("LayoutSelect applies nested row styles from left to right in searchable popups", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.press("label:Styled select");
+  await app.waitFor("role:menuitemradio[Alpha]");
+  expect(app.layout("role:menuitemradio[Alpha]")?.height).toBe(40);
+});
+
 test("LayoutSelect updates selection in desktop native mode and phone sheet fallback", async () => {
   const app = await open(fixture, {
     width: 600,

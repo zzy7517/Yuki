@@ -118,6 +118,13 @@ function App() {
         <Text>{`phone:${phoneValue()}`}</Text>
         <Text>{`skill:${skillValue()}`}</Text>
         <Text>{`phone-model:${phoneModel()}`}</Text>
+        <LayoutSelect
+          accessibilityLabel="Styled select"
+          searchable
+          items={choices}
+          itemStyle={[{ minHeight: 48 }, false, [{ minHeight: 40 }, null]]}
+          trigger={<Label>Styled</Label>}
+        />
       </View>
     </Host.Provider>
   );

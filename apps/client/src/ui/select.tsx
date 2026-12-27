@@ -1,7 +1,7 @@
 import {
   type TextStyle,
   type ViewRef,
-  type ViewStyle,
+  type StyleProp,
   computed,
   effect,
   signal,
@@ -42,6 +42,21 @@ const menuWidth = 220;
 const sheetRowHeight = 52;
 const popupHeight = 312;
 const searchHeight = 36;
+
+/** Read a style the way NSH applies it, including conditional and nested overrides. */
+function selectStyle(value: StyleProp<TextStyle>): TextStyle {
+  if (value === false || value === null || value === undefined) {
+    return {};
+  }
+  if (!(Symbol.iterator in value)) {
+    return value;
+  }
+  const result: TextStyle = {};
+  for (const entry of value) {
+    Object.assign(result, selectStyle(entry));
+  }
+  return result;
+}
 
 /**
  * NSH's `Select`, shown as the layout says (`menuPresentation`): a sheet at
@@ -94,7 +109,7 @@ export function LayoutSelect(
         (item.group?.toLowerCase().includes(needle) ?? false),
     );
   });
-  const itemStyle = (): TextStyle => (props.itemStyle ?? {}) as TextStyle;
+  const itemStyle = computed((): TextStyle => selectStyle(props.itemStyle));
   const choose = (value: string): void => props.onChange?.({ value });
   const setOpen = (next: boolean): void => {
     open.set(next);
@@ -248,7 +263,7 @@ export function LayoutSelect(
           popupStyle={{
             width: props.menuWidth ?? menuWidth,
             maxHeight: props.searchable === true ? popupHeight : undefined,
-            ...(props.popupStyle as ViewStyle | undefined),
+            ...selectStyle(props.popupStyle),
           }}
           sheetHeader={
             <If when={props.accessibilityLabel}>
@@ -333,6 +348,17 @@ export function LayoutSelect(
                 const chosen = (): boolean => item().value === props.value;
                 const active = (): boolean =>
                   Boolean(props.searchable) && highlighted() === item().value;
+                const resolveBackgroundColor = (): string | undefined => {
+                  if (active()) {
+                    return c().selected;
+                  }
+                  if (chosen()) {
+                    return props.searchable === true
+                      ? c().selectedSoft
+                      : c().selected;
+                  }
+                  return undefined;
+                };
                 return (
                   <MenuRow
                     ref={(node) => {
@@ -356,13 +382,7 @@ export function LayoutSelect(
                       ...(inSheet()
                         ? { borderTopWidth: 1, borderColor: c().border }
                         : {}),
-                      backgroundColor: active()
-                        ? c().selected
-                        : chosen()
-                          ? props.searchable === true
-                            ? c().selectedSoft
-                            : c().selected
-                          : undefined,
+                      backgroundColor: resolveBackgroundColor(),
                     }}
                     onSelect={() => choose(item().value)}
                   >
@@ -427,7 +447,7 @@ export function LayoutSelect(
           borderRadius: radius.md,
           overflow: "hidden",
           boxShadow: shadow().popover,
-          ...(props.popupStyle as ViewStyle | undefined),
+          ...selectStyle(props.popupStyle),
         }}
         itemStyle={{
           color: c().foreground,
@@ -444,11 +464,11 @@ export function LayoutSelect(
           height: searchHeight,
           borderBottomWidth: 1,
           borderColor: c().border,
-          ...(props.searchStyle as TextStyle | undefined),
+          ...selectStyle(props.searchStyle),
         }}
         groupStyle={{
           ...groupHeaderStyle(type("caption"), fonts(), c()),
-          ...(props.groupStyle as TextStyle | undefined),
+          ...selectStyle(props.groupStyle),
         }}
       />
     </If>
