@@ -56,16 +56,11 @@ export function conversationCapabilities(input: {
     (given
       ? (!access || temp) && given.edit
       : (!access || temp) && input.direct !== true);
-  const resetScope: ChatAbilities["reset"] = temp
+  // A legacy ordinary group can reset its context, except in Captain's chat.
+  const legacyReset = legacyGroup && captain !== true ? "chat" : "none";
+  const resetScope: ChatAbilities["reset"] = access
     ? "none"
-    : given
-      ? !access
-        ? given.reset
-        : "none"
-      : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
-        legacyGroup && captain !== true
-        ? "chat"
-        : "none";
+    : (given?.reset ?? legacyReset);
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
     group: given

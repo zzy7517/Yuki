@@ -75,6 +75,11 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   // The host publishes the new chat before returning its draft to the menu.
   expect(sent(app)).not.toContain("conversations.discardDraft");
   await app.waitFor("id:temp-session-bar");
+  expect(
+    app.shows(
+      String.raw`id:temp-session-bar >> text:/^\/Users\/zhongyuanzhang\/test\/Setsuna$/`,
+    ),
+  ).toBe(true);
   await app.type(composerInput, "第一轮问题");
   await app.keyboard.press("enter");
   await app.waitFor(

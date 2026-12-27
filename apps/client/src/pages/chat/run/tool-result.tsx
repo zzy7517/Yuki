@@ -49,16 +49,13 @@ export function toolIcon(
   name: string,
 ): "file" | "terminal" | "pencil" | "plug" | "search" | "globe" | "database" {
   const data = fields(tool.details) ? tool.details : {};
-  if (
-    (tool.images?.length !== undefined && Boolean(tool.images?.length)) ||
-    /screenshot/iu.test(name)
-  ) {
+  if ((tool.images?.length ?? 0) > 0 || /screenshot/iu.test(name)) {
     return "globe";
   }
-  if (data.sqlResult || /sql/iu.test(name)) {
+  if (Boolean(data.sqlResult) || /sql/iu.test(name)) {
     return "database";
   }
-  if (data.searchResults || /search/iu.test(name)) {
+  if (Boolean(data.searchResults) || /search/iu.test(name)) {
     return "search";
   }
   return (
@@ -255,6 +252,9 @@ function SearchResults(props: { hits: Hit[] }): JSX.Element {
   );
 }
 
+const copyLabel = (): string =>
+  uiText("copyBlock", { name: uiText("runOutput") });
+
 /** Tool-specific views are derived only after expansion. Keep raw results available for copying. */
 export function ToolResult(props: {
   tool: ToolBlock;
@@ -278,7 +278,7 @@ export function ToolResult(props: {
       raw !== undefined &&
       raw !== "" &&
       raw.length <= 64_000 &&
-      /^\s*[\[{]/u.test(raw)
+      /^\s*[[{]/u.test(raw)
     ) {
       try {
         const parsed: unknown = JSON.parse(raw);
@@ -318,9 +318,7 @@ export function ToolResult(props: {
   const query = (): string | undefined =>
     string(input().query) ?? string(input().searchQuery);
   const url = (): string | undefined => webUrl(input().url);
-  const copyLabel = (): string =>
-    uiText("copyBlock", { name: uiText("runOutput") });
-  const structured = (): Hit[] | Table | undefined => table() || hits();
+  const structured = (): Hit[] | Table | undefined => table() ?? hits();
   return (
     <>
       <If when={props.tool.images?.length && url()}>

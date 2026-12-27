@@ -301,9 +301,9 @@ export function MemberRun(props: {
     setTimeout(() => refs.get(step.id)?.reveal({ vertical: "nearest" }), 0);
   }
 
-  function selectKind(blocks: Iterable<string>): void {
-    const ids = [...blocks];
-    if (!ids.length) {
+  function selectKind(messageBlocks: Iterable<string>): void {
+    const ids = [...messageBlocks];
+    if (ids.length === 0) {
       return;
     }
     const current = ids.indexOf(selected());
@@ -523,7 +523,7 @@ export function MemberRun(props: {
           <Each of={visible()} key={(block) => block.id}>
             {(block, index) => (
               <View
-                ref={(ref) => {
+                ref={(ref: ViewRef | null) => {
                   if (ref) {
                     refs.set(block().id, ref);
                   } else {
@@ -564,7 +564,7 @@ export function MemberRun(props: {
               </Selectable>
             )}
           </If>
-          <If when={!visible().length && (failure() ?? "") === ""}>
+          <If when={visible().length === 0 && (failure() ?? "") === ""}>
             <If
               when={
                 !!target &&

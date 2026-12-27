@@ -11,6 +11,8 @@ import { type JSX, windowSize } from "nsh";
 /** A run's panel on a desktop-wide window; narrower windows leave a margin around it. */
 const runPanelWidth = 960;
 
+const desktop = (): boolean => windowSize().width >= 1200;
+
 export function RunPanel(props: {
   /** The dialog's name; shown only in a phone's page header. */
   title: string;
@@ -19,7 +21,6 @@ export function RunPanel(props: {
   children: JSX.Element;
   onClose: () => void;
 }): JSX.Element {
-  const desktop = (): boolean => windowSize().width >= 1200;
   return (
     <Modal
       title={props.title}

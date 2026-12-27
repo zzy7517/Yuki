@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import type { RunBlock, ToolBlock } from "@yuki/client-contracts";
 import { shapeOf } from "@yuki/client-contracts/tool-shape";
 import { uiText } from "../../../i18n";
@@ -46,12 +47,11 @@ const cut = (text: string): string => {
 };
 
 function field(input: unknown, keys: string[]): string | undefined {
-  if (!input || typeof input !== "object") {
+  if (!isRecord(input)) {
     return undefined;
   }
-  const fields = input as Record<string, unknown>;
   for (const key of keys) {
-    const value = fields[key];
+    const value = input[key];
     if (typeof value === "string" && value.trim()) {
       return value;
     }
@@ -59,17 +59,15 @@ function field(input: unknown, keys: string[]): string | undefined {
   return undefined;
 }
 
+const say = (verb: Verb, object: string): { verb: string; object: string } => ({
+  verb: uiText(verb),
+  object,
+});
+
 /** A call as a verb and its object; a call nothing is known of keeps its own name as both. */
 export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   const shape = shapeOf(tool);
   const input = tool.input;
-  const say = (
-    verb: Verb,
-    object: string,
-  ): { verb: string; object: string } => ({
-    verb: uiText(verb),
-    object,
-  });
   if (shape.kind === "command") {
     return say("toolRan", cut(shape.command));
   }
@@ -320,7 +318,7 @@ export function callsLine(blocks: readonly RunBlock[]): string | undefined {
       lines.push(text);
     }
   }
-  if (!lines.length) {
+  if (lines.length === 0) {
     return undefined;
   }
   const parts = more ? [...lines, uiText("toolMore", { count: more })] : lines;

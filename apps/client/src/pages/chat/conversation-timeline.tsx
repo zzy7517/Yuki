@@ -439,7 +439,7 @@ export function ConversationTimeline(
   const selected = (): MessageView | undefined => {
     const id = reading();
     return id !== undefined && id !== "" && accessible()
-      ? rows().find((row) => row.id === id && row.kind === "task_draft")
+      ? rows().find((entry) => entry.id === id && entry.kind === "task_draft")
       : undefined;
   };
   const actions = new Map<string, () => void>();
@@ -490,7 +490,8 @@ export function ConversationTimeline(
       if (!position) {
         return;
       }
-      const id = currentRows[position.index]?.id;
+      const id =
+        position.index < 0 ? undefined : currentRows.at(position.index)?.id;
       if (id !== undefined && id !== "" && reading() === message.id) {
         top = { id, offset: position.offset };
       }
@@ -504,11 +505,11 @@ export function ConversationTimeline(
       return;
     }
     // The row, whether still a draft or by now the task's card: focus goes back to its action.
-    const current = rows().find((row) => row.id === draft);
+    const current = rows().find((entry) => entry.id === draft);
     reading.set(undefined);
     if (top) {
       const { id, offset } = top;
-      const index = rows().findIndex((row) => row.id === id);
+      const index = rows().findIndex((entry) => entry.id === id);
       if (index >= 0) {
         stopFollowingEnd();
         transcriptList?.scrollToIndex({
@@ -528,7 +529,7 @@ export function ConversationTimeline(
         focus();
         return;
       }
-      const index = rows().findIndex((row) => row.id === current.id);
+      const index = rows().findIndex((entry) => entry.id === current.id);
       if (index < 0) {
         timelineFocus?.focus();
         return;
@@ -559,8 +560,8 @@ export function ConversationTimeline(
       loaded() && accessible() && props.noCachedMessages !== true ? rows() : [],
     reading: () => (sticking() && !detached() ? undefined : firstVisibleId()),
     jump: (id) => {
-      const index = rows().findIndex((row) => row.id === id);
-      if (index < 0 || !transcriptList) {
+      const index = rows().findIndex((entry) => entry.id === id);
+      if (index === -1 || !transcriptList) {
         return;
       }
       clearTapHold();
@@ -599,9 +600,9 @@ export function ConversationTimeline(
   const searchQuery = signal("");
   const searchHitIndex = signal(-1);
   const searchFocusSignal = signal(0);
-  const searchResults = computed(() => {
+  const searchResults = computed<ReturnType<typeof searchTimelineRows>>(() => {
     if (!searchOpen()) {
-      return { query: "", hits: [] as TimelineSearchHit[] };
+      return { query: "", hits: [] };
     }
     return searchTimelineRows(rows(), searchQuery(), props.messages);
   });
@@ -746,7 +747,7 @@ export function ConversationTimeline(
     untracked(async () => {
       const resolveRowId = (targetId: string): string =>
         props.messages.foldedTo?.get(targetId) ?? targetId;
-      if (!rows().some((row) => row.id === resolveRowId(id))) {
+      if (!rows().some((entry) => entry.id === resolveRowId(id))) {
         await navigation()?.locate(id);
       }
       queueMicrotask(() => {
@@ -756,7 +757,7 @@ export function ConversationTimeline(
         locating = undefined;
         locatingSignal.set(undefined);
         const resolved = resolveRowId(id);
-        const index = rows().findIndex((row) => row.id === resolved);
+        const index = rows().findIndex((entry) => entry.id === resolved);
         if (index >= 0) {
           stopFollowingEnd();
           props.onAtEnd?.(false);
@@ -795,7 +796,8 @@ export function ConversationTimeline(
       if (!position || turn !== measurement || disposed) {
         return;
       }
-      const topRow = currentRows[position.index];
+      const topRow =
+        position.index < 0 ? undefined : currentRows.at(position.index);
       if (!topRow) {
         return;
       }
@@ -829,7 +831,7 @@ export function ConversationTimeline(
     if (atEnd && !detached()) {
       setChatScrollMemory(scope, { atEnd: true });
       if (cache?.read(id)?.position) {
-        cache.rememberPosition(id, undefined);
+        cache.rememberPosition(id);
       }
       return;
     }
@@ -877,8 +879,8 @@ export function ConversationTimeline(
     if (!place || disposed || (locating !== undefined && locating !== "")) {
       return;
     }
-    const index = rows().findIndex((row) => row.id === place.id);
-    if (index < 0) {
+    const index = rows().findIndex((entry) => entry.id === place.id);
+    if (index === -1) {
       return;
     }
     transcriptList?.scrollToIndex({
@@ -941,7 +943,7 @@ export function ConversationTimeline(
         ? (props.messages.foldedTo?.get(rawAnchor) ?? rawAnchor)
         : undefined;
     return computeNearViewportIds({
-      rowIds: rows().map((row) => row.id),
+      rowIds: rows().map((entry) => entry.id),
       visibleIds: visibleRowIds(),
       fallbackAll: viewabilityFallback(),
       anchorId,
@@ -951,6 +953,33 @@ export function ConversationTimeline(
     const near = nearViewportIds();
     return near === null || near.has(messageId);
   };
+  function loadError(): Parameters<typeof EmptyState>[0]["error"] {
+    if (props.noCachedMessages !== true && load.failure() === "missing") {
+      return {
+        title: uiText("conversationCannotOpen"),
+        description: uiText("conversationCannotOpenHint"),
+        actions: props.onAccessLost
+          ? [
+              {
+                label: uiText("back"),
+                icon: "arrowLeft",
+                onPress: props.onAccessLost,
+              },
+            ]
+          : undefined,
+      };
+    }
+    const offline =
+      props.noCachedMessages === true || load.failure() === "offline";
+    return {
+      title: uiText(
+        offline ? "lostTheConnectionToTheHost" : "conversationDidNotLoad",
+      ),
+      description: offline ? uiText("agentsKeepRunningOnTheHost") : load.why(),
+      retry: load.retry,
+      retrying: load.retrying(),
+    };
+  }
   function handleKeyDown(event: KeyEvent): void {
     if (!SCROLL_KEYS.has(event.key)) {
       holdTapFollow();
@@ -969,35 +998,7 @@ export function ConversationTimeline(
               style={{ ...grow, overflow: "hidden" }}
             />
           }
-          error={
-            props.noCachedMessages !== true && load.failure() === "missing"
-              ? {
-                  title: uiText("conversationCannotOpen"),
-                  description: uiText("conversationCannotOpenHint"),
-                  actions: props.onAccessLost
-                    ? [
-                        {
-                          label: uiText("back"),
-                          icon: "arrowLeft",
-                          onPress: props.onAccessLost,
-                        },
-                      ]
-                    : undefined,
-                }
-              : props.noCachedMessages === true || load.failure() === "offline"
-                ? {
-                    title: uiText("lostTheConnectionToTheHost"),
-                    description: uiText("agentsKeepRunningOnTheHost"),
-                    retry: load.retry,
-                    retrying: load.retrying(),
-                  }
-                : {
-                    title: uiText("conversationDidNotLoad"),
-                    description: load.why(),
-                    retry: load.retry,
-                    retrying: load.retrying(),
-                  }
-          }
+          error={loadError()}
           empty={{ title: uiText("noMessagesYet") }}
         />
       }
@@ -1156,19 +1157,22 @@ export function ConversationTimeline(
                   </If>
                 </>
               )}
-              empty={() =>
-                props.readOnly === true ? (
-                  <EmptyState
-                    size="page"
-                    width="wide"
-                    status="empty"
-                    loading={null}
-                    error={null}
-                    empty={{
-                      title: props.emptyTitle ?? uiText("noMessagesYet"),
-                    }}
-                  />
-                ) : props.captain !== true && (greetingOf() ?? "") !== "" ? (
+              empty={() => {
+                if (props.readOnly === true) {
+                  return (
+                    <EmptyState
+                      size="page"
+                      width="wide"
+                      status="empty"
+                      loading={null}
+                      error={null}
+                      empty={{
+                        title: props.emptyTitle ?? uiText("noMessagesYet"),
+                      }}
+                    />
+                  );
+                }
+                return props.captain !== true && (greetingOf() ?? "") !== "" ? (
                   <ChatGreeting
                     agentId={greetingOf()!}
                     globalLeader={props.globalLeader}
@@ -1193,11 +1197,11 @@ export function ConversationTimeline(
                           }
                     }
                   />
-                )
-              }
+                );
+              }}
             >
               {(message) => {
-                const row = (
+                const entry = (
                   <If
                     when={!isSystemNotice(message())}
                     else={<SystemNotice item={message()} phone={phone()} />}
@@ -1273,9 +1277,15 @@ export function ConversationTimeline(
                   </If>
                 );
                 return onWindows ? (
-                  <View onWheel={glide.onWheel}>{row}</View>
+                  <View
+                    onWheel={(event) => {
+                      glide.onWheel(event);
+                    }}
+                  >
+                    {entry}
+                  </View>
                 ) : (
-                  row
+                  entry
                 );
               }}
             </List>

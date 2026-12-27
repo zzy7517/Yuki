@@ -72,6 +72,7 @@ import {
   NoMatchingChanges,
 } from "./workspace-change-categories";
 import { DiffLine } from "./workspace-diff";
+import { reviewContext } from "./workspace-review-context";
 import {
   changeRows,
   fileKeyOf,
@@ -127,8 +128,8 @@ function sameChangeList(
     return false;
   }
   for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
+    const left = a.at(i);
+    const right = b.at(i);
     if (!left || !right || !sameChangeItem(left, right)) {
       return false;
     }
@@ -235,6 +236,7 @@ export function CenterChangesTabView(props: {
   );
 
   let alive = true;
+  const isAlive = (): boolean => alive;
   let generation = 0;
   let activeWorkers = 0;
   const inFlight = new Set<string>();
@@ -405,12 +407,12 @@ export function CenterChangesTabView(props: {
       return;
     }
     for (let at = 0; at < list.length; at += DIFF_BATCH_SIZE) {
-      if (gen !== generation || !alive) {
+      if (gen !== generation || !isAlive()) {
         return;
       }
       // Another filter may already have requested a later chunk while this batch waited.
       const chunk = list.slice(at, at + DIFF_BATCH_SIZE).filter(needsDiff);
-      if (!chunk.length) {
+      if (chunk.length === 0) {
         continue;
       }
       const keys = chunk.map(fileKeyOf);
@@ -430,7 +432,7 @@ export function CenterChangesTabView(props: {
             ? { committed: committedSnapshot }
             : {}),
         });
-        if (gen !== generation || !alive) {
+        if (gen !== generation || !isAlive()) {
           return;
         }
         const returned = reply.results ?? {};
@@ -476,7 +478,7 @@ export function CenterChangesTabView(props: {
           enqueueDiff(item, gen, committedSnapshot);
         }
       } catch (error) {
-        if (gen !== generation || !alive) {
+        if (gen !== generation || !isAlive()) {
           return;
         }
         for (const key of keys) {
@@ -526,7 +528,7 @@ export function CenterChangesTabView(props: {
         "status",
         props.tab.target,
       );
-      if (gen !== generation || !alive || !Array.isArray(fresh?.changes)) {
+      if (gen !== generation || !alive || !Array.isArray(fresh.changes)) {
         return;
       }
       setWorkspaceStatusSnapshot(host, address, props.tab.target, fresh);
@@ -593,7 +595,7 @@ export function CenterChangesTabView(props: {
       if (gen !== generation || !alive) {
         return;
       }
-      if (!Array.isArray(answer?.changes)) {
+      if (!Array.isArray(answer.changes)) {
         throw new Error(uiText("workspaceFailed"));
       }
       if (!canUseCached) {
@@ -891,12 +893,13 @@ export function CenterChangesTabView(props: {
     const base = uiText(
       isCommitted() ? "workspaceBranchChanges" : "workspaceWorking",
     );
+    const comparison = isCommitted() ? baseline() : undefined;
     const parts = [
       ...(props.tab.repoLabel !== undefined && props.tab.repoLabel !== ""
         ? [props.tab.repoLabel]
         : []),
       base,
-      ...(isCommitted() && (baseline() ?? "") !== "" ? [baseline()!] : []),
+      ...(comparison !== undefined && comparison !== "" ? [comparison] : []),
     ];
     return parts.join(" · ");
   };
@@ -974,13 +977,7 @@ export function CenterChangesTabView(props: {
             slot="changes.toolbar"
             compact
             tone="plain"
-            context={() => ({
-              ...((taskId() ?? "") !== "" ? { taskId: taskId()! } : {}),
-              ...((directoryId() ?? "") !== ""
-                ? { directoryId: directoryId()! }
-                : {}),
-              ...((snapshot() ?? "") !== "" ? { committed: snapshot()! } : {}),
-            })}
+            context={() => reviewContext(taskId(), directoryId(), snapshot())}
             onResult={(result) => {
               if (isCodeReviewReport(result.data)) {
                 rememberReviewReport(host, result.data);

@@ -396,7 +396,7 @@ export function createChatCache(address: HostAddress) {
         streaming ? "streaming" : wasStreaming ? "settled" : "idle",
       );
     },
-    rememberPosition(id: string, position: ReadingPosition | undefined): void {
+    rememberPosition(id: string, position?: ReadingPosition): void {
       update(id, { position }, "idle");
     },
   };

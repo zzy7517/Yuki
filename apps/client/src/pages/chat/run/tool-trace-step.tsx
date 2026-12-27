@@ -96,13 +96,7 @@ export function ToolCallCard(props: {
           <If when={hasPayload()}>
             <ToolPayload tool={props.tool} />
           </If>
-          <If
-            when={
-              !hasPayload() &&
-              (props.tool.images?.length === undefined ||
-                !Boolean(props.tool.images?.length))
-            }
-          >
+          <If when={!hasPayload() && (props.tool.images?.length ?? 0) === 0}>
             <Label variant="caption" tone="muted">
               {uiText("noRunDetails")}
             </Label>
@@ -134,16 +128,24 @@ function ToolTraceStep(props: {
     [title().name, title().detail].filter(Boolean).join(" · ");
   const running = (): boolean => props.tool.status === "running";
   const failed = (): boolean => props.tool.status === "failed";
-  const status = (): string =>
-    uiText(
-      running()
-        ? props.compact === true
-          ? "inProgress"
-          : "running"
-        : failed()
-          ? "failed"
-          : "done",
-    );
+  const status = (): string => {
+    if (running()) {
+      return uiText(props.compact === true ? "inProgress" : "running");
+    }
+    return uiText(failed() ? "failed" : "done");
+  };
+  const resolveMinHeight = (): number => {
+    if (touchScreen) {
+      return control.touch;
+    }
+    return props.compact === true ? control.md : space[40];
+  };
+  const resolveBackgroundColor = (): string | undefined => {
+    if (props.selected === true) {
+      return c().selected;
+    }
+    return props.compact === true ? undefined : c().surface;
+  };
   return (
     <View
       role={props.onToggle ? "button" : undefined}
@@ -163,20 +165,11 @@ function ToolTraceStep(props: {
       focusVisibleStyle={props.onToggle ? focusRing(c(), "inset") : undefined}
       style={{
         ...row,
-        minHeight: touchScreen
-          ? control.touch
-          : props.compact === true
-            ? control.md
-            : space[40],
+        minHeight: resolveMinHeight(),
         paddingHorizontal: props.compact === true ? space[4] : space[12],
         gap: space[8],
         cursor: props.onToggle ? "pointer" : "default",
-        backgroundColor:
-          props.selected === true
-            ? c().selected
-            : props.compact === true
-              ? undefined
-              : c().surface,
+        backgroundColor: resolveBackgroundColor(),
       }}
     >
       <View style={{ width: icon.sm }}>

@@ -297,7 +297,7 @@ export function CenterFileTabView(props: {
   const displayPath = (): string => {
     const at = state.opened();
     const base = joinDisplayPath(resolvedRoot(), props.tab.path);
-    return at?.from !== undefined && at?.from !== null && at?.from !== ""
+    return at?.from !== undefined && at.from !== null && at.from !== ""
       ? `${at.from} → ${base}`
       : base;
   };
@@ -426,9 +426,7 @@ export function CenterFileTabView(props: {
       <If when={isDiff()}>
         <WorkspaceAnnotationBox state={state} />
       </If>
-      <Each of={state.file() ? [state.visit()] : []}>
-        {() => <WorkspaceEditor state={state} active={props.active} />}
-      </Each>
+      <WorkspaceEditor state={state} active={props.active} />
     </View>
   );
 }

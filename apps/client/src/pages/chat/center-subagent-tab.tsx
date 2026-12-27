@@ -453,12 +453,12 @@ export function CenterSubagentTabView(props: {
   const liveSteps = computed(() => {
     const target = streamTarget();
     if (target === undefined || target === "") {
-      return undefined;
+      return;
     }
     const committed = host.section<NativeChildStep[]>(target, "committed");
     const tail = host.section<NativeChildStep[]>(target, "tail");
     if (committed === undefined && tail === undefined) {
-      return undefined;
+      return;
     }
     return [...(committed ?? []), ...(tail ?? [])];
   });
@@ -487,7 +487,7 @@ export function CenterSubagentTabView(props: {
   const child = computed<NativeChildView | undefined>(() => {
     const item = rawChild();
     if (!item) {
-      return undefined;
+      return;
     }
     const parentRunning =
       currentMeta()?.live === false ? false : sessionCore()?.running;
@@ -527,7 +527,7 @@ export function CenterSubagentTabView(props: {
   const parentChild = computed(() => {
     const parentId = child()?.parentId;
     if (parentId === undefined || parentId === "") {
-      return undefined;
+      return;
     }
     return sessionChildren().find((item) => item.id === parentId);
   });

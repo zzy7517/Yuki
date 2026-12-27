@@ -161,7 +161,7 @@ export function ContextTasks(props: {
       (task) =>
         task.archivedAt === undefined ||
         task.archivedAt === null ||
-        !Boolean(task.archivedAt),
+        (task.archivedAt ?? 0) === 0,
     ),
   );
   const open = computed(() =>
@@ -182,7 +182,7 @@ export function ContextTasks(props: {
         task,
         rank: progressOrder.indexOf(task.status),
         at:
-          task.subtasks?.total !== undefined && Boolean(task.subtasks?.total)
+          (task.subtasks?.total ?? 0) !== 0
             ? latestChange(task, tasks)
             : task.updatedAt,
       }))
@@ -702,10 +702,10 @@ function TaskRow(props: {
           </If>
         </View>
       </View>
-      <If when={props.progress !== true && !Boolean(task().subtasks?.total)}>
+      <If when={props.progress !== true && (task().subtasks?.total ?? 0) === 0}>
         <PanelRate task={task()} />
       </If>
-      <If when={props.progress && !Boolean(task().subtasks?.total)}>
+      <If when={props.progress === true && (task().subtasks?.total ?? 0) === 0}>
         <TaskStatus task={task()} />
       </If>
       <If when={task().subtasks?.total}>
@@ -720,7 +720,7 @@ function TaskRow(props: {
           />
         )}
       </If>
-      <If when={props.progress !== true && !Boolean(task().subtasks?.total)}>
+      <If when={props.progress !== true && (task().subtasks?.total ?? 0) === 0}>
         <If when={waitingFor()}>
           {(wait) => (
             <View

@@ -71,12 +71,20 @@ export function ArtifactViewer(props: ArtifactViewerProps): JSX.Element {
   const sharing = signal<string | undefined>();
   const inspector = signal<"closed" | "open" | "changed">("closed");
   const sourceText = signal<string | undefined>();
-  const copyText = (): string | undefined =>
-    s.mode() === "source"
-      ? sourceText()
-      : s.textData()?.binary === true
-        ? undefined
-        : s.textData()?.text;
+  const copyText = (): string | undefined => {
+    if (s.mode() === "source") {
+      return sourceText();
+    }
+    return s.textData()?.binary === true ? undefined : s.textData()?.text;
+  };
+  async function copyArtifact(): Promise<void> {
+    try {
+      await Clipboard.writeText(copyText() ?? "");
+      showToast({ title: uiText("copied") });
+    } catch {
+      // A denied clipboard write must not show the success toast.
+    }
+  }
   const canInspect = (): boolean =>
     s.kind() === "html" &&
     s.host.can("artifacts.storage") &&
@@ -253,13 +261,7 @@ export function ArtifactViewer(props: ArtifactViewerProps): JSX.Element {
               <If when={copyText() !== undefined}>
                 <ActionItem
                   label={uiText("artifactCopy")}
-                  onSelect={() => {
-                    void Clipboard.writeText(copyText() ?? "")
-                      .then(() => {
-                        showToast({ title: uiText("copied") });
-                      })
-                      .catch(() => {});
-                  }}
+                  onSelect={() => void copyArtifact()}
                 />
               </If>
               <If when={canSaveFiles()}>

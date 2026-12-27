@@ -60,17 +60,19 @@ export function AgentPlan(props: {
           const status = () => statuses[step().status];
           const active = (): boolean => step().status === "in_progress";
           const busy = signal(false);
-          function stop(): void {
+          async function stop(): Promise<void> {
             if (busy() || !active()) {
               return;
             }
             const args = { session: props.session, taskId: step().id };
             busy.set(true);
-            void host
-              .action(() => host.call("sessions", "stopTask", args))
-              .finally(() => {
-                busy.set(false);
+            try {
+              await host.action(async () => {
+                await host.call("sessions", "stopTask", args);
               });
+            } finally {
+              busy.set(false);
+            }
           }
           return (
             <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
@@ -104,7 +106,7 @@ export function AgentPlan(props: {
                   labelVariant="caption"
                   disabled={!online()}
                   busy={busy()}
-                  onPress={stop}
+                  onPress={() => void stop()}
                 />
               </If>
             </View>

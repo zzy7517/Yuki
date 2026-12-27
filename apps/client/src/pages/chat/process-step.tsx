@@ -53,6 +53,8 @@ export function ProcessStep(props: { value: RunBlock }): JSX.Element {
   );
 }
 
+const label = (): string => uiText("runThinking");
+
 /** Private reasoning stays folded even when the reader opens the work log. */
 function Thought(props: { id: string; text: string }): JSX.Element {
   const c = colors();
@@ -61,7 +63,6 @@ function Thought(props: { id: string; text: string }): JSX.Element {
   const setOpen = (next: boolean): void => {
     opened.set(next ? props.id : undefined);
   };
-  const label = (): string => uiText("runThinking");
   return (
     <View>
       <Disclosure.Root open={open} onOpenChange={setOpen}>

@@ -42,7 +42,7 @@ export function taskRoots(
     return parent &&
       (parent.archivedAt === undefined ||
         parent.archivedAt === null ||
-        !Boolean(parent.archivedAt))
+        (parent.archivedAt ?? 0) === 0)
       ? parent
       : undefined;
   };
@@ -95,8 +95,7 @@ export function latestChange(
 export function needingYou(task: BoardTaskView, all: BoardTaskView[]): number {
   return descendants(task, all).filter(
     (child) =>
-      (child.subtasks?.total === undefined ||
-        !Boolean(child.subtasks?.total)) &&
+      (child.subtasks?.total ?? 0) === 0 &&
       (child.status === "in_review" || child.status === "blocked"),
   ).length;
 }
@@ -122,7 +121,9 @@ export function treeRows(
       children.length > 0 && parentOpen(task.id, revealed.has(task.id));
     rows.push({ task, depth, parent: children.length > 0, open });
     if (open) {
-      for (const child of children) visit(child, depth + 1);
+      for (const child of children) {
+        visit(child, depth + 1);
+      }
     }
   };
   for (const task of roots) {

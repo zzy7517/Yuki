@@ -155,14 +155,15 @@ export function createConversationState(props: {
     props.access?.kind === "snapshot"
       ? undefined
       : getChatScrollMemory(chatViewScope(origin, props.id));
+  const rememberedPosition =
+    initialMemory &&
+    !initialMemory.atEnd &&
+    initialMemory.anchorId !== undefined &&
+    initialMemory.anchorId !== ""
+      ? { id: initialMemory.anchorId, offset: initialMemory.offset ?? 0 }
+      : undefined;
   const restore = signal(
-    initialMemory
-      ? !initialMemory.atEnd &&
-        initialMemory.anchorId !== undefined &&
-        initialMemory.anchorId !== ""
-        ? { id: initialMemory.anchorId, offset: initialMemory.offset ?? 0 }
-        : undefined
-      : cached()?.position,
+    initialMemory ? rememberedPosition : cached()?.position,
   );
   let savedTimeline: TimelineSection | undefined;
   effect(() => {
@@ -185,7 +186,7 @@ export function createConversationState(props: {
       live.messages.at(-1)!.seq < last.seq
     ) {
       // A rewind can invalidate both the loaded history and a pending request.
-      if (untracked(older).length || untracked(paging)) {
+      if (untracked(older).length > 0 || untracked(paging)) {
         forgetOlder();
       }
       return;
@@ -222,7 +223,11 @@ export function createConversationState(props: {
     const prefix = [...prior, ...previous.messages].filter(
       (row) => row.seq < first.seq,
     );
-    if (props.access?.kind === "task" && !prior.length && prefix.length) {
+    if (
+      props.access?.kind === "task" &&
+      prior.length === 0 &&
+      prefix.length > 0
+    ) {
       hasOlder.set(previous.hasMore);
     }
     if (untracked(atEnd) && prefix.length > 80 && !untracked(paging)) {
@@ -317,22 +322,22 @@ export function createConversationState(props: {
       const current = info();
       if (
         current?.stewardId !== undefined &&
-        current?.stewardId !== null &&
-        current?.stewardId !== "" &&
+        current.stewardId !== null &&
+        current.stewardId !== "" &&
         draftRef.workspaceTask
       ) {
         draftRef.workspaceTask.agentId = current.stewardId;
       }
       if (
         current?.stewardId !== undefined &&
-        current?.stewardId !== null &&
-        current?.stewardId !== "" &&
+        current.stewardId !== null &&
+        current.stewardId !== "" &&
         legacyWorkspace
       ) {
         legacyWorkspace.session.agentId = current.stewardId;
       }
       if (
-        (current?.lastSeq !== undefined && Boolean(current?.lastSeq)) ||
+        (current?.lastSeq !== undefined && Boolean(current.lastSeq)) ||
         timeline()?.messages.some((row) => row.author === "user") === true ||
         host.conversation(props.id)
       ) {
@@ -529,11 +534,11 @@ export function createConversationState(props: {
     }
     const kind = info()?.kind ?? summary()?.kind;
     const memberViews = members();
-    if (!kind || !memberViews.length || !outbox.ready()) {
+    if (!kind || memberViews.length === 0 || !outbox.ready()) {
       return;
     }
     const unplaced = outbox.outgoing().filter((item) => !item.waitsFor);
-    if (!unplaced.length) {
+    if (unplaced.length === 0) {
       return;
     }
     untracked(() =>
@@ -572,7 +577,7 @@ export function createConversationState(props: {
           }
         }
       : undefined,
-    onDiscard: () => {
+    onDiscard: (): void => {
       discardOutgoing(outbox, host, props.id, id);
     },
   });
@@ -751,19 +756,20 @@ export function createConversationState(props: {
         !page.messages.some((row) => row.id === id)
       ) {
         // Older hosts ignore the new cursor. Keep their sequential lookup working.
-        if (page.hasNewer === undefined) {
-          paging.set(false);
-          while (
-            generation === generationAtStart &&
-            props.id === conversationId &&
-            (hasOlder() ?? timeline()?.hasMore) === true &&
-            !messages().some((row) => row.id === id)
-          ) {
-            const first = messages()[0]?.id;
-            await history();
-            if (messages()[0]?.id === first) {
-              break;
-            }
+        if (page.hasNewer !== undefined) {
+          return;
+        }
+        paging.set(false);
+        while (
+          generation === generationAtStart &&
+          props.id === conversationId &&
+          (hasOlder() ?? timeline()?.hasMore) === true &&
+          !messages().some((row) => row.id === id)
+        ) {
+          const first = messages()[0]?.id;
+          await history();
+          if (messages()[0]?.id === first) {
+            break;
           }
         }
         return;
@@ -800,7 +806,7 @@ export function createConversationState(props: {
     ) {
       return;
     }
-    if (props.access?.kind !== "task" || detached() || !older().length) {
+    if (props.access?.kind !== "task" || detached() || older().length === 0) {
       return live;
     }
     const rows = [...older().slice(-previewSize), ...live.messages];
@@ -844,7 +850,7 @@ export function createConversationState(props: {
   });
   // New sends always return to the live tail and supersede any pending scroll restore.
   effect(() => {
-    if (!sending().length) {
+    if (sending().length === 0) {
       return;
     }
     if (detached()) {

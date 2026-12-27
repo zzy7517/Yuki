@@ -203,15 +203,15 @@ export function CenterAddMenu(props: {
     const task = host.tasks().find((one) => one.id === taskId);
     if (
       task?.machineId !== undefined &&
-      task?.machineId !== null &&
-      task?.machineId !== ""
+      task.machineId !== null &&
+      task.machineId !== ""
     ) {
       return task.machineId;
     }
     const project =
       task?.projectId !== undefined &&
-      task?.projectId !== null &&
-      task?.projectId !== ""
+      task.projectId !== null &&
+      task.projectId !== ""
         ? host.projects().find((one) => one.id === task.projectId)
         : undefined;
     return project?.machineId ?? undefined;
@@ -221,7 +221,7 @@ export function CenterAddMenu(props: {
     const target = props.target();
     if (
       target?.taskId === undefined ||
-      target?.taskId === "" ||
+      target.taskId === "" ||
       !canFreeChat() ||
       creating()
     ) {

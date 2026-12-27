@@ -257,15 +257,27 @@ export function ConversationPanel(props: {
     return undefined;
   };
   const hasMiddle = (): boolean =>
-    Boolean(
-      (props.global ?? false) ||
-        (props.captain ?? false) ||
-        currentTab() !== undefined,
-    );
+    props.global === true ||
+    props.captain === true ||
+    currentTab() !== undefined;
   const showTaskTools = (): boolean => !byItem() || currentTab() === "Tasks";
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
+  async function saveModel(): Promise<void> {
+    if (savingModel() || model() === "") {
+      return;
+    }
+    savingModel.set(true);
+    try {
+      await host.action(async () => {
+        await host.call("captain", "setModel", { model: model() });
+        model.set("");
+      });
+    } finally {
+      savingModel.set(false);
+    }
+  }
   const phone = (): boolean => props.layout === "phone";
   /** On small screens the close button sits beside the tabs. */
   const docked = (): boolean => props.drawer;
@@ -278,8 +290,12 @@ export function ConversationPanel(props: {
     waitingProposals(host, props.id);
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
-  const asks = (): InteractionView[] =>
-    props.captain === true ? [] : features.pending() ? questions() : [];
+  const asks = (): InteractionView[] => {
+    if (props.captain === true) {
+      return [];
+    }
+    return features.pending() ? questions() : [];
+  };
   /** What waits for the user here, as the status line counts it and the bottom lists it. */
   const waiting = (): number =>
     byItem() ? 0 : asks().length + proposals().length;
@@ -479,22 +495,7 @@ export function ConversationPanel(props: {
                       tone="primary"
                       disabled={!model()}
                       busy={savingModel()}
-                      onPress={() => {
-                        if (savingModel() || !model()) {
-                          return;
-                        }
-                        savingModel.set(true);
-                        void host
-                          .action(async () => {
-                            await host.call("captain", "setModel", {
-                              model: model(),
-                            });
-                            model.set("");
-                          })
-                          .finally(() => {
-                            savingModel.set(false);
-                          });
-                      }}
+                      onPress={() => void saveModel()}
                     />
                   </View>
                   <Label variant="caption" tone="muted">
@@ -506,7 +507,9 @@ export function ConversationPanel(props: {
           </If>
           <If
             when={
-              props.global && props.covered !== true && features.marketWatch()
+              props.global === true &&
+              props.covered !== true &&
+              features.marketWatch()
             }
           >
             <LeaderMarket layout={props.layout} />

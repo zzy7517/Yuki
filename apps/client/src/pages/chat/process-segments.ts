@@ -125,7 +125,7 @@ export function processFoldKeys(pieces: readonly RunFlowPiece[]): number[][] {
         start = false;
       }
     }
-    if (!keys.length) {
+    if (keys.length === 0) {
       keys.push(ordinal++);
     } // live, before the first step
     return keys;
@@ -203,7 +203,7 @@ export function runFlowPieces(
         segment: { id: `note-${step.id}`, note: step.text, steps: [] },
       });
     }
-    if (group.steps.length || live) {
+    if (group.steps.length > 0 || live) {
       pieces.push({ type: "segment", segment: group });
     }
   };

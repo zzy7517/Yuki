@@ -159,6 +159,7 @@ export function CenterBrowserTabView(props: {
     | { postMessage: (raw: string) => void; dispose: () => void }
     | undefined;
   let disposed = false;
+  const isDisposed = (): boolean => disposed;
   let currentViewerId: string | undefined;
   let lastFrameViewerId: string | undefined;
   let attachSeq = 0;
@@ -246,9 +247,9 @@ export function CenterBrowserTabView(props: {
       .catch(() => {
         // A host without discovery still shows the current node.
       });
-    return (): void => {
+    cleanup((): void => {
       stale = true;
-    };
+    });
   });
 
   const blockingState = () => {
@@ -272,7 +273,7 @@ export function CenterBrowserTabView(props: {
         status: "error" as const,
         title: uiText("browserFailed"),
         description: err,
-        retry: () => {
+        retry: (): void => {
           problem.set("");
         },
       };
@@ -768,7 +769,10 @@ export function CenterBrowserTabView(props: {
         }
       } catch (error) {
         logProblem(error);
-        if (!disposed && (event.kind !== "mouse" || event.action === "down")) {
+        if (
+          !isDisposed() &&
+          (event.kind !== "mouse" || event.action === "down")
+        ) {
           props.controller.banner.set(browserProblem(error));
         }
       }

@@ -93,7 +93,7 @@ export function MemberContext(props: {
     return props.session || undefined;
   });
   const usage = useContextUsage(() => props.session || undefined);
-  const open = signal<Record<string, boolean>>({});
+  const open = signal<Partial<Record<string, boolean>>>({});
   const copied = signal("");
   const sourcesState = signal<SourcesState>("idle");
   const queryingRuntime = signal(false);
@@ -117,8 +117,7 @@ export function MemberContext(props: {
     target()
       ? host.section<SessionLiveFactsView | null>(target(), "liveFacts")
       : undefined;
-  const prompt = (): ViewDiagnostics | undefined =>
-    section("prompt") as ViewDiagnostics | undefined;
+  const prompt = (): ViewDiagnostics | undefined => section("prompt");
 
   const canBreakdown = (): boolean =>
     Boolean(props.session && host.can("sessions.breakdown"));

@@ -225,7 +225,7 @@ export function neighborTabId(
   closingId: string,
 ): string {
   const index = tabs.findIndex((one) => one.id === closingId);
-  if (index < 0) {
+  if (index === -1) {
     return MAIN_TAB_ID;
   }
   return tabs[index + 1]?.id ?? tabs[index - 1]?.id ?? MAIN_TAB_ID;
@@ -788,6 +788,7 @@ export function createCenterTabsController(
     // Backfill rootPath onto any open tabs for this target that opened before status arrived.
     const current = record.tabs();
     let changed = false;
+    const hasChanged = (): boolean => changed;
     const updated = current.map((tab) => {
       if (
         (tab.kind === "file" ||
@@ -801,7 +802,7 @@ export function createCenterTabsController(
       }
       return tab;
     });
-    if (changed) {
+    if (hasChanged()) {
       record.tabs.set(updated);
     }
   }

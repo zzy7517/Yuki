@@ -178,8 +178,8 @@ export function transcriptTiming(
   const known = intervals
     .filter((interval) => interval.end > interval.start)
     .sort((a, b) => a.start - b.start || a.end - b.end);
-  if (!known.length) {
-    return undefined;
+  if (known.length === 0) {
+    return;
   }
   const start = known[0]!.start;
   const elapsed = Math.max(...known.map((interval) => interval.end)) - start;
@@ -341,7 +341,7 @@ function runFromOfCall(
         (part) => part.type === "toolCall" && part.id === callId,
       ),
   );
-  if (at < 0) {
+  if (at === -1) {
     return undefined;
   }
   for (let back = at - 1; back >= 0; back -= 1) {

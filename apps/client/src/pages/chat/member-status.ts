@@ -16,7 +16,7 @@ export function memberStatus(
   elsewhere?: { name: string } | null,
 ): string {
   if (elsewhere !== undefined) {
-    return elsewhere?.name !== undefined && elsewhere?.name !== ""
+    return elsewhere?.name !== undefined && elsewhere.name !== ""
       ? uiText("busyElsewhere", { chat: elsewhere.name })
       : uiText("memberWorking");
   }

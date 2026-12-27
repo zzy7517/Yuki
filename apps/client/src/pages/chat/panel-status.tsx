@@ -78,6 +78,10 @@ export function GroupStatus(props: {
   );
 }
 
+const quietText = (): string => uiText("groupStatusQuiet");
+
+const scopeText = (): string => uiText("leaderScopeThisChat");
+
 /**
  * Unified live summary strip for the global Leader right rail, sitting directly under the
  * Tasks / Files tabs. Aggregates genuinely executing tasks, tasks + chat items needing attention,
@@ -113,8 +117,6 @@ export function LeaderStatusStrip(props: {
     hasAttention()
       ? uiText("leaderStatusAttention", { count: totalAttention() })
       : "";
-  const quietText = (): string => uiText("groupStatusQuiet");
-  const scopeText = (): string => uiText("leaderScopeThisChat");
 
   const summaryLabel = (): string =>
     [hasAnySignal() ? runningText() : quietText(), attentionText(), scopeText()]

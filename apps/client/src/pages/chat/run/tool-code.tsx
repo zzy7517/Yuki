@@ -24,17 +24,17 @@ export function serialize(value: unknown): string {
     return (
       JSON.stringify(
         value,
-        (_key, value: unknown) => {
-          if (typeof value === "bigint") {
-            return String(value) + "n";
+        (_key, inputValue: unknown) => {
+          if (typeof inputValue === "bigint") {
+            return `${inputValue}n`;
           }
-          if (value && typeof value === "object") {
-            if (seen.has(value)) {
+          if (inputValue !== null && typeof inputValue === "object") {
+            if (seen.has(inputValue)) {
               return "[Circular]";
             }
-            seen.add(value);
+            seen.add(inputValue);
           }
-          return value;
+          return inputValue;
         },
         2,
       ) ?? uiText("noRunDetails")

@@ -78,10 +78,8 @@ function switchOperation(
       return "switchProjectAgent";
     case "leader":
       return "switchGlobalLeader";
-    case "chat":
-    case "temp":
-      return undefined;
   }
+  return undefined;
 }
 
 export function StewardMenu(props: {
@@ -131,7 +129,11 @@ export function StewardMenu(props: {
     }
     const previousAgentId = props.current;
     const switchOp = switchOperation(props.picker.kind);
-    if (switchOp && (previousAgentId == null || agentId == null)) {
+    const canSwitch =
+      previousAgentId !== undefined &&
+      previousAgentId !== null &&
+      agentId !== null;
+    if (switchOp && !canSwitch) {
       return;
     }
     const current =
@@ -143,7 +145,7 @@ export function StewardMenu(props: {
     pending.set(agentId);
     props.onSwitching?.(true);
     const request =
-      switchOp && previousAgentId != null && agentId != null
+      switchOp && canSwitch
         ? host.call("conversations", switchOp, {
             conversationId: props.conversationId,
             previousAgentId,
@@ -204,15 +206,15 @@ export function StewardMenu(props: {
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
-    const project =
+    const candidateProject =
       taskProject() ??
       (conversation
         ? host.projects().find((entry) => entry.id === conversation.projectId)
         : undefined);
     const machineId =
       workspaceMachineId() ??
-      (project && project.kind !== "agent_home"
-        ? (project.machineId ?? undefined)
+      (candidateProject && candidateProject.kind !== "agent_home"
+        ? (candidateProject.machineId ?? undefined)
         : undefined);
     const seen = new Set<string>();
     const ids: string[] = [];
@@ -265,9 +267,9 @@ export function StewardMenu(props: {
   };
   const location = (id: string): string => {
     const target = machine(id);
-    const runtime = host.agent(id)?.runtime;
-    if (taskProject() && runtime !== undefined) {
-      return runtimeName(runtime);
+    const chosenRuntime = host.agent(id)?.runtime;
+    if (taskProject() && chosenRuntime !== undefined) {
+      return runtimeName(chosenRuntime);
     }
     if (!inComposer() || !target || machines().length < 2) {
       return "";
@@ -469,6 +471,8 @@ export function StewardMenu(props: {
 
 const inviteListMaxHeight = 224;
 
+const title = (): string => uiText("inviteAgents");
+
 export function InviteAgents(props: {
   conversationId: string;
   members: MemberView[];
@@ -478,7 +482,6 @@ export function InviteAgents(props: {
   const host = useHost();
   const c = colors();
   const phone = (): boolean => props.layout === "phone";
-  const title = (): string => uiText("inviteAgents");
   const selected = signal<string[]>([]);
   const saving = signal(false);
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
@@ -512,7 +515,7 @@ export function InviteAgents(props: {
   };
   async function invite(): Promise<void> {
     const agentIds = inviteIds();
-    if (saving() || !agentIds.length) {
+    if (saving() || agentIds.length === 0) {
       return;
     }
     saving.set(true);
