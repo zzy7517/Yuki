@@ -4,6 +4,7 @@ import type {
   PluginActionResult,
   PluginActionView,
 } from "@yuki/client-contracts";
+import { isRecord, isList } from "@yuki/json";
 import { signal } from "nsh";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
@@ -68,9 +69,9 @@ export function cachedReviewReport(
   directoryId?: string,
 ): CodeReviewReport | undefined {
   const map = reviewReports();
-  const exact = map[scopeKey(host, taskId, directoryId)];
-  if (exact) {
-    return exact;
+  const key = scopeKey(host, taskId, directoryId);
+  if (Object.hasOwn(map, key)) {
+    return map[key];
   }
   if (directoryId !== undefined && directoryId !== "") {
     return map[scopeKey(host, taskId, "")];
@@ -155,23 +156,16 @@ function cacheResultPayload(
   host: ClientHost,
   result: PluginActionResult,
 ): void {
-  if (!result.data || typeof result.data !== "object") {
-    return;
-  }
-  if (result.kind === "diff_annotations") {
-    const report = result.data as CodeReviewReport;
-    if (typeof report.taskId === "string" && Array.isArray(report.findings)) {
-      rememberReviewReport(host, report);
-    }
+  if (result.kind === "diff_annotations" && isCodeReviewReport(result.data)) {
+    rememberReviewReport(host, result.data);
   }
 }
 
 export function isCodeReviewReport(value: unknown): value is CodeReviewReport {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as CodeReviewReport).findings) &&
-    typeof (value as CodeReviewReport).taskId === "string"
+    isRecord(value) &&
+    isList(value.findings) &&
+    typeof value.taskId === "string"
   );
 }
 

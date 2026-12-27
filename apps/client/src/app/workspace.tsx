@@ -77,9 +77,9 @@ import {
   PluginReportModal,
   invokePluginAction,
   pluginActionLabel,
+  pluginActionIcon,
   pluginActionsOf,
 } from "../plugins";
-import { iconPaths, type IconName } from "../ui/icons";
 import { useModels } from "../services/models";
 
 import { projectsOf } from "../services/bindings";
@@ -197,16 +197,17 @@ export function Workspace(props: {
   const mobileOpen = signal(Boolean(start.conversation));
   const zen = useZenLayout();
   const collapsed = (): boolean => zen.sidebarCollapsed();
-  const settings = signal<SettingsSection | undefined>(
-    start.page === "settings"
-      ? start.update === true
-        ? "Update"
-        : "Agents"
-      : undefined,
-  );
+  const resolveSettings = (): "Update" | "Agents" | undefined => {
+    if (start.page === "settings") {
+      return start.update === true ? "Update" : "Agents";
+    }
+    return undefined;
+  };
+  const settings = signal<SettingsSection | undefined>(resolveSettings());
   // Only a breakpoint change should remount the workspace and reset the settings section.
   const layout = computed(() => props.layout);
-  const desktopSettings = (): boolean => layout() === "desktop" && !!settings();
+  const desktopSettings = (): boolean =>
+    layout() === "desktop" && settings() !== undefined;
   const sidebar = (): boolean => props.layout === "desktop";
 
   /** A tablet's group list folded away, so the conversation takes the width. */
@@ -476,8 +477,7 @@ export function Workspace(props: {
         ? host.projects().find((entry) => entry.id === projectId)
         : undefined;
     const known = (name: string): boolean =>
-      host.state().targets[name] !== undefined ||
-      Boolean(host.state().missing[name]);
+      host.hasTarget(name) || host.missing(name);
     const machinesKnown =
       host.state().ops.length > 0 && !host.can("machines.rename")
         ? true
@@ -676,6 +676,7 @@ export function Workspace(props: {
       topicFolders.set({ project: projectId });
       return;
     }
+    const firstDirectory = project.directories?.at(0);
     startingTopic.set(true);
     try {
       const created = await host.call<ConversationResults["create"]>(
@@ -683,11 +684,7 @@ export function Workspace(props: {
         "create",
         {
           projectId,
-          directoryIds:
-            project.directories?.length !== undefined &&
-            Boolean(project.directories?.length)
-              ? [project.directories[0].id]
-              : undefined,
+          directoryIds: firstDirectory ? [firstDirectory.id] : undefined,
         },
       );
       open(created.conversation.id);
@@ -725,7 +722,7 @@ export function Workspace(props: {
         }
         if (plan.kind === "need-agent") {
           createAgent(plan.machineId, (agent) => {
-            openContact(projectId, agent.id);
+            void openContact(projectId, agent.id);
           });
           return;
         }
@@ -824,11 +821,11 @@ export function Workspace(props: {
    * Inbox is one of those pages (`sectionsOf`), not a second command beside it. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
-    for (const [target, name, icon] of sectionsOf(features)) {
+    for (const [target, name, iconName] of sectionsOf(features)) {
       out.push({
         id: `page:${target}`,
         label: text(name),
-        icon,
+        icon: iconName,
         run: () => {
           navigate(target);
         },
@@ -880,19 +877,13 @@ export function Workspace(props: {
       if (action.palette !== true) {
         continue;
       }
-      const actionIcon: IconName =
-        action.icon !== undefined &&
-        action.icon !== "" &&
-        Object.hasOwn(iconPaths, action.icon)
-          ? (action.icon as IconName)
-          : "plugins";
       out.push({
         id: `plugin:${action.id}`,
         label:
           action.slash !== undefined && action.slash !== ""
             ? `${pluginActionLabel(action)} (/${action.slash})`
             : pluginActionLabel(action),
-        icon: actionIcon,
+        icon: pluginActionIcon(action.icon),
         run: () => {
           const activeTaskId = task();
           const activeChatId = conversation();
@@ -1192,15 +1183,15 @@ export function Workspace(props: {
           (item) =>
             item.id === other && item.kind === "group" && !item.archived,
         );
-    let back: string | undefined;
-    while (back === undefined && previous.length) {
-      const other = previous.pop()!;
-      if (other !== id && live(other)) {
-        back = other;
-      }
+    let returnRoute = previous.pop();
+    while (
+      returnRoute !== undefined &&
+      (returnRoute === id || !live(returnRoute))
+    ) {
+      returnRoute = previous.pop();
     }
-    if (back !== undefined && back !== "" && !phone()) {
-      open(back);
+    if (returnRoute !== undefined && returnRoute !== "" && !phone()) {
+      open(returnRoute);
       return;
     }
     conversation.set("");
@@ -1415,9 +1406,9 @@ export function Workspace(props: {
             onExpandList={listHidden() ? toggleList : undefined}
             attachExpandList={attachListToggle}
             onCreateAgent={(choose) => {
-              createLeaderAgent(primaryMachineId(), (agent) =>
-                choose(agent.id),
-              );
+              createLeaderAgent(primaryMachineId(), (agent) => {
+                choose(agent.id);
+              });
             }}
           />
         </If>
@@ -1483,7 +1474,9 @@ export function Workspace(props: {
         const chats = host.conversations();
         // Keep unread counts intact. The open chat already has its own unread marker.
         const visible = viewingChat() && !pendingPage() ? conversation() : "";
-        return visible ? chats.filter((chat) => chat.id !== visible) : chats;
+        return visible
+          ? chats.filter((candidateChat) => candidateChat.id !== visible)
+          : chats;
       }}
       inbox={() => host.list<InboxItemView>("inbox", "items")}
       onOpenConversation={openConversationTarget}
@@ -1586,7 +1579,7 @@ export function Workspace(props: {
                   </If>
                   <View
                     accessibilityElementsHidden={
-                      props.layout === "tablet" && !!settings()
+                      props.layout === "tablet" && settings() !== undefined
                     }
                     importantForAccessibility={
                       props.layout === "tablet" && settings()

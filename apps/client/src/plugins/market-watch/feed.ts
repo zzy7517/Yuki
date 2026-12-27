@@ -215,7 +215,7 @@ export function createMarketWatch(expanded: () => boolean) {
   };
   return {
     prefs,
-    save: (next: ReturnType<typeof prefs>) => {
+    save: (next: ReturnType<typeof prefs>): void => {
       store().set(next);
     },
     ready: () => store().loaded(),

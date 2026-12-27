@@ -34,11 +34,12 @@ import {
 
 import { iconPaths, type IconName } from "../ui/icons";
 
-function safeIcon(name: string | undefined): IconName {
-  if (name !== undefined && name !== "" && Object.hasOwn(iconPaths, name)) {
-    return name as IconName;
-  }
-  return "plugins";
+function isIcon(name: string): name is IconName {
+  return Object.hasOwn(iconPaths, name);
+}
+
+export function pluginActionIcon(name: string | undefined): IconName {
+  return name !== undefined && isIcon(name) ? name : "plugins";
 }
 
 export function pluginActionLabel(action: PluginActionView): string {
@@ -119,7 +120,7 @@ export function PluginActionSlot(props: {
           {(item) => {
             const busy = (): boolean => runningId() === item().id;
             const pill = (): boolean =>
-              Boolean(props.compact && item().compact);
+              props.compact === true && item().compact === true;
             const label = (): string =>
               props.labelFor?.(item()) ?? pluginActionLabel(item());
             return (
@@ -140,7 +141,7 @@ export function PluginActionSlot(props: {
                 <Button
                   label={label()}
                   tooltip={item().description ?? label()}
-                  icon={safeIcon(item().icon)}
+                  icon={pluginActionIcon(item().icon)}
                   tone={props.tone ?? (pill() ? "ghost" : "plain")}
                   size={props.compact === true ? control.sm : control.md}
                   iconSize={icon.sm}

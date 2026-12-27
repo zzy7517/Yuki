@@ -122,7 +122,7 @@ export function taskTree(
     node.children = node.children
       .filter((child) => child.visible)
       .sort((a, b) => a.task.number - b.task.number);
-    if (node.children.length) {
+    if (node.children.length > 0) {
       branches.push(node);
     }
     node.visible =

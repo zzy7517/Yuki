@@ -124,7 +124,10 @@ export function CommandPalette(props: {
         });
       }
       const taskMatches = createTaskMatcher(wanted());
-      for (const task of props.tasks().filter(taskMatches).slice(0, perKind)) {
+      for (const task of props
+        .tasks()
+        .filter((candidate) => taskMatches(candidate))
+        .slice(0, perKind)) {
         out.push({
           key: `t:${task.id}`,
           kind: "task",
@@ -178,7 +181,7 @@ export function CommandPalette(props: {
     items: () => entries().map((one) => ({ id: one.key })),
     onFocusChange: (id) => {
       const at = entries().findIndex((one) => one.key === id);
-      if (at >= 0) {
+      if (at !== -1) {
         chosen.set(at);
       }
     },
@@ -328,7 +331,7 @@ function createTaskMatcher(query: string) {
     if (exact.some((number) => number !== task.number)) {
       return false;
     }
-    if (!terms.length) {
+    if (terms.length === 0) {
       return true;
     }
     const text = [task.title, ...(task.projects ?? []), `#${task.number}`]

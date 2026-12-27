@@ -50,7 +50,7 @@ export function MarketChart(props: {
     return time === null ? -1 : bars().findIndex((b) => b.candle.time === time);
   });
   const index = (): number => (cursor() < 0 ? newest() : cursor());
-  const selected = computed(() => bars()[index()]);
+  const selected = computed(() => bars().at(index()));
   const at = (x: number): number =>
     bars()[plot().indexAt(x)]?.candle.time ?? null;
   const adjustable = createAdjustable({
@@ -68,7 +68,7 @@ export function MarketChart(props: {
   });
   const readout = computed(() => {
     const bar = selected()?.candle;
-    if (!bar) {
+    if (bar === undefined) {
       return [];
     }
     return [
@@ -95,17 +95,19 @@ export function MarketChart(props: {
     );
     const labels: string[] = [];
     for (let i = 0; i < count; i++) {
-      const bar = bars()[Math.round((i * newest()) / Math.max(1, count - 1))];
-      if (!bar) {
+      const bar = bars().at(
+        Math.round((i * newest()) / Math.max(1, count - 1)),
+      );
+      if (bar === undefined) {
         continue;
       }
-      const at = bar.candle.time;
+      const offset = bar.candle.time;
       if (fullStamp) {
-        labels.push(stamp(at, props.interval));
+        labels.push(stamp(offset, props.interval));
       } else if (props.interval === "4H" || props.interval === "1D") {
-        labels.push(shortMonthDay(at));
+        labels.push(shortMonthDay(offset));
       } else {
-        labels.push(clock24(at));
+        labels.push(clock24(offset));
       }
     }
     return labels;

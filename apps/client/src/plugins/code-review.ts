@@ -230,10 +230,8 @@ export function diffContainsFindingLine(
         if (line.kind !== "add" && oldLine === finding.lineStart) {
           return true;
         }
-      } else {
-        if (line.kind !== "del" && newLine === finding.lineStart) {
-          return true;
-        }
+      } else if (line.kind !== "del" && newLine === finding.lineStart) {
+        return true;
       }
       if (line.kind !== "add") {
         oldLine += 1;
@@ -282,8 +280,8 @@ export function isReviewBaselineFresh(
 
   if (
     fresh.comparison?.target !== undefined &&
-    fresh.comparison?.target !== null &&
-    fresh.comparison?.target !== "" &&
+    fresh.comparison.target !== null &&
+    fresh.comparison.target !== "" &&
     report.baseRef !== "HEAD" &&
     fresh.comparison.target !== report.baseRef
   ) {
@@ -299,7 +297,7 @@ export function isReviewBaselineFresh(
   }
   return {
     fresh: true,
-    ...(committedInfo?.snapshot !== undefined && committedInfo?.snapshot !== ""
+    ...(committedInfo?.snapshot !== undefined && committedInfo.snapshot !== ""
       ? { committedSnapshot: committedInfo.snapshot }
       : {}),
   };
