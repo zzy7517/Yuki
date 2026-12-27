@@ -23,6 +23,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { computerUseDecisions } from "../../services/computer-use";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import { CopyButton, dialogWidth, Modal } from "../../ui";
@@ -31,7 +32,7 @@ import {
   dismissStackSize,
   shortcuts,
 } from "../../ui/behaviors";
-import { QuestionForm } from "./approvals";
+import { Question, QuestionForm } from "./approvals";
 import { AskCard } from "./ask";
 import {
   useNeedRunner,
@@ -484,6 +485,15 @@ function DrawerContent(props: {
         );
       case "decision": {
         const q = item.question;
+        // A request to operate an app is the question card's own, with its code to allow.
+        const request =
+          q.computerUse !== undefined && computerUseDecisions(q) !== undefined;
+        const answered = (): void => {
+          props.onResolved(item, "needsToastAnswered");
+        };
+        if (request) {
+          return <Question item={q} inline onDone={answered} />;
+        }
         return q.ask && q.conversationId && q.replyId ? (
           <AskCard
             inline
@@ -491,13 +501,10 @@ function DrawerContent(props: {
             conversationId={q.conversationId}
             messageId={q.replyId}
             agentId={q.agentId}
-            onDone={() => props.onResolved(item, "needsToastAnswered")}
+            onDone={answered}
           />
         ) : (
-          <QuestionForm
-            item={q}
-            onDone={() => props.onResolved(item, "needsToastAnswered")}
-          />
+          <QuestionForm item={q} onDone={answered} />
         );
       }
       case "permission":

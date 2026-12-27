@@ -1,8 +1,8 @@
 import {
-  Choice,
-  QuestionFrame,
-  questionSubmission,
   answerWidth,
+  Choice,
+  createInboxAnswer,
+  QuestionFrame,
 } from "./question-card";
 import type {
   CaptainOperationView,
@@ -30,6 +30,11 @@ import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { Descriptions, Disclosure, Selectable, StatusDot } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
+import {
+  ComputerUseQuestion,
+  computerUseRequest,
+  type ComputerUseRequest,
+} from "./computer-use-question";
 import { AskCard } from "./ask";
 
 /** Height of the proposal header. */
@@ -47,39 +52,6 @@ function QuestionContext(props: { text: string }): JSX.Element {
       heading={{ variant: "small", space: space[8], after: space[4] }}
     />
   );
-}
-
-/** All durable question surfaces use the same connection and acknowledgement rules. */
-function createInboxAnswer(item: () => InteractionView): {
-  busy: () => boolean;
-  key: () => string;
-  unavailable: () => boolean;
-  answer: (response: InboxResponse, key: string) => Promise<boolean>;
-} {
-  const host = useHost();
-  const submission = questionSubmission(() => item().id);
-  const unavailable = (): boolean =>
-    host.state().status !== "open" ||
-    !host.can("inbox.answer") ||
-    item().status !== "pending";
-  async function answer(
-    response: InboxResponse,
-    key: string,
-  ): Promise<boolean> {
-    if (submission.busy() || unavailable()) {
-      return false;
-    }
-    const id = item().id;
-    const accepted = await submission.submit(key, async () => {
-      const result = await host.call("inbox", "answer", { id, response });
-      if (!result.answered) {
-        throw new Error(uiText("needsChanged"));
-      }
-      return item().id === id;
-    });
-    return accepted === true;
-  }
-  return { busy: submission.busy, key: submission.key, unavailable, answer };
 }
 
 export function QuestionForm(props: {
@@ -517,12 +489,7 @@ function proposalFields(
   }
 }
 
-/**
- * A question an agent asked: a card in the transcript, a sheet on a phone. The card takes the
- * window's keys (`bindCardKeys`) where `keys` says so, or, unsaid, where the conversation says
- * this is its one card to take them (`CardKeys`).
- */
-export function Question(props: {
+interface QuestionProps {
   item: InteractionView;
   onDone?: () => void;
   onConversation?: () => void;
@@ -531,7 +498,39 @@ export function Question(props: {
   /** Docked directly in a page column: scrolls its body while keeping header and choices visible. */
   docked?: boolean;
   keys?: boolean;
-}) {
+  /** Drawn inside something that is already a panel or a drawer: no card of its own. */
+  inline?: boolean;
+}
+
+/**
+ * A question an agent asked: a card in the transcript, a sheet on a phone. The card takes the
+ * window's keys (`bindCardKeys`) where `keys` says so, or, unsaid, where the conversation says
+ * this is its one card to take them (`CardKeys`).
+ *
+ * A question that is the host asking a person to let the agent operate an app (`computerUse`)
+ * is drawn by `ComputerUseQuestion`, with the code to type to allow; any other by `PlainQuestion`.
+ */
+export function Question(props: QuestionProps): JSX.Element {
+  const request = (): ComputerUseRequest | undefined =>
+    computerUseRequest(props.item);
+  return (
+    <If when={request()} else={<PlainQuestion {...props} />}>
+      {(found) => (
+        <ComputerUseQuestion
+          item={props.item}
+          request={found()}
+          sheet={props.sheet}
+          docked={props.docked}
+          keys={props.keys}
+          inline={props.inline}
+          onDone={props.onDone}
+        />
+      )}
+    </If>
+  );
+}
+
+function PlainQuestion(props: QuestionProps): JSX.Element {
   const host = useHost();
   const native = ():
     | { ask: ChatAsk; conversationId: string; replyId: string }
@@ -780,11 +779,18 @@ export function PendingStrip(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const text = () =>
-    uiText("waitingForYourAnswer", {
-      name: host.agent(props.item.agentId)?.name ?? uiText("agent"),
-      prompt: props.item.prompt,
-    });
+  const name = (): string =>
+    host.agent(props.item.agentId)?.name ?? uiText("agent");
+  // An approval waiting off screen names the app, not the host's sentence about it.
+  const text = (): string => {
+    const ask = props.item.computerUse;
+    return ask === undefined
+      ? uiText("waitingForYourAnswer", {
+          name: name(),
+          prompt: props.item.prompt,
+        })
+      : uiText("computerUseWaiting", { name: name(), app: ask.appName });
+  };
   return (
     <View
       role="button"

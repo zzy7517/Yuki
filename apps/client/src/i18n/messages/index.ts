@@ -2,6 +2,7 @@ import { addProjectMessages } from "./add-project";
 import { artifactsMessages } from "./artifacts";
 import { chatMessages } from "./chat";
 import { commonMessages } from "./common";
+import { computerUseMessages } from "./computer-use";
 import { connectionMessages } from "./connection";
 import { conversationsMessages } from "./conversations";
 import { machinesMessages } from "./machines";
@@ -35,6 +36,7 @@ export const messageGroups = [
   artifactsMessages,
   chatMessages,
   commonMessages,
+  computerUseMessages,
   connectionMessages,
   conversationsMessages,
   machinesMessages,

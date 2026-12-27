@@ -50,6 +50,12 @@ export interface Features {
   machineResources: () => boolean;
   /** Per-machine isolated account profiles for built-in runtimes (`runtimeProfiles.create`). */
   runtimeProfiles: () => boolean;
+  /**
+   * The host's own engine for letting an agent operate the apps of the Mac it runs on
+   * (`computerUse.status`), with its Settings page. Declared where that engine is, never from
+   * the client's own platform.
+   */
+  computerUse: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -99,5 +105,6 @@ export function useFeatures(): Features {
     machineResources: () => host.can("machines.resources"),
     runtimeProfiles: () =>
       has("runtimeProfiles") || host.can("runtimeProfiles.create"),
+    computerUse: () => host.can("computerUse.status"),
   };
 }
