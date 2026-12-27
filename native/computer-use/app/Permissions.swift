@@ -32,8 +32,9 @@ final class PermissionCenter {
     func request(_ kind: PermissionKind) -> Permissions {
         switch kind {
         case .accessibility:
-            let options = [kAXTrustedCheckOptionPrompt: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
+            let prompt = kAXTrustedCheckOptionPrompt as String
+            let options: [String: Bool] = [prompt: true]
+            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
         case .screenRecording:
             _ = CGRequestScreenCaptureAccess()
         }

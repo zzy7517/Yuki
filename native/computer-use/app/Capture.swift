@@ -125,8 +125,9 @@ final class Capture {
         guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else {
             throw Failure.encodingFailed
         }
-        let properties = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary
-        CGImageDestinationAddImage(destination, flat, properties)
+        let quality = kCGImageDestinationLossyCompressionQuality as String
+        let properties: [String: Double] = [quality: jpegQuality]
+        CGImageDestinationAddImage(destination, flat, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw Failure.encodingFailed }
         return data as Data
     }

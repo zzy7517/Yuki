@@ -9,11 +9,11 @@ enum AXActions {
     /// The roles `type` may write to (a search field is a text field with its own subrole, so
     /// the text field role covers it). `set` writes any single value to any control.
     private static let textInputRoles: Set<String> = [
-        kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole,
+        kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String,
     ]
 
     /// The actions a click tries, in order.
-    private static let pressActions: [CFString] = [kAXPressAction, kAXPickAction, kAXConfirmAction]
+    private static let pressActions: [String] = [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
 
     /// How long an action waits for the window to change before it is judged a no-op.
     static let settleBudget: TimeInterval = 0.6
@@ -31,7 +31,7 @@ enum AXActions {
     static func probe(_ element: AXUIElement) -> (alive: Bool, role: String?) {
         var raw: CFTypeRef?
         _ = AXUIElementSetMessagingTimeout(element, actionTimeout)
-        switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &raw) {
+        switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &raw) {
         case .success:
             return (true, raw as? String)
         case .invalidUIElement:
@@ -42,12 +42,12 @@ enum AXActions {
     }
 
     static func isSecure(_ element: AXUIElement) -> Bool {
-        let subrole = AX.attribute(element, kAXSubroleAttribute) as? String
+        let subrole = AX.attribute(element, kAXSubroleAttribute as CFString) as? String
         return subrole == (kAXSecureTextFieldSubrole as String)
     }
 
     static func isEnabled(_ element: AXUIElement) -> Bool {
-        (AX.attribute(element, kAXEnabledAttribute) as? Bool) ?? true
+        (AX.attribute(element, kAXEnabledAttribute as CFString) as? Bool) ?? true
     }
 
     /// A disabled control is not pressed: the app has said it does nothing now, and pressing it
@@ -62,12 +62,12 @@ enum AXActions {
     }
 
     static func role(of element: AXUIElement) -> String? {
-        AX.attribute(element, kAXRoleAttribute) as? String
+        AX.attribute(element, kAXRoleAttribute as CFString) as? String
     }
 
     /// The value as text, for the read-back that judges a write.
     static func readValue(_ element: AXUIElement) -> String? {
-        AX.string(AX.attribute(element, kAXValueAttribute))
+        AX.string(AX.attribute(element, kAXValueAttribute as CFString))
     }
 
     // MARK: - Performing
@@ -105,8 +105,8 @@ enum AXActions {
     /// The first of the press actions the control offers: what a click uses.
     static func pressAction(for element: AXUIElement) -> String? {
         let names = AX.actionNames(element)
-        for action in pressActions where names.contains(action as String) {
-            return action as String
+        for action in pressActions where names.contains(action) {
+            return action
         }
         return nil
     }
@@ -224,7 +224,7 @@ enum AXActions {
     /// forward.
     static func menuShortcuts(pid: Int, limit: Int = 1500) -> [MenuEntry] {
         let appElement = AX.appElement(pid: pid)
-        guard let menuBar = AX.element(AX.attribute(appElement, kAXMenuBarAttribute)) else { return [] }
+        guard let menuBar = AX.element(AX.attribute(appElement, kAXMenuBarAttribute as CFString)) else { return [] }
         var out: [MenuEntry] = []
         var stack: [(element: AXUIElement, path: [String])] = [(menuBar, [])]
         var visited = 0
@@ -233,7 +233,7 @@ enum AXActions {
             if out.count >= limit || visited >= limit * 4 { break }
             visited += 1
             _ = AXUIElementSetMessagingTimeout(element, 0.3)
-            let title = AX.string(AX.attribute(element, kAXTitleAttribute)) ?? ""
+            let title = AX.string(AX.attribute(element, kAXTitleAttribute as CFString)) ?? ""
             let nextPath = title.isEmpty ? path : path + [title]
             let cmdChar = AX.string(AX.attribute(element, "AXMenuItemCmdChar" as CFString))
             let cmdVirtualKey = (AX.attribute(element, "AXMenuItemCmdVirtualKey" as CFString) as? NSNumber)?.intValue
@@ -241,7 +241,7 @@ enum AXActions {
             if let combo = ComboParser.fromMenu(cmdChar: cmdChar, cmdVirtualKey: cmdVirtualKey, cmdModifiers: cmdModifiers) {
                 out.append(MenuEntry(path: nextPath, combo: combo, enabled: isEnabled(element), element: element))
             }
-            if let children = AX.attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+            if let children = AX.attribute(element, kAXChildrenAttribute as CFString) as? [AXUIElement] {
                 for child in children.reversed() { stack.append((child, nextPath)) }
             }
         }

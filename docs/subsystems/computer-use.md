@@ -166,6 +166,7 @@ helper 没答复时（`helper_gone`、`helper_timeout`、`helper_stopped`）意�
 
 - 主机：`pnpm exec vitest run apps/host/test/computer-*.test.ts`。假 helper 在 [`fixtures/fake-computer-helper.mjs`](../../apps/host/test/fixtures/fake-computer-helper.mjs)，不起真的 App。
 - helper 的核心，没有 Mac 的时候：`docker run --rm -v <检出>/native/computer-use:/pkg -w /pkg swift:6.1-jammy swift test --scratch-path /scratch`。`app/` 那一层要 macOS SDK，只能在 Mac 上编。
+- `app/` 那一层怎么用 SDK，在 Commit gate 里按源码文本守着（[`apps/host/test/computer-sdk-use.test.ts`](../../apps/host/test/computer-sdk-use.test.ts)）：只用逐个在 SDK 头文件里读到过的系统常量，每个常量用在哪儿都在那儿转类型，包清单写的最低系统和打包脚本编它的目标一致。这一层在 Linux 上编不了，对空壳模块做的类型检查又是照着代码写的空壳，Mac 构建机上第一次编它时这三样各红过一次。它不说明一个调用在 Mac 上对不对，那只有 Mac 能说。
 - 客户端，在 `apps/client` 下：`node ../../scripts/nsh.mjs test test/computer-use-settings.test.tsx test/computer-use-ask.test.tsx test/computer-use-skins.test.tsx`。
 - 打包：`node --test scripts/mac-*.test.mjs`。
 - Mac 构建机上 `swift test`、编 helper 和冒烟，在 [`mac-release.yml`](../../.github/workflows/mac-release.yml) 里。

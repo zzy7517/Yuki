@@ -40,6 +40,10 @@ enum AX {
     // MARK: - Attribute helpers
 
     /// One attribute, or nil when the control has no such value or did not answer.
+    ///
+    /// The system's own names for attributes (`kAXPositionAttribute` and the rest) come over from
+    /// the SDK as `String`: each is cast where it is passed here, which reads the same should a
+    /// version of the SDK bring one over as `CFString`.
     static func attribute(_ element: AXUIElement, _ name: CFString) -> AnyObject? {
         var raw: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, name, &raw)
@@ -104,8 +108,8 @@ enum AX {
     }
 
     static func frame(of element: AXUIElement) -> CGRect? {
-        guard let origin = point(attribute(element, kAXPositionAttribute)),
-              let extent = size(attribute(element, kAXSizeAttribute)) else { return nil }
+        guard let origin = point(attribute(element, kAXPositionAttribute as CFString)),
+              let extent = size(attribute(element, kAXSizeAttribute as CFString)) else { return nil }
         return CGRect(origin: origin, size: extent)
     }
 
@@ -155,16 +159,16 @@ enum AX {
         guard AXIsProcessTrusted() else { return sorted(Array(records.values)) }
 
         let appElement = appElement(pid: pid)
-        let focusedId = element(attribute(appElement, kAXFocusedWindowAttribute)).flatMap(windowID(of:))
-        let mainId = element(attribute(appElement, kAXMainWindowAttribute)).flatMap(windowID(of:))
-        guard let listed = attribute(appElement, kAXWindowsAttribute) as? [AXUIElement] else {
+        let focusedId = element(attribute(appElement, kAXFocusedWindowAttribute as CFString)).flatMap(windowID(of:))
+        let mainId = element(attribute(appElement, kAXMainWindowAttribute as CFString)).flatMap(windowID(of:))
+        guard let listed = attribute(appElement, kAXWindowsAttribute as CFString) as? [AXUIElement] else {
             return sorted(Array(records.values))
         }
         for window in listed {
             _ = AXUIElementSetMessagingTimeout(window, messagingTimeout)
             guard let id = windowID(of: window) else { continue }
-            let minimized = (attribute(window, kAXMinimizedAttribute) as? Bool) ?? false
-            let title = string(attribute(window, kAXTitleAttribute))
+            let minimized = (attribute(window, kAXMinimizedAttribute as CFString) as? Bool) ?? false
+            let title = string(attribute(window, kAXTitleAttribute as CFString))
             if let known = records[id] {
                 records[id] = WindowRecord(
                     windowId: id, element: window, title: title ?? known.title, bounds: known.bounds,
@@ -291,25 +295,26 @@ enum AX {
         }
     }
 
-    private static let headerAttributes: [CFString] = [kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute]
+    private static let headerAttributes: [CFString] = [kAXRoleAttribute as CFString, kAXSubroleAttribute as CFString, kAXChildrenAttribute as CFString]
     /// In this order, with the value at `valueSlot`: the no-value read keeps every slot aligned by
     /// asking for the role twice, so a password field's value is never fetched at all.
     private static let valueSlot = 2
     private static let detailAttributes: [CFString] = [
-        kAXIdentifierAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
-        kAXEnabledAttribute, kAXFocusedAttribute, kAXSelectedAttribute, kAXPositionAttribute, kAXSizeAttribute,
+        kAXIdentifierAttribute as CFString, kAXTitleAttribute as CFString, kAXValueAttribute as CFString, kAXDescriptionAttribute as CFString,
+        kAXEnabledAttribute as CFString, kAXFocusedAttribute as CFString, kAXSelectedAttribute as CFString, kAXPositionAttribute as CFString, kAXSizeAttribute as CFString,
     ]
     private static let detailWithoutValue: [CFString] = [
-        kAXIdentifierAttribute, kAXTitleAttribute, kAXRoleAttribute, kAXDescriptionAttribute,
-        kAXEnabledAttribute, kAXFocusedAttribute, kAXSelectedAttribute, kAXPositionAttribute, kAXSizeAttribute,
+        kAXIdentifierAttribute as CFString, kAXTitleAttribute as CFString, kAXRoleAttribute as CFString, kAXDescriptionAttribute as CFString,
+        kAXEnabledAttribute as CFString, kAXFocusedAttribute as CFString, kAXSelectedAttribute as CFString, kAXPositionAttribute as CFString, kAXSizeAttribute as CFString,
     ]
 
     /// Roles that count as something the model can act on even without an action of their own.
     /// A search field is a text field with its own subrole, so the text field role covers it.
     private static let interactiveRoles: Set<String> = [
-        kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole,
-        kAXMenuItemRole, "AXTab", "AXLink", kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole,
-        kAXSliderRole, kAXIncrementorRole, kAXDisclosureTriangleRole, kAXRowRole,
+        kAXButtonRole as String, kAXCheckBoxRole as String, kAXRadioButtonRole as String, kAXPopUpButtonRole as String,
+        kAXMenuButtonRole as String, kAXMenuItemRole as String, "AXTab", "AXLink", kAXTextFieldRole as String,
+        kAXTextAreaRole as String, kAXComboBoxRole as String, kAXSliderRole as String, kAXIncrementorRole as String,
+        kAXDisclosureTriangleRole as String, kAXRowRole as String,
     ]
 
     /// Reads the controls under `root` (a window) to `depth` levels, within a budget of nodes
