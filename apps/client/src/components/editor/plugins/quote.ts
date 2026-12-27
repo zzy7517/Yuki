@@ -56,8 +56,7 @@ export function quote(): TextPlugin & {
         const block = blocks[kept - 1]!;
         if (
           block.type !== DOC_NODES.paragraph ||
-          (block.content?.length !== undefined &&
-            Boolean(block.content?.length))
+          (block.content?.length ?? 0) > 0
         ) {
           break;
         }

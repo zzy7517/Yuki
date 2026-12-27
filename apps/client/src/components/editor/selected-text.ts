@@ -132,8 +132,8 @@ export function selectedText(
     return end;
   };
   const find = (candidate: string): string | undefined => {
-    const wanted = [...candidate].filter((char) => !/\s/u.test(char));
-    if (!wanted.length) {
+    const wanted = candidate.match(/\S/gu) ?? [];
+    if (wanted.length === 0) {
       return undefined;
     }
     // Where `wanted` from `next` ends when matched from `at`: a drawn block matches whole, or is

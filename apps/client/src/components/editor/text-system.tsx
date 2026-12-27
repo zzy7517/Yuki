@@ -222,14 +222,17 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       const onLinkPress = shown.find((part) => part.onLinkPress)?.onLinkPress;
       const renderers = { ...own.renderers };
       for (const part of shown) {
-        for (const [name, draw] of Object.entries(part.renderCustom ?? {}))
+        for (const [name, draw] of Object.entries(part.renderCustom ?? {})) {
           renderers[name] = (node): JSX.Element => draw(node);
+        }
       }
       /** The text as the view reads it: its Markdown, and what its blocks stand for. */
       const source = computed(() => {
         let text = props.text;
         for (const part of shown) {
-          if (part.source) text = part.source(text);
+          if (part.source) {
+            text = part.source(text);
+          }
         }
         return viewSource(text);
       });
@@ -267,7 +270,7 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       });
       const document = computed(() => {
         if (direct()) {
-          return undefined;
+          return;
         }
         let doc = read();
         const current = source();
@@ -315,10 +318,10 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
             }}
             selectable={props.selectable ?? true}
             onSelectionChange={(event) => {
-              const read = (): string =>
+              const readValue = (): string =>
                 untracked(() => readSelection(event.text));
-              selectShown(self, event.text, read);
-              props.onSelectionChange?.({ ...event, read });
+              selectShown(self, event.text, readValue);
+              props.onSelectionChange?.({ ...event, read: readValue });
             }}
             links={onLinkPress ? "report" : "open"}
             onLinkPress={({ url }) => onLinkPress?.(url)}

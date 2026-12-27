@@ -86,7 +86,17 @@ export function Chip(props: {
     </Text>
   );
   const removable = (): boolean =>
-    !!props.onRemove && (!canHover || hovered() || props.selected === true);
+    props.onRemove !== undefined &&
+    (!canHover || hovered() || props.selected === true);
+  const resolveBorderColor = (): string => {
+    if (props.selected === true) {
+      return c().ink;
+    }
+    if (props.tone === "red") {
+      return c().red;
+    }
+    return props.tone === "warning" ? c().warning : c().strong;
+  };
   return (
     <View
       copyText={props.copyText}
@@ -113,14 +123,7 @@ export function Chip(props: {
         marginHorizontal: 1,
         borderRadius: radius.sm,
         borderWidth: 1,
-        borderColor:
-          props.selected === true
-            ? c().ink
-            : props.tone === "red"
-              ? c().red
-              : props.tone === "warning"
-                ? c().warning
-                : c().strong,
+        borderColor: resolveBorderColor(),
         backgroundColor: props.tone === "red" ? c().surface : c().selected,
         opacity: props.dim === true ? opacity.muted : 1,
       }}

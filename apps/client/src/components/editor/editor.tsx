@@ -16,7 +16,6 @@ import {
 } from "nsh";
 import {
   type RichEditorFile,
-  type RichNodeJSON,
   createRichEditor,
   defineExtension,
   insertContent,
@@ -35,7 +34,11 @@ import { baseText, editorLook, useTextTheme } from "./look";
 import { asRich, markdownToDoc } from "./markdown";
 import { refusedFile, tooLarge } from "./file-input";
 import { LineRoom } from "./room";
-import { selectionMade, shownSelection } from "../../ui/shown-selection";
+import {
+  copyShown,
+  selectionMade,
+  shownSelection,
+} from "../../ui/shown-selection";
 
 // The composer's editor: nsh's RichEditor (a ProseMirror state in Rust, edited natively — typing,
 // selection, input methods, undo) with the app's plugins on it. Each place that writes something
@@ -53,13 +56,37 @@ function fileOf(file: RichEditorFile): File {
   return new File([file.data], file.name, { type: file.mime });
 }
 
+async function filesFromUris(uris: string[]): Promise<File[]> {
+  const files: File[] = [];
+  for (const uri of uris) {
+    const name = nameOfUri(uri);
+    try {
+      const read = await readUri(uri, MAX_ATTACHMENT_BYTES);
+      // Too large to send, or a folder: its bytes stay on disk, its block says why.
+      files.push(
+        read.kind === "file"
+          ? read.file
+          : refusedFile(
+              name,
+              read.kind === "folder"
+                ? uiText("fileIsFolder", { name })
+                : tooLarge(name),
+            ),
+      );
+    } catch (error) {
+      // A file the app may not read: a block that says so, not a paste that does nothing.
+      console.warn(`yuki: could not read ${uri}`, error);
+      files.push(refusedFile(name, uiText("fileUnreadable", { name })));
+    }
+  }
+  return files;
+}
+
 export function createEditor(profile: EditorProfile): EditorHandle {
   const plugins = profile.plugins;
   const takesFiles = plugins.some((plugin) => plugin.editor?.files);
   const rich = plugins.some((plugin) => plugin.editor?.rich);
   const revision = signal(0);
-  /** The handle, for the hooks the session calls once it exists. */
-  const self: { handle?: EditorHandle } = {};
   const composing = signal(false);
   const focused = signal(false);
   const width = signal(0);
@@ -88,13 +115,13 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     () => {
       const shown = shownSelection();
       if (shown) {
-        void Clipboard.writeText(shown.read()).catch(() => {});
+        void copyShown(shown);
       }
     },
   );
   effect(() => {
     const shown = shownSelection();
-    copyAround.capturing = !!shown && shown.made > ownSelection();
+    copyAround.capturing = shown !== undefined && shown.made > ownSelection();
   });
   const extensions = plugins.flatMap((plugin) => {
     const own = plugin.editor?.extensions;
@@ -116,7 +143,7 @@ export function createEditor(profile: EditorProfile): EditorHandle {
       }),
     ],
     plugins: plugins.flatMap((plugin) => plugin.editor?.plugins ?? []),
-    doc: (profile.doc as RichNodeJSON | null | undefined) ?? undefined,
+    doc: profile.doc ?? undefined,
   });
   function route(input: ClipboardInput): boolean {
     const action = classifyClipboard(input, { files: takesFiles, rich });
@@ -124,13 +151,15 @@ export function createEditor(profile: EditorProfile): EditorHandle {
       return true;
     }
     for (const plugin of plugins) {
-      if (plugin.editor?.paste?.(action, self.handle!) === true) return true;
+      if (plugin.editor?.paste?.(action, handle) === true) {
+        return true;
+      }
     }
     if (action.kind === "markdown") {
       // Markdown, formatted: its blocks where the caret is, one undo step.
       const doc = markdownToDoc({ text: action.text });
       session.run(setMeta("closeHistory$", true));
-      session.insertContent((doc.content ?? []).map(asRich) as RichNodeJSON[]);
+      session.insertContent((doc.content ?? []).map((node) => asRich(node)));
       return true;
     }
     // Nobody folds or attaches it: plain text, typed in as text (formatting never pastes).
@@ -141,31 +170,10 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     return true;
   }
   const addFiles = (files: File[]): boolean =>
-    plugins.some((plugin) => plugin.editor?.files?.(files, self.handle!));
-  async function filesFromUris(uris: string[]): Promise<File[]> {
-    const files: File[] = [];
-    for (const uri of uris) {
-      const name = nameOfUri(uri);
-      try {
-        const read = await readUri(uri, MAX_ATTACHMENT_BYTES);
-        // Too large to send, or a folder: its bytes stay on disk, its block says why.
-        files.push(
-          read.kind === "file"
-            ? read.file
-            : refusedFile(
-                name,
-                read.kind === "folder"
-                  ? uiText("fileIsFolder", { name })
-                  : tooLarge(name),
-              ),
-        );
-      } catch (error) {
-        // A file the app may not read: a block that says so, not a paste that does nothing.
-        console.warn(`yuki: could not read ${uri}`, error);
-        files.push(refusedFile(name, uiText("fileUnreadable", { name })));
-      }
-    }
-    return files;
+    plugins.some((plugin) => plugin.editor?.files?.(files, handle) === true);
+  async function addUris(uris: string[]): Promise<void> {
+    const files = await filesFromUris(uris);
+    addFiles(files);
   }
   // Share one `session.getJSON()` snapshot per session revision across plugins and computeds.
   let cachedDocRevision: number | undefined;
@@ -255,12 +263,11 @@ export function createEditor(profile: EditorProfile): EditorHandle {
       },
       dropFiles(uris) {
         if (takesFiles) {
-          void filesFromUris(uris).then(addFiles);
+          void addUris(uris);
         }
       },
     },
   };
-  self.handle = handle;
   session.on("revision", ({ revision: value }) => {
     revision.set(value);
   });

@@ -21,7 +21,7 @@ import { standIn, swapInline } from "../view-source";
 /** Puts the folded paste back as its text, in its place: one undoable change. */
 function unfold(props: RichNodeViewProps): void {
   const pos = props.getPos();
-  if (pos == null) {
+  if (pos === null) {
     return;
   }
   props.editor.run(

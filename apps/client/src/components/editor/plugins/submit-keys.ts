@@ -88,8 +88,8 @@ function enterInPlace(editor: EditorHandle): boolean {
     return codeLine(editor, code);
   }
   if (
-    session.findParentNode("listItem") ||
-    session.findParentNode("taskItem")
+    Boolean(session.findParentNode("listItem")) ||
+    Boolean(session.findParentNode("taskItem"))
   ) {
     return session.run(listLine);
   }

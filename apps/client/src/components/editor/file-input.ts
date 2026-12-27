@@ -51,7 +51,7 @@ export function fileInput(
     if (blocked?.() === true) {
       return true;
     }
-    if (!files.some(isBmp)) {
+    if (!files.some((file) => isBmp(file))) {
       return place(files, editor);
     }
     void Promise.all(

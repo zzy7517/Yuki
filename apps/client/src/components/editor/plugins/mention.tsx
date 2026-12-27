@@ -225,8 +225,8 @@ export function mention(options: {
         dismissed: false,
       });
       // The list says whether it has rows, so an empty one lets ⏎ send.
-      if (state.open !== !!built) {
-        editor.session.run(setSuggestionOpen(!!built, key));
+      if (state.open !== Boolean(built)) {
+        editor.session.run(setSuggestionOpen(Boolean(built), key));
       }
       const previous = menu();
       if (!built) {
@@ -255,8 +255,8 @@ export function mention(options: {
         } else if (state.lastKey === "ArrowDown") {
           index.set((selected() + 1) % count);
         } else if (state.lastKey === "Enter" || state.lastKey === "Tab") {
-          const item = built.items[selected()];
-          if (item) {
+          const item = built.items.at(selected());
+          if (item !== undefined) {
             pick(item);
           }
         }

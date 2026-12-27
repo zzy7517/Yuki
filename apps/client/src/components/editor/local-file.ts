@@ -58,7 +58,7 @@ function pathOfUri(uri: string): string {
 /** The file's name, from its URL's last segment. */
 export function nameOfUri(uri: string): string {
   // A folder's URL ends with a slash: its name is the segment before it.
-  const last = (uri.split(/[/\\]/u).filter(Boolean).pop() ?? "") || "file";
+  const last = uri.split(/[/\\]/u).findLast((part) => part !== "") ?? "file";
   try {
     return decodeURIComponent(last);
   } catch {

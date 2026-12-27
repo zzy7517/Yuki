@@ -27,6 +27,11 @@ import { oneStep } from "../step";
 /** A code block longer than this folds when it is pasted in. */
 const FOLD_LINES = 12;
 
+async function copyCode(text: string): Promise<void> {
+  await Clipboard.writeText(text);
+  showToast({ title: uiText("copied") });
+}
+
 interface Box {
   x: number;
   y: number;
@@ -162,9 +167,11 @@ function CodeBlockChrome(props: { editor: EditorHandle }): JSX.Element {
     <>
       <Each of={blocks()} key={(block) => String(block.pos)}>
         {(block) => {
-          const language = (): string =>
-            String(block().node.attrs?.language ?? "");
-          const folded = (): boolean => !!block().node.attrs?.folded;
+          const language = (): string => {
+            const name = block().node.attrs?.language;
+            return typeof name === "string" ? name : "";
+          };
+          const folded = (): boolean => Boolean(block().node.attrs?.folded);
           const editable = (): boolean => editor.session.isEditable;
           return (
             <>
@@ -197,13 +204,9 @@ function CodeBlockChrome(props: { editor: EditorHandle }): JSX.Element {
                   <View
                     role="button"
                     accessibilityLabel={uiText("copyCode")}
-                    onPress={() =>
-                      void Clipboard.writeText(codeOf(block().node)).then(
-                        () => {
-                          showToast({ title: uiText("copied") });
-                        },
-                      )
-                    }
+                    onPress={() => {
+                      void copyCode(codeOf(block().node));
+                    }}
                     hoverStyle={{ opacity: opacity.muted }}
                     style={{ cursor: "pointer" }}
                   >

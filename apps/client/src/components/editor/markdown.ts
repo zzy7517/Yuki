@@ -102,6 +102,9 @@ export function docToStoredMarkdown(doc: DocNode): SerializedDraft {
 /** Escapes tried one by one at most; past it a message keeps every escape. */
 const MAX_TRIED_ESCAPES = 120;
 
+const inPaste = (at: number, blocks: readonly PasteRange[]): boolean =>
+  blocks.some(([start, stop]) => at >= start && at < stop);
+
 /**
  * `out` with each backslash escape it can do without taken out, left to right: one taken out
  * stays out when the text still reads the same (`reads`). Pastes are never touched; their ranges
@@ -111,15 +114,13 @@ function fewerEscapes(
   out: SerializedDraft,
   reads: (out: SerializedDraft) => boolean,
 ): SerializedDraft {
-  const inPaste = (at: number, blocks: readonly PasteRange[]): boolean =>
-    blocks.some(([start, stop]) => at >= start && at < stop);
   let current = out;
   let tried = 0;
   for (let at = 0; at < current.text.length - 1; at++) {
     if (current.text[at] !== "\\" || inPaste(at, current.blocks)) {
       continue;
     }
-    if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/u.test(current.text[at + 1]!)) {
+    if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/u.test(current.text[at + 1])) {
       continue;
     }
     if (++tried > MAX_TRIED_ESCAPES) {
@@ -145,4 +146,4 @@ function fewerEscapes(
 }
 
 /** A document for `RichEditorSession.setContent` / `insertContent`. */
-export const asRich = (doc: DocNode): RichNodeJSON => doc as RichNodeJSON;
+export const asRich = (doc: DocNode): RichNodeJSON => doc;

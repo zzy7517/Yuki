@@ -39,7 +39,7 @@ export interface ShownText extends StoredText {
 }
 
 /** The marks of the kinds of block, in the private use plane (one each, as the kinds are named). */
-const KIND_BASE = 0xf_00_00;
+const KIND_BASE = 983_040; // U+F0000, start of Supplementary Private Use Area-A.
 const kinds = new Map<string, string>();
 function markOf(kind: string): string {
   let mark = kinds.get(kind);
@@ -50,7 +50,7 @@ function markOf(kind: string): string {
   return mark;
 }
 
-const TOKENS = `[${String.fromCharCode(TOKEN_BASE)}-${String.fromCharCode(TOKEN_END)}]`;
+const TOKENS = `[${String.fromCodePoint(TOKEN_BASE)}-${String.fromCodePoint(TOKEN_END)}]`;
 
 const standIns = new WeakSet<MarkdownExtension>();
 
@@ -80,7 +80,7 @@ const PRIVATE_USE = /[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]/u;
 
 const standAt = (token: string | undefined, stands: readonly Stand[]) =>
   token !== undefined && token !== ""
-    ? stands[token.charCodeAt(0) - TOKEN_BASE]
+    ? stands[(token.codePointAt(0) ?? 0) - TOKEN_BASE]
     : undefined;
 
 /** `text` as the Markdown the view reads, and what its blocks stand for. */
@@ -90,13 +90,9 @@ export function viewSource(text: ShownText): {
 } {
   // Most texts have nothing to stand in for: pass raw Markdown straight through to nsh TextView.
   if (
-    (text.files?.length === undefined || !Boolean(text.files?.length)) &&
-    (text.blocks?.length === undefined || !Boolean(text.blocks?.length)) &&
-    !(
-      text.mentions?.length !== undefined &&
-      Boolean(text.mentions?.length) &&
-      text.text.includes("@")
-    ) &&
+    (text.files?.length ?? 0) === 0 &&
+    (text.blocks?.length ?? 0) === 0 &&
+    ((text.mentions?.length ?? 0) === 0 || !text.text.includes("@")) &&
     !PRIVATE_USE.test(text.text)
   ) {
     return { markdown: text.text, stands: [] };
@@ -108,15 +104,15 @@ export function viewSource(text: ShownText): {
       break;
     }
     stands.push({ type: DOC_NODES.file, attrs: { ...file } });
-    tokens.push(String.fromCharCode(TOKEN_BASE + stands.length - 1));
+    tokens.push(String.fromCodePoint(TOKEN_BASE + stands.length - 1));
   }
   let markdown = "";
   for (const char of source +
-    (tokens.length ? `\n\n${tokens.join(" ")}` : "")) {
-    const code = char.charCodeAt(0);
+    (tokens.length > 0 ? `\n\n${tokens.join(" ")}` : "")) {
+    const code = char.codePointAt(0) ?? 0;
     const stand =
       char.length === 1 && code >= TOKEN_BASE && code <= TOKEN_END
-        ? stands[code - TOKEN_BASE]
+        ? stands.at(code - TOKEN_BASE)
         : undefined;
     if (!stand) {
       markdown += char;
@@ -326,6 +322,12 @@ export function viewDocument(
   };
 }
 
+const blank = (list: readonly TextViewInline[]): boolean =>
+  list.every(
+    (node) =>
+      node.type === "break" || (node.type === "text" && !node.text.trim()),
+  );
+
 /** A document with each inline node `swap` returns something for put in place of it (nothing: it
  * goes; `undefined`: it stays). A paragraph left with only spaces goes. */
 export function swapInline(
@@ -353,11 +355,6 @@ export function swapInline(
           return [node];
       }
     });
-  const blank = (list: readonly TextViewInline[]): boolean =>
-    list.every(
-      (node) =>
-        node.type === "break" || (node.type === "text" && !node.text.trim()),
-    );
   const walk = (list: readonly TextViewBlock[]): TextViewBlock[] =>
     list.flatMap((node): TextViewBlock[] => {
       switch (node.type) {
@@ -418,7 +415,7 @@ export function someInline(
 ): boolean {
   const nodes = (list: readonly TextViewInline[]): boolean =>
     list.some((node) => {
-      if (visit(node)) {
+      if (visit(node) === true) {
         return true;
       }
       return "content" in node && Array.isArray(node.content)

@@ -13,7 +13,9 @@ import {
 import type { TextStyle } from "nsh";
 import type { RichEditorStyles, TextViewStyles } from "nsh/base";
 
-import * as tokens from "../../ui/tokens";
+import { border, space, weight } from "../../ui/tokens";
+
+const tokens = { border, space, weight };
 
 // The look of a text, said once for the editor (nsh `RichEditor`) and for the text shown
 // (nsh `TextView`). A plugin says it by part (`TextParts`, TextView's names); each side turns the
@@ -177,7 +179,8 @@ export function editorLook(
 } {
   const nodes: Record<string, TextStyle> = {};
   const marks: Record<string, TextStyle> = {};
-  for (const [part, style] of Object.entries(partsOf(plugins, theme))) {
+  const common: Record<string, TextStyle> = { ...partsOf(plugins, theme) };
+  for (const [part, style] of Object.entries(common)) {
     const key = part as keyof TextParts;
     for (const node of EDITOR_NODES[key] ?? []) {
       nodes[node] = over(nodes[node], style);

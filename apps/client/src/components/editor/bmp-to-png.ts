@@ -1,20 +1,22 @@
 // The model tools reject BMP, and the Windows clipboard hands screenshots over as image/bmp. nsh's
 // runtime is not a browser (canvas/createImageBitmap are not available to it), so decode the BMP
 // here and write an uncompressed PNG.
+// Reflected CRC-32 polynomial (0xEDB88320) used by PNG.
+const CRC_POLYNOMIAL = 3_988_292_384;
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
   let c = n;
   for (let k = 0; k < 8; k++) {
-    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    c = c & 1 ? CRC_POLYNOMIAL ^ (c >>> 1) : c >>> 1;
   }
   return c >>> 0;
 });
 
 function crc32(bytes: Uint8Array): number {
-  let c = 0xff_ff_ff_ff;
+  let c = -1;
   for (const byte of bytes) {
-    c = CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
+    c = CRC_TABLE[(c ^ byte) & 255] ^ (c >>> 8);
   }
-  return (c ^ 0xff_ff_ff_ff) >>> 0;
+  return ~c >>> 0;
 }
 
 function adler32(bytes: Uint8Array): number {
@@ -32,7 +34,7 @@ function chunk(type: string, data: Uint8Array): Uint8Array<ArrayBuffer> {
   const view = new DataView(out.buffer);
   view.setUint32(0, data.length);
   for (let i = 0; i < 4; i++) {
-    out[4 + i] = type.charCodeAt(i);
+    out[4 + i] = type.codePointAt(i) ?? 0;
   }
   out.set(data, 8);
   view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
@@ -46,11 +48,11 @@ function zlibStored(raw: Uint8Array): Uint8Array<ArrayBuffer> {
   out[0] = 0x78;
   out[1] = 0x01;
   let at = 2;
-  for (let offset = 0, i = 0; i < blocks; i++, offset += 65_535) {
+  for (let i = 0, offset = 0; i < blocks; i++, offset += 65_535) {
     const size = Math.min(65_535, raw.length - offset);
     out[at++] = i === blocks - 1 ? 1 : 0;
     view.setUint16(at, size, true);
-    view.setUint16(at + 2, ~size & 0xff_ff, true);
+    view.setUint16(at + 2, ~size & 65_535, true);
     at += 4;
     out.set(raw.subarray(offset, offset + size), at);
     at += size;
@@ -73,7 +75,7 @@ function channel(mask: number): { shift: number; max: number } {
 /** Decode a 24- or 32-bit BMP and encode it as an RGB PNG; alpha is dropped (clipboard BMPs carry none). */
 function bmpToPng(bmp: Uint8Array): Uint8Array<ArrayBuffer> {
   const view = new DataView(bmp.buffer, bmp.byteOffset, bmp.byteLength);
-  if (bmp.length < 54 || view.getUint16(0, true) !== 0x4d_42) {
+  if (bmp.length < 54 || String.fromCodePoint(bmp[0], bmp[1]) !== "BM") {
     throw new Error("Not a BMP image");
   }
   const offset = view.getUint32(10, true);
@@ -93,14 +95,15 @@ function bmpToPng(bmp: Uint8Array): Uint8Array<ArrayBuffer> {
   const masks = (bits === 32 && compression !== 0 ? [54, 58, 62] : []).map(
     (at) => view.getUint32(at, true),
   );
-  const [red, green, blue] = masks.length
-    ? masks.map(channel)
-    : [
-        { shift: 16, max: 255 },
-        { shift: 8, max: 255 },
-        { shift: 0, max: 255 },
-      ];
-  if (!red || !green || !blue || !red.max || !green.max || !blue.max) {
+  const [red, green, blue] =
+    masks.length > 0
+      ? masks.map((mask) => channel(mask))
+      : [
+          { shift: 16, max: 255 },
+          { shift: 8, max: 255 },
+          { shift: 0, max: 255 },
+        ];
+  if (red.max === 0 || green.max === 0 || blue.max === 0) {
     throw new Error("Unsupported BMP channel masks");
   }
   const stride = ((width * bits + 31) >> 5) << 2;
@@ -116,9 +119,9 @@ function bmpToPng(bmp: Uint8Array): Uint8Array<ArrayBuffer> {
     for (let x = 0; x < width; x++) {
       const at = source + x * bytes;
       if (bits === 24) {
-        raw[to++] = bmp[at + 2]!;
-        raw[to++] = bmp[at + 1]!;
-        raw[to++] = bmp[at]!;
+        raw[to++] = bmp[at + 2];
+        raw[to++] = bmp[at + 1];
+        raw[to++] = bmp[at];
       } else {
         const pixel = view.getUint32(at, true);
         for (const { shift, max } of [red, green, blue]) {

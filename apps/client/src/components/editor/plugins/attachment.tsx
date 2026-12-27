@@ -318,7 +318,7 @@ export function attachment(options: {
         },
       };
     });
-    if (nodes.length) {
+    if (nodes.length > 0) {
       editor.session.run(oneStep(insertContent(nodes)));
     }
     return true;
