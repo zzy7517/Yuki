@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -9,17 +10,30 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cursorRuntime } from "../src/cursor-cli";
 
-const bins: string[] = [];
-const homes: string[] = [];
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "yuki-cursor-test-"));
+  for (const name of [
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+  ]) {
+    vi.stubEnv(name, root);
+  }
+});
 
 afterEach(() => {
-  for (const dir of bins.splice(0))
-    rmSync(dir, { recursive: true, force: true });
-  for (const dir of homes.splice(0))
-    rmSync(dir, { recursive: true, force: true });
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
 });
 
 function fake(script: string): { bin: string; log: string } {
@@ -27,7 +41,6 @@ function fake(script: string): { bin: string; log: string } {
   const log = join(bin, "log");
   writeFileSync(join(bin, "cursor-agent"), script, { mode: 0o755 });
   chmodSync(join(bin, "cursor-agent"), 0o755);
-  bins.push(bin);
   return { bin, log };
 }
 
@@ -44,6 +57,12 @@ if (args.includes("-p")) {
   process.stdin.on("end", main);
 } else main();
 function main() {
+  const block = process.env.CURSOR_FAKE_MODELS_BLOCK;
+  if (args[0] === "models" && block && !existsSync(block)) {
+    writeFileSync(block + ".started", "1");
+    setTimeout(main, 10);
+    return;
+  }
   let mcp;
   try { mcp = readFileSync(join(process.env.HOME, ".cursor", "mcp.json"), "utf8"); } catch { mcp = null; }
   note({
@@ -56,7 +75,7 @@ function main() {
     return;
   }
   if (args[0] === "models") {
-    if (process.env.CURSOR_FAKE_MODELS === "out") { process.stderr.write("Not logged in\\n"); process.exit(1); }
+    if (process.env.CURSOR_FAKE_MODELS === "out") { process.stderr.write("Not logged in\\n"); process.exitCode = 1; return; }
     if (process.env.CURSOR_FAKE_MODELS === "family") {
       process.stdout.write([
         "auto - Auto (default)",
@@ -173,8 +192,11 @@ async function withPath<T>(bin: string, body: () => Promise<T>): Promise<T> {
     return await body();
   } finally {
     process.env.PATH = previous;
-    if (log === undefined) delete process.env.CURSOR_FAKE_LOG;
-    else process.env.CURSOR_FAKE_LOG = log;
+    if (log === undefined) {
+      delete process.env.CURSOR_FAKE_LOG;
+    } else {
+      process.env.CURSOR_FAKE_LOG = log;
+    }
   }
 }
 
@@ -227,7 +249,9 @@ describe("cursorRuntime", () => {
         via: "executable",
         version: "2026.11.30",
       });
-      if (found?.kind !== "available") return;
+      if (found?.kind !== "available") {
+        return;
+      }
       expect(await cursorRuntime.listModels?.(found)).toEqual({
         kind: "ok",
         models: [
@@ -238,16 +262,54 @@ describe("cursorRuntime", () => {
     });
   });
 
+  it("sweeps only abandoned Cursor homes with matching ownership evidence", async () => {
+    const marker = ".yuki-cursor-owner";
+    const names = [
+      "yuki-cursor-2147483647-reports",
+      "yuki-cursor-2147483647-ABCdef",
+      "yuki-cursor-2147483647-ABC123",
+      "yuki-cursor-2147483647-XYZ789",
+      "yuki-cursor-9999999999999-aBeC56",
+    ];
+    for (const name of names) {
+      mkdirSync(join(root, name));
+      writeFileSync(join(root, name, "keep"), "untouched");
+      if (!name.endsWith("ABCdef"))
+        writeFileSync(
+          join(root, name, marker),
+          name.endsWith("ABC123") ? "someone else" : name,
+        );
+    }
+    const session = await cursorRuntime.session(
+      { kind: "available", via: "executable", command: "unused" },
+      { cwd: root, resume: "chat-123" },
+    );
+    try {
+      for (const name of names) {
+        if (name.endsWith("XYZ789")) {
+          expect(existsSync(join(root, name))).toBe(false);
+        } else {
+          expect(readFileSync(join(root, name, "keep"), "utf8")).toBe(
+            "untouched",
+          );
+        }
+      }
+    } finally {
+      await session.dispose();
+    }
+  });
+
   it("folds effort variants into one model and maps effort into --model", async () => {
     const { bin, log } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
-    homes.push(cwd);
     const previous = process.env.CURSOR_FAKE_MODELS;
     process.env.CURSOR_FAKE_MODELS = "family";
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         expect(await cursorRuntime.listModels?.(found)).toEqual({
           kind: "ok",
           models: [
@@ -278,8 +340,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_MODELS;
-      else process.env.CURSOR_FAKE_MODELS = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_MODELS;
+      } else {
+        process.env.CURSOR_FAKE_MODELS = previous;
+      }
     }
   });
 
@@ -290,28 +355,38 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const listed = await cursorRuntime.listModels?.(found);
         expect(listed?.kind).toBe("unauthenticated");
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_MODELS;
-      else process.env.CURSOR_FAKE_MODELS = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_MODELS;
+      } else {
+        process.env.CURSOR_FAKE_MODELS = previous;
+      }
     }
   });
 
   it("opens a chat, sends the prompt on stdin, and keeps MCP out of the project", async () => {
     const { bin, log } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
-    homes.push(cwd);
-    const userCursor = join(process.env.HOME ?? "", ".cursor", "mcp.json");
-    const before = exists(userCursor);
+    const userCursor = join(root, ".cursor", "mcp.json");
+    mkdirSync(join(root, ".cursor"));
+    const before = JSON.stringify({
+      mcpServers: { myServer: { command: "example" } },
+    });
+    writeFileSync(userCursor, before);
     await withPath(bin, async () => {
       const found = await cursorRuntime.installation?.();
-      if (found?.kind !== "available") throw new Error("expected the CLI");
+      if (found?.kind !== "available") {
+        throw new Error("expected the CLI");
+      }
       await expect(
         cursorRuntime.session(found, { cwd, effort: "high" }),
-      ).rejects.toThrow(/model/);
+      ).rejects.toThrow(/model/u);
       const session = await cursorRuntime.session(found, {
         cwd,
         model: "composer-2.5",
@@ -320,8 +395,12 @@ describe("cursorRuntime", () => {
       expect(session.id).toBe("chat-123");
       const seen: string[] = [];
       session.events((event) => {
-        if (event.kind === "text_delta") seen.push(event.text);
-        if (event.kind === "turn_ended") seen.push(event.outcome.kind);
+        if (event.kind === "text_delta") {
+          seen.push(event.text);
+        }
+        if (event.kind === "turn_ended") {
+          seen.push(event.outcome.kind);
+        }
       });
       const taken = await session.prompt("ping-token");
       expect(taken.kind).toBe("accepted");
@@ -348,39 +427,47 @@ describe("cursorRuntime", () => {
         process.env.XDG_CONFIG_HOME ?? join(process.env.HOME ?? "", ".config"),
       );
       expect(prompts[0]?.mcp).toContain("yuki");
-      expect(exists(join(cwd, ".cursor", "mcp.json"))).toBe(false);
+      expect(existsSync(join(cwd, ".cursor", "mcp.json"))).toBe(false);
       const home = prompts[0]?.home;
-      if (home !== undefined) homes.push(home);
+      expect(prompts[0]?.mcp).toContain("myServer");
       await session.dispose();
-      if (home !== undefined) expect(exists(home)).toBe(false);
+      if (home !== undefined) {
+        expect(existsSync(home)).toBe(false);
+      }
       expect(seen).toContain("Hello");
     });
-    expect(exists(userCursor)).toBe(before);
+    expect(readFileSync(userCursor, "utf8")).toBe(before);
   });
 
   it("rejects a second prompt while a turn is running", async () => {
     const { bin } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
     const release = join(bin, "release");
-    homes.push(cwd);
     const previousRelease = process.env.CURSOR_FAKE_RELEASE;
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const first = await session.prompt("one");
         const second = await session.prompt("two");
         expect(first.kind).toBe("accepted");
         expect(second.kind).toBe("rejected");
-        if (second.kind === "rejected") expect(second.code).toBe("busy");
+        if (second.kind === "rejected") {
+          expect(second.code).toBe("busy");
+        }
         writeFileSync(release, "1");
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 
@@ -388,17 +475,20 @@ describe("cursorRuntime", () => {
     const { bin, log } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
     const release = join(bin, "release");
-    homes.push(cwd);
     const previousRelease = process.env.CURSOR_FAKE_RELEASE;
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const ended: string[] = [];
         session.events((event) => {
-          if (event.kind === "turn_ended") ended.push(event.outcome.kind);
+          if (event.kind === "turn_ended") {
+            ended.push(event.outcome.kind);
+          }
         });
         expect((await session.prompt("one")).kind).toBe("accepted");
         const held = randomUUID();
@@ -419,31 +509,39 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 
   it("says a reply once, though the CLI sends the whole of it again at the end", async () => {
     const { bin } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
-    homes.push(cwd);
     const previous = process.env.CURSOR_FAKE_ECHO;
     process.env.CURSOR_FAKE_ECHO = "1";
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         let said = "";
         const reasoning: string[] = [];
         let ended = 0;
         session.events((event) => {
-          if (event.kind === "text_delta") said += event.text;
-          else if (event.kind === "reasoning") {
-            if (event.content.kind === "text")
+          if (event.kind === "text_delta") {
+            said += event.text;
+          } else if (event.kind === "reasoning") {
+            if (event.content.kind === "text") {
               reasoning.push(event.content.text);
-          } else if (event.kind === "turn_ended") ended += 1;
+            }
+          } else if (event.kind === "turn_ended") {
+            ended += 1;
+          }
         });
         expect((await session.prompt("ping")).kind).toBe("accepted");
         await until(() => ended === 1);
@@ -452,8 +550,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_ECHO;
-      else process.env.CURSOR_FAKE_ECHO = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_ECHO;
+      } else {
+        process.env.CURSOR_FAKE_ECHO = previous;
+      }
     }
   });
 
@@ -461,17 +562,20 @@ describe("cursorRuntime", () => {
     const { bin, log } = fake(agent);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
     const release = join(bin, "release");
-    homes.push(cwd);
     const previousRelease = process.env.CURSOR_FAKE_RELEASE;
     process.env.CURSOR_FAKE_RELEASE = release;
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const ended: string[] = [];
         session.events((event) => {
-          if (event.kind === "turn_ended") ended.push(event.outcome.kind);
+          if (event.kind === "turn_ended") {
+            ended.push(event.outcome.kind);
+          }
         });
         expect((await session.prompt("one")).kind).toBe("accepted");
         const held = randomUUID();
@@ -487,8 +591,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 
@@ -507,25 +614,17 @@ else if (process.argv[2] === "create-chat") {
 }
 `);
     const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
-    homes.push(cwd);
     await withPath(bin, async () => {
       const found = await cursorRuntime.installation?.();
-      if (found?.kind !== "available") throw new Error("expected the CLI");
+      if (found?.kind !== "available") {
+        throw new Error("expected the CLI");
+      }
       await expect(cursorRuntime.session(found, { cwd })).rejects.toThrow(
         "无法连接到 Cursor：请检查网络后重试",
       );
     });
   });
 });
-
-function exists(path: string): boolean {
-  try {
-    readFileSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function until(done: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -544,7 +643,6 @@ function until(done: () => boolean): Promise<void> {
 }
 it("discovers workspace skills without starting Cursor or loading an SDK", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "cursor-workspace-"));
-  homes.push(cwd);
   const folder = join(cwd, ".cursor", "skills", "ship");
   mkdirSync(folder, { recursive: true });
   writeFileSync(
