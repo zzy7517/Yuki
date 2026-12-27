@@ -110,6 +110,17 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [订阅读取](../../apps/host/src/subscription/route.ts)按机器和账号配置选择数据源，远端不可用时只报告该机器的错误。[升级检查](../../apps/host/src/upgrade/busy.ts)汇总本机重启会打断的任务、聊天与定时计划。已经可以重接的守护进程会话不阻塞升级。
 
+## 电脑操作
+
+主机的 `computerUse.*` 让智能体操作运行主机的那台 Mac 上的 App，行为在[电脑操作](computer-use.md)。客户端只画主机声明的：
+
+- 入口是功能开关 `features.computerUse`，只看主机有没有声明 `computerUse.status`，不看这台设备自己的平台。有就在「智能体与工具」组的「插件」后面列出「电脑操作」（[`sections`](../../apps/client/src/pages/settings/overview.ts)），概览那一行写未开启、已暂停或已开启。这是主机级的页，没有机器页签。
+- 七个操作各管各的控件。helper 在时主机七个一起声明、不等握手；只声明 `status` 时（这个安装里没有 helper）页面只有说明和一条横幅；开关、审批方式、暂停、系统权限、允许名单分别看 `setEnabled`、`setApproval`、`pause` 和 `resume`、`requestPermission`、`revokeApp` 的声明（[设置页](../../apps/client/src/pages/settings/computer-use.tsx)）。状态读 `computerUse` 目标的 `status` 和 `apps` 两个 section。
+- 放开的操作（打开、改成「不问」、恢复）要人打主机画在页面上的四位确认码，入口只给原生客户端的非手机布局（[`canLoosenComputerUse`](../../apps/client/src/services/computer-use.ts)）。网页构建和手机布局仍能关掉、改回「先问」、暂停、撤回，页面上写明去哪里打开。原因见[电脑操作](computer-use.md#放开的操作要人证明)。
+- 审批卡片是一条带 `computerUse`、选项正好是契约三个码（`allow_once`、`allow_always`、`refuse`）的提问，客户端用自己的话画、发回去的是码，由 [`ComputerUseQuestion`](../../apps/client/src/pages/chat/computer-use-question.tsx) 画，复用提问卡的框、按键和 `inbox.answer`。前两个码的答案带上卡片自己的码，`refuse` 不带；码没带或不对时 `inbox.answer` 直接拒绝（`proof_required`、`proof_wrong`），客户端用自己的话解释；网页和手机上只给「不允许」。收件箱、「待我处理」和任务页的预览都点出 App 的名字，不念主机那句英文。
+
+验证见 [`computer-use-settings.test.tsx`](../../apps/client/test/computer-use-settings.test.tsx)、[`computer-use-ask.test.tsx`](../../apps/client/test/computer-use-ask.test.tsx)，以及内置主题和一套自己的主题下内容相同的 [`computer-use-skins.test.tsx`](../../apps/client/test/computer-use-skins.test.tsx)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
@@ -166,4 +177,5 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 - `pnpm test:client`（nsh）和 `pnpm lint:client`。
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
+- 电脑操作：`apps/client/test/computer-use-*.test.tsx`（入口、门控、三种布局、两套主题的文案），声明哪些操作的在 `apps/host/test/computer-session.test.ts`。
 - 契约：`packages/client-contracts/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。

@@ -27,6 +27,7 @@
 - **交互式产物**。通过 Generative UI 在聊天中操作图表。将图表、文档或 HTML 页面保存为产物（Artifacts），随时查看历史版本。
 - **记忆与检索**。长期记忆保存个人偏好和项目决定，历史日志索引帮你找回消息、工具调用和任务记录。两项都可单独开启。
 - **订阅用量**。底栏显示本机和在线 SSH 主机的订阅配额与重置时间。在「设置 → 用量」按模型查看用量和费用。
+- **电脑操作**。主机在 Mac 上时，Worker 和普通聊天里的智能体可以操作这台 Mac 上的 App。默认每换一个 App 先问你，放开任何一条规矩都要在电脑上输入 Yuki 显示的确认码，手机和网页端只能拒绝。
 
 ## 快速开始
 
@@ -81,6 +82,7 @@ pnpm start
 
 - [任务与工作区隔离](docs/subsystems/tasks.md) · [文件与差异](docs/workspace/README.md) · [产物](docs/subsystems/artifacts.md)
 - [SSH 主机](docs/subsystems/ssh-hosts.md) · [定时任务](docs/subsystems/schedules.md) · [记忆](docs/subsystems/memory.md)
+- [电脑操作](docs/subsystems/computer-use.md) · [客户端能力](docs/subsystems/client-capabilities.md) · [架构决策](docs/adr/README.md)
 
 ### 更新
 

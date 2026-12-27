@@ -10,7 +10,7 @@
 
 ## 事实来源
 
-- [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。
+- [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。主机的内置 MCP 服务器有三个：`yuki`（主机工具）、`yuki-browser`（内嵌浏览器）和 `yuki-computer`（[电脑操作](computer-use.md#谁拿得到)）；后两个只向不是 Leader、不是 Bug Review 的会话要，随会话关闭，接回守护进程里的会话时按名字再挂上（`builtinServers`）。见[工具释放测试](../../apps/host/test/session-open.test.ts)。
 - [SessionViews](../../apps/host/src/sessions/views.ts) 向 Wire 发布会话和子会话详情，订阅时读取当前实例。[上下文报告](../../apps/host/src/sessions/context-report.ts) 合并主机与运行时读数，查询历史记录时不启动进程或工具服务。
 - [SessionStore](../../apps/host/src/sessions/store.ts) 读写[会话记录](../../apps/host/src/sessions/record.ts)、上下文、转录和用量。用量记账直接引用记录类型，无需依赖会话引擎入口。用途有 `chat`、`task`、`naming` 三种。原生会话 ID 和启动上下文在同一事务中保存，提交后才登记进程。每次提交把新增转录、请求账目、远端游标和计费基线写入同一个事务。历史按 `seq` 向前分页，旧条目保留原有 ID。见[旧库升级与分页测试](../../apps/host/test/session-store.test.ts)。
 - [绑定参与者与会话](../../apps/host/src/conversations/participant-session.ts)时，接回已有会话保留 `participant.last_seq`，新建或替换独立会话时归零。旧版项目共用上下文切换实例时，取目标实例上次进度与清除上下文分界中较大的一项。旧会话迟到的退休操作只能解除仍指向它的绑定。见[会话存储测试](../../apps/host/test/session-store.test.ts)。
@@ -193,4 +193,4 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 - 绑定了独立账号 Profile（[runtime-profiles.ts](../../apps/host/src/runtime-profiles.ts)）的会话与手动子智能体（`sessions.subagent`）在本机通过主机准备的 `0o700` 目录与环境覆盖注入，在 SSH 远端经不透明 `profile` 引用由远端守护进程制备，并随 `session.attach` 与 `already_exists` 保留/核对 `profileId` 身份，防止重连丢号或跨账号接管；Codex 原生用量补账（`reconcile` / `session.nativeUsage`）同步解析对应 Profile 的隔离目录。
 - 重新登录或退出登录后自动释放该 Profile 下空闲的 CLI 进程；删除 Profile 时先在数据库原子置入删除态阻断新绑定与新登录、取消并等待进行中的登录流程退出、校验原生 `logout` 结果（未确认或失败时保留目录与重试/强制删除入口，绝不静默伪造清理成功），同时保留历史对话与任务记录并在后续复用已删 Profile 时快速失败。
 
-[registerProduct](../../apps/host/src/product.ts) 在创建服务后用 `sessions.connectProduct` 一次接入会话工具、浏览器工具和用量通知。技能位置回调从当前主机的资源记录读取已启动的技能服务。各领域注册操作并立即登记对应的注销函数。完成装配后才调用 `recover`。中途出错时，产品释放已经登记的资源，主机按[清理顺序](../../apps/host/src/host-resources.ts)释放其余资源。验证见[装配失败](../../apps/host/test/product-dispose.test.ts)和[启动回滚](../../apps/host/test/host-startup.test.ts)。
+[registerProduct](../../apps/host/src/product.ts) 在创建服务后用 `sessions.connectProduct` 一次接入会话工具、浏览器工具、电脑操作工具和用量通知。技能位置回调从当前主机的资源记录读取已启动的技能服务。各领域注册操作并立即登记对应的注销函数。完成装配后才调用 `recover`。中途出错时，产品释放已经登记的资源，主机按[清理顺序](../../apps/host/src/host-resources.ts)释放其余资源。验证见[装配失败](../../apps/host/test/product-dispose.test.ts)和[启动回滚](../../apps/host/test/host-startup.test.ts)。
