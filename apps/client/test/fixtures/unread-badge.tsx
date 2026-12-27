@@ -7,7 +7,7 @@ import type {
 import { palette } from "../../src/components";
 import { colorScheme, mount, Storage, View } from "nsh";
 
-import { NavItem } from "../../src/navigation/sidebar";
+import { NavItem } from "../../src/navigation/nav-item";
 import { ChatList } from "../../src/navigation/chat-list";
 import { PhoneNavigation } from "../../src/navigation/phone-tabs";
 import { createHost, Host } from "../../src/services/host";

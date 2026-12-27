@@ -1,7 +1,7 @@
 import { colorScheme, mount, View } from "nsh";
 import { palette } from "../../src/components";
 
-import { NavItem } from "../../src/navigation/sidebar";
+import { NavItem } from "../../src/navigation/nav-item";
 import { Segmented, Button, Palette, space } from "../../src/ui";
 
 // The three places a palette's brand shows (docs/DESIGN.md §3), each on its own: a primary

@@ -1,16 +1,9 @@
-import type { InboxItemView } from "@yuki/client-contracts";
-import type { Navigation } from "./routes";
+import { type Navigation } from "./routes";
 import { Image, View, type JSX } from "nsh";
-
 import { pickerTarget } from "../ui/element-picker";
-
 import { phoneTabPaths } from "../ui/icons";
-
 import { useText } from "../i18n";
 import { useFeatures } from "../services/features";
-import { useHost } from "../services/host";
-import { inboxOpenUnread } from "../services/inbox-trail";
-import { chatUnreadTotal } from "../services/unread";
 import {
   UnreadPill,
   colors,
@@ -24,6 +17,7 @@ import {
   space,
   weight,
 } from "../ui";
+import { useNavigationCounts } from "./navigation-inbox";
 
 export const phoneTabs = [
   ["chat", "chat"],
@@ -113,10 +107,10 @@ export function PhoneTabItem(props: {
 
 export function PhoneNavigation(props: Navigation): JSX.Element {
   const c = colors();
-  const host = useHost();
+  const { navCount } = useNavigationCounts();
   // A phone's tabs are those the host has something to show in: the chats and More always.
   const features = useFeatures();
-  const tabs = () =>
+  const tabs = (): PhoneTab[] =>
     phoneTabs.filter(
       ([page]) =>
         page === "chat" ||
@@ -125,9 +119,6 @@ export function PhoneNavigation(props: Navigation): JSX.Element {
         (page === "tasks" && features.tasks()) ||
         (page === "pending" && features.pending()),
     );
-  const chats = (): number => chatUnreadTotal(host.conversations());
-  const waiting = (): number =>
-    inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
   return (
     <View
       web={{ element: "nav" }}
@@ -151,13 +142,7 @@ export function PhoneNavigation(props: Navigation): JSX.Element {
                   props.page === "artifacts" ||
                   props.page === "schedules"))
             }
-            count={
-              tab()[0] === "pending"
-                ? waiting()
-                : tab()[0] === "chat"
-                  ? chats()
-                  : 0
-            }
+            count={navCount(tab()[0])}
             onPress={() => {
               props.onNavigate(tab()[0]);
             }}
