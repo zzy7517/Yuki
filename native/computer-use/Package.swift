@@ -7,6 +7,10 @@ import PackageDescription
 // `swiftc` next to `Sources/YukiComputerUseCore/*.swift` on a Mac (see README.md).
 let package = Package(
     name: "YukiComputerUse",
+    // The oldest macOS the helper runs on, the one the release script compiles it for. Without it
+    // a Mac builds the tests for the oldest system its toolchain knows, where `Task` and the rest
+    // of what the core uses are not available yet. Linux has no such floor.
+    platforms: [.macOS(.v14)],
     products: [
         .library(name: "YukiComputerUseCore", targets: ["YukiComputerUseCore"])
     ],
