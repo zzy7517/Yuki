@@ -337,7 +337,7 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
   }, /invalid program path/u);
 });
 
-test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
+function makeBundleFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
@@ -369,6 +369,52 @@ test("an edit during a remote build preserves the previous program, relay and ma
   ]) {
     put(file, "");
   }
+  return { dist, put, repo, root };
+}
+
+test("a remote build resolves import.meta properties without changing strings", (t) => {
+  const { dist, put, repo, root } = makeBundleFixture(t);
+  const compiler = createRequire(
+    join(repo, "apps/remote/package.json"),
+  ).resolve("esbuild");
+  put("apps/remote/node_modules/esbuild/package.json", '{"main":"index.mjs"}');
+  put(
+    "apps/remote/node_modules/esbuild/index.mjs",
+    `export { build } from ${JSON.stringify(pathToFileURL(compiler).href)};`,
+  );
+  put(
+    "apps/remote/src/main.ts",
+    `
+    console.log(JSON.stringify([
+      import.meta.dir, import.meta.dirname, import.meta.url, "import.meta.dir"
+    ]));
+  `,
+  );
+  const options = {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, HOME: root, USERPROFILE: root },
+    timeout: 30_000,
+  };
+  const built = spawnSync(
+    process.execPath,
+    ["scripts/remote.mjs", "build"],
+    options,
+  );
+  assert.equal(built.status, 0, built.stderr);
+  const program = join(dist, REMOTE_BUNDLE_FILES.program);
+  const run = spawnSync(process.execPath, [program], options);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [
+    dist,
+    dist,
+    pathToFileURL(program).href,
+    "import.meta.dir",
+  ]);
+});
+
+test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
+  const { dist, put, repo, root } = makeBundleFixture(t);
   // Delay the edit until esbuild has consumed both entry graphs. Only the
   // scratch checkout changes, and the real compiler writes all three builds.
   const compiler = createRequire(

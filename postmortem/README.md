@@ -149,3 +149,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 094  | 2026-12-27 | [第二个守护进程启动时删除了在用日志](094-daemon-startup-ownership.md)                                                 | 本地排查          |
 | 095  | 2026-12-27 | [守护进程发布会话失败后遗留运行时进程](095-daemon-session-publication.md)                                             | 本地排查          |
 | 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |
+| 097  | 2026-12-27 | [远端包把 dirname 改成了未定义的变量](097-remote-import-meta.md)                                                      | PR #424           |

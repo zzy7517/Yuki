@@ -25,8 +25,8 @@
  * licenses`, which prints every package's notice (oar is Apache-2.0; undici, zod, the ACP SDK
  * and js-yaml, which oar depends on, are MIT), gathered here from each package's own files.
  *
- * `import.meta` does not exist in CommonJS: the three properties the sources use (`url`,
- * `resolve`, `dir`) are replaced at build time by functions the banner defines from
+ * `import.meta` does not exist in CommonJS: the properties the sources use (`url`,
+ * `resolve`, `dir`, `dirname`) are bound by esbuild to names the banner defines from
  * `__filename`.
  */
 import { createHash, randomBytes } from "node:crypto";
@@ -106,18 +106,21 @@ const external = ["@earendil-works/*", "@cursor/sdk", "@deepseek-ai/*"];
 // resolve each workspace. Record these as soon as the workspace is reached.
 const workspaces = new Set();
 function workspaceOf(name) {
-  if (name.includes("/node_modules/")) {
-    return undefined;
-  }
-  return /^((?:apps|packages)\/[^/]+)\//u.exec(name)?.[1];
+  return name.includes("/node_modules/")
+    ? undefined
+    : /^((?:apps|packages)\/[^/]+)\//u.exec(name)?.[1];
 }
 
-/** In CommonJS there is no import.meta: the three properties the sources use, from `__filename`. */
-const cjsMetaPlugin = {
-  name: "import-meta-for-cjs",
+/** Preserve the exact workspace bytes used in both bundle passes. */
+const workspaceSnapshot = {
+  name: "workspace-snapshot",
   setup(build) {
     // esbuild converts flags for its Go regexp engine, which has no (?u).
-    const filter = new RegExp(/\.(?:[cm]?[jt]s|json)$/u.source);
+    const extensions = /\.(?:[cm]?[jt]s|json)$/u;
+    const filter = new RegExp(
+      extensions.source,
+      extensions.flags.replace("u", ""),
+    );
     build.onLoad({ filter }, (loaded) => {
       const name = relative(root, loaded.path).replaceAll("\\", "/");
       const workspace = workspaceOf(name);
@@ -129,20 +132,14 @@ const cjsMetaPlugin = {
           input(tsconfig);
         }
       }
-      if (name.endsWith(".json")) {
-        return workspace ? { contents: input(name), loader: "json" } : null;
-      }
-      const text = workspace
-        ? input(name).toString("utf8")
-        : readFileSync(loaded.path, "utf8");
-      if (!workspace && !text.includes("import.meta")) {
+      if (!workspace) {
         return null;
       }
+      if (name.endsWith(".json")) {
+        return { contents: input(name), loader: "json" };
+      }
       return {
-        contents: text
-          .replaceAll("import.meta.resolve(", "__yukiImportMetaResolve(")
-          .replaceAll("import.meta.url", "__yukiImportMetaUrl")
-          .replaceAll("import.meta.dir", "__yukiImportMetaDir"),
+        contents: input(name),
         loader: /\.[cm]?ts$/u.test(loaded.path) ? "ts" : "js",
       };
     });
@@ -220,11 +217,16 @@ const bundle = (entry, out, bannerText, licenses) =>
     platform: "node",
     target: "node24",
     outfile: out,
-    plugins: [cjsMetaPlugin],
+    plugins: [workspaceSnapshot],
     banner: { js: bannerText },
     external,
     define: {
       ...defines(licenses),
+      // Match whole expressions, including Node's dirname and Bun's dir.
+      "import.meta.dirname": "__yukiImportMetaDir",
+      "import.meta.dir": "__yukiImportMetaDir",
+      "import.meta.url": "__yukiImportMetaUrl",
+      "import.meta.resolve": "__yukiImportMetaResolve",
       __LIBRARY_MIGRATIONS__: JSON.stringify(libraryMigrations),
     },
     minify,
