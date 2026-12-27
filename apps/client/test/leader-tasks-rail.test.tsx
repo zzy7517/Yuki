@@ -108,7 +108,7 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
 
   // Secondary line carries concise status words and compact tabular time sits on line 1 right edge.
   expect(app.shows("id:leader-task-status-t-195 >> text:待回复")).toBe(true);
-  expect(app.shows("id:leader-task-status-t-197 >> text:待验收")).toBe(true);
+  expect(app.shows("id:leader-task-status-t-197 >> text:审核中")).toBe(true);
   expect(app.shows("id:leader-task-status-t-192 >> text:待决定")).toBe(true);
   expect(app.shows("id:leader-task-status-t-191 >> text:失败")).toBe(true);
   expect(app.shows("id:leader-task-status-t-190 >> text:启动中")).toBe(true);
@@ -158,7 +158,7 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   // Screen reader labels preserve full title, full status meaning, project, runtime, and full time.
   const reviewA11y = app.accessibility("id:leader-task-row-t-197");
   expect(reviewA11y?.role).toBe("button");
-  expect(reviewA11y?.name).toContain("待验收");
+  expect(reviewA11y?.name).toContain("审核中");
   expect(reviewA11y?.name).toContain("#197 · setsuna");
   expect(reviewA11y?.name).toContain("Claude Code");
   expect(reviewA11y?.name).toContain("2 小时前");
@@ -224,13 +224,13 @@ test("hover and keyboard focus reveal full title and full status meaning in tool
   const app = await openRail({ locale: "zh-CN", controls: true });
   await app.waitFor("id:leader-task-row-t-197");
 
-  // Hovering #197 reveals full title and 待验收 meaning with full relative time.
+  // Hovering #197 reveals full title and 审核中 meaning with full relative time.
   await app.hover("id:leader-task-row-t-197");
   await app.wait(400);
   expect(
     app
       .texts()
-      .some((line) => line.includes("待验收 · #197 · setsuna · Claude Code")),
+      .some((line) => line.includes("审核中 · #197 · setsuna · Claude Code")),
   ).toBe(true);
 
   // Hovering offline-queued #189 reveals machine waiting detail.
@@ -244,7 +244,7 @@ test("hover and keyboard focus reveal full title and full status meaning in tool
   let focusedReview = false;
   for (let i = 0; i < 12; i += 1) {
     await app.keyboard.press("tab");
-    if (app.texts().some((line) => line.includes("待验收 · #197 · setsuna"))) {
+    if (app.texts().some((line) => line.includes("审核中 · #197 · setsuna"))) {
       focusedReview = true;
       break;
     }

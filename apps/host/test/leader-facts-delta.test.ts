@@ -387,7 +387,7 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
     const doorId = opened.globalLeader.conversationId;
     await world.follow(`conversations.${doorId}`);
 
-    // Create task and wait for its first run to settle in_progress (no finish_task yet).
+    // The first ordinary reply puts the task in review without finish_task.
     const created = await world.call<TaskResults["create"]>("tasks", "create", {
       projectId: project.id,
       tasks: [
@@ -401,21 +401,26 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
     const taskId = created.tasks[0]!.id;
     const taskNumber = created.tasks[0]!.number;
     await world.follow(`tasks.${taskId}`);
-    await until(
-      () =>
-        section<BoardTaskDetail | undefined>(
-          world!.client,
-          `tasks.${taskId}`,
-          "task",
-        )?.runs[0]?.status === "completed",
-      "worker initial run completed",
-    );
+    // Consecutive replies can leave the same task status. Wait for the specific run.
+    const waitForRun = async (
+      host: World,
+      runNumber: number,
+    ): Promise<void> => {
+      await until(
+        () =>
+          section<BoardTaskDetail>(host.client, `tasks.${taskId}`, "task")
+            ?.runs[runNumber - 1]?.status === "completed",
+        `worker run ${runNumber} completed`,
+      );
+    };
+    await waitForRun(world, 1);
 
     // Leader Turn 1: surfaces the initial Worker reply and commits the cursor.
     const turn1 = await askLeader(world, doorId, "RAW");
     expect(turn1).toContain("[projects — you are the global Leader");
     expect(turn1).toContain("<project_facts_delta>");
-    expect(turn1).toContain("Initial work in progress.");
+    expect(turn1).toContain('status="in_review"');
+    expect(turn1).toContain("worker_reply: Initial work in progress.");
 
     // Leader Turn 1b (no new changes yet): delta is empty!
     const turn1b = await askLeader(world, doorId, "RAW");
@@ -432,15 +437,7 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
       conversationId: execChatId,
       text: "DIRECT_USER_INSTRUCTION: Use exponential backoff instead of fixed delay",
     });
-    await until(
-      () =>
-        section<BoardTaskDetail | undefined>(
-          world!.client,
-          `tasks.${taskId}`,
-          "task",
-        )?.status === "in_review",
-      "worker finished after direct user instruction",
-    );
+    await waitForRun(world, 2);
 
     // Leader was NOT proactively woken up by the user chatting directly with the Worker.
     expect(leaderInputs.length).toBe(leaderTurnsBeforeDirect);
@@ -450,12 +447,12 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
     expect(turn2).toContain("<project_facts_delta>");
     expect(turn2).toContain(`task="#${taskNumber}"`);
     expect(turn2).toContain('status="in_review"');
-    expect(turn2).toContain('prev_status="in_progress"');
+    expect(turn2).not.toContain("prev_status=");
     expect(turn2).toContain(
       "direct_user: DIRECT_USER_INSTRUCTION: Use exponential backoff instead of fixed delay",
     );
     expect(turn2).toContain(
-      "Applied exponential backoff per direct user guidance.",
+      "worker_reply: Applied exponential backoff per direct user guidance.",
     );
 
     // Leader Turn 3 (no changes): delta is empty — nothing repeated.
@@ -480,18 +477,11 @@ describe("LeaderFactsDelta integration with Global Leader turns", () => {
       conversationId: execChatId,
       text: "BLOCKED_FOLLOWUP: Please deploy to staging",
     });
-    await until(
-      () =>
-        section<BoardTaskDetail | undefined>(
-          world!.client,
-          `tasks.${taskId}`,
-          "task",
-        )?.status === "blocked",
-      "worker moved to blocked",
-    );
+    await waitForRun(world, 3);
     const turn5 = await askLeader(world, doorId, "RAW");
     expect(turn5).toContain("<project_facts_delta>");
     expect(turn5).toContain('status="blocked"');
+    expect(turn5).toContain('prev_status="in_review"');
     expect(turn5).toContain("Blocked waiting for production API key.");
   }, 30_000);
 });

@@ -25,6 +25,7 @@ import type {
   InboxResponse,
   InboxResults,
   InboxItemView,
+  InboxReview,
   InteractionView,
   ProjectDirectoryView,
   ProjectResults,
@@ -805,6 +806,9 @@ describe("a task's execution chat", () => {
         await world.follow(`conversations.${chat}`);
         const run = await runIs(world, made.id, "completed");
         await taskIs(world, made.id, "in_review");
+        expect(world.host.product.tasks.inbox.review(made.id)?.summary).toBe(
+          summary,
+        );
         const replies = world
           .timeline(chat)
           .filter((row) => row.author === "agent");
@@ -903,6 +907,49 @@ describe("a task's execution chat", () => {
           .filter((e) => e.kind === "comment"),
       ).toMatchObject([{ body: "No configuration is needed.", data: {} }]);
       expect(world.timeline(conversation.id)).toEqual([]);
+    } finally {
+      close.open();
+      await world.stop();
+    }
+  });
+
+  it("honors a return after finish_task even when the same turn writes a final answer", async () => {
+    const close = latch();
+    const ada = model(async (turn, tools) => {
+      await served(tools).call("finish_task", { summary: "First draft." });
+      await waitFor(turn, close.wait);
+      turn.say("Closing the first turn.");
+    }, says("Updated draft."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const { id } = await task({ title: "Write a draft" });
+      await page(world, id);
+      await taskIs(world, id, "in_review");
+      const { inbox, board } = world.host.product.tasks;
+      const review = inbox.review(id);
+      assert.isDefined(review);
+      expect(review.summary).toBe("First draft.");
+      await world.call("inbox", "review", {
+        taskId: id,
+        id: review.id,
+        decision: "return",
+        feedback: "Include examples.",
+      });
+      expect(inbox.review(id)).toBeUndefined();
+      close.open();
+      await runIs(world, id, "completed", 1);
+      expect(
+        board.activity(id).filter((entry) => entry.kind === "status"),
+      ).toMatchObject([
+        { data: { to: "in_progress" } },
+        { data: { to: "in_review" }, actor: { kind: "agent" } },
+        { data: { to: "in_progress" }, actor: { kind: "user" } },
+        { data: { to: "in_review" }, actor: { kind: "system" } },
+      ]);
+      expect(inbox.review(id)?.summary).toBe("Updated draft.");
     } finally {
       close.open();
       await world.stop();
@@ -2342,7 +2389,7 @@ describe("a task's run", () => {
     }
   });
 
-  it("keeps an ordinary reply local without prompting again or submitting the task", async () => {
+  it("moves an ordinary reply to review without prompting again or posting a formal report", async () => {
     const ada = model(says("I found the cause."));
     const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
@@ -2366,13 +2413,47 @@ describe("a task's run", () => {
         text: "I found the cause.",
       });
       expect(replies[0]?.data.taskReport).toBeUndefined();
-      expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
+      expect(
+        logOf(world, made.id).filter((entry) => entry.kind === "status"),
+      ).toMatchObject([
+        { data: { to: "in_progress" } },
+        { data: { to: "in_review" }, body: null },
+      ]);
+      expect(heldTask(world, made.id)).toMatchObject({
+        status: "in_review",
         runStatus: "completed",
       });
     } finally {
       await world.stop();
     }
   });
+
+  it.each(["later", "blocked"])(
+    "keeps a task moved to %s while an ordinary reply is running",
+    async (status) => {
+      const gate = latch();
+      const ada = model(async (turn) => {
+        await holdsUntil(turn, gate);
+        turn.say("Here is the result.");
+      });
+      const { world, task } = await yard({
+        runtimes: [claude(ada.turn)],
+        plain: true,
+      });
+      try {
+        const made = await task({ title: "Investigate" });
+        await page(world, made.id);
+        await runIs(world, made.id, "running");
+        await world.call("tasks", "update", { taskId: made.id, status });
+        gate.open();
+        await runIs(world, made.id, "completed");
+        expect(heldTask(world, made.id)?.status).toBe(status);
+      } finally {
+        gate.open();
+        await world.stop();
+      }
+    },
+  );
 
   it("opens a long task without duplicating its comments and pages back to the report", async () => {
     const ada = model(async (turn, tools) => {
@@ -2614,14 +2695,36 @@ describe("a task's run", () => {
       const made = await task({ title: "Greet" });
       const chat = (await page(world, made.id)).executionConversationId!;
       await world.follow(`conversations.${chat}`);
+      await world.follow("inbox");
+      const review = () =>
+        section<InboxReview[]>(world.client, "inbox", "reviews")?.find(
+          (item) => item.taskId === made.id,
+        );
       await runIs(world, made.id, "completed");
+      await until(() => review()?.summary === "Ready.", "initial review");
       const before = world.timeline(conversation.id).map((row) => row.id);
       for (const [index, text] of [
         "Did you test?",
         "What changed?",
       ].entries()) {
+        const prior = review()?.id;
+        assert.isDefined(prior);
         await world.sendTask(made.id, { text });
         await runIs(world, made.id, "completed", index + 1);
+        expect(heldTask(world, made.id)?.status).toBe("in_review");
+        const answer = index === 0 ? "Yes." : "Only tests.";
+        await until(
+          () => review()?.summary === answer,
+          "latest reply in review",
+        );
+        expect(review()?.id).not.toBe(prior);
+        await expect(
+          world.call("inbox", "review", {
+            taskId: made.id,
+            id: prior,
+            decision: "accept",
+          }),
+        ).rejects.toMatchObject({ problem: { code: "expired" } });
       }
       const replies = world
         .timeline(chat)
@@ -2676,9 +2779,10 @@ describe("a task's run", () => {
         "Considering the result.",
       );
       expect(replies[0]?.data.process).not.toContainEqual({ type: "steer" });
-      expect((await taskIs(world, made.id, "in_progress")).runStatus).toBe(
-        "completed",
-      );
+      expect(heldTask(world, made.id)).toMatchObject({
+        status: "in_review",
+        runStatus: "completed",
+      });
     } finally {
       await world.stop();
     }
@@ -2912,6 +3016,8 @@ describe("what a run does not change", () => {
       await runIs(world, made.id, "completed");
       const sent = await world.sendTask(made.id, { text: "Also in French" });
       const failed = await runIs(world, made.id, "failed", 1);
+      expect(heldTask(world, made.id)?.status).toBe("in_progress");
+      expect(world.host.product.tasks.inbox.review(made.id)).toBeUndefined();
       const retry = {
         conversationId: chat,
         messageId: world
@@ -3316,6 +3422,66 @@ describe("runs by hand", () => {
 /* ---------------------------------------------------------------- the queue */
 
 describe("the queue", () => {
+  it("releases review dependencies on an ordinary reply and waits for acceptance when required", async () => {
+    const gate = latch();
+    const ada = model(
+      async (turn) => {
+        await holdsUntil(turn, gate);
+        turn.say("Ready to inspect.");
+      },
+      says("Reviewed."),
+      says("Published."),
+    );
+    const { world, task, agent, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          conversationId: conversation.id,
+          tasks: [
+            { title: "Plan", assignee: agent.id },
+            { title: "Prepare", assignee: agent.id, under: 0 },
+          ],
+        },
+      );
+      const [plan, first] = tasks;
+      assert.isDefined(plan);
+      assert.isDefined(first);
+      const inspect = await task({
+        title: "Inspect",
+        dependsOn: [{ task: plan.id }],
+      });
+      const publish = await task({
+        title: "Publish",
+        dependsOn: [{ task: first.id, requireDone: true }],
+      });
+      await page(world, inspect.id);
+      await page(world, publish.id);
+      gate.open();
+      await runIs(world, inspect.id, "completed");
+      expect(world.host.product.tasks.board.find(plan.id)?.status).toBe(
+        "in_review",
+      );
+      expect(world.host.product.tasks.inbox.review(plan.id)).toBeUndefined();
+      expect(runOf(world, publish.id)?.queueReason).toBe("waiting_deps");
+      const review = world.host.product.tasks.inbox.review(first.id);
+      assert.isDefined(review);
+      await world.call("inbox", "review", {
+        taskId: first.id,
+        id: review.id,
+        decision: "accept",
+      });
+      await runIs(world, publish.id, "completed");
+    } finally {
+      gate.open();
+      await world.stop();
+    }
+  });
+
   it("waits to start until what the task waits for is resolved", async () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
@@ -6603,7 +6769,7 @@ describe("the host's tools", () => {
         text: "If it is off on master, turn it on and open a PR.",
       });
       await runIs(world, made.id, "completed", 1);
-      expect(heldTask(world, made.id)?.status).toBe("in_progress");
+      expect(heldTask(world, made.id)?.status).toBe("in_review");
       expect(
         world
           .timeline(doorId)

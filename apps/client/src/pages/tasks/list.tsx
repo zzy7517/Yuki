@@ -376,7 +376,9 @@ function taskRowStateText(
   host: ReturnType<typeof useHost>,
   options: { includeParentProgress?: boolean; doneStep?: boolean } = {},
 ): string {
-  if (task.status === "in_review") return uiText("forYouToCheck2");
+  if (task.status === "in_review") {
+    return statusName(task.status);
+  }
   if (task.status === "blocked") return uiText("taskNeedsDecision");
   if (options.includeParentProgress && task.subtasks?.total)
     return uiText("parentTaskProgress", task.subtasks);

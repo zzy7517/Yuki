@@ -224,7 +224,7 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 被证明**不成立**的三条「故事里的规则」（这是模型与故事的第一次分歧，已按代码的实际强度重写）：
 
-1. 「review 只能从 doing 进」—— 对**用户的移动**不成立。`board.ts:1373` 只校验名字，菜单给七个状态。只有**主机自己**的移动受约束（`runner.ts:1109-1110`），所以不变量写成 `ReviewFromARunStartsFromWork`。
+1. 「review 只能从 doing 进」—— 对**用户的移动**不成立。`board.ts:1373` 只校验名字，菜单给七个状态。只有**主机自己**的移动受约束（`TaskBoard.runEvent` 和 `TaskRunner.submit`），所以不变量写成 `ReviewFromARunStartsFromWork`。
 2. 「blocked 一定写了原因」—— 用户手移到 `blocked` 不写原因。只有主机置的 `blocked` 才有 `statusReason`，所以是 `BlockedByTheHostSaysWhy`。
 3. 「blocked 一定会自己解开」—— 不成立：依赖可以被再次取消。真正的规则是「gate 好了就解开」（`board.ts:1369-1379`），不是「迟早解开」。
 
@@ -252,7 +252,7 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 | ------------ | ------------------------------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | 任意非归档   | 新事件                                                       | 事件 id 变了           | open/unread（新建即以 `todo` 启动，以及执行者进展 `comment_task`、跨 Worker `message_worker`、Leader 向执行者派发评论不建行） | `inbox.ts` `note` / `noteOf` / `isRoutineCommentKind` (`taskCommentKind`) |
 | 任意         | 任务改名或改状态，事件未变                                   | 同一 source            | 原状态；只更新 title/number/status，不改未读、排序、延后                                                                      | `inbox.ts` 的 `#refreshFacts`                                             |
-| open/snoozed | 首次排队/启动、用户回复续跑、待验收改回继续、提问已作答/取消 | 无待答 `ask_user` 问题 | archived（清空 snooze，不复活更早事件）                                                                                       | `inbox.ts` `clearsEarlierEvents` / `sync`                                 |
+| open/snoozed | 首次排队/启动、用户回复续跑、审核中转回执行、提问已作答/取消 | 无待答 `ask_user` 问题 | archived（清空 snooze，不复活更早事件）                                                                                       | `inbox.ts` `clearsEarlierEvents` / `sync`                                 |
 | 归档         | 新事件                                                       | —                      | **回到** open/unread                                                                                                          | `inbox.ts` `note`                                                         |
 | snoozed      | `failed`/`question` 类事件                                   | —                      | 立刻浮出，snooze 清空                                                                                                         | `inbox.ts` `note`                                                         |
 | snoozed      | 其它事件                                                     | —                      | 仍 snoozed，`held+1`                                                                                                          | `inbox.ts` `note`                                                         |
@@ -439,7 +439,7 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
 | 新建或恢复 | 有项目时创建或复用执行会话。仅新建时追加请求，恢复时沿用历史。没有可用项目时只读展示快照。                               |
 | 运行排队   | 有执行者和触发消息时预留回复。没有会话就不写消息。                                                                       |
-| 回复或汇报 | 普通答复只结束运行。`finish_task` 将总结写入当前回复。运行失败或中断时结束预留的回复。缺少预留回复但有会话时可补写消息。 |
+| 回复或汇报 | 普通答复后自动送审。`finish_task` 将总结写入当前回复。运行失败或中断时结束预留的回复。缺少预留回复但有会话时可补写消息。 |
 | 追问或重试 | 运行中的排队追问、普通答复后的追问和失败后的重试进入队列。重复投递复用同一条输入，重启保留队列。                         |
 | 开始下一轮 | 上一轮已经退出且输入仍在队列中时，开始处理这条输入。                                                                     |
 

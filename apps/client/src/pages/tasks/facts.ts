@@ -3,6 +3,7 @@ import type { BoardTaskView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
+import { statusName } from "../../services/task-facts";
 import { shortMonthDay } from "../../services/time-format";
 import { runStateText } from "../../services/task-run-state";
 
@@ -198,10 +199,15 @@ export function taskHint(task: BoardTaskView, tasks: BoardTaskView[]) {
   if (isWaiting(task) && wait)
     return uiText("waitsForTask", { title: wait.title });
   if (task.status === "in_review") {
-    const dependents = dependentsOf(task, tasks).length;
-    return dependents
-      ? `${uiText("forYouToCheck2")} · ${uiText("taskLetGo", { count: dependents })}`
-      : uiText("forYouToCheck2");
+    const released = dependentsOf(task, tasks).filter((other) =>
+      (other.dependsOn ?? []).some(
+        (edge) => edge.taskId === task.id && edge.state === "resolved",
+      ),
+    ).length;
+    const label = statusName(task.status);
+    return released > 0
+      ? `${label} · ${uiText("taskLetGo", { count: released })}`
+      : label;
   }
   if (task.status === "cancelled") return uiText("taskDropped");
   return undefined;
