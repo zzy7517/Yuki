@@ -70,7 +70,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [乐观显示](../../apps/client/src/services/host.ts)按行和字段区分修改。任务状态和聊天负责人在各自列表、详情收到目标值后，立即采用该区段后续的更新。请求被拒时撤销对应修改，成功后仍未回显的区段最多保留两秒。
 
-[宿主插件动作槽位](../../apps/client/src/plugins/slot.tsx)（`<PluginActionSlot>`）、命令面板中的插件命令（[workspace.tsx](../../apps/client/src/app/workspace.tsx)）以及宿主拦截 Slash 命令（`/review`、`/explain`、`/triage`，见 [composer.tsx](../../apps/client/src/pages/chat/composer.tsx) 与 [slash.ts](../../apps/host/src/conversations/slash.ts)）严格受 `hello.ops` 中的 `plugins.invokeAction` / `plugins.runSlash` 以及主机 `plugins` 状态目标的 `actions` 节门控（详见 [ADR-0011](../adr/0011-host-plugin-platform-and-review-suite.md)）。连接未声明上述操作的旧主机或停用对应插件时，所有槽位、行间审查卡与分层切换自动隐藏并零报错退回原有体验。验证见[宿主插件三期套件测试](../../apps/host/test/host-plugins-suite.test.ts)与[客户端插件槽位与分诊测试](../../apps/client/test/plugin-slots-and-triage.test.tsx)。
+[宿主插件动作槽位](../../apps/client/src/plugins/slot.tsx)（`<PluginActionSlot>`）、命令面板中的插件命令（[workspace.tsx](../../apps/client/src/app/workspace.tsx)）以及宿主拦截 Slash 命令（如 `/review`，见 [composer.tsx](../../apps/client/src/pages/chat/composer.tsx) 与 [slash.ts](../../apps/host/src/conversations/slash.ts)）严格受 `hello.ops` 中的 `plugins.invokeAction` / `plugins.runSlash` 以及主机 `plugins` 状态目标的 `actions` 节门控（详见 [ADR-0011](../adr/0011-host-plugin-platform-and-review-suite.md)）。连接未声明上述操作的旧主机或停用对应插件时，所有槽位与行间审查卡自动隐藏并零报错退回原有体验。验证见[宿主插件套件测试](../../apps/host/test/host-plugins-suite.test.ts)与[客户端插件槽位测试](../../apps/client/test/plugin-slots-and-triage.test.tsx)。
 
 桌面客户端在非 Flatpak 桌面环境且主机声明 `browserHost.register` 时，在[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)显示[本机浏览器节点卡片](../../apps/client/src/pages/settings/machines/desktop-browser-node.tsx)（默认关闭）。用户显式开启后，[BrowserHostBridge](../../apps/client/src/services/browser-host-bridge.ts)拉起本地伴生进程（[browser-agent.mjs](../../apps/host/browser-agent.mjs) / [browser-companion.ts](../../apps/host/src/browser-companion.ts)），通过现有 `/ws` 或 `apps/relay` 隧道调用 `browserHost.register` 注册为 `client` 类型 `BrowserNode`（支持托管 Chromium 与回环端口 Attach Chrome，绝不接入 Aside、拒绝远端上传并沿用全部 EMBRACE 护栏）；关闭开关或连接断开时自动调用 `browserHost.unregister` 摘除节点并回收本机托管进程。验证见[桌面浏览器节点测试](../../apps/client/test/desktop-browser-node.test.tsx)与[主机 W3 端到端测试](../../apps/host/test/browser-w3-e2e.test.ts)。
 
@@ -104,7 +104,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 任务统计与验收
 
-[内置插件](../../apps/host/src/plugins/index.ts)已移除像素办公室。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)会忽略旧主机仍列出的 `yuki.pixel-office`，启用数与总数也排除它。[任务统计](tasks.md#任务统计)直接使用总览已有的任务数据。
+[内置插件](../../apps/host/src/plugins/index.ts)已移除像素办公室、`Diff Explain`（`yuki.diff-explain`）与 `Task Triage`（`yuki.triage`）。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)与[插件动作读取](../../apps/client/src/plugins/triggers.ts)会忽略旧主机仍列出的上述退役插件及其动作，启用数与总数也排除它们。[任务统计](tasks.md#任务统计)直接使用总览已有的任务数据。
 
 [时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[收件箱](../../apps/client/src/pages/chat/needs-you-model.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 

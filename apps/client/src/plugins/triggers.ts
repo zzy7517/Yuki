@@ -1,11 +1,8 @@
 import type {
   CodeReviewReport,
-  DiffExplainLocalResult,
-  DiffExplainReport,
   PluginActionContext,
   PluginActionResult,
   PluginActionView,
-  TriageReport,
 } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { showToast } from "../components/toast";
@@ -24,16 +21,21 @@ export interface ActivePluginReport {
 
 const MAX_CACHED_REPORTS = 48;
 
-/** Currently open read-only report modal (from Cmd+K, slash commands, or Triage/Review triggers). */
+/** Built-in plugins removed from newer releases; hidden even when advertised by an older host. */
+export const RETIRED_PLUGIN_IDS: ReadonlySet<string> = new Set([
+  "yuki.pixel-office",
+  "yuki.diff-explain",
+  "yuki.triage",
+]);
+
+/** Currently open read-only report modal (from Cmd+K, slash commands, or plugin action triggers). */
 export const activePluginReport = signal<ActivePluginReport | null>(null);
 
 /**
- * Reactive caches isolated by `(hostIdentity, taskId, directoryId)` so switching hosts
- * or multi-directory task workspaces can never leak stale findings or walkthrough layers.
+ * Reactive cache isolated by `(hostIdentity, taskId, directoryId)` so switching hosts
+ * or multi-directory task workspaces can never leak stale findings.
  */
 const reviewReports = signal<Record<string, CodeReviewReport>>({});
-const explainReports = signal<Record<string, DiffExplainReport>>({});
-const triageReports = signal<Record<string, TriageReport>>({});
 
 function hostKey(host: ClientHost): string {
   return hostIdentity(host.address()) ?? "default";
@@ -84,48 +86,12 @@ export function rememberReviewReport(
   reviewReports.update((prev) => withBoundedEntry(prev, key, report));
 }
 
-export function cachedExplainReport(
-  host: ClientHost,
-  taskId: string,
-  directoryId?: string,
-): DiffExplainReport | undefined {
-  const map = explainReports();
-  const exact = map[scopeKey(host, taskId, directoryId)];
-  if (exact) return exact;
-  if (directoryId) {
-    return map[scopeKey(host, taskId, "")];
-  }
-  const prefix = `${hostKey(host)}\0${taskId}\0`;
-  for (const [k, value] of Object.entries(map)) {
-    if (k.startsWith(prefix)) return value;
-  }
-  return undefined;
-}
-
-export function rememberExplainReport(
-  host: ClientHost,
-  report: DiffExplainReport,
-): void {
-  const key = scopeKey(host, report.taskId, report.directoryId);
-  explainReports.update((prev) => withBoundedEntry(prev, key, report));
-}
-
-export function cachedTriageReport(host: ClientHost): TriageReport | null {
-  return triageReports()[hostKey(host)] ?? null;
-}
-
-export function rememberTriageReport(
-  host: ClientHost,
-  report: TriageReport,
-): void {
-  const key = hostKey(host);
-  triageReports.update((prev) => withBoundedEntry(prev, key, report));
-}
-
 /** Return all active plugin actions from the host when it supports `plugins.invokeAction`. */
 export function pluginActionsOf(host: ClientHost): PluginActionView[] {
   if (!host.can("plugins.invokeAction")) return [];
-  return host.list<PluginActionView>("plugins", "actions");
+  return host
+    .list<PluginActionView>("plugins", "actions")
+    .filter((action) => !RETIRED_PLUGIN_IDS.has(action.pluginId));
 }
 
 export function isPluginActionActive(
@@ -144,7 +110,7 @@ export function isTaskOnlyPluginAction(action: PluginActionView): boolean {
 
 /**
  * Look up an active host-intercepted plugin slash command matching `text`.
- * Task-only plugin slashes (`/review`, `/explain`) only intercept inside task chats so
+ * Task-only plugin slashes (`/review`) only intercept inside task chats so
  * ordinary direct chats keep native runtime slash commands intact.
  */
 export function matchPluginSlash(
@@ -177,16 +143,6 @@ function cacheResultPayload(
     if (typeof report.taskId === "string" && Array.isArray(report.findings)) {
       rememberReviewReport(host, report);
     }
-  } else if (result.kind === "diff_groups") {
-    const report = result.data as DiffExplainReport;
-    if (typeof report.taskId === "string" && Array.isArray(report.layers)) {
-      rememberExplainReport(host, report);
-    }
-  } else if (result.uiHint === "show_triage") {
-    const report = result.data as TriageReport;
-    if (Array.isArray(report.candidates)) {
-      rememberTriageReport(host, report);
-    }
   }
 }
 
@@ -196,37 +152,6 @@ export function isCodeReviewReport(value: unknown): value is CodeReviewReport {
     value !== null &&
     Array.isArray((value as CodeReviewReport).findings) &&
     typeof (value as CodeReviewReport).taskId === "string"
-  );
-}
-
-export function isDiffExplainReport(
-  value: unknown,
-): value is DiffExplainReport {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as DiffExplainReport).layers) &&
-    typeof (value as DiffExplainReport).taskId === "string"
-  );
-}
-
-export function isTriageReport(value: unknown): value is TriageReport {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as TriageReport).candidates) &&
-    typeof (value as TriageReport).scannedTasks === "number"
-  );
-}
-
-export function isLocalExplainResult(
-  value: unknown,
-): value is DiffExplainLocalResult {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as DiffExplainLocalResult).explanation === "string" &&
-    typeof (value as DiffExplainLocalResult).path === "string"
   );
 }
 

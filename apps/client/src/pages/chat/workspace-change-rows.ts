@@ -1,5 +1,4 @@
 import type {
-  DiffExplainLayer,
   WorkspaceChangeView,
   WorkspaceDiffView,
 } from "@yuki/client-contracts";
@@ -15,18 +14,10 @@ export function fileKeyOf(
 export type WaterfallRow =
   | {
       key: string;
-      kind: "layer-header";
-      layer: DiffExplainLayer;
-      fileCount: number;
-      viewedCount: number;
-    }
-  | {
-      key: string;
       kind: "file-header";
       fileKey: string;
       item: WorkspaceChangeView;
       collapsed: boolean;
-      role?: string;
     }
   | {
       key: string;
@@ -79,45 +70,8 @@ export type WaterfallRow =
       kind: "truncated";
     };
 
-interface FileEntry {
-  item: WorkspaceChangeView;
-  role?: string;
-}
-
-interface ChangeGroup {
-  layer?: DiffExplainLayer;
-  entries: FileEntry[];
-}
-
-/** The first matching layer claims a path. Unclassified files keep their original order. */
-function groupFiles(
-  items: readonly WorkspaceChangeView[],
-  layers: readonly DiffExplainLayer[],
-): ChangeGroup[] {
-  if (!layers.length) return [{ entries: items.map((item) => ({ item })) }];
-  const byPath = new Map(items.map((item) => [item.path, item]));
-  const groups: ChangeGroup[] = [];
-  for (const layer of layers) {
-    const entries: FileEntry[] = [];
-    for (const file of layer.files) {
-      const item = byPath.get(file.path);
-      if (!item) continue;
-      byPath.delete(file.path);
-      entries.push({ item, role: file.role });
-    }
-    if (entries.length) groups.push({ layer, entries });
-  }
-  const remaining = items
-    .filter((item) => byPath.has(item.path))
-    .map((item) => ({ item }));
-  if (remaining.length) groups.push({ entries: remaining });
-  return groups;
-}
-
 interface ChangeRowsInput {
   items: readonly WorkspaceChangeView[];
-  layers: readonly DiffExplainLayer[];
-  viewed: ReadonlySet<string>;
   collapsed: ReadonlySet<string>;
   diffs: ReadonlyMap<string, WorkspaceDiffView>;
   errors: ReadonlyMap<string, unknown>;
@@ -226,34 +180,25 @@ function appendFileBody(
 /** Stable row keys also drive jump-to-file and keep expanded folds across redraws. */
 export function changeRows(input: ChangeRowsInput): WaterfallRow[] {
   const list: WaterfallRow[] = [];
-  let fileCount = 0;
-  for (const { layer, entries } of groupFiles(input.items, input.layers)) {
-    if (layer) {
-      list.push({
-        key: `layer:${layer.id}`,
-        kind: "layer-header",
-        layer,
-        fileCount: entries.length,
-        viewedCount: entries.filter(({ item }) => input.viewed.has(item.path))
-          .length,
-      });
+  for (const [i, item] of input.items.entries()) {
+    const fileKey = fileKeyOf(item);
+    const collapsed = input.collapsed.has(fileKey);
+    list.push({
+      key: `header:${fileKey}`,
+      kind: "file-header",
+      fileKey,
+      item,
+      collapsed,
+    });
+    if (!collapsed) {
+      appendFileBody(list, input, item, fileKey);
     }
-    for (const { item, role } of entries) {
-      const fileKey = fileKeyOf(item);
-      const collapsed = input.collapsed.has(fileKey);
-      list.push({
-        key: `header:${fileKey}`,
-        kind: "file-header",
-        fileKey,
-        item,
-        collapsed,
-        ...(role !== undefined ? { role } : {}),
-      });
-      if (!collapsed) appendFileBody(list, input, item, fileKey);
-      if (++fileCount < input.items.length)
-        list.push({ key: `spacer:${fileKey}`, kind: "file-spacer", fileKey });
+    if (i + 1 < input.items.length) {
+      list.push({ key: `spacer:${fileKey}`, kind: "file-spacer", fileKey });
     }
   }
-  if (input.truncated) list.push({ key: "truncated", kind: "truncated" });
+  if (input.truncated) {
+    list.push({ key: "truncated", kind: "truncated" });
+  }
   return list;
 }

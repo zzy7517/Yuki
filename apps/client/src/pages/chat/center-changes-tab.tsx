@@ -4,7 +4,6 @@
  * all file cards and diff lines into one virtualized list so large change sets stay responsive.
  */
 import type {
-  DiffExplainReport,
   WorkspaceChangeView,
   WorkspaceDiffView,
   WorkspaceStatusView,
@@ -12,22 +11,15 @@ import type {
 import { ActionItem, ActionMenu } from "../../components";
 import {
   PluginActionSlot,
-  cachedExplainReport,
   cachedReviewReport,
   directoryIdOfTarget,
-  ensureTaskDiffExplain,
   isCodeReviewReport,
-  isDiffExplainEnabled,
-  isDiffExplainReport,
   isReviewFindingSelected,
-  rememberExplainReport,
   rememberReviewReport,
   resolveReviewTaskAccess,
   sendFinishingTouch,
-  setDiffExplainFileViewed,
   taskIdOfTarget,
 } from "../../plugins";
-import { CheckControl } from "../../ui/selection-controls";
 import {
   cleanup,
   computed,
@@ -204,20 +196,9 @@ export function CenterChangesTabView(props: {
   const width = signal(0);
   const preferSplit = signal(true);
   const activeFileKey = signal<string | undefined>(undefined);
-  const viewMode = signal<"flat" | "layers">("flat");
-  const loadingExplain = signal(false);
 
   const taskId = () => taskIdOfTarget(props.tab.target);
   const directoryId = () => directoryIdOfTarget(props.tab.target);
-  const explainEnabled = () =>
-    taskId() !== undefined && isDiffExplainEnabled(host);
-  const explainReport = (): DiffExplainReport | undefined => {
-    const id = taskId();
-    return id && explainEnabled()
-      ? cachedExplainReport(host, id, directoryId())
-      : undefined;
-  };
-  const viewedSet = computed(() => new Set(explainReport()?.viewedFiles ?? []));
   const selectedReviewCount = computed(() => {
     const id = taskId();
     const report = id ? cachedReviewReport(host, id, directoryId()) : undefined;
@@ -230,35 +211,6 @@ export function CenterChangesTabView(props: {
     const id = taskId();
     return id !== undefined && resolveReviewTaskAccess(host, id).writable;
   };
-
-  async function ensureExplainReport(force = false) {
-    const id = taskId();
-    if (!id || !explainEnabled() || loadingExplain()) return;
-    if (!force && cachedExplainReport(host, id, directoryId())) return;
-    loadingExplain.set(true);
-    try {
-      await ensureTaskDiffExplain(host, {
-        taskId: id,
-        ...(directoryId() ? { directoryId: directoryId()! } : {}),
-        ...(snapshot() ? { committed: snapshot()! } : {}),
-        ...(force ? { force: true } : {}),
-      });
-    } finally {
-      loadingExplain.set(false);
-    }
-  }
-
-  async function toggleFileViewed(path: string, nextViewed: boolean) {
-    const report = explainReport();
-    if (!report) return;
-    await setDiffExplainFileViewed(host, report, path, nextViewed);
-  }
-
-  effect(() => {
-    if (!explainEnabled() && viewMode() === "layers") {
-      viewMode.set("flat");
-    }
-  });
 
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
@@ -771,11 +723,6 @@ export function CenterChangesTabView(props: {
   const rows = computed(() =>
     changeRows({
       items: items(),
-      layers:
-        viewMode() === "layers" && explainEnabled()
-          ? (explainReport()?.layers ?? [])
-          : [],
-      viewed: viewedSet(),
       collapsed: collapsed(),
       diffs: diffs(),
       errors: diffErrors(),
@@ -885,42 +832,6 @@ export function CenterChangesTabView(props: {
           </If>
         </If>
         <View style={{ flex: 1 }} />
-        <If when={explainEnabled() && items().length > 0}>
-          <Segmented
-            options={[
-              { value: "flat", label: uiText("diffViewFlat") },
-              { value: "layers", label: uiText("diffViewLayers") },
-            ]}
-            value={viewMode()}
-            onChange={(next) => {
-              viewMode.set(next);
-              if (next === "layers") void ensureExplainReport(false);
-            }}
-            height={control.sm}
-            labelVariant="caption"
-            subtle
-            boldActive
-          />
-          <If when={viewMode() === "layers" && loadingExplain()}>
-            <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
-              {uiText("diffExplainGenerating")}
-            </Label>
-          </If>
-          <If when={viewMode() === "layers" && explainReport() !== undefined}>
-            <Label
-              variant="caption"
-              mono
-              tone="muted"
-              style={{ flexShrink: 0 }}
-            >
-              {uiText("diffExplainProgress", {
-                viewed: items().filter((item) => viewedSet().has(item.path))
-                  .length,
-                total: items().length,
-              })}
-            </Label>
-          </If>
-        </If>
         <If when={taskId() !== undefined}>
           <PluginActionSlot
             slot="changes.toolbar"
@@ -934,9 +845,6 @@ export function CenterChangesTabView(props: {
             onResult={(result) => {
               if (isCodeReviewReport(result.data)) {
                 rememberReviewReport(host, result.data);
-              } else if (isDiffExplainReport(result.data)) {
-                rememberExplainReport(host, result.data);
-                viewMode.set("layers");
               }
             }}
           />
@@ -1242,51 +1150,6 @@ export function CenterChangesTabView(props: {
             {(entry) => {
               const rowView = (
                 <>
-                  <If when={entry().kind === "layer-header"}>
-                    {() => {
-                      const layerRow = () =>
-                        entry() as Extract<
-                          WaterfallRow,
-                          { kind: "layer-header" }
-                        >;
-                      return (
-                        <View
-                          testID={`center-changes-layer-${layerRow().layer.id}`}
-                          style={{
-                            paddingHorizontal: space[12],
-                            paddingVertical: space[8],
-                            gap: space[2],
-                            backgroundColor: c().surface,
-                            borderBottomWidth: border.hair,
-                            borderColor: c().border,
-                          }}
-                        >
-                          <View
-                            style={{
-                              ...row,
-                              alignItems: "center",
-                              gap: space[8],
-                            }}
-                          >
-                            <Icon name="book" size={icon.sm} tone="muted" />
-                            <Label
-                              variant="small"
-                              weight={weight.strong}
-                              style={{ flex: 1, minWidth: 0 }}
-                            >
-                              {layerRow().layer.title}
-                            </Label>
-                            <Label variant="caption" mono tone="muted">
-                              {`${String(layerRow().viewedCount)}/${String(layerRow().fileCount)}`}
-                            </Label>
-                          </View>
-                          <Label variant="caption" tone="muted">
-                            {layerRow().layer.summary}
-                          </Label>
-                        </View>
-                      );
-                    }}
-                  </If>
                   <If when={entry().kind === "file-header"}>
                     {() => {
                       const header = () =>
@@ -1366,18 +1229,6 @@ export function CenterChangesTabView(props: {
                               {(item().from ? `${item().from} → ` : "") +
                                 item().path}
                             </Label>
-                            <If when={header().role}>
-                              {(role) => (
-                                <Label
-                                  variant="caption"
-                                  tone="muted"
-                                  lines={1}
-                                  style={{ flexShrink: 1 }}
-                                >
-                                  {role()}
-                                </Label>
-                              )}
-                            </If>
                             <If when={item().staged}>
                               <Label variant="caption" tone="muted">
                                 {stage()}
@@ -1405,21 +1256,6 @@ export function CenterChangesTabView(props: {
                             >
                               {`−${counts().minus}`}
                             </Label>
-                          </If>
-                          <If
-                            when={
-                              viewMode() === "layers" &&
-                              explainReport() !== undefined
-                            }
-                          >
-                            <CheckControl
-                              label={uiText("diffExplainMarkViewed")}
-                              checked={viewedSet().has(item().path)}
-                              size={icon.md}
-                              onChange={(next) =>
-                                void toggleFileViewed(item().path, next)
-                              }
-                            />
                           </If>
                           <Button
                             label={uiText("workspaceReview")}

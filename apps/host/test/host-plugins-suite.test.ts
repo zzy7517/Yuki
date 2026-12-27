@@ -13,26 +13,20 @@ import {
   type BoardTaskDetail,
   type BoardTaskView,
   type CodeReviewReport,
-  type DiffExplainReport,
   type HostPluginView,
   type InboxItemView,
   type PluginActionResult,
   type PluginActionView,
-  type TriageReport,
-  type WorkspaceView,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it } from "vitest";
 import {
   CODE_REVIEW_ACTION_ID,
   CODE_REVIEW_PLUGIN_ID,
-  DIFF_EXPLAIN_ACTION_ID,
-  DIFF_EXPLAIN_PLUGIN_ID,
+  GENERATIVE_UI_PLUGIN_ID,
   HostPluginManager,
-  TRIAGE_ACTION_ID,
-  TRIAGE_PLUGIN_ID,
-  analyzeTriageCandidates,
 } from "../src/plugins";
 import { MEMORY_LOG_PLUGIN_ID } from "../src/plugins/memory-log";
+import { Settings } from "../src/settings";
 import { registryOf, runtimeOf, until, World } from "./world";
 
 function tempDir(prefix: string): string {
@@ -112,23 +106,18 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
       );
 
       // All built-in plugins are registered at top-level product
-      const listed = (await world.call("plugins", "list", {})) as {
+      const listed = await world.call<{
         plugins: HostPluginView[];
         actions: PluginActionView[];
-      };
+      }>("plugins", "list", {});
       const ids = listed.plugins.map((p) => p.id);
       expect(ids).not.toContain("yuki.pixel-office");
+      expect(ids).not.toContain("yuki.diff-explain");
+      expect(ids).not.toContain("yuki.triage");
       expect(ids).toContain(MEMORY_LOG_PLUGIN_ID);
+      expect(ids).toContain(GENERATIVE_UI_PLUGIN_ID);
       expect(ids).toContain(CODE_REVIEW_PLUGIN_ID);
-      expect(ids).toContain(DIFF_EXPLAIN_PLUGIN_ID);
-      expect(ids).toContain(TRIAGE_PLUGIN_ID);
-      expect(listed.actions.map((a) => a.id)).toEqual(
-        expect.arrayContaining([
-          CODE_REVIEW_ACTION_ID,
-          DIFF_EXPLAIN_ACTION_ID,
-          TRIAGE_ACTION_ID,
-        ]),
-      );
+      expect(listed.actions.map((a) => a.id)).toEqual([CODE_REVIEW_ACTION_ID]);
 
       // Host-intercepted plugin slash commands in a task execution chat are rejected by
       // conversations.send (never forwarded to Worker CLI)
@@ -142,17 +131,9 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
       await expect(
         world.call("conversations", "send", {
           conversationId: taskChatId,
-          text: "/triage",
+          text: "/review",
         }),
       ).rejects.toThrow(/plugins\.runSlash/);
-
-      // Running `/triage` through plugins.runSlash works cleanly and does not touch the conversation timeline
-      const slashRes = (await world.call("plugins", "runSlash", {
-        command: "/triage",
-        context: { conversationId: taskChatId },
-      })) as PluginActionResult;
-      expect(slashRes.ok).toBe(true);
-      expect(slashRes.uiHint).toBe("show_triage");
 
       // Disabling a plugin recycles its actions, wire ops, and domain event listeners cleanly
       let eventsReceived = 0;
@@ -180,6 +161,16 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
       });
       await world.host.product.plugins.enable("test.observer");
       expect(await world.call("observer", "ping", {})).toEqual({ pong: true });
+      const slashRes = await world.call<PluginActionResult>(
+        "plugins",
+        "runSlash",
+        {
+          command: "/pingtest",
+          context: { conversationId: taskChatId },
+        },
+      );
+      expect(slashRes.ok).toBe(true);
+      expect(slashRes.summary).toBe("pong");
       const beforeCount = eventsReceived;
       world.host.product.plugins.emitDomainEvent({
         kind: "workspace:changed",
@@ -210,9 +201,94 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("safely ignores leftover diff-explain and triage enabled records and DB files from upgraded databases", async () => {
+    const dir = tempDir("yuki-retired-plugins-");
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
+    const first = await World.start({
+      dataDir: dir,
+      runtimes: registryOf(runtime),
+      taskRuns: false,
+    });
+    try {
+      // Simulate an existing user database that previously enabled the two removed plugins
+      // and still has their standalone SQLite files under `<dataDir>/plugins/`.
+      const settings = new Settings(first.host.store);
+      settings.set("plugins.enabled.yuki.diff-explain", true);
+      settings.set("plugins.enabled.yuki.triage", true);
+      await first.call("plugins", "setEnabled", {
+        pluginId: CODE_REVIEW_PLUGIN_ID,
+        enabled: false,
+      });
+      mkdirSync(join(dir, "plugins"), { recursive: true });
+      writeFileSync(join(dir, "plugins", "diff-explain.db"), "");
+      writeFileSync(join(dir, "plugins", "triage.db"), "");
+    } finally {
+      await first.halt();
+    }
+
+    const restarted = await World.start({
+      dataDir: dir,
+      runtimes: registryOf(runtime),
+      taskRuns: false,
+    });
+    try {
+      const listed = await restarted.call<{
+        plugins: HostPluginView[];
+        actions: PluginActionView[];
+      }>("plugins", "list", {});
+      const ids = listed.plugins.map((p) => p.id);
+      expect(ids).not.toContain("yuki.diff-explain");
+      expect(ids).not.toContain("yuki.triage");
+      expect(ids).toContain(CODE_REVIEW_PLUGIN_ID);
+      expect(ids).toContain(GENERATIVE_UI_PLUGIN_ID);
+      expect(ids).toContain(MEMORY_LOG_PLUGIN_ID);
+      expect(
+        listed.plugins.find((p) => p.id === CODE_REVIEW_PLUGIN_ID)?.enabled,
+      ).toBe(false);
+      expect(listed.actions.map((a) => a.pluginId)).not.toContain(
+        "yuki.diff-explain",
+      );
+      expect(listed.actions.map((a) => a.pluginId)).not.toContain(
+        "yuki.triage",
+      );
+
+      for (const retiredId of ["yuki.diff-explain", "yuki.triage"]) {
+        await expect(
+          restarted.call("plugins", "setEnabled", {
+            pluginId: retiredId,
+            enabled: false,
+          }),
+        ).rejects.toMatchObject({ problem: { code: "unknown_plugin" } });
+      }
+      for (const retiredAction of [
+        "yuki.diff-explain:run",
+        "yuki.triage:run",
+      ]) {
+        await expect(
+          restarted.call("plugins", "invokeAction", {
+            actionId: retiredAction,
+          }),
+        ).rejects.toMatchObject({
+          problem: { code: "plugin_action_unavailable" },
+        });
+      }
+      for (const retiredSlash of ["/explain", "/triage"]) {
+        await expect(
+          restarted.call("plugins", "runSlash", { command: retiredSlash }),
+        ).rejects.toMatchObject({
+          problem: { code: "unknown_plugin_slash" },
+        });
+      }
+    } finally {
+      await restarted.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
-describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triage", () => {
+describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
   it("runs independent heterogeneous code review consuming AGENTS.md/code-standards/LESSONS, caches by (taskId, baseRef, headSha), and persists findings without touching Worker chat", async () => {
     const dir = tempDir("yuki-review-");
     const repoDir = tempDir("yuki-repo-");
@@ -416,65 +492,37 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         expect.objectContaining({ id: findingId, status: "dismissed" }),
       );
 
-      // Phase 3: Diff Explain caches logical layers + tracks per-file viewed state + local selection explain
-      const explainRes = (await world.call("plugins", "invokeAction", {
-        actionId: DIFF_EXPLAIN_ACTION_ID,
-        context: { taskId: task.id },
-      })) as PluginActionResult;
-      expect(explainRes.ok).toBe(true);
-      expect(explainRes.kind).toBe("diff_groups");
-      const explainReport = explainRes.data as DiffExplainReport;
-      expect(explainReport.layers.length).toBeGreaterThan(0);
+      const { taskId, directoryId: reportDirId, baseRef, headSha } = report;
+      const getReview = async (
+        query: Record<string, string>,
+      ): Promise<unknown> =>
+        world.call("codeReview", "get", { taskId, ...query });
+      // A partial key asks for the latest report in this directory. A complete
+      // key must never return a different revision, even if it is the latest.
       expect(
-        explainReport.layers.some((l) =>
-          l.files.some((f) => f.path === "src/index.ts"),
-        ),
-      ).toBe(true);
-
-      const viewedReply = (await world.call("diffExplain", "setViewed", {
-        taskId: explainReport.taskId,
-        directoryId: explainReport.directoryId,
-        baseRef: explainReport.baseRef,
-        headSha: explainReport.headSha,
-        path: "src/index.ts",
-        viewed: true,
-      })) as { viewedFiles: string[] };
-      expect(viewedReply.viewedFiles).toEqual(["src/index.ts"]);
-
-      const fetchedExplain = (await world.call("diffExplain", "get", {
-        taskId: task.id,
-      })) as { report: DiffExplainReport | null };
-      expect(fetchedExplain.report?.viewedFiles).toEqual(["src/index.ts"]);
-
-      for (const [plugin, saved] of [
-        ["codeReview", report],
-        ["diffExplain", explainReport],
-      ] as const) {
-        const { taskId, directoryId, baseRef, headSha } = saved;
-        const get = (query: Record<string, string>) =>
-          world.call(plugin, "get", { taskId, ...query });
-        // A partial key asks for the latest report in this directory. A complete
-        // key must never return a different revision, even if it is the latest.
-        expect(await get({ directoryId, baseRef: "missing" })).toMatchObject({
-          report: { headSha, baseRef },
-        });
-        expect(await get({ directoryId: "elsewhere" })).toEqual({
-          report: null,
-        });
-        expect(await get({ directoryId, baseRef, headSha: "missing" })).toEqual(
-          {
-            report: null,
-          },
-        );
-        expect(await get({ directoryId, baseRef, headSha })).toMatchObject({
-          report: { headSha, baseRef },
-        });
-      }
+        await getReview({ directoryId: reportDirId, baseRef: "missing" }),
+      ).toMatchObject({
+        report: { headSha, baseRef },
+      });
+      expect(await getReview({ directoryId: "elsewhere" })).toEqual({
+        report: null,
+      });
+      expect(
+        await getReview({
+          directoryId: reportDirId,
+          baseRef,
+          headSha: "missing",
+        }),
+      ).toEqual({
+        report: null,
+      });
+      expect(
+        await getReview({ directoryId: reportDirId, baseRef, headSha }),
+      ).toMatchObject({
+        report: { headSha, baseRef },
+      });
 
       const taskArgs = { taskId: task.id };
-      expect(await world.call("diffExplain", "run", taskArgs)).toMatchObject({
-        report: { cached: true, viewedFiles: ["src/index.ts"] },
-      });
       // Replace one added line without changing either the paths or the counts.
       const file = join(wtDir, "src", "index.ts");
       writeFileSync(
@@ -489,9 +537,6 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
       expect(changed.report.cached).toBe(false);
       expect(changed.report.headSha).not.toBe(report.headSha);
       expect(reviewerPrompts.at(-1)).toContain("x: unknown");
-      expect(await world.call("diffExplain", "run", taskArgs)).toMatchObject({
-        report: { cached: false, viewedFiles: [] },
-      });
 
       // A model prompt cut short by the diff budget cannot cover the workspace.
       writeFileSync(file, `// ${"x".repeat(1000)}\n`.repeat(40));
@@ -500,19 +545,6 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
       expect(await world.call("codeReview", "run", taskArgs)).toMatchObject({
         report: { cached: false },
       });
-
-      const localExplain = (await world.call(
-        "diffExplain",
-        "explainSelection",
-        {
-          taskId: task.id,
-          path: "src/index.ts",
-          snippet: "+export function raw(x: any) {\n+  return x;\n+}",
-          lineRange: "L4-L6",
-        },
-      )) as { explanation: { path: string; explanation: string } };
-      expect(localExplain.explanation.path).toBe("src/index.ts");
-      expect(localExplain.explanation.explanation.length).toBeGreaterThan(10);
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -520,9 +552,9 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
     }
   });
 
-  it("decouples task Priority (pinned + downstreamBlockCount) from Next Action across tasks and inbox, and runs read-only Triage without mutating tasks", async () => {
-    const dir = tempDir("yuki-triage-");
-    const repoDir = tempDir("yuki-triage-repo-");
+  it("decouples task Priority (pinned + downstreamBlockCount) from Next Action across tasks and inbox", async () => {
+    const dir = tempDir("yuki-priority-");
+    const repoDir = tempDir("yuki-priority-repo-");
     initRepoWithStandards(repoDir);
 
     const runtime = runtimeOf("claude", (turn) => turn.say("ok"));
@@ -604,105 +636,6 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         deriveTaskNextAction({ status: "in_progress", runStatus: "failed" }),
       ).toBe("fix_failure");
       expect(deriveTaskNextAction({ status: "blocked" })).toBe("unblock");
-
-      // Run yuki.triage via action: detects duplicate candidate and NEVER closes or deletes any task
-      const triageRes = (await world.call("plugins", "invokeAction", {
-        actionId: TRIAGE_ACTION_ID,
-        context: { projectId: project.id },
-      })) as PluginActionResult;
-      expect(triageRes.ok).toBe(true);
-      const report = triageRes.data as TriageReport;
-      expect(report.candidates.some((c) => c.kind === "duplicate")).toBe(true);
-
-      // Confirm zero mutations after triage
-      const afterTasks = (
-        (await world.call("tasks", "list", {})) as { tasks: BoardTaskView[] }
-      ).tasks;
-      expect(afterTasks.find((t) => t.id === upstream.id)?.status).toBe(
-        "in_review",
-      );
-      expect(afterTasks.find((t) => t.id === downstream.id)?.status).toBe(
-        "todo",
-      );
-
-      // Pure triage analyzer also flags superseded (merged/clean) and severely drifted (behind >= 10) candidates
-      const fakeTasks: BoardTaskView[] = [
-        {
-          ...upstreamView,
-          id: "t-superseded",
-          number: 10,
-          title: "Landed branch task",
-          status: "in_review",
-        },
-        {
-          ...upstreamView,
-          id: "t-drifted",
-          number: 11,
-          title: "Old feature branch",
-          status: "in_progress",
-        },
-      ];
-      const fakeWorkspaces: WorkspaceView[] = [
-        {
-          key: "task:t-superseded:d1",
-          kind: "task",
-          taskId: "t-superseded",
-          number: 10,
-          title: "Landed branch task",
-          status: "in_review",
-          archived: false,
-          projectId: project.id,
-          projectName: "TriageRepo",
-          machineId: "primary",
-          machineName: "Local",
-          path: "/tmp/wt-10",
-          branch: "yuki/task-10",
-          updatedAt: Date.now(),
-          facts: {
-            state: "present",
-            branch: "yuki/task-10",
-            changes: { staged: 0, unstaged: 0, untracked: 0 },
-            ahead: 0,
-            atRisk: null,
-            sizeBytes: 1024,
-          },
-          checkedAt: Date.now(),
-          verdict: { action: "keep", cause: "no-rule-matched" },
-        },
-      ];
-      const comparisons = new Map([
-        [
-          "t-drifted",
-          {
-            taskId: "t-drifted",
-            uncommitted: 0,
-            comparison: {
-              branches: ["origin/main"],
-              target: "origin/main",
-              custom: false,
-              freshness: "cached" as const,
-              state: "diverged" as const,
-              ahead: 2,
-              behind: 18,
-            },
-          },
-        ],
-      ]);
-      const analyzed = analyzeTriageCandidates({
-        tasks: fakeTasks,
-        workspaces: fakeWorkspaces,
-        comparisons,
-      });
-      expect(
-        analyzed.candidates.some(
-          (c) => c.taskId === "t-superseded" && c.kind === "superseded",
-        ),
-      ).toBe(true);
-      expect(
-        analyzed.candidates.some(
-          (c) => c.taskId === "t-drifted" && c.kind === "drifted",
-        ),
-      ).toBe(true);
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });

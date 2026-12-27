@@ -1,8 +1,8 @@
 import type {
   CodeReviewFinding,
+  CodeReviewReport,
   PluginActionResult,
   PluginActionView,
-  TriageReport,
 } from "@yuki/client-contracts";
 import {
   colorScheme,
@@ -43,10 +43,19 @@ function sampleActions(): PluginActionView[] {
       compact: true,
     },
     {
+      id: "yuki.diff-explain:run",
+      pluginId: "yuki.diff-explain",
+      label: "Explain Diff",
+      icon: "book",
+      slots: ["changes.toolbar"],
+      slash: "explain",
+      palette: true,
+      compact: true,
+    },
+    {
       id: "yuki.triage:run",
       pluginId: "yuki.triage",
       label: "Triage",
-      labelKey: "pluginActionTriage",
       icon: "funnel",
       slots: ["inbox.toolbar", "tasks.toolbar"],
       slash: "triage",
@@ -101,34 +110,45 @@ function Fixture() {
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
     if (target === "plugins" && action === "invokeAction") {
-      const report: TriageReport = {
-        id: "tr-1",
-        projectId: null,
-        scannedTasks: 4,
-        summary: "Scanned 4 task(s) and flagged 1 read-only candidate(s).",
-        candidates: [
+      const report: CodeReviewReport = {
+        id: "cr-1",
+        taskId: "t-1",
+        directoryId: "dir-1",
+        baseRef: "origin/main",
+        headSha: "abc123456789",
+        reviewerLabel: "Reviewer",
+        reviewerModel: "codex",
+        summary: "Found 1 standard violation in src/index.ts.",
+        standardsUsed: ["docs/code-standards.md"],
+        findings: [
           {
-            id: "cand-1",
-            kind: "duplicate",
-            taskId: "t-1",
-            taskNumber: 12,
-            taskTitle: "Duplicate refactor",
-            taskStatus: "todo",
-            projectId: null,
-            relatedTaskNumber: 15,
-            reason: "High title overlap with #15.",
-            suggestion: "Confirm before closing manually.",
+            id: "f-1",
+            reportId: "cr-1",
+            filePath: "src/index.ts",
+            lineStart: 12,
+            lineEnd: 14,
+            side: "new",
+            severity: "high",
+            category: "standards",
+            title: "Avoid explicit any",
+            body: "Use strict type instead of any.",
+            suggestion: "Replace with `unknown`.",
+            ruleRef: "docs/code-standards.md",
+            status: "open",
+            createdAt: Date.now(),
           },
         ],
+        cached: false,
         createdAt: Date.now(),
+        updatedAt: Date.now(),
       };
       const result: PluginActionResult = {
         ok: true,
-        kind: "report_card",
-        title: "Triage · 1",
+        kind: "diff_annotations",
+        title: "Code Review · #1",
         summary: report.summary,
         data: report,
-        uiHint: "show_triage",
+        uiHint: "show_review",
       };
       return result as never;
     }

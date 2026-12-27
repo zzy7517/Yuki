@@ -1,23 +1,17 @@
 import type {
   CodeReviewReport,
-  DiffExplainReport,
   PluginActionContext,
   PluginActionResult,
   PluginActionSlotId,
   PluginActionView,
-  TriageCandidateKind,
-  TriageReport,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { type JSX, signal, View } from "nsh";
 import { uiText } from "../i18n";
 import { follow, useHost } from "../services/host";
 import {
   activePluginReport,
   invokePluginAction,
   isCodeReviewReport,
-  isDiffExplainReport,
-  isLocalExplainResult,
-  isTriageReport,
   pluginActionsOf,
 } from "./triggers";
 import { Badge } from "../ui/badge";
@@ -45,12 +39,6 @@ export function pluginActionLabel(action: PluginActionView): string {
   switch (action.labelKey) {
     case "pluginActionCodeReview":
       return uiText("pluginActionCodeReview");
-    case "pluginActionDiffExplain":
-      return uiText("pluginActionDiffExplain");
-    case "pluginActionTriage":
-      return uiText("pluginActionTriage");
-    case "pluginActionExplainSelection":
-      return uiText("pluginActionExplainSelection");
     default:
       return action.label;
   }
@@ -161,111 +149,6 @@ export function PluginActionSlot(props: {
   );
 }
 
-function triageBadgeTone(
-  kind: TriageCandidateKind,
-): "warning" | "blue" | "red" {
-  switch (kind) {
-    case "duplicate":
-      return "blue";
-    case "superseded":
-      return "warning";
-    case "drifted":
-      return "red";
-  }
-}
-
-function triageBadgeLabel(kind: TriageCandidateKind): string {
-  switch (kind) {
-    case "duplicate":
-      return uiText("pluginTriageDuplicate");
-    case "superseded":
-      return uiText("pluginTriageSuperseded");
-    case "drifted":
-      return uiText("pluginTriageDrifted");
-  }
-}
-
-function TriageReportBody(props: {
-  report: TriageReport;
-  onOpenTask?: (taskId: string) => void;
-}) {
-  const c = colors();
-  return (
-    <View testID="plugin-triage-report" style={{ gap: space[12] }}>
-      <Label variant="small" tone="muted">
-        {props.report.summary}
-      </Label>
-      <If
-        when={props.report.candidates.length > 0}
-        else={
-          <Label variant="small" tone="muted">
-            {uiText("pluginReportNoCandidates")}
-          </Label>
-        }
-      >
-        <View style={{ gap: space[8] }}>
-          <Each of={props.report.candidates} key={(item) => item.id}>
-            {(item) => (
-              <View
-                testID={`triage-candidate-${item().id}`}
-                style={{
-                  borderWidth: border.hair,
-                  borderColor: c().border,
-                  borderRadius: radius.md,
-                  backgroundColor: c().surface,
-                  padding: space[12],
-                  gap: space[4],
-                }}
-              >
-                <View
-                  style={{
-                    ...row,
-                    alignItems: "center",
-                    gap: space[8],
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <Badge
-                    label={triageBadgeLabel(item().kind)}
-                    tone={triageBadgeTone(item().kind)}
-                  />
-                  <Label
-                    variant="small"
-                    weight={weight.medium}
-                    lines={1}
-                    style={{ flex: 1, minWidth: 0 }}
-                  >
-                    {`#${String(item().taskNumber)} ${item().taskTitle}`}
-                  </Label>
-                  <If when={props.onOpenTask !== undefined}>
-                    <Button
-                      label={uiText("pluginReportOpenTask", {
-                        number: item().taskNumber,
-                      })}
-                      tone="plain"
-                      size={control.sm}
-                      onPress={() => {
-                        activePluginReport.set(null);
-                        props.onOpenTask?.(item().taskId);
-                      }}
-                    />
-                  </If>
-                </View>
-                <Label variant="small" tone="mutedInk">
-                  {item().reason}
-                </Label>
-                <Label variant="caption" tone="muted">
-                  {item().suggestion}
-                </Label>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
-    </View>
-  );
-}
-
 function CodeReviewReportBody(props: { report: CodeReviewReport }) {
   const c = colors();
   return (
@@ -339,66 +222,23 @@ function CodeReviewReportBody(props: { report: CodeReviewReport }) {
   );
 }
 
-function DiffExplainReportBody(props: { report: DiffExplainReport }) {
-  const c = colors();
-  return (
-    <View testID="plugin-explain-report" style={{ gap: space[12] }}>
-      <Label variant="small" tone="mutedInk">
-        {props.report.overview}
-      </Label>
-      <View style={{ gap: space[8] }}>
-        <Each of={props.report.layers} key={(item) => item.id}>
-          {(layer) => (
-            <View
-              style={{
-                borderWidth: border.hair,
-                borderColor: c().border,
-                borderRadius: radius.md,
-                backgroundColor: c().surface,
-                padding: space[12],
-                gap: space[4],
-              }}
-            >
-              <Label variant="small" weight={weight.strong}>
-                {layer().title}
-              </Label>
-              <Label variant="caption" tone="muted">
-                {layer().summary}
-              </Label>
-              <Each of={layer().files} key={(f) => f.path}>
-                {(file) => (
-                  <Label variant="caption" mono tone="mutedInk">
-                    {`${file().path} · ${file().role}`}
-                  </Label>
-                )}
-              </Each>
-            </View>
-          )}
-        </Each>
-      </View>
-    </View>
-  );
-}
-
 const reportModalMaxHeight = 560;
 
+function closePluginReport(): void {
+  activePluginReport.set(null);
+}
+
 /** Shared read-only modal presenting structured results from plugin actions and slash commands. */
-export function PluginReportModal(props: {
-  phone: boolean;
-  onOpenTask?: (taskId: string) => void;
-}) {
-  const c = colors();
-  const report = () => activePluginReport();
-  const close = () => activePluginReport.set(null);
+export function PluginReportModal(props: { phone: boolean }): JSX.Element {
   return (
-    <If when={report()}>
+    <If when={activePluginReport()}>
       {(active) => (
         <Modal
           title={active().title}
           width={dialogWidth.lg}
           phone={props.phone}
           sheet={props.phone}
-          onClose={close}
+          onClose={closePluginReport}
         >
           <View
             testID="plugin-report-modal"
@@ -416,48 +256,16 @@ export function PluginReportModal(props: {
             </View>
             <SmoothScroll style={{ flexShrink: 1 }} scrollbar={false}>
               <View style={{ gap: space[8] }}>
-                <If when={isTriageReport(active().result.data)}>
-                  <TriageReportBody
-                    report={active().result.data as TriageReport}
-                    onOpenTask={props.onOpenTask}
-                  />
-                </If>
                 <If when={isCodeReviewReport(active().result.data)}>
                   <CodeReviewReportBody
                     report={active().result.data as CodeReviewReport}
                   />
                 </If>
-                <If when={isDiffExplainReport(active().result.data)}>
-                  <DiffExplainReportBody
-                    report={active().result.data as DiffExplainReport}
-                  />
-                </If>
-                <If when={isLocalExplainResult(active().result.data)}>
-                  <View
-                    style={{
-                      borderWidth: border.hair,
-                      borderColor: c().border,
-                      borderRadius: radius.md,
-                      backgroundColor: c().surface,
-                      padding: space[12],
-                      gap: space[4],
-                    }}
-                  >
-                    <Label variant="small" tone="mutedInk">
-                      {
-                        (active().result.data as { explanation: string })
-                          .explanation
-                      }
-                    </Label>
-                  </View>
-                </If>
                 <If
                   when={
-                    !isTriageReport(active().result.data) &&
                     !isCodeReviewReport(active().result.data) &&
-                    !isDiffExplainReport(active().result.data) &&
-                    !isLocalExplainResult(active().result.data) &&
-                    Boolean(active().summary)
+                    active().summary !== undefined &&
+                    active().summary !== ""
                   }
                 >
                   <Label variant="small" tone="mutedInk">
@@ -471,7 +279,7 @@ export function PluginReportModal(props: {
                 label={uiText("close")}
                 tone="plain"
                 size={control.md}
-                onPress={close}
+                onPress={closePluginReport}
               />
             </View>
           </View>

@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import { settingsColumnWidth } from "../src/pages/settings/layout";
 import { settingsNavWidth } from "../src/pages/settings/navigation";
 
@@ -183,10 +184,12 @@ test("Tradex is an opt-in workspace plugin controlled by the host", async () => 
   app.dispose();
 });
 
-test("an older host cannot bring back the retired task skin or count its switch", async () => {
+test("an older host cannot bring back retired built-in plugins or count their switches", async () => {
   const app = await openPlugins({ mode: "office", locale: "zh-CN" });
   await app.waitFor("id:plugin-row-yuki.generative-ui");
   expect(app.shows("id:plugin-row-yuki.pixel-office")).toBe(false);
+  expect(app.shows("id:plugin-row-yuki.diff-explain")).toBe(false);
+  expect(app.shows("id:plugin-row-yuki.triage")).toBe(false);
   expect(app.shows("text:任务视图")).toBe(false);
   expect(app.texts()).toContain("已启用 1/2");
   app.dispose();

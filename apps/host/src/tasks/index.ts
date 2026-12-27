@@ -1668,7 +1668,7 @@ export class Tasks {
     };
   }
 
-  /** Read-only snapshot of workspace cleanup facts for host plugins such as `yuki.triage`. */
+  /** Read-only snapshot of workspace cleanup facts for host plugins. */
   workspacesSnapshot(): ReturnType<WorkspaceCleanup["list"]> {
     return this.#cleanup.list();
   }

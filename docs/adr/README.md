@@ -16,4 +16,4 @@
 | [0008](0008-leader-memory.md)                         | Leader 记忆与执行配置分离                                             | 已确认方向，分阶段实施                          |
 | [0009](0009-agent-and-runtime-selection.md)           | 创建时选择执行者，已有普通聊天和任务保留运行方式切换                  | Accepted                                        |
 | [0010](0010-memory-log-plugin.md)                     | 以宿主插件方式落地 SQLite 原始日志与三层记忆                          | Accepted                                        |
-| [0011](0011-host-plugin-platform-and-review-suite.md) | 顶层宿主插件底座、统一声明式触发器与三项只读研发插件边界              | Accepted                                        |
+| [0011](0011-host-plugin-platform-and-review-suite.md) | 顶层宿主插件底座、统一声明式触发器与只读代码审查插件边界              | Accepted                                        |
