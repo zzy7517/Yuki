@@ -6,6 +6,7 @@ import {
   type TimelineSection,
   type CommentDelivery,
   type TaskActivityView,
+  type MessageView,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { MessageRecord } from "../conversations/store";
@@ -19,7 +20,14 @@ import {
   effectivePrimaryOf,
   type Projects,
 } from "../projects";
-import { newId, type Store } from "../store";
+import {
+  newId,
+  type Store,
+  sqlText,
+  sqlNumber,
+  sqlNullableNumber,
+  rowOf,
+} from "@yuki/host-core/store";
 import {
   INTERRUPTED_TURN_CONTINUATION_ID_PREFIX,
   isInterruptedTurnContinuationId,
@@ -29,18 +37,24 @@ import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
 /** Workspace chat lists need task labels without loading each task and its runs. */
-export function workspaceTaskLabels(store: Store, taskIds: readonly string[]) {
+export function workspaceTaskLabels(
+  store: Store,
+  taskIds: readonly string[],
+): Map<string, { number: number; title: string; archived: boolean }> {
   const labels = new Map<
     string,
     { number: number; title: string; archived: boolean }
   >();
-  if (!taskIds.length) return labels;
-  const rows = store.all<{
-    id: string;
-    number: number;
-    title: string;
-    archived_at: number | null;
-  }>(
+  if (!taskIds.length) {
+    return labels;
+  }
+  const rows = store.readAll(
+    rowOf({
+      id: sqlText,
+      number: sqlNumber,
+      title: sqlText,
+      archived_at: sqlNullableNumber,
+    }),
     "SELECT id, number, title, archived_at FROM task WHERE id IN (SELECT value FROM json_each(?))",
     JSON.stringify(taskIds),
   );
@@ -66,7 +80,7 @@ export class TaskChats {
       Partial<Pick<Projects, "directory">>,
   ) {}
 
-  id(taskId: string) {
+  id(taskId: string): string | undefined {
     return this.engine.conversations.taskChatId(taskId);
   }
 
@@ -75,16 +89,22 @@ export class TaskChats {
     mode: "new" | "restore" = "restore",
   ): string | undefined {
     const existing = this.id(taskId);
-    if (existing) return existing;
+    if (existing !== undefined && existing !== "") {
+      return existing;
+    }
     const task = this.tasks.get(taskId);
-    if (!task) return;
+    if (!task) {
+      return;
+    }
     const executor = executorOf(task);
 
     // The chat belongs to the task's project and works in the directories the task works in: the
     // task's own chat, opened where the work is.
     const project =
       task.projectId === null ? undefined : this.projects.get(task.projectId);
-    if (project === undefined) return;
+    if (project === undefined) {
+      return;
+    }
     const allDirs = effectiveDirectoriesOf(project);
     const directories = task.workspaces
       .map(
@@ -94,11 +114,15 @@ export class TaskChats {
       )
       .filter((one) => one !== undefined);
     const fallbackPrimary = effectivePrimaryOf(project, task.machineId);
-    if (directories.length === 0 && fallbackPrimary !== undefined)
+    if (directories.length === 0 && fallbackPrimary !== undefined) {
       directories.push(fallbackPrimary);
-    if (directories.length === 0) return;
+    }
+    if (directories.length === 0) {
+      return;
+    }
     const member =
-      executor &&
+      executor !== null &&
+      executor !== "" &&
       this.agents.get(executor) &&
       (project.kind !== "agent_home" || project.ownerAgentId === executor)
         ? executor
@@ -108,7 +132,7 @@ export class TaskChats {
         {
           name: `#${task.number} ${task.title}`,
           directoryIds: directories.map((one) => one.id),
-          agentIds: member ? [member] : [],
+          agentIds: member !== undefined && member !== "" ? [member] : [],
         },
         {
           taskId,
@@ -133,13 +157,14 @@ export class TaskChats {
       for (const message of messages) {
         timeline.append(message);
         const activityId = comments.get(message.id);
-        if (activityId)
+        if (activityId !== undefined && activityId !== "") {
           this.store.run(
             "UPDATE task_activity SET message_id = ?, body = NULL, data = '{}' WHERE id = ? AND task_id = ? AND kind = 'comment' AND message_id IS NULL",
             message.id,
             activityId,
             taskId,
           );
+        }
       }
       // Databases older than execution chats had no conversation at the
       // time migration 0031 ran. Adopt their sessions in this transaction.
@@ -153,23 +178,32 @@ export class TaskChats {
         chat.id,
         taskId,
       );
-      if (session && member)
+      if (
+        session !== undefined &&
+        session !== "" &&
+        member !== undefined &&
+        member !== ""
+      ) {
         this.engine.conversations.attachSession(chat.id, member, session);
+      }
       return chat.id;
     });
   }
 
   reviewChat(task: TaskRecord, agentId: string): string {
-    const project = task.projectId
-      ? this.projects.get(task.projectId)
-      : undefined;
-    if (!project) throw new Error("Review project is missing");
+    const project =
+      task.projectId !== null && task.projectId !== ""
+        ? this.projects.get(task.projectId)
+        : undefined;
+    if (!project) {
+      throw new Error("Review project is missing");
+    }
     const directories = task.workspaces.flatMap(
       (w) => this.projects.directory?.(w.directoryId) ?? [],
     );
     const chat = this.engine.conversations.draft(
       {
-        name: "Bug Review #" + task.number,
+        name: `Bug Review #${task.number}`,
         agentIds: [agentId],
         directoryIds: directories.map((d) => d.id),
         ownContext: true,
@@ -204,14 +238,18 @@ export class TaskChats {
 
   /** New-task images can finish uploading just after creation. Keep the initial
    * request in sync with the board, without scheduling a second turn. */
-  updateRequest(task: TaskRecord) {
+  updateRequest(task: TaskRecord): void {
     const id = this.id(task.id);
-    if (!id) return;
+    if (id === undefined || id === "") {
+      return;
+    }
     this.engine.conversations.update(id, {
       name: `#${task.number} ${task.title}`,
     });
     const first = this.engine.timeline.firstUserMessage(id);
-    if (!first) return;
+    if (!first) {
+      return;
+    }
     // The request is a row already said (`done`), not a reply to end: only its words change.
     const timeline = this.engine.timeline;
     timeline.setText(first.id, task.description.trim() || task.title);
@@ -253,9 +291,10 @@ export class TaskChats {
             taskMessageMeta(row.data).taskRunId === runId &&
             row.agentId === actor.agentId,
         );
-    if (!reply)
+    if (!reply) {
       return this.append(taskId, summary, actor, "steer", taskReportData(runId))
         .id;
+    }
     timeline.finish(reply.id, {
       status: reply.status,
       text: summary,
@@ -271,10 +310,11 @@ export class TaskChats {
     actor: TaskActor,
     delivery: CommentDelivery,
     extra?: Record<string, unknown>,
-  ) {
+  ): MessageView {
     const conversationId = this.ensure(taskId);
-    if (!conversationId)
+    if (conversationId === undefined || conversationId === "") {
       throw new Error("This task has no execution conversation.");
+    }
     const id = newId();
     const data: Record<string, unknown> = { ...(extra ?? {}) };
     const meta = taskMessageMeta(data);
@@ -285,9 +325,13 @@ export class TaskChats {
           (row) =>
             taskMessageMeta(row.data).taskRunId === meta.progressForRunId,
         );
-      if (activeReply !== undefined) data.progressForReplyId = activeReply.id;
+      if (activeReply !== undefined) {
+        data.progressForReplyId = activeReply.id;
+      }
     }
-    if (delivery !== "steer") data.delivery = delivery;
+    if (delivery !== "steer") {
+      data.delivery = delivery;
+    }
     return this.engine.timeline.append({
       id,
       conversationId,
@@ -302,13 +346,16 @@ export class TaskChats {
 
   /** The last reply survives a restart. A later question can already be
    * queued while the executor is finishing. */
-  #lastReply(conversationId: string, runId: string) {
-    const id = this.store.value<string>(
+  #lastReply(conversationId: string, runId: string): MessageView | undefined {
+    const id = this.store.readValue(
+      sqlText,
       `SELECT id ${LAST_RUN_REPLY_SQL}`,
       conversationId,
       runId,
     );
-    return id ? this.engine.timeline.get(id) : undefined;
+    return id !== undefined && id !== ""
+      ? this.engine.timeline.get(id)
+      : undefined;
   }
 
   #request(
@@ -319,22 +366,32 @@ export class TaskChats {
     const timeline = this.engine.timeline;
     for (let i = inputIds.length - 1; i >= 0; i--) {
       const id = inputIds[i];
-      if (id === undefined) continue;
+      if (id === undefined) {
+        continue;
+      }
       const candidate = timeline.get(id);
       if (
         candidate?.conversationId === conversationId &&
         (candidate.author === "user" ||
           isInterruptedTurnContinuationMessage(candidate))
-      )
+      ) {
         return candidate;
+      }
     }
-    if (previous?.replyToId) {
+    if (
+      previous?.replyToId !== undefined &&
+      previous?.replyToId !== null &&
+      previous?.replyToId !== ""
+    ) {
       const original = timeline.get(previous.replyToId);
-      if (original?.conversationId === conversationId) return original;
+      if (original?.conversationId === conversationId) {
+        return original;
+      }
     }
     // A steer belongs to the turn it joined, and a message still queued for a
     // later run belongs to that run, never to an earlier one.
-    const id = this.store.value<string>(
+    const id = this.store.readValue(
+      sqlText,
       `SELECT id FROM message WHERE conversation_id = ? AND author = 'user'
        AND coalesce(json_array_length(data, '$.joined'), 0) = 0
        AND id NOT IN (
@@ -346,7 +403,7 @@ export class TaskChats {
       conversationId,
     );
     return (
-      (id ? timeline.get(id) : undefined) ??
+      (id !== undefined && id !== "" ? timeline.get(id) : undefined) ??
       timeline.firstUserMessage(conversationId)
     );
   }
@@ -361,7 +418,9 @@ export class TaskChats {
   ): { reply: MessageRecord; seen: number } | undefined {
     const previous = this.#lastReply(conversationId, runId);
     const trigger = this.#request(conversationId, previous, options.inputIds);
-    if (!trigger) return;
+    if (!trigger) {
+      return;
+    }
     const reply =
       previous && IN_FLIGHT.includes(previous.status)
         ? previous
@@ -384,27 +443,50 @@ export class TaskChats {
    * reserve a reply row at `run_queued`, so messages arriving before start keep
    * their true causal `seq` ahead of the execution reply. */
   runEvent(taskId: string, event: TaskActivityView): void {
-    if (!event.runId || event.actor.kind === "agent") return;
+    if (
+      event.runId === null ||
+      event.runId === "" ||
+      event.actor.kind === "agent"
+    ) {
+      return;
+    }
     const id = this.id(taskId);
-    if (!id) return;
+    if (id === undefined || id === "") {
+      return;
+    }
     const timeline = this.engine.timeline;
-    if (event.kind !== "run_failed" && event.kind !== "run_interrupted") return;
+    if (event.kind !== "run_failed" && event.kind !== "run_interrupted") {
+      return;
+    }
     const last = this.#lastReply(id, event.runId);
     const reply = last && IN_FLIGHT.includes(last.status) ? last : undefined;
     if (reply && taskMessageMeta(reply.data).taskReport) {
       timeline.finish(reply.id, { status: "done" });
       return;
     }
+    const failureData = {
+      ...(event.data.code === "pi_no_answer" ? { code: event.data.code } : {}),
+      ...(event.kind === "run_failed" && event.data.failureSource === "worktree"
+        ? { failureSource: "worktree" }
+        : {}),
+    };
     if (reply) {
       timeline.finish(reply.id, {
         status: event.kind === "run_failed" ? "failed" : "stopped",
         text: event.body ?? "",
+        data: { ...reply.data, ...failureData },
       });
       return;
     }
-    if (!event.body) return;
-    if (event.kind === "run_failed" && last?.status === "failed") return;
-    if (event.kind === "run_interrupted" && last !== undefined) return;
+    if (event.body === null || event.body === "") {
+      return;
+    }
+    if (event.kind === "run_failed" && last?.status === "failed") {
+      return;
+    }
+    if (event.kind === "run_interrupted" && last !== undefined) {
+      return;
+    }
     const throughSeq =
       typeof event.data?.throughSeq === "number"
         ? event.data.throughSeq
@@ -413,7 +495,11 @@ export class TaskChats {
       ? []
       : this.engine.queue
           .inputs(id, null, throughSeq)
-          .flatMap((row) => (row.message_id ? [row.message_id] : []));
+          .flatMap((row) =>
+            row.message_id !== null && row.message_id !== ""
+              ? [row.message_id]
+              : [],
+          );
     const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
     const inputIds = lastInputIds.length > 0 ? lastInputIds : pendingInputIds;
     const request = this.#request(id, last, pendingInputIds);
@@ -429,9 +515,7 @@ export class TaskChats {
       createdAt: event.createdAt,
       data: {
         ...taskRunReplyData(event.runId, inputIds),
-        ...(event.data.code === "pi_no_answer"
-          ? { code: event.data.code }
-          : {}),
+        ...failureData,
       },
     });
   }

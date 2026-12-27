@@ -1,17 +1,40 @@
-import type {
-  GlobalLeaderView,
-  MemberView,
-  MessageView,
-} from "@yuki/client-contracts";
-import type { JSX, KeyEvent, ListRef, ViewRef } from "nsh";
-import type { PendingTaskRun } from "../tasks/task-detail-state";
-import type { ReadingPosition } from "../../services/chat-cache";
-import type { DeliveryActions } from "./composer-delivery";
-import type { TaskRoleContext } from "./task-role";
-import type { OpenReference } from "./workspace-links";
-import type { OpenArtifactInput } from "../../services/artifacts";
-import { isCaptainOutcome, taskMessageMeta } from "@yuki/client-contracts";
+import { sameFailureAsNext } from "./reply-failure";
 import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  Screen,
+  row,
+  fadeIn,
+  hoverFade,
+  motion,
+  passing,
+  StatusDot,
+  avatar,
+  border,
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../../ui";
+import {
+  type GlobalLeaderView,
+  type MemberView,
+  type MessageView,
+  isCaptainOutcome,
+  taskMessageMeta,
+} from "@yuki/client-contracts";
+import {
+  type JSX,
+  type KeyEvent,
+  type ListRef,
+  type ViewRef,
   cleanup,
   computed,
   effect,
@@ -22,37 +45,23 @@ import {
   untracked,
   View,
 } from "nsh";
+import type { PendingTaskRun } from "../tasks/task-detail-state";
+import type { ReadingPosition } from "../../services/chat-cache";
+import type { DeliveryActions } from "./composer-delivery";
+import type { TaskRoleContext } from "./task-role";
+import type { OpenReference } from "./workspace-links";
+import type { OpenArtifactInput } from "../../services/artifacts";
+
 import { useFocusArea } from "../../app/focus-areas";
-import {
-  Button,
-  colors,
-  focusRing,
-  grow,
-  Icon,
-  Label,
-  MessagesSkeleton,
-  Screen,
-  row,
-} from "../../components";
+import { MessagesSkeleton } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { faceColor } from "../../components/face-color";
-import { fadeIn, hoverFade, motion, passing } from "../../components/motion";
+
 import { settled, shownWhile } from "../../ui/pending";
 import { animateFollow, onWindows, wheelScroll } from "../../ui/scroll-follow";
 import { Spinner } from "../../ui/spinner";
-import { StatusDot } from "../../components/status-dot";
-import {
-  avatar,
-  border,
-  control,
-  icon,
-  opacity,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
@@ -212,7 +221,7 @@ type ChatTimeline = ChatOptions & { readOnly?: false };
 
 export function ConversationTimeline(
   props: TimelineView & (ReadOnlyTimeline | ChatTimeline),
-) {
+): JSX.Element {
   const host = useHost();
   const load = useLoadState({
     targets: () => [props.target],
@@ -221,10 +230,10 @@ export function ConversationTimeline(
   const c = colors();
   let transcriptList: ListRef | undefined;
   const firstVisibleId = signal<string>();
-  const visibleRowIds = signal<ReadonlySet<string> | undefined>(undefined);
+  const visibleRowIds = signal<ReadonlySet<string> | undefined>();
   const viewabilityFallback = signal(false);
   let viewabilityTimer: ReturnType<typeof setTimeout> | undefined;
-  const armViewabilityFallback = () => {
+  const armViewabilityFallback = (): void => {
     clearTimeout(viewabilityTimer);
     viewabilityFallback.set(false);
     viewabilityTimer = setTimeout(() => {
@@ -235,20 +244,24 @@ export function ConversationTimeline(
     }, VIEWABILITY_FALLBACK_MS);
   };
   armViewabilityFallback();
-  cleanup(() => clearTimeout(viewabilityTimer));
-  const phone = () => props.phone;
-  const accessible = () => props.readOnly || props.accessible;
-  const writable = () => !props.readOnly && props.writable !== false;
-  const paging = () => props.history?.paging() ?? false;
-  const hasOlder = () => props.history?.hasOlder() ?? false;
+  cleanup(() => {
+    clearTimeout(viewabilityTimer);
+  });
+  const phone = (): boolean => props.phone;
+  const accessible = (): boolean =>
+    (props.readOnly ?? false) || props.accessible;
+  const writable = (): boolean =>
+    props.readOnly !== true && props.writable !== false;
+  const paging = (): boolean => props.history?.paging() ?? false;
+  const hasOlder = (): boolean => props.history?.hasOlder() ?? false;
   const navigation = () => props.history?.navigation;
-  const detached = () => navigation()?.detached() ?? false;
-  const restore = () => navigation()?.restore();
+  const detached = (): boolean => navigation()?.detached() ?? false;
+  const restore = (): ReadingPosition | undefined => navigation()?.restore();
   /**
    * Who an empty chat is with: the agent the host says answers (`answering`: the Leader, or a
    * free chat's agent), else (an older host) the one member of a chat of one.
    */
-  const greetingOf = () =>
+  const greetingOf = (): string | undefined =>
     props.answering !== undefined
       ? props.answering
       : props.members?.length === 1
@@ -261,38 +274,46 @@ export function ConversationTimeline(
   const contentBelow = signal(false);
   const farFromEnd = signal(false);
   const unseenActivity = signal(false);
-  const locatingSignal = signal<string | undefined>(undefined);
+  const locatingSignal = signal<string | undefined>();
   const tapHolding = signal(false);
   let tapHoldTimer: ReturnType<typeof setTimeout> | undefined;
   let locating: string | undefined;
-  cleanup(() => clearTimeout(tapHoldTimer));
-  const clearTapHold = () => {
+  cleanup(() => {
+    clearTimeout(tapHoldTimer);
+  });
+  const clearTapHold = (): void => {
     clearTimeout(tapHoldTimer);
     tapHoldTimer = undefined;
     tapHolding.set(false);
   };
-  const holdTapFollow = () => {
+  const holdTapFollow = (): void => {
     scroller.markTapInTimeline();
     tapHolding.set(true);
     clearTimeout(tapHoldTimer);
-    tapHoldTimer = setTimeout(() => tapHolding.set(false), TAP_FOLD_WINDOW_MS);
+    tapHoldTimer = setTimeout(() => {
+      tapHolding.set(false);
+    }, TAP_FOLD_WINDOW_MS);
   };
   const scroller = createStickToBottom({
     initialSticking: untracked(sticking),
     callbacks: {
       onStickingChange: (next) => {
         sticking.set(next);
-        if (next) unseenActivity.set(false);
+        if (next) {
+          unseenActivity.set(false);
+        }
       },
       onNearEndChange: (near) => props.onAtEnd?.(near),
-      onFarFromEndChange: (far) => farFromEnd.set(far),
+      onFarFromEndChange: (far) => {
+        farFromEnd.set(far);
+      },
     },
   });
   // Read the same measurements as follow, without moving the list. The empty footer
   // leaves one list gap and bottom padding below the final message.
   const listGap = space[12];
   const bottomPadding = space[12];
-  const measureTail = () => {
+  const measureTail = (): void => {
     const { distanceFromEnd, viewportHeight, contentHeight } =
       scroller.snapshot();
     const emptyTail =
@@ -303,14 +324,16 @@ export function ConversationTimeline(
       distanceFromEnd > emptyTail + BOTTOM_SLACK_PX;
     contentBelow.set(below);
   };
-  const runScrollAction = (action: ScrollAction) => {
-    if (action.type !== "scrollToEnd") return;
+  const runScrollAction = (action: ScrollAction): void => {
+    if (action.type !== "scrollToEnd") {
+      return;
+    }
     transcriptList?.scrollToEnd({ animated: action.animated });
   };
-  const stopFollowingEnd = () => {
+  const stopFollowingEnd = (): void => {
     scroller.detachForNavigation();
   };
-  const jumpToEnd = (animated: boolean) => {
+  const jumpToEnd = (animated: boolean): void => {
     clearTapHold();
     const smooth =
       animated && scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
@@ -321,13 +344,17 @@ export function ConversationTimeline(
   let shownSending: string | undefined;
   effect(() => {
     const id = props.sendingId;
-    if (!id || id === shownSending) return;
+    if (id === undefined || id === "" || id === shownSending) {
+      return;
+    }
     shownSending = id;
     clearTapHold();
     // Sending cancels any in-flight saved-anchor restore so it cannot suppress or hijack scroll.
     locating = undefined;
     locatingSignal.set(undefined);
-    if (untracked(restore)) navigation()?.restored();
+    if (untracked(restore)) {
+      navigation()?.restored();
+    }
     scroller.setSuppressed(false);
     const deferToLayout = untracked(detached);
     const smooth =
@@ -349,7 +376,9 @@ export function ConversationTimeline(
     const list = rows();
     const last = list.at(-1);
     const pending = props.pendingTaskRun?.runId ?? "";
-    if (!last) return `empty:${pending}`;
+    if (!last) {
+      return `empty:${pending}`;
+    }
     const textLen = (last.text ?? "").length;
     const thinkingLen = (last.thinking ?? "").length;
     return `${last.id}:${last.revision}:${textLen}:${thinkingLen}:${last.status}:${pending}`;
@@ -357,15 +386,19 @@ export function ConversationTimeline(
   let seenTail = untracked(tailSignature);
   effect(() => {
     const nextTail = tailSignature();
-    if (sticking() || locatingSignal() || restore()) {
+    if (sticking() || (locatingSignal() ?? "") !== "" || restore()) {
       seenTail = nextTail;
-      if (untracked(unseenActivity)) unseenActivity.set(false);
+      if (untracked(unseenActivity)) {
+        unseenActivity.set(false);
+      }
       return;
     }
     if (nextTail !== seenTail) {
       const wasEmpty = seenTail.startsWith("empty:");
       seenTail = nextTail;
-      if (!wasEmpty) unseenActivity.set(true);
+      if (!wasEmpty) {
+        unseenActivity.set(true);
+      }
     }
   });
   effect(() => {
@@ -373,13 +406,19 @@ export function ConversationTimeline(
   });
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (props.readOnly) return undefined;
-    if (props.taskContext !== undefined) return props.taskContext;
+    if (props.readOnly === true) {
+      return undefined;
+    }
+    if (props.taskContext !== undefined) {
+      return props.taskContext;
+    }
     const taskReply = rows().find((message) => {
       const meta = taskMessageMeta(message.data);
       return meta.taskRunId !== null || meta.taskRole !== null;
     });
-    if (!taskReply) return undefined;
+    if (!taskReply) {
+      return undefined;
+    }
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
       "globalLeader",
@@ -397,17 +436,18 @@ export function ConversationTimeline(
   // (confirmed here, whose row update may come before the reply, or in another window) the form
   // has nothing left to confirm and closes; the card itself is the way to the task.
   const reading = signal<string>();
-  const selected = () => {
+  const selected = (): MessageView | undefined => {
     const id = reading();
-    return id && accessible()
+    return id !== undefined && id !== "" && accessible()
       ? rows().find((row) => row.id === id && row.kind === "task_draft")
       : undefined;
   };
   const actions = new Map<string, () => void>();
   // The reply text the reader selected, and where: a Quote button floats above it.
-  const quoteSelection = props.readOnly
-    ? undefined
-    : createQuoteSelection({ phone, onQuote: props.onQuote });
+  const quoteSelection =
+    props.readOnly === true
+      ? undefined
+      : createQuoteSelection({ phone, onQuote: props.onQuote });
   cleanup(() => quoteSelection?.dispose());
   // On Windows the wheel scrolls the list itself, so mouse notches can glide;
   // elsewhere the system already scrolls smoothly and the list keeps it.
@@ -429,7 +469,9 @@ export function ConversationTimeline(
   let pendingFocus: string | undefined;
   let top: { id: string; offset: number } | undefined;
   let focusTimer: ReturnType<typeof setTimeout>;
-  cleanup(() => clearTimeout(focusTimer));
+  cleanup(() => {
+    clearTimeout(focusTimer);
+  });
   // F6 moves the keyboard here (DESIGN §12): the region takes the focus, and with
   // it any focus inside a message row counts as the timeline holding focus.
   const holdsFocus = signal(false);
@@ -439,21 +481,28 @@ export function ConversationTimeline(
     focused: () => holdsFocus(),
   });
 
-  function readDraft(message: MessageView) {
+  function readDraft(message: MessageView): void {
     pendingFocus = undefined;
     clearTimeout(focusTimer);
     top = undefined;
     const currentRows = rows();
     void transcriptList?.measureScrollPosition().then((position) => {
-      const id = position && currentRows[position.index]?.id;
-      if (id && reading() === message.id) top = { id, offset: position.offset };
+      if (!position) {
+        return;
+      }
+      const id = currentRows[position.index]?.id;
+      if (id !== undefined && id !== "" && reading() === message.id) {
+        top = { id, offset: position.offset };
+      }
     });
     props.onReadDraft?.();
     reading.set(message.id);
   }
-  function closeDraft() {
+  function closeDraft(): void {
     const draft = reading();
-    if (!draft) return;
+    if (draft === undefined || draft === "") {
+      return;
+    }
     // The row, whether still a draft or by now the task's card: focus goes back to its action.
     const current = rows().find((row) => row.id === draft);
     reading.set(undefined);
@@ -494,20 +543,26 @@ export function ConversationTimeline(
     }, 0);
   }
   effect(() => {
-    if (!reading()) return;
-    if (!props.readOnly && !props.accessible) {
+    if ((reading() ?? "") === "") {
+      return;
+    }
+    if (props.readOnly !== true && !props.accessible) {
       reading.set(undefined);
       props.onAccessLost();
-    } else if (!selected()) closeDraft();
+    } else if (!selected()) {
+      closeDraft();
+    }
   });
   const loaded = settled(() => props.loaded);
   props.outline?.connect({
     rows: () =>
-      loaded() && accessible() && !props.noCachedMessages ? rows() : [],
+      loaded() && accessible() && props.noCachedMessages !== true ? rows() : [],
     reading: () => (sticking() && !detached() ? undefined : firstVisibleId()),
     jump: (id) => {
       const index = rows().findIndex((row) => row.id === id);
-      if (index < 0 || !transcriptList) return;
+      if (index < 0 || !transcriptList) {
+        return;
+      }
       clearTapHold();
       stopFollowingEnd();
       transcriptList.scrollToIndex({
@@ -518,7 +573,7 @@ export function ConversationTimeline(
       });
     },
   });
-  const chatId = () =>
+  const chatId = (): string | undefined =>
     props.target.startsWith("conversations.")
       ? props.target.slice("conversations.".length)
       : undefined;
@@ -534,7 +589,7 @@ export function ConversationTimeline(
   effect(() => {
     scroller.setSuppressed(
       Boolean(
-        locatingSignal() ||
+        (locatingSignal() ?? "") ||
           restore() ||
           rowFocus()?.conversationId === chatId(),
       ),
@@ -545,7 +600,9 @@ export function ConversationTimeline(
   const searchHitIndex = signal(-1);
   const searchFocusSignal = signal(0);
   const searchResults = computed(() => {
-    if (!searchOpen()) return { query: "", hits: [] as TimelineSearchHit[] };
+    if (!searchOpen()) {
+      return { query: "", hits: [] as TimelineSearchHit[] };
+    }
     return searchTimelineRows(rows(), searchQuery(), props.messages);
   });
   const activeSearchHit = computed((): TimelineSearchHit | undefined => {
@@ -557,8 +614,10 @@ export function ConversationTimeline(
     | Pick<TimelineSearchHit, "messageId" | "occurrenceInRow">
     | undefined;
   let lastSearchQuery = "";
-  function scrollToSearchHit(hit: TimelineSearchHit | undefined) {
-    if (!hit) return;
+  function scrollToSearchHit(hit: TimelineSearchHit | undefined): void {
+    if (!hit) {
+      return;
+    }
     stopFollowingEnd();
     transcriptList?.scrollToIndex({
       index: hit.rowIndex,
@@ -586,10 +645,12 @@ export function ConversationTimeline(
       lastSearchHit = hit
         ? { messageId: hit.messageId, occurrenceInRow: hit.occurrenceInRow }
         : undefined;
-      if (queryChanged && hit) scrollToSearchHit(hit);
+      if (queryChanged && hit) {
+        scrollToSearchHit(hit);
+      }
     });
   });
-  function stepSearch(delta: 1 | -1) {
+  function stepSearch(delta: 1 | -1): void {
     const hits = searchResults().hits;
     const nextIdx = stepSearchIndex(searchHitIndex(), hits.length, delta);
     searchHitIndex.set(nextIdx);
@@ -599,7 +660,7 @@ export function ConversationTimeline(
       : undefined;
     scrollToSearchHit(hit);
   }
-  function closeSearch() {
+  function closeSearch(): void {
     searchOpen.set(false);
     searchQuery.set("");
     searchHitIndex.set(-1);
@@ -618,13 +679,21 @@ export function ConversationTimeline(
       }
       return;
     }
-    if (isCodeEditorFocused()) return;
+    if (isCodeEditorFocused()) {
+      return;
+    }
     return keymap.bind(
       shortcuts.find,
       () => {
-        if (overlayShowing() && !searchOpen()) return;
-        if (isCodeEditorFocused()) return;
-        if (!searchOpen()) searchOpen.set(true);
+        if (overlayShowing() && !searchOpen()) {
+          return;
+        }
+        if (isCodeEditorFocused()) {
+          return;
+        }
+        if (!searchOpen()) {
+          searchOpen.set(true);
+        }
         searchFocusSignal.update((count) => count + 1);
       },
       { when: "always" },
@@ -634,7 +703,9 @@ export function ConversationTimeline(
   let observedTarget = untracked(() => props.target);
   effect(() => {
     const next = props.target;
-    if (next === observedTarget) return;
+    if (next === observedTarget) {
+      return;
+    }
     observedTarget = next;
     shownSending = undefined;
     firstVisibleId.set(undefined);
@@ -660,17 +731,28 @@ export function ConversationTimeline(
     const jump = focus && focus.conversationId === chatId() ? focus : undefined;
     const position = restore();
     const id = jump?.messageId ?? position?.id;
-    if (!id || locating === id || !loaded() || props.live === false) return;
+    if (
+      id === undefined ||
+      id === "" ||
+      locating === id ||
+      !loaded() ||
+      props.live === false
+    ) {
+      return;
+    }
     const target = props.target;
     locating = id;
     locatingSignal.set(id);
     untracked(async () => {
-      const resolveRowId = (targetId: string) =>
+      const resolveRowId = (targetId: string): string =>
         props.messages.foldedTo?.get(targetId) ?? targetId;
-      if (!rows().some((row) => row.id === resolveRowId(id)))
+      if (!rows().some((row) => row.id === resolveRowId(id))) {
         await navigation()?.locate(id);
+      }
       queueMicrotask(() => {
-        if (disposed || target !== props.target || locating !== id) return;
+        if (disposed || target !== props.target || locating !== id) {
+          return;
+        }
         locating = undefined;
         locatingSignal.set(undefined);
         const resolved = resolveRowId(id);
@@ -689,7 +771,7 @@ export function ConversationTimeline(
         if (index < 0 && position) {
           scroller.reset(true);
           const chat = chatId();
-          if (chat) {
+          if (chat !== undefined && chat !== "") {
             setChatScrollMemory(
               chatViewScope(hostIdentity(host.address()), chat),
               { atEnd: true },
@@ -698,19 +780,25 @@ export function ConversationTimeline(
           }
         }
         navigation()?.restored();
-        if (jump && rowFocus() === jump) rowFocus.set(null);
+        if (jump && rowFocus() === jump) {
+          rowFocus.set(null);
+        }
       });
     });
   });
 
-  function captureAndStorePosition(id: string, turn: number) {
+  function captureAndStorePosition(id: string, turn: number): void {
     const cache = host.chatCache();
     const scope = chatViewScope(hostIdentity(host.address()), id);
     const currentRows = rows();
     void transcriptList?.measureScrollPosition().then((position) => {
-      if (!position || turn !== measurement || disposed) return;
+      if (!position || turn !== measurement || disposed) {
+        return;
+      }
       const topRow = currentRows[position.index];
-      if (!topRow) return;
+      if (!topRow) {
+        return;
+      }
       setChatScrollMemory(scope, {
         atEnd: false,
         anchorId: topRow.id,
@@ -720,17 +808,29 @@ export function ConversationTimeline(
     });
   }
 
-  function rememberPosition(atEnd: boolean) {
-    if (props.readOnly) return;
+  function rememberPosition(atEnd: boolean): void {
+    if (props.readOnly === true) {
+      return;
+    }
     const id = chatId();
     const cache = host.chatCache();
-    if (!id || !props.live || locating || restore()) return;
+    if (
+      id === undefined ||
+      id === "" ||
+      props.live !== true ||
+      (locating !== undefined && locating !== "") ||
+      restore()
+    ) {
+      return;
+    }
     const scope = chatViewScope(hostIdentity(host.address()), id);
     clearTimeout(measureTimer);
     const turn = ++measurement;
     if (atEnd && !detached()) {
       setChatScrollMemory(scope, { atEnd: true });
-      if (cache?.read(id)?.position) cache.rememberPosition(id, undefined);
+      if (cache?.read(id)?.position) {
+        cache.rememberPosition(id, undefined);
+      }
       return;
     }
     // Measure once scrolling settles, not on every native scroll event.
@@ -745,19 +845,25 @@ export function ConversationTimeline(
   // measurement), so a fast response never indexes a pre-prepend snapshot with a
   // post-prepend scroll position.
   let captureAnchor: (() => void) | undefined;
-  async function pageOlder() {
-    if (paging() || captureAnchor) return;
+  async function pageOlder(): Promise<void> {
+    if (paging() || captureAnchor) {
+      return;
+    }
     stopFollowingEnd();
     let latest: ReadingPosition | undefined;
-    const capture = async () => {
+    const capture = async (): Promise<void> => {
       const before = rows();
       const place = await transcriptList?.measureScrollPosition();
-      if (!place || rows() !== before) return;
+      if (!place || rows() !== before) {
+        return;
+      }
       const id = before[place.index]?.id;
-      if (id) latest = { id, offset: place.offset };
+      if (id) {
+        latest = { id, offset: place.offset };
+      }
     };
     let inFlight: Promise<void> = capture();
-    captureAnchor = () => {
+    captureAnchor = (): void => {
       inFlight = capture();
     };
     try {
@@ -768,9 +874,13 @@ export function ConversationTimeline(
       captureAnchor = undefined;
     }
     const place = latest;
-    if (!place || disposed || locating) return;
+    if (!place || disposed || (locating !== undefined && locating !== "")) {
+      return;
+    }
     const index = rows().findIndex((row) => row.id === place.id);
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     transcriptList?.scrollToIndex({
       index,
       viewOffset: -place.offset,
@@ -778,22 +888,24 @@ export function ConversationTimeline(
     });
   }
 
-  function pageNearEdge(offset: number, distance: number) {
+  function pageNearEdge(offset: number, distance: number): void {
     const previous = lastOffset;
     lastOffset = offset;
     if (
       previous === undefined ||
-      locating ||
+      (locating !== undefined && locating !== "") ||
       paging() ||
       restore() ||
-      !props.live
-    )
+      props.live !== true
+    ) {
       return;
+    }
     const threshold = Math.min(300, scroller.snapshot().viewportHeight / 2);
-    if (hasOlder() && offset <= threshold && offset < previous)
+    if (hasOlder() && offset <= threshold && offset < previous) {
       void pageOlder();
-    else if (detached() && distance <= threshold && offset > previous)
+    } else if (detached() && distance <= threshold && offset > previous) {
       navigation()?.pageNewer();
+    }
   }
   function registerAction(id: string, focus: () => void) {
     actions.set(id, focus);
@@ -801,12 +913,14 @@ export function ConversationTimeline(
       pendingFocus = undefined;
       focusTimer = setTimeout(focus, 0);
     }
-    return () => {
-      if (actions.get(id) === focus) actions.delete(id);
+    return (): void => {
+      if (actions.get(id) === focus) {
+        actions.delete(id);
+      }
     };
   }
   const pagingShown = shownWhile(paging);
-  const showBackToBottom = () =>
+  const showBackToBottom = (): boolean =>
     detached() || farFromEnd() || (!sticking() && unseenActivity());
   const pillMotion = passing();
   let wasPillShown = false;
@@ -822,9 +936,10 @@ export function ConversationTimeline(
     const jumpId =
       focus && focus.conversationId === chatId() ? focus.messageId : undefined;
     const rawAnchor = jumpId ?? restore()?.id;
-    const anchorId = rawAnchor
-      ? (props.messages.foldedTo?.get(rawAnchor) ?? rawAnchor)
-      : undefined;
+    const anchorId =
+      rawAnchor !== undefined && rawAnchor !== ""
+        ? (props.messages.foldedTo?.get(rawAnchor) ?? rawAnchor)
+        : undefined;
     return computeNearViewportIds({
       rowIds: rows().map((row) => row.id),
       visibleIds: visibleRowIds(),
@@ -832,20 +947,22 @@ export function ConversationTimeline(
       anchorId,
     });
   });
-  const isNearViewport = (messageId: string) => {
+  const isNearViewport = (messageId: string): boolean => {
     const near = nearViewportIds();
     return near === null || near.has(messageId);
   };
-  function handleKeyDown(event: KeyEvent) {
-    if (!SCROLL_KEYS.has(event.key)) holdTapFollow();
+  function handleKeyDown(event: KeyEvent): void {
+    if (!SCROLL_KEYS.has(event.key)) {
+      holdTapFollow();
+    }
   }
   return (
     <If
-      when={loaded() && !props.noCachedMessages}
+      when={loaded() && props.noCachedMessages !== true}
       else={
         <EmptyState
           size="page"
-          status={props.noCachedMessages ? "error" : load.shown()}
+          status={props.noCachedMessages === true ? "error" : load.shown()}
           loading={
             <MessagesSkeleton
               label={uiText("loadingConversation")}
@@ -853,7 +970,7 @@ export function ConversationTimeline(
             />
           }
           error={
-            !props.noCachedMessages && load.failure() === "missing"
+            props.noCachedMessages !== true && load.failure() === "missing"
               ? {
                   title: uiText("conversationCannotOpen"),
                   description: uiText("conversationCannotOpenHint"),
@@ -867,7 +984,7 @@ export function ConversationTimeline(
                       ]
                     : undefined,
                 }
-              : props.noCachedMessages || load.failure() === "offline"
+              : props.noCachedMessages === true || load.failure() === "offline"
                 ? {
                     title: uiText("lostTheConnectionToTheHost"),
                     description: uiText("agentsKeepRunningOnTheHost"),
@@ -899,8 +1016,12 @@ export function ConversationTimeline(
             ref={(node) => {
               timelineFocus = node;
             }}
-            onFocusIn={() => holdsFocus.set(true)}
-            onFocusOut={() => holdsFocus.set(false)}
+            onFocusIn={() => {
+              holdsFocus.set(true);
+            }}
+            onFocusOut={() => {
+              holdsFocus.set(false);
+            }}
             onTouchStartCapture={holdTapFollow}
             onTouchEndCapture={holdTapFollow}
             onKeyDown={handleKeyDown}
@@ -913,9 +1034,15 @@ export function ConversationTimeline(
                 activeIndex={searchHitIndex()}
                 total={searchResults().hits.length}
                 focusSignal={searchFocusSignal()}
-                onChange={(value) => searchQuery.set(value)}
-                onNext={() => stepSearch(1)}
-                onPrev={() => stepSearch(-1)}
+                onChange={(value) => {
+                  searchQuery.set(value);
+                }}
+                onNext={() => {
+                  stepSearch(1);
+                }}
+                onPrev={() => {
+                  stepSearch(-1);
+                }}
                 onClose={closeSearch}
               />
             </If>
@@ -953,7 +1080,9 @@ export function ConversationTimeline(
                 captureAnchor?.();
                 rememberPosition(distance <= BOTTOM_SLACK_PX);
                 pageNearEdge(event.offset.y, distance);
-                if (onWindows) glide.onScroll(event);
+                if (onWindows) {
+                  glide.onScroll(event);
+                }
               }}
               onContentSizeChange={({ size }) => {
                 runScrollAction(scroller.onContentSizeChange(size.height));
@@ -1028,7 +1157,7 @@ export function ConversationTimeline(
                 </>
               )}
               empty={() =>
-                props.readOnly ? (
+                props.readOnly === true ? (
                   <EmptyState
                     size="page"
                     width="wide"
@@ -1039,7 +1168,7 @@ export function ConversationTimeline(
                       title: props.emptyTitle ?? uiText("noMessagesYet"),
                     }}
                   />
-                ) : !props.captain && greetingOf() ? (
+                ) : props.captain !== true && (greetingOf() ?? "") !== "" ? (
                   <ChatGreeting
                     agentId={greetingOf()!}
                     globalLeader={props.globalLeader}
@@ -1053,7 +1182,7 @@ export function ConversationTimeline(
                     loading={null}
                     error={null}
                     empty={
-                      props.captain
+                      props.captain === true
                         ? {
                             title: uiText("noCaptainMessagesYet"),
                             description: uiText("noCaptainMessagesYetHint"),
@@ -1097,7 +1226,7 @@ export function ConversationTimeline(
                         host.status() === "open" &&
                         writable() &&
                         !!props.insert &&
-                        !!props.messages.recipients?.has(message().id)
+                        props.messages.recipients?.has(message().id) === true
                       }
                       onInsert={() => props.insert?.open(message())}
                       inserting={props.insert?.messageId === message().id}
@@ -1112,28 +1241,31 @@ export function ConversationTimeline(
                       onTask={props.onTask}
                       onPending={props.onPending}
                       onWidgetDraft={
-                        props.readOnly
+                        props.readOnly === true
                           ? undefined
-                          : (text) =>
+                          : (text): void => {
                               props.onWidgetDraft(
                                 message().conversationId,
                                 text,
-                              )
+                              );
+                            }
                       }
                       onOpenArtifact={props.onOpenArtifact}
-                      onSelectionChange={(event, reply) =>
+                      onSelectionChange={(event, reply) => {
                         writable() &&
-                        quoteSelection?.select(message(), event, reply)
-                      }
+                          quoteSelection?.select(message(), event, reply);
+                      }}
                       onRetry={
-                        props.readOnly ? undefined : props.retryFor?.(message())
+                        props.readOnly === true
+                          ? undefined
+                          : props.retryFor?.(message())
                       }
                       onEdit={
-                        !props.readOnly &&
+                        props.readOnly !== true &&
                         props.onEditMessage &&
                         message().author === "user" &&
                         message().kind === "message"
-                          ? () => props.onEditMessage?.(message())
+                          ? (): void => props.onEditMessage?.(message())
                           : undefined
                       }
                       onMember={props.onMember}
@@ -1258,7 +1390,7 @@ export function ConversationTimeline(
 function PendingTaskRunRow(props: {
   run: () => PendingTaskRun;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const open = signal(true);
@@ -1272,25 +1404,31 @@ function PendingTaskRunRow(props: {
       previousRunId = id;
     }
   });
-  const name = () => host.agent(props.run().agentId)?.name ?? uiText("agent");
-  const color = () =>
+  const name = (): string =>
+    host.agent(props.run().agentId)?.name ?? uiText("agent");
+  const color = (): string =>
     faceColor(
       host.agent(props.run().agentId)?.avatarSeed ?? props.run().agentId,
       c().canvas,
     );
-  const status = () =>
+  const status = (): string =>
     props.run().status === "starting" ? uiText("starting") : uiText("queued");
-  const supportsInterrupt = () =>
+  const supportsInterrupt = (): boolean =>
     host.ops().length === 0 || host.can("tasks.interrupt");
-  const canStop = () => host.status() === "open" && supportsInterrupt();
-  function stopRun() {
-    if (stopping() || !canStop()) return;
+  const canStop = (): boolean =>
+    host.status() === "open" && supportsInterrupt();
+  function stopRun(): void {
+    if (stopping() || !canStop()) {
+      return;
+    }
     const { taskId, runId } = props.run();
     stopping.set(true);
     void host
       .action(() => host.call("tasks", "interrupt", { taskId, runId }))
       .then((result) => {
-        if (result === undefined) stopping.set(false);
+        if (result === undefined) {
+          stopping.set(false);
+        }
       });
   }
   return (
@@ -1338,10 +1476,10 @@ export function ChatGreeting(props: {
   globalLeader?: boolean;
   agentId: string;
   directory?: string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const name = () =>
-    props.globalLeader && host.can("agents.resolveRuntime")
+  const name = (): string =>
+    props.globalLeader === true && host.can("agents.resolveRuntime")
       ? uiText("leader")
       : (host.agentDisplay(props.agentId)?.name ?? uiText("agent"));
   return (
@@ -1382,30 +1520,4 @@ export function ChatGreeting(props: {
       </If>
     </View>
   );
-}
-
-// Failures of the host or of the member's environment, which fail everything
-// waiting at once.
-const environmentFailures = new Set(["restart", "unavailable"]);
-
-/** Failed replies whose next reply, from the same member, failed the same
- * environment way: those say "for the reason below" instead of repeating it. */
-function sameFailureAsNext(rows: MessageView[]) {
-  const replies = rows.filter(
-    (message) => message.author === "agent" && message.kind === "message",
-  );
-  const ids = new Set<string>();
-  replies.forEach((message, index) => {
-    const next = replies[index + 1];
-    const code = String(message.data.code ?? "");
-    if (
-      message.status === "failed" &&
-      environmentFailures.has(code) &&
-      next?.agentId === message.agentId &&
-      next.status === "failed" &&
-      next.data.code === code
-    )
-      ids.add(message.id);
-  });
-  return ids;
 }

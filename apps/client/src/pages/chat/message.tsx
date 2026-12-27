@@ -1,28 +1,40 @@
-import { ActionItem, ActionMenu } from "../../ui";
+import {
+  ActionItem,
+  ActionMenu,
+  Card,
+  Disclosure,
+  Popover,
+  WarningLine,
+  Button,
+  Caption,
+  colors,
+  Compact,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+  avatar,
+  border,
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../../ui";
 import { ForkReply } from "./native-actions";
-import type {
-  AttachmentView,
-  BoardTaskView,
-  CaptainOperationView,
-  ConversationInfo,
-  GlobalLeaderView,
-  MemberView,
-  MessageView,
-  RunBlock,
-  TranscriptSection,
-  ViewCore,
-} from "@yuki/client-contracts";
-import type { JSX, ViewRef } from "nsh";
-import type { TextPlugin, TextSelection } from "../../components/editor";
-import type { DeliveryActions } from "./composer-delivery";
-import type { ProcessSegment, RunFlowPiece } from "./process-segments";
-import type { TaskMessageRole, TaskRoleContext } from "./task-role";
 import {
-  replyFileReferences,
-  replyFiles,
-  type OpenReference,
-} from "./workspace-links";
-import {
+  type AttachmentView,
+  type BoardTaskView,
+  type CaptainOperationView,
+  type ConversationInfo,
+  type GlobalLeaderView,
+  type MemberView,
+  type MessageView,
+  type RunBlock,
+  type TranscriptSection,
+  type ViewCore,
   askOf,
   captainProposalOf,
   isArtifactKind,
@@ -33,11 +45,12 @@ import {
   runBlocks,
   runFromOf,
   type MessageArtifactRef,
+  type ChatAsk,
+  type InteractionView,
 } from "@yuki/client-contracts";
-import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
-import { mentionLabel } from "@yuki/client-contracts/composer-target";
-import { shapeOf } from "@yuki/client-contracts/tool-shape";
 import {
+  type JSX,
+  type ViewRef,
   cleanup,
   Clipboard,
   computed,
@@ -50,44 +63,53 @@ import {
   View,
 } from "nsh";
 import {
-  Button,
-  Caption,
-  colors,
-  Compact,
-  focusRing,
-  grow,
-  Icon,
-  Label,
-  Markdown,
-  row,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { EmptyState } from "../../components/empty-state";
-import { faceColor } from "../../components/face-color";
-import {
+  type TextPlugin,
+  type TextSelection,
   chatText,
   chipMaxWidth,
   LineRoom,
   shownFiles,
   shownMentions,
 } from "../../components/editor";
-import { showToast } from "../../components/toast";
+import { type DeliveryActions, DeliveryLine } from "./composer-delivery";
 import {
-  avatar,
-  border,
-  control,
-  icon,
-  opacity,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+  type ProcessSegment,
+  type RunFlowPiece,
+  processFoldKeys,
+  processRowHeight,
+  runFlowPieces,
+} from "./process-segments";
+import {
+  type TaskMessageRole,
+  type TaskRoleContext,
+  resolveTaskMessageRole,
+  senderWithRole,
+  taskRoleLabel,
+} from "./task-role";
+import {
+  replyFileReferences,
+  replyFiles,
+  type OpenReference,
+} from "./workspace-links";
+
+import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
+import { shapeOf } from "@yuki/client-contracts/tool-shape";
+
+import { Markdown } from "../../components";
+import { AgentFace } from "../../components/agent-face";
+import { EmptyState } from "../../components/empty-state";
+import { faceColor } from "../../components/face-color";
+
+import { showToast } from "../../components/toast";
+
 import { uiText } from "../../i18n";
 import { clock, follow, useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { PictureModes } from "../../services/picture-mode";
-import { problemReason, problemText } from "../../services/problem-text";
-import { Card, Disclosure, Popover, WarningLine } from "../../ui";
+import { replyFailure } from "./reply-failure";
+import { problemText } from "../../services/problem-text";
+
 import { dispatchLabel } from "../tasks/dispatch";
 import { subtasksOf, TaskGlyph, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
@@ -99,20 +121,11 @@ import {
   getProcessFolds,
   setProcessFold,
 } from "./chat-view-memory";
-import { DeliveryLine } from "./composer-delivery";
+
 import { replyContent } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
-import {
-  processFoldKeys,
-  processRowHeight,
-  runFlowPieces,
-} from "./process-segments";
-import {
-  resolveTaskMessageRole,
-  senderWithRole,
-  taskRoleLabel,
-} from "./task-role";
+
 import { createTaskProcess } from "./task-process";
 import { ProcessStep } from "./process-step";
 import { ReasoningPanel } from "./reasoning-panel";
@@ -143,7 +156,7 @@ const replyBlockGap = 8;
 const CARET_BLINK_MS = 900;
 
 /** 2px accent caret shown at the end of a streaming AI answer (steady under reduced motion). */
-function StreamingCaret() {
+function StreamingCaret(): JSX.Element {
   const c = colors();
   const blink = createMotion();
   effect(() => {
@@ -159,7 +172,9 @@ function StreamingCaret() {
       iterations: "infinite",
     });
   });
-  cleanup(() => blink.stop());
+  cleanup(() => {
+    blink.stop();
+  });
   return (
     <View
       testID="streaming-caret"
@@ -184,14 +199,6 @@ const bubbleWidth = {
 } as const;
 const draftTitleWidth = 200;
 
-/** How each code the host fails a reply with is said. */
-const failureReasons: Record<string, Parameters<typeof uiText>[0]> = {
-  restart: "replyRestart",
-  run_failed: "runGenericFailure",
-  unavailable: "replyUnavailable",
-  gone: "replyGone",
-};
-
 /** Historical Captain `dispatch_task` rows stored as `kind: "message"` before `task_card` emission. */
 function isCaptainDispatchMessage(message: MessageView): boolean {
   return (
@@ -209,7 +216,7 @@ function InsertTrigger(props: {
   onInsert: () => void;
   onInsertClose?: () => void;
   insertPanel?: () => JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <If when={props.canInsert || props.inserting}>
@@ -220,8 +227,11 @@ function InsertTrigger(props: {
         offset={6}
         margin={8}
         onOpenChange={(open) => {
-          if (open) props.onInsert();
-          else props.onInsertClose?.();
+          if (open) {
+            props.onInsert();
+          } else {
+            props.onInsertClose?.();
+          }
         }}
         trigger={
           <View
@@ -233,12 +243,15 @@ function InsertTrigger(props: {
               paddingVertical: 1,
               paddingHorizontal: space[8],
               borderWidth: 1,
-              borderColor: props.inserting ? c().ink : c().border,
+              borderColor: props.inserting === true ? c().ink : c().border,
               borderRadius: radius.sm,
               cursor: "pointer",
             }}
           >
-            <Label variant="caption" tone={props.inserting ? "ink" : "muted"}>
+            <Label
+              variant="caption"
+              tone={props.inserting === true ? "ink" : "muted"}
+            >
               {uiText("insert")}
             </Label>
           </View>
@@ -261,8 +274,8 @@ export function SenderIdentity(props: {
   name: () => string;
   role?: () => TaskMessageRole | undefined;
   color?: () => string | undefined;
-}) {
-  const roleText = () => taskRoleLabel(props.role?.());
+}): JSX.Element {
+  const roleText = (): string | undefined => taskRoleLabel(props.role?.());
   return (
     <>
       <AgentFace id={props.agentId} size={avatar.sm} />
@@ -274,7 +287,7 @@ export function SenderIdentity(props: {
           style={{
             flexShrink: 1,
             minWidth: 0,
-            ...(props.color?.() ? { color: props.color()! } : {}),
+            color: props.color?.() || undefined,
           }}
         >
           {props.name()}
@@ -327,9 +340,13 @@ interface PlanStepItem {
 function latestPlanOf(steps: readonly RunBlock[]): PlanStepItem[] | undefined {
   for (let index = steps.length - 1; index >= 0; index--) {
     const step = steps[index];
-    if (step?.type !== "tool") continue;
+    if (step?.type !== "tool") {
+      continue;
+    }
     const shape = shapeOf(step);
-    if (shape.kind === "plan" && shape.items.length > 0) return shape.items;
+    if (shape.kind === "plan" && shape.items.length > 0) {
+      return shape.items;
+    }
   }
   return undefined;
 }
@@ -353,7 +370,7 @@ function planGlyphStatus(
 }
 
 /** Plan checklist rendered outside the process fold so plans always stay visible. */
-function InlinePlan(props: { items: PlanStepItem[] }) {
+function InlinePlan(props: { items: PlanStepItem[] }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -370,12 +387,12 @@ function InlinePlan(props: { items: PlanStepItem[] }) {
       <Caption text={uiText("processPlanTitle")} />
       <Each of={props.items} key="index">
         {(entry) => {
-          const done = () =>
+          const done = (): boolean =>
             entry().status === "completed" ||
             entry().status === "done" ||
             entry().status === "cancelled" ||
             entry().status === "canceled";
-          const current = () =>
+          const current = (): boolean =>
             entry().status === "in_progress" || entry().status === "running";
           return (
             <View style={{ ...row, gap: space[8] }}>
@@ -402,14 +419,16 @@ function InsertedRows(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   return (
     <Each of={props.additions} key={(addition) => addition.id}>
       {(addition, index) => {
-        const sender = () => {
-          if (addition().author === "user") return undefined;
+        const sender = (): string | undefined => {
+          if (addition().author === "user") {
+            return undefined;
+          }
           const base =
             host.agentDisplay(addition().agentId)?.name ??
             (addition().author === "captain" ? "Captain" : uiText("agent"));
@@ -433,7 +452,7 @@ function InsertedRows(props: {
             }}
           >
             <Label variant="caption" tone="muted">
-              {sender()
+              {(sender() ?? "") !== ""
                 ? `${sender()} · ${uiText("inserted", { clock: clock(addition().createdAt) })}`
                 : uiText("inserted", {
                     clock: clock(addition().createdAt),
@@ -457,7 +476,7 @@ function InsertedBlock(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <If when={props.additions.length > 0}>
@@ -503,7 +522,7 @@ function TurnSteps(props: {
   onViewMore?: (() => void) | undefined;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-}) {
+}): JSX.Element {
   return (
     <ProcessFlow
       pieces={props.pieces}
@@ -519,7 +538,9 @@ function TurnSteps(props: {
           detail={props.detail}
           steps={() => segment().steps}
           open={() => props.isSegmentOpen(keys())}
-          onOpenChange={(open) => props.onSegmentOpenChange(keys(), open)}
+          onOpenChange={(open) => {
+            props.onSegmentOpenChange(keys(), open);
+          }}
           onViewMore={props.onViewMore}
         />
       )}
@@ -534,29 +555,32 @@ function ProgressReport(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const rowWidth = signal(0);
-  const measured = () => rowWidth() > 0;
-  const senderName = () =>
+  const measured = (): boolean => rowWidth() > 0;
+  const senderName = (): string =>
     host.agentDisplay(props.message().agentId)?.name ?? uiText("agent");
-  const senderRole = () =>
+  const senderRole = (): TaskMessageRole | undefined =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
       progress: true,
     });
-  const senderColor = () =>
+  const senderColor = (): string =>
     faceColor(
       host.agentDisplay(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
     );
-  const accessibleSender = () => senderWithRole(senderName(), senderRole());
+  const accessibleSender = (): string =>
+    senderWithRole(senderName(), senderRole());
   return (
     <View
       testID="progress-report"
-      onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+      onLayout={({ bounds }) => {
+        rowWidth.set(bounds.size.width);
+      }}
       style={{
         alignSelf: "stretch",
         width: "100%",
@@ -606,19 +630,20 @@ function SteeredInsert(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const pictureModes = PictureModes();
   const rowWidth = signal(0);
-  const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
-  const bubbleBorderAndPadding = () => 2 * (space[12] + border.hair);
-  const measured = () => rowWidth() > 0;
-  const lineRoom = () =>
+  const share = (): 0.72 | 0.84 =>
+    props.phone ? bubbleShare.phone : bubbleShare.desktop;
+  const bubbleBorderAndPadding = (): number => 2 * (space[12] + border.hair);
+  const measured = (): boolean => rowWidth() > 0;
+  const lineRoom = (): number =>
     measured()
       ? Math.max(0, rowWidth() * share() - bubbleBorderAndPadding())
       : 0;
-  const holdsChip = () => {
+  const holdsChip = (): boolean => {
     const message = props.message();
     const compact = pictureModes.mode() !== "expanded";
     return (
@@ -629,28 +654,31 @@ function SteeredInsert(props: {
       (compact && message.text.includes("!["))
     );
   };
-  const senderName = () =>
+  const senderName = (): string =>
     host.agentDisplay(props.message().agentId)?.name ??
     (props.message().author === "captain" ? "Captain" : uiText("agent"));
-  const senderRole = () =>
+  const senderRole = (): TaskMessageRole | undefined =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
       steered: true,
     });
-  const senderColor = () =>
+  const senderColor = (): string =>
     faceColor(
       host.agentDisplay(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
     );
-  const accessibleSender = () => senderWithRole(senderName(), senderRole());
+  const accessibleSender = (): string =>
+    senderWithRole(senderName(), senderRole());
   return (
     <If
       when={props.message().author === "user"}
       else={
         <View
           testID="steered-insert"
-          onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+          onLayout={({ bounds }) => {
+            rowWidth.set(bounds.size.width);
+          }}
           style={{
             alignSelf: "stretch",
             width: "100%",
@@ -703,7 +731,9 @@ function SteeredInsert(props: {
     >
       <View
         testID="steered-insert"
-        onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+        onLayout={({ bounds }) => {
+          rowWidth.set(bounds.size.width);
+        }}
         style={{
           alignSelf: "stretch",
           width: "100%",
@@ -758,13 +788,19 @@ function SteeredInsert(props: {
 type FlowSpeaker = "none" | "executor" | "user" | "agent-insert";
 
 function speakerOfPiece(piece: RunFlowPiece | undefined): FlowSpeaker {
-  if (!piece) return "none";
-  if (piece.type === "segment" || piece.type === "progress") return "executor";
+  if (!piece) {
+    return "none";
+  }
+  if (piece.type === "segment" || piece.type === "progress") {
+    return "executor";
+  }
   return piece.message.author === "user" ? "user" : "agent-insert";
 }
 
 function needsExecutorHeader(previous: FlowSpeaker, isTask: boolean): boolean {
-  if (previous === "none" || previous === "agent-insert") return true;
+  if (previous === "none" || previous === "agent-insert") {
+    return true;
+  }
   return previous === "user" && isTask;
 }
 
@@ -782,7 +818,7 @@ function ProcessFlow(props: {
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
   segment: (segment: () => ProcessSegment, keys: () => number[]) => JSX.Element;
-}) {
+}): JSX.Element {
   const positions = computed(() => processFoldKeys(props.pieces));
   const pieceKey = (piece: RunFlowPiece): string =>
     piece.type === "segment"
@@ -790,7 +826,7 @@ function ProcessFlow(props: {
       : piece.type === "progress"
         ? `progress-${piece.message.id}`
         : `insert-${piece.message.id}`;
-  const isTask = () => props.taskContext?.isTask === true;
+  const isTask = (): boolean => props.taskContext?.isTask === true;
   return (
     <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
@@ -804,7 +840,7 @@ function ProcessFlow(props: {
               : { id: "start", steps: [] };
           };
           if (piece().type === "insert") {
-            const current = () => {
+            const current = (): MessageView | undefined => {
               const item = piece();
               return item.type === "insert" ? item.message : undefined;
             };
@@ -825,7 +861,7 @@ function ProcessFlow(props: {
             );
           }
           if (piece().type === "progress") {
-            const current = () => {
+            const current = (): MessageView | undefined => {
               const item = piece();
               return item.type === "progress" ? item.message : undefined;
             };
@@ -845,13 +881,16 @@ function ProcessFlow(props: {
           }
           const prevSpeaker = (): FlowSpeaker => {
             const i = index();
-            if (i <= 0) return props.initialSpeaker();
+            if (i <= 0) {
+              return props.initialSpeaker();
+            }
             return speakerOfPiece(props.pieces[i - 1]);
           };
-          const showHeader = () => needsExecutorHeader(prevSpeaker(), isTask());
-          const headerStamp = () =>
+          const showHeader = (): boolean =>
+            needsExecutorHeader(prevSpeaker(), isTask());
+          const headerStamp = (): string | undefined =>
             prevSpeaker() === "none" ? props.initialStamp() : undefined;
-          const keys = () => positions()[index()] ?? [];
+          const keys = (): number[] => positions()[index()] ?? [];
           return (
             <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
               <If when={showHeader()}>
@@ -876,7 +915,7 @@ function TurnSegment(props: {
   open: () => boolean;
   onOpenChange: (open: boolean) => void;
   onViewMore?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const summary = computed(() =>
     processSummary(props.steps(), { live: false }),
@@ -889,7 +928,9 @@ function TurnSegment(props: {
     // response settles to Retry instead of looping.
     if (isOpen()) {
       untracked(() => {
-        if (props.detail.deferred()) void props.detail.load();
+        if (props.detail.deferred()) {
+          void props.detail.load();
+        }
       });
     }
   });
@@ -898,7 +939,9 @@ function TurnSegment(props: {
       open={isOpen}
       onOpenChange={(open) => {
         props.onOpenChange(open);
-        if (open) void props.detail.load();
+        if (open) {
+          void props.detail.load();
+        }
       }}
     >
       <Disclosure.Trigger
@@ -1036,14 +1079,14 @@ export function Message(props: {
   onEdit?: () => void;
   onReadDraft: (item: MessageView) => void;
   registerAction: (id: string, focus: () => void) => () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const visibility = TimelineRowVisibility();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
-  const item = () => props.item;
-  const foldScope = () =>
+  const item = (): MessageView => props.item;
+  const foldScope = (): string =>
     chatViewScope(hostIdentity(host.address()), item().conversationId);
   /** Open only the process segments the reader chose to inspect, keyed by segment ordinal so
    * expanded reading survives the live-to-settled transition and conversation switches. */
@@ -1058,9 +1101,9 @@ export function Message(props: {
       );
     }),
   );
-  const isProcessOpen = (keys: number[]) =>
+  const isProcessOpen = (keys: number[]): boolean =>
     keys.some((key) => processOpen()[key]);
-  function setProcessSegmentOpen(keys: number[], next: boolean) {
+  function setProcessSegmentOpen(keys: number[], next: boolean): void {
     processOpen.set(setProcessFold(foldScope(), item().id, keys, next));
   }
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
@@ -1074,8 +1117,9 @@ export function Message(props: {
       message.kind === "task_draft" ||
       message.kind === "task_card" ||
       isCaptainDispatchMessage(message)
-    )
+    ) {
       return props.registerAction(message.id, () => action?.focus());
+    }
   });
   const review = () => {
     const items = reviewItemsOf(item());
@@ -1093,78 +1137,91 @@ export function Message(props: {
     }
     previousId = id;
   });
-  const active = () => activeReply(item().status);
+  const active = (): boolean => activeReply(item().status);
   effect(() => {
-    if (!active()) stopping.set(false);
+    if (!active()) {
+      stopping.set(false);
+    }
   });
-  const replyName = () => {
+  const replyName = (): string => {
     const customSender = item().data.senderName;
     if (typeof customSender === "string" && customSender.trim()) {
       return customSender.trim();
     }
     const config = host.agent(item().agentId);
-    if (config?.runtimeOnly && !props.taskContext) {
+    if (config?.runtimeOnly === true && !props.taskContext) {
       const chat = host.conversation(item().conversationId);
       if (
-        chat?.isMain ||
+        chat?.isMain === true ||
         host.section<{ conversationId: string } | null>(
           "conversations",
           "globalLeader",
         )?.conversationId === item().conversationId
-      )
+      ) {
         return uiText("leader");
+      }
     }
     return (
       host.agentDisplay(item().agentId)?.name ??
       (item().author === "captain" ? "Captain" : uiText("agent"))
     );
   };
-  const replyRole = () => resolveTaskMessageRole(item(), props.taskContext);
-  const accessibleReplyName = () => senderWithRole(replyName(), replyRole());
+  const replyRole = (): TaskMessageRole | undefined =>
+    resolveTaskMessageRole(item(), props.taskContext);
+  const accessibleReplyName = (): string =>
+    senderWithRole(replyName(), replyRole());
   /** The row's actions (insert, copy) show on hover, on focus inside, and always where
    * the pointer cannot hover or the layout is narrow (reveal.ts). */
   const reveal = createReveal({ narrow: () => props.phone });
-  const actionsShown = () => reveal.shown() || !!props.inserting;
+  const actionsShown = (): boolean =>
+    reveal.shown() || props.inserting === true;
   /** The member's name in the hue of its face (components/face-color.ts). */
-  const nameColor = () =>
+  const nameColor = (): string =>
     faceColor(
       host.agentDisplay(item().agentId)?.avatarSeed ??
         item().agentId ??
         "agent",
       c().canvas,
     );
-  const session = () =>
+  const session = (): string | null | undefined =>
     activeReply(item().status)
       ? props.members.find((member) => member.agentId === item().agentId)
           ?.sessionId
       : undefined;
-  const target = () => (session() ? `sessions.${session()}` : undefined);
+  const target = (): string | undefined =>
+    (session() ?? "") !== "" ? `sessions.${session()}` : undefined;
   /** The member's session, at work or not: the run panel reads the reply's run from it. */
-  const memberSession = () =>
+  const memberSession = (): string | null | undefined =>
     props.members.find((member) => member.agentId === item().agentId)
       ?.sessionId;
   follow(target);
-  const liveBlocks = () => {
+  const liveBlocks = (): RunBlock[] => {
     const id = target();
-    if (!id) return [];
+    if (id === undefined || id === "") {
+      return [];
+    }
     const from = runFromOf(item().data);
     // The row says it is working before the runtime has taken the briefing, and says where the
     // run starts in the session only then. Until it does, the newest rows in the session are the
     // last run's: none of them is this reply's, so nothing is taken for its steps.
-    if (from === undefined) return [];
+    if (from === undefined) {
+      return [];
+    }
     const rows =
       host.section<TranscriptSection>(id, "transcript")?.messages ?? [];
     // The session's view is sent on a pace of its own, so it can still be the last run's, its
     // stream included, while the row already says where this run starts.
-    if (!runInView(rows, from)) return [];
+    if (!runInView(rows, from)) {
+      return [];
+    }
     return runBlocks(rows, host.section<ViewCore>(id, "core")?.streaming, from);
   };
   const content = computed(() => replyContent(detail.reply(), liveBlocks()));
-  const answer = () => content().answer;
+  const answer = (): string | undefined => content().answer;
   /** Inserts that cut this reply, in the order the steers arrived. */
-  const inserts = () => props.inserts ?? [];
+  const inserts = (): MessageView[] => props.inserts ?? [];
   /** Mid-run progress reports posted by this reply's executor, in the order they were posted. */
-  const progressNotes = () => props.progress ?? [];
+  const progressNotes = (): MessageView[] => props.progress ?? [];
   /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
   const pieces = computed(() =>
     runFlowPieces(content(), inserts(), progressNotes(), active()),
@@ -1177,36 +1234,42 @@ export function Message(props: {
   const hasSteps = computed(() =>
     content().steps.some((step) => step.type !== "steer"),
   );
-  const hasFlow = () =>
+  const hasFlow = (): boolean =>
     active() ||
     hasSteps() ||
     inserts().length > 0 ||
     progressNotes().length > 0;
   /** Suppress the top header if the very first piece is an insert or progress report (which renders
    * its own header) so there is never a blank header above it. */
-  const showTopHeader = () => {
-    if (!hasFlow()) return true;
+  const showTopHeader = (): boolean => {
+    if (!hasFlow()) {
+      return true;
+    }
     const first = pieces()[0];
     return first === undefined || first.type === "segment";
   };
   const speakerBeforeAnswer = (): FlowSpeaker => {
-    if (!hasFlow()) return showTopHeader() ? "executor" : "none";
+    if (!hasFlow()) {
+      return showTopHeader() ? "executor" : "none";
+    }
     const last = pieces().at(-1);
     return last ? speakerOfPiece(last) : showTopHeader() ? "executor" : "none";
   };
-  const showAnswerHeader = () =>
+  const showAnswerHeader = (): boolean =>
     needsExecutorHeader(
       speakerBeforeAnswer(),
       props.taskContext?.isTask === true,
     );
-  const answerHeaderStamp = () => {
-    if (speakerBeforeAnswer() === "none") return stamp();
+  const answerHeaderStamp = (): string | undefined => {
+    if (speakerBeforeAnswer() === "none") {
+      return stamp();
+    }
     return !active() && item().updatedAt > 0
       ? messageTime(item().updatedAt, props.phone)
       : undefined;
   };
   /** What the process still at work says before its first step. */
-  const liveStatus = () =>
+  const liveStatus = (): string =>
     item().status === "queued"
       ? uiText("queued")
       : item().status === "stopping"
@@ -1214,9 +1277,9 @@ export function Message(props: {
         : item().status === "waiting_for_input"
           ? uiText("waitingForInput")
           : uiText("working");
-  const attached = () => attachmentsOf(item());
+  const attached = (): AttachmentView[] => attachmentsOf(item());
   /** The members as a message's text names them (`@label`), for its mentions. */
-  const mentionRefs = () => {
+  const mentionRefs = (): { id: string; label: string }[] => {
     const named = props.members.map((member) => ({
       id: member.agentId,
       name: host.agentDisplay(member.agentId)?.name ?? member.agentId,
@@ -1239,7 +1302,7 @@ export function Message(props: {
   const pluginsFor = pluginsForMessage;
   const shown = messageShownPlugins;
   const activePlan = computed(() => latestPlanOf(content().steps));
-  const stamp = () =>
+  const stamp = (): string =>
     messageTime(props.taskStartedAt ?? item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
   const widgets = computed(() =>
@@ -1260,11 +1323,12 @@ export function Message(props: {
   );
   const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
   const savingMessageArtifact = signal(false);
-  async function saveReplyAsArtifact() {
+  async function saveReplyAsArtifact(): Promise<void> {
     const text = answer()?.trim();
     if (
       savingMessageArtifact() ||
-      !text ||
+      text === undefined ||
+      text === "" ||
       !host.can("artifacts.createFromMessage")
     ) {
       return;
@@ -1331,13 +1395,13 @@ export function Message(props: {
           summary: typeof input.summary === "string" ? input.summary : "",
         };
       });
-  const asked = () =>
+  const asked = (): ChatAsk | undefined =>
     item().status === "waiting_for_input" ? askOf(item().data) : undefined;
-  const question = () =>
+  const question = (): InteractionView | undefined =>
     asked()
       ? undefined
       : host.pending().find((entry) => entry.replyId === item().id);
-  const operation = () => {
+  const operation = (): CaptainOperationView | undefined => {
     const proposal = captainProposalOf(item());
     return proposal
       ? host
@@ -1345,11 +1409,12 @@ export function Message(props: {
           .find((op) => op.id === proposal.operationId)
       : undefined;
   };
-  const tasks = () => [
+  const tasks = (): BoardTaskView[] => [
     ...host.tasks(),
     ...host.list<BoardTaskView>("tasks", "archived"),
   ];
-  const task = () => tasks().find((entry) => entry.id === item().data.taskId);
+  const task = (): BoardTaskView | undefined =>
+    tasks().find((entry) => entry.id === item().data.taskId);
   // Link only the task report heading. Older reports may have a number but no task id.
   // Keep answer() intact for Copy and leave the rest to the selectable Markdown view.
   const report = computed(() => {
@@ -1359,8 +1424,9 @@ export function Message(props: {
       message.author !== "agent" ||
       message.data.event !== "task_result" ||
       active()
-    )
+    ) {
       return undefined;
+    }
     return parseTaskResultText(message.text);
   });
   const openableFileRefs = computed(() => {
@@ -1369,8 +1435,9 @@ export function Message(props: {
       review() ||
       active() ||
       item().status === "failed"
-    )
+    ) {
       return [];
+    }
     const body = report()?.body ?? answer() ?? "";
     return body ? replyFileReferences(body) : [];
   });
@@ -1378,49 +1445,44 @@ export function Message(props: {
     const list = openableFileRefs();
     return list.length === 1 ? list[0] : undefined;
   });
-  function openReport(number: number) {
+  function openReport(number: number): void {
     // Older reports may lack an id. Never substitute a number for an unavailable id.
     const target =
       item().data.taskId == null
         ? tasks().find((entry) => entry.number === number)
         : task();
-    if (target) props.onTask?.(target.id);
-    else showToast({ title: uiText("taskUnavailable"), tone: "red" });
+    if (target) {
+      props.onTask?.(target.id);
+    } else {
+      showToast({ title: uiText("taskUnavailable"), tone: "red" });
+    }
   }
   const draftDispatch = (): string | undefined => {
     const dispatch = item().data.dispatch;
     return isTaskDispatch(dispatch) ? dispatchLabel(dispatch) : undefined;
   };
-  const draftDescription = () =>
+  const draftDescription = (): string =>
     typeof item().data.description === "string"
       ? (item().data.description as string)
       : "";
-  const failure = () => {
-    if (props.sameFailureAsNext) return uiText("replySameFailure");
-    const code = String(item().data.code ?? "");
-    if (code === "pi_no_answer") return uiText("piNoAnswer");
-    const reason = failureReasons[code] ?? "replyFailed";
-    // The host's own words say why; after a restart they only repeat it.
-    const detail =
-      code === "restart" || !item().text ? "" : problemReason(item().text);
-    return detail ? `${uiText(reason)} ${detail}` : uiText(reason);
-  };
-  const discarded = () => item().data.discarded === true;
+  const failure = (): string => replyFailure(item(), props.sameFailureAsNext);
+  const discarded = (): boolean => item().data.discarded === true;
   const busy = signal(false);
   const rowWidth = signal(0);
-  const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
-  const bubbleBorderAndPadding = () => 2 * (space[12] + border.hair);
-  const measured = () => rowWidth() > 0;
-  const lineRoom = () =>
+  const share = (): 0.72 | 0.84 =>
+    props.phone ? bubbleShare.phone : bubbleShare.desktop;
+  const bubbleBorderAndPadding = (): number => 2 * (space[12] + border.hair);
+  const measured = (): boolean => rowWidth() > 0;
+  const lineRoom = (): number =>
     measured()
       ? Math.max(0, rowWidth() * share() - bubbleBorderAndPadding())
       : 0;
   const pictureModes = PictureModes();
   /** Chips sit under the text, so a bubble that holds one is never narrower than a chip:
    * the row under it has room to put them beside each other instead of over each other. */
-  const holdsChip = () => {
+  const holdsChip = (): boolean => {
     const compact = pictureModes.mode() !== "expanded";
-    const chipIn = (message: MessageView) =>
+    const chipIn = (message: MessageView): boolean =>
       attachmentsOf(message).some(
         (file) => compact || !isPictureType(file.contentType),
       ) ||
@@ -1436,15 +1498,19 @@ export function Message(props: {
    * That agent is the one whose running reply this message is held by; a chat of one (an older
    * host's, which says no `activeReplyId`) has it as its only member.
    */
-  const canSendNow = () => {
-    if (item().status !== "queued" || item().replyToId === null) return false;
+  const canSendNow = (): boolean => {
+    if (item().status !== "queued" || item().replyToId === null) {
+      return false;
+    }
     const holder = props.members.find(
       (member) => member.activeReplyId === item().replyToId,
     );
     const session = (
       holder ?? (props.members.length === 1 ? props.members[0] : undefined)
     )?.sessionId;
-    if (!session) return false;
+    if (session === undefined || session === null || session === "") {
+      return false;
+    }
     return (
       host.section<{ canWithdraw: boolean } | null>(
         `sessions.${session}`,
@@ -1452,9 +1518,11 @@ export function Message(props: {
       )?.canWithdraw === true
     );
   };
-  function sendQueued() {
+  function sendQueued(): void {
     const parent = item().replyToId;
-    if (!parent || sendingNow()) return;
+    if (parent === null || parent === "" || sendingNow()) {
+      return;
+    }
     sendingNow.set(true);
     void host
       .action(() =>
@@ -1464,14 +1532,17 @@ export function Message(props: {
         }),
       )
       .then((result) => {
-        if (result?.landed === "queued")
+        if (result?.landed === "queued") {
           showToast({ title: uiText("sendNowHeld") });
-        else if (result === undefined || result.landed === "rejected")
+        } else if (result === undefined || result.landed === "rejected") {
           showToast({ title: uiText("sendNowFailed") });
+        }
       })
-      .finally(() => sendingNow.set(false));
+      .finally(() => {
+        sendingNow.set(false);
+      });
   }
-  function stopRun() {
+  function stopRun(): void {
     stopping.set(true);
     void host
       .action(() =>
@@ -1481,21 +1552,25 @@ export function Message(props: {
         }),
       )
       .then((result) => {
-        if (result === undefined) stopping.set(false);
+        if (result === undefined) {
+          stopping.set(false);
+        }
       });
   }
 
   const renderProcessSegment = (
     segment: () => ProcessSegment,
     keys: () => number[],
-  ) => {
-    const live = () => lastSegmentId() === segment().id;
+  ): JSX.Element => {
+    const live = (): boolean => lastSegmentId() === segment().id;
     return (
       <>
         <ReasoningPanel
           steps={() => segment().steps}
           open={() => isProcessOpen(keys())}
-          onOpenChange={(next) => setProcessSegmentOpen(keys(), next)}
+          onOpenChange={(next) => {
+            setProcessSegmentOpen(keys(), next);
+          }}
           live={live}
           status={liveStatus}
           stopBusy={() => stopping() && item().status !== "stopping"}
@@ -1517,7 +1592,13 @@ export function Message(props: {
             <View
               role="button"
               accessibilityLabel={uiText("processViewMore")}
-              onPress={hasSteps() ? () => process.set(true) : undefined}
+              onPress={
+                hasSteps()
+                  ? (): void => {
+                      process.set(true);
+                    }
+                  : undefined
+              }
               hoverStyle={{ opacity: opacity.muted }}
               focusVisibleStyle={focusRing(c())}
               style={{ cursor: hasSteps() ? "pointer" : undefined }}
@@ -1532,8 +1613,10 @@ export function Message(props: {
     );
   };
 
-  async function discard() {
-    if (busy()) return;
+  async function discard(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     await host.action(() =>
       host.call("tasks", "discardDraft", {
@@ -1543,15 +1626,17 @@ export function Message(props: {
     );
     busy.set(false);
   }
-  const isTaskCard = () =>
+  const isTaskCard = (): boolean =>
     item().kind === "task_card" || isCaptainDispatchMessage(item());
-  const cardTask = () => (isTaskCard() ? task() : undefined);
-  const captainName = () => host.agent(item().agentId)?.name ?? "Captain";
-  const dispatchedAssigneeName = () => {
+  const cardTask = (): BoardTaskView | undefined =>
+    isTaskCard() ? task() : undefined;
+  const captainName = (): string =>
+    host.agent(item().agentId)?.name ?? "Captain";
+  const dispatchedAssigneeName = (): string | undefined => {
     const id = task()?.assigneeAgentId ?? item().mentions[0] ?? null;
     return id ? host.agentDisplay(id)?.name : undefined;
   };
-  const captainNote = () => {
+  const captainNote = (): string => {
     const note = item().data.captainNote;
     return typeof note === "string" ? note.trim() : "";
   };
@@ -1560,28 +1645,34 @@ export function Message(props: {
    * that proposed it when it names none. The folded line says it, so a draft for another agent is
    * not read as one the proposer will do itself.
    */
-  const draftAssignee = () => {
+  const draftAssignee = (): string => {
     const named = item().data.assignee;
     const id =
       typeof named === "string" && named !== "" ? named : item().agentId;
-    if (id === null || id === "") return "";
+    if (id === null || id === "") {
+      return "";
+    }
     const name = host.missing("agents")
       ? id
       : (host.agentDisplay(id)?.name ?? id);
     return uiText("draftFor", { name });
   };
   /** The target project name on a cross-project or general-chat draft, when explicitly named. */
-  const draftProject = () => {
+  const draftProject = (): string => {
     const id = item().data.projectId;
-    if (typeof id !== "string" || id === "") return "";
+    if (typeof id !== "string" || id === "") {
+      return "";
+    }
     return host.projectDisplay(id)?.name ?? id;
   };
-  const card = () => isTaskCard() || item().kind === "task_draft";
+  const card = (): boolean => isTaskCard() || item().kind === "task_draft";
   // A draft and a task card are each one folded line until the reader opens
   // them. The task list is where a task is read; the card is a way there.
   // The reader's own choice stands, through a reload.
-  const cardIsOpen = () => cardOpen(item().id, false);
-  const toggleCard = () => setCardOpen(item().id, !cardIsOpen());
+  const cardIsOpen = (): boolean => cardOpen(item().id, false);
+  const toggleCard = (): void => {
+    setCardOpen(item().id, !cardIsOpen());
+  };
   /** The draft's folded line, with and without a description to open to. */
   const draftHeadStyle = {
     flexWrap: props.phone ? ("wrap" as const) : ("nowrap" as const),
@@ -1590,7 +1681,7 @@ export function Message(props: {
     paddingVertical: space[8],
     paddingHorizontal: space[12],
   };
-  const draftHead = () => (
+  const draftHead = (): JSX.Element => (
     <>
       <Label
         variant="caption"
@@ -1669,7 +1760,9 @@ export function Message(props: {
           controlRef={(node) => {
             action = node;
           }}
-          onPress={() => props.onReadDraft(item())}
+          onPress={() => {
+            props.onReadDraft(item());
+          }}
         />
         <Button
           label={uiText("discard")}
@@ -1682,7 +1775,7 @@ export function Message(props: {
     </>
   );
   const searchHighlight = TimelineSearchHighlight();
-  const isActiveSearchHit = () =>
+  const isActiveSearchHit = (): boolean =>
     Boolean(searchHighlight.query()) &&
     searchHighlight.activeMessageId() === item().id;
   return (
@@ -1722,14 +1815,17 @@ export function Message(props: {
             // The row is as wide as the message, whatever the bubble holds: the line's room is
             // the bubble's share of it, less the bubble's border and padding (the bubble itself
             // fits its content, so it cannot be measured for this).
-            onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+            onLayout={({ bounds }) => {
+              rowWidth.set(bounds.size.width);
+            }}
             style={{ alignItems: "flex-end", gap: space[4] }}
           >
             <View
               accessibilityLabel={
                 props.delivery
                   ? uiText(
-                      props.delivery.failure
+                      props.delivery.failure !== undefined &&
+                        props.delivery.failure !== ""
                         ? "sendFailedLabel"
                         : "sendingLabel",
                       { text: item().text },
@@ -1747,12 +1843,20 @@ export function Message(props: {
                       )
                     : undefined,
                 borderWidth: 1,
-                borderColor: props.delivery?.failure ? c().red : c().border,
+                borderColor:
+                  props.delivery?.failure !== undefined &&
+                  props.delivery?.failure !== ""
+                    ? c().red
+                    : c().border,
                 borderRadius: radius.xl,
                 overflow: "hidden",
                 backgroundColor: props.phone ? c().selected : c().surface,
                 opacity:
-                  props.delivery && !props.delivery.failure ? opacity.muted : 1,
+                  props.delivery &&
+                  (props.delivery.failure === undefined ||
+                    props.delivery.failure === "")
+                    ? opacity.muted
+                    : 1,
                 paddingVertical: space[8],
                 paddingHorizontal: space[12],
               }}
@@ -1883,7 +1987,7 @@ export function Message(props: {
                 open={cardIsOpen()}
                 onToggle={toggleCard}
                 subtasks={
-                  value().subtasks?.total
+                  Boolean(value().subtasks?.total)
                     ? subtasksOf(host.tasks(), value())
                     : undefined
                 }
@@ -1997,7 +2101,7 @@ export function Message(props: {
               style={{ ...row, minHeight: control.md, gap: space[8] }}
             >
               <If
-                when={!props.captain ? item().agentId : undefined}
+                when={props.captain !== true ? item().agentId : undefined}
                 else={
                   <If when={item().data.nativeChild === true}>
                     <View style={{ ...row, gap: space[4], minWidth: 0 }}>
@@ -2065,7 +2169,11 @@ export function Message(props: {
                       testID="reply-resumed-meta"
                       style={{ ...row, minHeight: control.md, gap: space[8] }}
                     >
-                      <If when={!props.captain ? item().agentId : undefined}>
+                      <If
+                        when={
+                          props.captain !== true ? item().agentId : undefined
+                        }
+                      >
                         {(agentId) => (
                           <SenderIdentity
                             agentId={agentId()}
@@ -2087,7 +2195,11 @@ export function Message(props: {
                   isSegmentOpen={isProcessOpen}
                   onSegmentOpenChange={setProcessSegmentOpen}
                   onViewMore={
-                    props.readOnly ? undefined : () => process.set(true)
+                    props.readOnly === true
+                      ? undefined
+                      : (): void => {
+                          process.set(true);
+                        }
                   }
                   textOf={stored}
                   pluginsFor={pluginsFor}
@@ -2107,7 +2219,9 @@ export function Message(props: {
                   testID="reply-resumed-meta"
                   style={{ ...row, minHeight: control.md, gap: space[8] }}
                 >
-                  <If when={!props.captain ? item().agentId : undefined}>
+                  <If
+                    when={props.captain !== true ? item().agentId : undefined}
+                  >
                     {(agentId) => (
                       <SenderIdentity
                         agentId={agentId()}
@@ -2159,7 +2273,7 @@ export function Message(props: {
               testID="reply-resumed-meta"
               style={{ ...row, minHeight: control.md, gap: space[8] }}
             >
-              <If when={!props.captain ? item().agentId : undefined}>
+              <If when={props.captain !== true ? item().agentId : undefined}>
                 {(agentId) => (
                   <SenderIdentity
                     agentId={agentId()}
@@ -2213,8 +2327,9 @@ export function Message(props: {
                       if (
                         active() &&
                         event.bounds.size.height > minAnswerHeight()
-                      )
+                      ) {
                         minAnswerHeight.set(event.bounds.size.height);
+                      }
                     }}
                     style={{
                       paddingTop:
@@ -2230,7 +2345,9 @@ export function Message(props: {
                         <View
                           role="link"
                           accessibilityLabel={header().title}
-                          onPress={() => openReport(header().number)}
+                          onPress={() => {
+                            openReport(header().number);
+                          }}
                           focusVisibleStyle={focusRing(c())}
                           hoverStyle={{ backgroundColor: c().selectedSoft }}
                           style={{
@@ -2313,7 +2430,9 @@ export function Message(props: {
                 onPress={() =>
                   void host.action(async () => {
                     const value = answer();
-                    if (!value) return;
+                    if (value === undefined || value === "") {
+                      return;
+                    }
                     await Clipboard.writeText(value);
                     showToast({ title: uiText("copied") });
                   })
@@ -2321,7 +2440,7 @@ export function Message(props: {
               />
               <If
                 when={
-                  !props.readOnly &&
+                  props.readOnly !== true &&
                   item().author === "agent" &&
                   item().status === "done" &&
                   Boolean(answer()?.trim()) &&
@@ -2398,33 +2517,48 @@ export function Message(props: {
             <If
               when={(() => {
                 if (
-                  props.readOnly ||
-                  props.captain ||
-                  props.taskContext?.isTask
-                )
+                  props.readOnly === true ||
+                  props.captain === true ||
+                  props.taskContext?.isTask === true
+                ) {
                   return undefined;
+                }
                 if (
                   item().author !== "agent" ||
                   item().status !== "done" ||
                   !item().data.forkAnchor ||
                   !host.can("sessions.fork")
-                )
+                ) {
                   return undefined;
+                }
                 const session = memberSession();
-                if (!session || item().data.forkSession !== session)
+                if (
+                  session === undefined ||
+                  session === null ||
+                  session === "" ||
+                  item().data.forkSession !== session
+                ) {
                   return undefined;
+                }
                 const chat = host.conversation(item().conversationId);
                 const info = host.section<ConversationInfo>(
                   `conversations.${item().conversationId}`,
                   "info",
                 );
-                if (info?.archived ?? chat?.archived) return undefined;
+                if ((info?.archived ?? chat?.archived) === true) {
+                  return undefined;
+                }
                 const leaderId = host.section<GlobalLeaderView | null>(
                   "conversations",
                   "globalLeader",
                 )?.conversationId;
-                if (leaderId && leaderId === item().conversationId)
+                if (
+                  leaderId !== undefined &&
+                  leaderId !== "" &&
+                  leaderId === item().conversationId
+                ) {
                   return undefined;
+                }
                 return {
                   session,
                   workspaceTask: info?.workspaceTask ?? chat?.workspaceTask,
@@ -2531,7 +2665,9 @@ export function Message(props: {
               name: accessibleReplyName(),
             })}
             phone={props.phone}
-            onClose={() => process.set(false)}
+            onClose={() => {
+              process.set(false);
+            }}
           >
             <MemberRun
               session={memberSession()}
@@ -2540,7 +2676,9 @@ export function Message(props: {
               reply={detail.reply()}
               inserts={inserts()}
               taskContext={props.taskContext}
-              onClose={() => process.set(false)}
+              onClose={() => {
+                process.set(false);
+              }}
             />
           </RunPanel>
         </If>

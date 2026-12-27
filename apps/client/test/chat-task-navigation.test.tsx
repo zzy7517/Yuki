@@ -1,6 +1,7 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { MessageView } from "@yuki/client-contracts";
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
+
 import { testThemes, themeStorage } from "./theme-storage";
 
 const title = "#83 Change avatars";
@@ -87,9 +88,37 @@ async function chat(
     },
   });
   await app.waitFor("text:Core team");
-  if (width < 600) await app.press("text:Core team");
+  if (width < 600) {
+    await app.press("text:Core team");
+  }
   await app.waitFor("id:conversation-messages");
   return app;
+}
+
+const worktreeReason =
+  "The worktree for [release 503] could not be made. Check the SSH host’s Details.";
+
+for (const trusted of [true, false]) {
+  test(`a worktree failure respects the source attached by the host (${trusted})`, async () => {
+    const app = await chat([
+      { author: "user", text: "Create the worktree" },
+      {
+        status: "failed",
+        replyToId: "m1",
+        text: worktreeReason,
+        data: {
+          code: "run_failed",
+          ...(trusted ? { failureSource: "worktree" } : {}),
+        },
+      },
+    ]);
+    await app.waitFor("label:Retry");
+    const reason = trusted
+      ? `The run failed. ${worktreeReason}`
+      : "The run failed.";
+    expect(app.shows(`text:${reason}`)).toBe(true);
+    app.dispose();
+  });
 }
 
 test("a single-member chat retries in place even when its kind is group", async () => {
@@ -105,7 +134,7 @@ test("a single-member chat retries in place even when its kind is group", async 
   );
   await app.waitFor("label:Retry");
   await app.press("label:Retry");
-  expect(JSON.parse(app.storage().retry!)).toEqual({
+  expect(JSON.parse(expectPresent(app.storage().retry))).toEqual({
     conversationId: "group",
     messageId: "m2",
   });
@@ -123,14 +152,14 @@ test("a failed task chat retries its reply without rewinding history", async () 
   await app.press(header);
   await app.waitFor("label:Retry");
   await app.press("label:Retry");
-  expect(JSON.parse(app.storage().retry!)).toEqual({
+  expect(JSON.parse(expectPresent(app.storage().retry))).toEqual({
     conversationId: "execution",
     messageId: "reply",
   });
   expect(app.storage().rewind).toBe(undefined);
 });
 
-for (const width of [1440, 1024, 390])
+for (const width of [1440, 1024, 390]) {
   test(`task card opens its own single-agent chat and returns to the task list (${width}px)`, async () => {
     const app = await chat(
       [card, { text: report, data: result }],
@@ -150,7 +179,7 @@ for (const width of [1440, 1024, 390])
     expect(app.shows("id:conversation-composer")).toBe(true);
     expect(app.shows("label:Steward")).toBe(false);
     await app.waitUntil(() => !!app.storage().readChat);
-    expect(JSON.parse(app.storage().readChat!)).toEqual({
+    expect(JSON.parse(expectPresent(app.storage().readChat))).toEqual({
       conversationId: "execution",
       seq: 2,
     });
@@ -158,7 +187,7 @@ for (const width of [1440, 1024, 390])
     await app.type("id:editor", "Also update thumbnails");
     await app.press("label:Send");
     await app.waitUntil(() => !!app.storage().sent);
-    const sent = JSON.parse(app.storage().sent!);
+    const sent = JSON.parse(expectPresent(app.storage().sent));
     expect(sent.conversationId).toBe("execution");
     expect(sent.text).toBe("Also update thumbnails");
     expect(app.storage().prCall).toBe(undefined);
@@ -167,6 +196,7 @@ for (const width of [1440, 1024, 390])
     await app.waitFor("id:task-page");
     expect(app.shows(header)).toBe(false);
   });
+}
 
 async function detail(app: App, number = 83) {
   await app.waitFor("id:task-chat");
@@ -174,7 +204,7 @@ async function detail(app: App, number = 83) {
   expect(app.shows("id:conversation-messages")).toBe(true);
 }
 
-for (const skin of testThemes)
+for (const skin of testThemes) {
   for (const width of [1440, 1024, 390])
     test(`report and folded card open the task page and return to the list (${skin}, ${width}px)`, async () => {
       const app = await chat(
@@ -196,6 +226,7 @@ for (const skin of testThemes)
       expect(app.shows(header)).toBe(false);
       expect(app.storage().rewind).toBe(undefined);
     });
+}
 
 test("only a report header links, including an older report without a task id", async () => {
   const app = await chat([
@@ -209,7 +240,7 @@ test("only a report header links, including an older report without a task id", 
   await detail(app);
 });
 
-for (const taskId of ["deleted", "other"])
+for (const taskId of ["deleted", "other"]) {
   test(`an unavailable id (${taskId}) never falls back to the visible number`, async () => {
     const app = await chat([{ text: report, data: { ...result, taskId } }]);
     await app.press(header);
@@ -217,6 +248,7 @@ for (const taskId of ["deleted", "other"])
     expect(app.shows("id:conversation-messages")).toBe(true);
     expect(app.storage().rewind).toBe(undefined);
   });
+}
 
 test("only a failure tied to a loaded user message can rewind", async () => {
   const app = await chat([
@@ -231,7 +263,7 @@ test("only a failure tied to a loaded user message can rewind", async () => {
   await app.waitFor("label:Retry");
   expect(app.count("label:Retry")).toBe(1);
   await app.press("label:Retry");
-  expect(JSON.parse(app.storage().rewind!)).toEqual({
+  expect(JSON.parse(expectPresent(app.storage().rewind))).toEqual({
     conversationId: "group",
     messageId: "m1",
   });
@@ -264,7 +296,7 @@ test("retry prefers the direct user trigger, and editing remains separate", asyn
   await app.waitFor("label:Retry");
   expect(app.count("label:Edit")).toBe(2);
   await app.press("label:Retry");
-  expect(JSON.parse(app.storage().rewind!).messageId).toBe("m2");
+  expect(JSON.parse(expectPresent(app.storage().rewind)).messageId).toBe("m2");
 });
 
 const draftKey = 'yuki.composer.v2.["http://example.invalid","group"]';
@@ -297,7 +329,7 @@ test("retrying a failed draft read restores the composer before accepting edits"
   await app.press("label:Retry");
   await app.waitFor("text:Saved draft");
   await app.waitUntil(() => !!app.storage().sent);
-  expect(JSON.parse(app.storage().sent!)).toMatchObject({
+  expect(JSON.parse(expectPresent(app.storage().sent))).toMatchObject({
     clientId: "unsent",
     text: "Waiting for delivery",
   });
@@ -370,7 +402,7 @@ test("a refused history edit can be retried without sending or deleting the ordi
   await app.waitUntil(() => app.enabled("label:Send"));
   await app.press("label:Send");
   await app.waitFor("label:File later.txt");
-  expect(JSON.parse(app.storage().rewind!)).toEqual({
+  expect(JSON.parse(expectPresent(app.storage().rewind))).toEqual({
     conversationId: "group",
     messageId: "m1",
     text: "Original message revised",
@@ -418,7 +450,7 @@ test("switching chats during a history edit keeps the ordinary draft's pending u
   expect(app.storage().sent).toBe(undefined);
   await app.press("label:Send");
   await app.waitUntil(() => !!app.storage().sent);
-  expect(JSON.parse(app.storage().sent!)).toMatchObject({
+  expect(JSON.parse(expectPresent(app.storage().sent))).toMatchObject({
     conversationId: "group",
     text: "Next question",
     attachments: [app.storage().uploadWaiting],
@@ -448,7 +480,7 @@ test("history editing waits for the queue lock and queued edit to release the un
   expect(app.count("id:message-actions >> label:Edit")).toBe(0);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !!app.storage().unlocked);
-  expect(JSON.parse(app.storage().unlocked!)).toEqual({
+  expect(JSON.parse(expectPresent(app.storage().unlocked))).toEqual({
     conversationId: "group",
     messageId: "m2",
   });
@@ -482,8 +514,8 @@ test("Tab accepts a suggested follow-up as an editable draft without sending", a
   await app.type("id:editor", "");
   await app.waitFor("id:reply-suggestion");
   expect(app.shows("id:reply-suggestion >> text:⇥")).toBe(true);
-  expect(app.shows("text:" + suggestion)).toBe(true);
-  expect(JSON.parse(app.storage().suggestedFor!)).toEqual({
+  expect(app.shows(`text:${suggestion}`)).toBe(true);
+  expect(JSON.parse(expectPresent(app.storage().suggestedFor))).toEqual({
     conversationId: "group",
     messageId: "m2",
     revision: 1,
@@ -497,8 +529,8 @@ test("Tab accepts a suggested follow-up as an editable draft without sending", a
   await app.type("id:editor", "谢谢");
   await app.keyboard.press("enter");
   await app.waitUntil(() => !!app.storage().sent);
-  expect(JSON.parse(app.storage().sent!)).toMatchObject({
-    text: suggestion + "谢谢",
+  expect(JSON.parse(expectPresent(app.storage().sent))).toMatchObject({
+    text: `${suggestion}谢谢`,
   });
 });
 
@@ -537,7 +569,9 @@ test("typing while a suggestion is in flight leaves only the user's words", asyn
   expect(app.value("id:editor")).toBe("先等一下");
   await app.press("label:Send");
   await app.waitUntil(() => !!app.storage().sent);
-  expect(JSON.parse(app.storage().sent!)).toMatchObject({ text: "先等一下" });
+  expect(JSON.parse(expectPresent(app.storage().sent))).toMatchObject({
+    text: "先等一下",
+  });
 });
 
 test("starting a draft immediately skips the suggestion request", async () => {

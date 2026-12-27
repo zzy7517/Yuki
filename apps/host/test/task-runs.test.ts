@@ -8234,6 +8234,25 @@ describe("a worktree that could not be made", () => {
         sessionId: null,
         error: NO_BASE("no-such-branch"),
       });
+      const activity = world.host.product.tasks.board
+        .activity(named.id)
+        .find((row) => row.kind === "run_failed");
+      expect(activity).toMatchObject({
+        body: NO_BASE("no-such-branch"),
+        data: { failureSource: "worktree" },
+      });
+      const chat = expectPresent(
+        expectPresent(heldTask(world, named.id)).executionConversationId,
+      );
+      await world.follow(`conversations.${chat}`);
+      const reply = world.timeline(chat).find((row) => row.status === "failed");
+      expect(reply).toMatchObject({
+        text: NO_BASE("no-such-branch"),
+        data: { failureSource: "worktree" },
+      });
+      expect(JSON.stringify([activity, reply])).not.toContain(
+        "fatal: invalid reference",
+      );
       expect(world.logs.join("\n")).toMatch(
         /the worktree could not be made: fatal: invalid reference: no-such-branch/u,
       );

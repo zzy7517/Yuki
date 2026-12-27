@@ -38,6 +38,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 职责与边界
 
+任务状态、汇报和审核记录在最外层事务提交后才产生对外通知。异步核实工作区后，委派仍须核实当前 Worker 及其运行实例。工作树创建失败的可展示说明沿活动与会话记录传递，原始 Git 输出留在主机日志和 SSH 详情。见[任务回归](../../apps/host/test/task-runs.test.ts)和[展示规则](../../apps/client/src/pages/chat/reply-failure.ts)。
+
 [Tasks](../../apps/host/src/tasks/index.ts) 负责装配。启动时先校正父任务、恢复执行记录和任务页，再由 [TaskInbox](../../apps/host/src/tasks/inbox.ts) 同步任务与待确认草稿。
 
 [任务提问](../../apps/host/src/tasks/questions.ts)只把提问后新提交给执行者的用户消息当作回复。[看板](../../apps/host/src/tasks/board.ts)在写入成功后标记这次通知，相关任务的刷新、仅记录的备注和旧消息不消除问题。见[复盘 047](../../postmortem/047-previous-message-canceled-question.md)。
@@ -48,7 +50,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 向全局 Leader 请示或汇报时，[LeaderDelivery](../../apps/host/src/tasks/leader-delivery.ts) 在工具返回前保存事件序号及来源轮次。重启后恢复待投递事件与滑动限流窗口。[合批器](../../apps/host/src/tasks/leader-report-batcher.ts) 在唤醒前重新核对目标、忙碌状态和过期条件，已读去重只消费符合条件的汇报。门聊天系统行、排队回复、汇报收件箱、限流记录和事件消费同一事务提交。事务失败延迟重试，关机取消计时。见[恢复测试](../../apps/host/test/leader-outbox.test.ts)和[复盘 023](../../postmortem/023-leader-outbox-restart.md)。
 
-任务由智能体在它的工作目录里执行。是 Git 仓库时，每个隔离任务在独立目录里改，目录可由 LayerFS 或 Git worktree 提供；不是 git 仓库时，直接改项目目录。只有目录不存在或进不去才算不是仓库；判断不了时（机器答不上来、目录因别的原因看不进去），任务也在隔离目录里改，由一次运行说明哪里不对。新建任务与草稿确认统一由主机按目标项目目录探测决定工作区模式（[`Tasks.workspaceFor`](../../apps/host/src/tasks/index.ts) / `workspaceIn`）且不可由调用方修改：目标目录全为 Git 仓库时固定走隔离工作区（`worktree` / LayerFS），包含任意非 Git 目录（含非 Git 主目录加嵌套 Git 次目录的混合多目录项目）时整体固定走本地目录（`local`）。Leader 的 `draft_task`、Worker 的 `draft_task` / `create_subtask` 不再暴露 `workspace` 参数且会拒绝传入该参数；客户端草稿编辑弹窗不再提供工作区切换；`tasks.create` 与 `tasks.confirmDraft` 拒绝任何与目标目录不匹配或未知的 `workspace` 覆盖（Git 仓库拒绝 `"local"`，非 Git/混合目录拒绝 `"worktree"`），并忽略历史草稿中遗留的 `workspace` 字段，一律按目标目录实时探测（注：未升级旧客户端在非 Git/混合目录确认新草稿时因默认携带 `edits.workspace: "worktree"` 会被拒绝，升级客户端即可）。SQLite 中已存在的历史 `workspace_mode = 'local'` 任务仍可正常读取、续聊与归档；非 Git 项目目录与兼容的旧 [`layerfs.installTask`](../../apps/host/src/tasks/layerfs.ts) 不受影响。执行者用主机的工具汇报、提问和派活：运行时不接收宿主工具的任务不开工，问不到它接不接收时也不开工，任务上写明原因。客户端只显示主机已经登记的任务操作。
+任务由智能体在它的工作目录里执行。是 Git 仓库时，每个隔离任务在独立目录里改，目录可由 LayerFS 或 Git worktree 提供；不是 git 仓库时，直接改项目目录。只有目录不存在或进不去才算不是仓库；判断不了时（机器答不上来、目录因别的原因看不进去），任务也在隔离目录里改，由一次运行说明哪里不对。新建任务与草稿确认统一由主机按目标项目目录探测决定工作区模式（[`Tasks.workspaceFor`](../../apps/host/src/tasks/index.ts) / `workspaceIn`）且不可由调用方修改：目标目录全为 Git 仓库时固定走隔离工作区（`worktree` / LayerFS），包含任意非 Git 目录（含非 Git 主目录加嵌套 Git 次目录的混合多目录项目）时整体固定走本地目录（`local`）。Leader 的 `draft_task`、Worker 的 `draft_task` / `create_subtask` 不再暴露 `workspace` 参数且会拒绝传入该参数；客户端草稿编辑弹窗不再提供工作区切换；`tasks.create` 与 `tasks.confirmDraft` 拒绝任何与目标目录不匹配或未知的 `workspace` 覆盖（Git 仓库拒绝 `"local"`，非 Git/混合目录拒绝 `"worktree"`），并忽略历史草稿中遗留的 `workspace` 字段，按目标目录实时探测。写入时重新核对项目、执行机和目录顺序，目标变化后拒绝沿用先前的探测结果。SQLite 中的历史 `workspace_mode = 'local'` 任务仍可正常读取、续聊与归档。执行者用主机的工具汇报、提问和派活：运行时不接收宿主工具的任务不开工，问不到它接不接收时也不开工，任务上写明原因。客户端只显示主机已经登记的任务操作。
 
 不在这一页里的：全局 Leader 怎么读汇报（[任务汇报](../task-reports.md)）、目录契约（[项目目录](../project-directories.md)）、状态机的 TLA 模型（[状态机](../state-machines.md)）、会话怎么跑一轮（[会话引擎](sessions.md)）。
 
@@ -121,7 +123,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [客户端连接](../../apps/client/src/services/host.ts)订阅 `tasks.<id>` 时请求 [compact](../../packages/client-wire-proto/src/index.ts)，重连时复用该选择。[主机](../../apps/host/src/tasks/index.ts)保留任务、运行记录和用量，用 [TaskStore.runStarts](../../apps/host/src/tasks/store.ts) 按写入顺序读取每轮的 `run_started` 时间，避免为详情联查全部评论。运行表的 `started_at` 包含准备工作，不能替代该时间。旧主机仍返回 `activity`，客户端从中提取相同的映射。未请求精简视图的连接继续收到完整日志。两种视图独立计算差异，同一视图的多个窗口可以共享读取。
 
-有执行会话时，聊天正文走 `conversations.<id>` 和 `conversations.history`。无执行会话的旧任务保留只读 `timeline`。见[新旧订阅对照及翻页回归](../../apps/host/test/task-runs.test.ts)和[重连回归](../../packages/client-contracts/test/wire.test.ts)。
+有执行会话时，聊天正文走 `conversations.<id>` 和 `conversations.history`。无执行会话的旧任务保留只读 `timeline`。见[新旧订阅对照及翻页回归](../../apps/host/test/task-runs.test.ts)和[重连回归](../../packages/client-transport/test/wire.test.ts)。
 
 在含两轮执行和 48 条长评论的同库测试中，`tasks.<id>` 的首屏 JSON 从 312,068 字节降至 5,151 字节。执行会话另传 262,724 字节，首屏 40 条，向前翻页再读 12 条，序号连续。该测量只覆盖这两个订阅目标。
 
@@ -147,11 +149,11 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [TaskRunner](../../apps/host/src/tasks/runner.ts) 在主机重启后优先对存活的本机 `SessionBroker` 与 SSH 远端任务会话执行无损接回（订阅 `ssh.onChange` 与 `localDaemon.onChange` 防连接瞬态挂死，`resume === true` 时同步将仍停在 `starting` 的运行推进到 `running`，停机期间的 `finish_task` 经守护进程 `mcpHoldMs` 挂起并在 `mcp.claim` 后幂等重放完成）。仅当守护进程托管的执行者运行（`#survivesRestart(run.machineId)`）确认原活进程已不可逆丢失（整机重启、本机 Broker 崩溃或在线守护进程返回 `{ gone }`），且运行原处于 `running`、`agentId === null`、未汇报、未提问且会话拥有有效 `nativeId` 时，先将旧运行结算为失败，再按 [interrupted-turn-continuation.ts](../../apps/host/src/sessions/interrupted-turn-continuation.ts) 规则在原会话与原工作树上以确定性运行 ID `yuki-continue-<runId>` 追加至多一次字面量 `continue` 续跑（零数据库迁移、绝不重放原始任务说明，且在非守护进程内模式、SSH 机器离线、任务已归档/不可执行、已汇报、等待 `ask_user` 答复、已有更新用户消息或待发输入队列非空时跳过；续跑运行本身若再次中断绝不再触发递归续跑）。验证见 [broker-reattach-fixes.test.ts](../../apps/host/test/broker-reattach-fixes.test.ts) 与 [interrupted-turn-continuation.test.ts](../../apps/host/test/interrupted-turn-continuation.test.ts)。
 
-## LayerFS 安装会话与兼容安装任务
+## LayerFS 安装会话与历史安装任务
 
-主机优先通过 `layerfs.installChat`（[layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），并在智能体每轮回复结束后自动检测、试挂载并启用 LayerFS，成功或失败均以系统提示写入该会话。验证运行 `pnpm exec vitest run apps/host/test/layerfs-chat.test.ts`。
+主机通过 `layerfs.installChat`（[layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），并在智能体每轮回复结束后自动检测、试挂载并启用 LayerFS，安装会话和首条消息一起保存。同机检查依次执行，检查完成后仅向仍绑定该机器且未归档的原会话写入结果。见[复盘 084](../../postmortem/084-layerfs-install-chat.md)。验证运行 `pnpm exec vitest run apps/host/test/layerfs-chat.test.ts`。
 
-旧客户端调用的 `layerfs.installTask`（[tasks/layerfs.ts](../../apps/host/src/tasks/layerfs.ts)）保持兼容：只接受在线本机，绑定本地项目并在主机数据目录 `layerfs-tasks/<任务 ID>` 运行。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
+主机不再注册创建安装任务的操作。带有 `layerfs_machine_id` 的历史任务仍在绑定的本机执行，使用原[专用目录](../../apps/host/src/tasks/layerfs.ts) `layerfs-tasks/<任务 ID>`，可继续处理问题并回看历史。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
 
 ## LayerFS 工作空间
 

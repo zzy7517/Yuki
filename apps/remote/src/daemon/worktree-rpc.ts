@@ -44,7 +44,9 @@ export interface WorktreeDeps {
 
 /** A directory the call may name: absent is undefined, and anything else is the directory's own complaint. */
 function maybeDirectory(raw: unknown, name: string): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
   return directory(raw, name);
 }
 
@@ -58,10 +60,12 @@ function handle<M extends WorktreeMethod>(
     try {
       reply(await run(params));
     } catch (error) {
-      if (error instanceof WorktreeFailure)
+      if (error instanceof WorktreeFailure) {
         throw new Refused(ErrorCode.runtime_error, error.message, {
+          code: "worktree_failed",
           said: error.said,
         });
+      }
       throw error;
     }
   };
@@ -142,17 +146,14 @@ export function worktreeHandlers(
         : { result: taken.result };
     }),
     "worktree.layerGuide": handle(async (params) => {
-      return await layerGuide(
-        root,
-        parseLayerPackages(params.packages),
-        layerGuard,
-      );
+      return layerGuide(root, parseLayerPackages(params.packages), layerGuard);
     }),
     "worktree.layerfs": handle(async (params) => {
       const action = params.action;
-      if (action !== "status" && action !== "install" && action !== "disable")
+      if (action !== "status" && action !== "install" && action !== "disable") {
         throw badRequest("Unknown LayerFS action");
-      return await manageLayer(
+      }
+      return manageLayer(
         root,
         action,
         parseLayerPackages(params.packages),
@@ -162,11 +163,12 @@ export function worktreeHandlers(
       );
     }),
     "worktree.captureSnapshot": handle(async (params) => {
-      return await captureSnapshot(directory(params.path, "path"), root);
+      return captureSnapshot(directory(params.path, "path"), root);
     }),
     "worktree.verifySnapshot": handle(async (params) => {
-      if (!isWorkspaceSnapshot(params.snapshot))
+      if (!isWorkspaceSnapshot(params.snapshot)) {
         throw badRequest("Invalid workspace snapshot");
+      }
       return {
         mutated: await verifyAndRestoreIfMutated(
           directory(params.path, "path"),
@@ -177,15 +179,16 @@ export function worktreeHandlers(
     }),
     "worktree.layerLimit": handle(async (params) => {
       const maxWorkspaces = params.maxWorkspaces;
-      if (typeof maxWorkspaces !== "number" || !Number.isInteger(maxWorkspaces))
+      if (
+        typeof maxWorkspaces !== "number" ||
+        !Number.isInteger(maxWorkspaces)
+      ) {
         throw badRequest("maxWorkspaces must be an integer");
-      return await setLayerMaxWorkspaces(root, maxWorkspaces);
+      }
+      return setLayerMaxWorkspaces(root, maxWorkspaces);
     }),
     "worktree.unmountLayer": handle(async (params) => {
-      return await unmountLayer(
-        directory(params.path, "path"),
-        rootOf(params.root),
-      );
+      return unmountLayer(directory(params.path, "path"), rootOf(params.root));
     }),
     "worktree.checkpoint": handle(async (params) => {
       const saved = await checkpointWorkspace(
@@ -204,7 +207,7 @@ export function worktreeHandlers(
       };
     }),
     "worktree.inspect": handle(async (params) => {
-      return await inspectWorktree(git, {
+      return inspectWorktree(git, {
         path: directory(params.path, "path"),
         projectPath: maybeDirectory(params.projectPath, "projectPath"),
         ...(params.base === undefined || params.base === null
@@ -213,7 +216,7 @@ export function worktreeHandlers(
       });
     }),
     "worktree.leftovers": handle(async (params) => {
-      return await worktreeInventory(
+      return worktreeInventory(
         rootOf(params.root),
         Array.isArray(params.claimed)
           ? params.claimed.filter(
@@ -225,12 +228,13 @@ export function worktreeHandlers(
     "worktree.removeDead": handle(async (params) => {
       const path = directory(params.path, "path");
       const read = await inspectWorktree(git, { path });
-      if (read.state !== "unreadable")
+      if (read.state !== "unreadable") {
         throw badRequest(
           read.state === "missing"
             ? "there is no such directory"
             : "git reads this worktree: it is not removed as plain files",
         );
+      }
       await removeDeadWorktree(rootOf(params.root), path);
       return { removed: true };
     }),
