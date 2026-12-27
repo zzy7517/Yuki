@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 
 const panel = "id:workspace-panel >> ";
 const center = "id:center-changes-view >> ";
@@ -150,12 +151,12 @@ test("the sidebar keeps the category when returning from a diff and labels the c
   await app.waitFor("label:Commit changes");
 });
 
-test("a single category needs no filter and comparison stays available after sync", async () => {
-  const app = await openScenario("sync-rebase", "task-workspace");
+test("a single category needs no filter and comparison stays available after refresh", async () => {
+  const app = await openScenario("compare-diverged", "task-workspace");
   await app.waitFor("label:Committed 1");
   expect(app.shows("label:All 1")).toBe(false);
   expect(app.shows("label:Docs 1")).toBe(false);
-  await app.press("label:Rebase");
+  await app.press("label:Fetch remote");
   await app.waitFor("label:Committed 0");
   expect(app.shows("label:Fetch remote")).toBe(true);
   expect(app.shows("text:No changes match")).toBe(false);

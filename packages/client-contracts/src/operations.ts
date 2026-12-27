@@ -392,7 +392,6 @@ export const OPERATION_ACTIONS = {
     "pullRequest",
     "pullRequestDetails",
     "setComparison",
-    "syncBranch",
     "diff",
     "diffBatch",
     "file",

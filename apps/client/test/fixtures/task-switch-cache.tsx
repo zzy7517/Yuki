@@ -467,38 +467,6 @@ function WorkspaceTreeFixture() {
             replyOk({ commit: "abc1234" });
             return;
           }
-          if (action === "syncBranch") {
-            const current = statusFor(taskId);
-            const nextStatus: WorkspaceStatusView = {
-              ...current,
-              changes: [],
-              plus: 0,
-              minus: 0,
-              comparison: {
-                branches: ["origin/main", "origin/release"],
-                target: "origin/main",
-                custom: false,
-                freshness: "fetched",
-                state: "same",
-                ahead: 0,
-                behind: 0,
-              },
-            };
-            statusByTask.set(taskId, nextStatus);
-            treeByTask.set(taskId, {
-              files: ["src/after-sync.ts"],
-              truncated: false,
-            });
-            replyOk({
-              status: nextStatus,
-              outcome: "synced",
-              strategy: "rebase",
-              target: "origin/main",
-              beforeHead: "1111111",
-              afterHead: "2222222",
-            });
-            return;
-          }
           if (action === "setComparison") {
             const branch = String(parsed.args?.branch ?? "origin/main");
             const current = statusFor(taskId);
@@ -534,7 +502,6 @@ function WorkspaceTreeFixture() {
           { name: "taskWorkspace.file" },
           { name: "taskWorkspace.save" },
           { name: "taskWorkspace.commit" },
-          { name: "taskWorkspace.syncBranch" },
           { name: "taskWorkspace.setComparison" },
         ],
         mounted: [],
@@ -610,18 +577,6 @@ function WorkspaceTreeFixture() {
                   });
                   if (activeEvents)
                     pushTaskState(activeEvents, "t1", runCount + 1);
-                }}
-              />
-              <Button
-                label="Make t1 clean for sync"
-                onPress={() => {
-                  const current = statusFor("t1");
-                  statusByTask.set("t1", {
-                    ...current,
-                    changes: [],
-                    plus: 0,
-                    minus: 0,
-                  });
                 }}
               />
               <Button

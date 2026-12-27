@@ -19,7 +19,6 @@ import {
   type TaskWorkspaceDiffBatchResult,
   type TaskWorkspacePullRequestDetailsResult,
   type TaskWorkspacePullRequestResult,
-  type TaskWorkspaceSyncBranchResult,
   type TaskWorkspaceTreeResult,
   type WorkspaceDiffLine,
   type WorkspaceDiffView,
@@ -27,7 +26,6 @@ import {
   type WorkspaceSearch,
   type WorkspaceSearchResult,
   type WorkspaceStatusView,
-  type WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
 import { describeConversation } from "../conversations/scope";
 import type { Settings } from "../settings";
@@ -37,7 +35,6 @@ import {
   refreshComparisonRemote,
   remoteRefs,
 } from "./workspace-comparison";
-import { syncCheckoutBranch } from "./workspace-sync";
 import type { MachineOf } from "../machine-work";
 import { sanitizeSecretText } from "../redact";
 import { Refusal } from "../wire";
@@ -335,56 +332,6 @@ export class TaskWorkspace {
       throw new Refusal("bad_args", "Unknown remote branch");
     settings.set(where.key, branch ?? null);
     return this.#statusFast(where, false);
-  }
-
-  /**
-   * Synchronize the workspace's current branch with its comparison target via rebase or merge.
-   * Requires a clean working tree and aborts atomically on conflict without losing user changes.
-   */
-  async syncBranch(
-    owner: Owner,
-    strategy: WorkspaceSyncStrategy,
-    options: {
-      directoryId?: string | undefined;
-      target?: string | undefined;
-      fetchRemote?: boolean | undefined;
-    } = {},
-  ): Promise<TaskWorkspaceSyncBranchResult> {
-    const where = await this.#where(owner, options.directoryId);
-    if (where.repository === false)
-      throw new Refusal("not_a_repository", "No repository here");
-    return this.#exclusive(where, async () => {
-      const saved = this.#deps.settings?.get(where.key);
-      const result = await syncCheckoutBranch(where, {
-        strategy,
-        savedComparison: saved,
-        target: options.target,
-        fetchRemote: options.fetchRemote,
-      });
-      if (
-        result.outcome === "synced" &&
-        typeof owner === "string" &&
-        this.#deps.tasks().find((one) => one.id === owner)?.workspaceMode ===
-          "worktree"
-      ) {
-        await where.machine.checkpoint?.(where.path).catch((error) => {
-          this.#warn(
-            "[tasks] could not checkpoint the synced workspace: " +
-              String(error),
-          );
-        });
-      }
-      const status = await this.#statusFast(where, false);
-      if (
-        options.fetchRemote !== false &&
-        status.comparison &&
-        status.comparison.target === result.target &&
-        status.comparison.freshness === "cached"
-      ) {
-        status.comparison = { ...status.comparison, freshness: "fetched" };
-      }
-      return { ...result, status };
-    });
   }
 
   #comparisonOptions(where: BoundCheckout) {

@@ -74,12 +74,7 @@ export type ChangesState = Pick<
   | "status"
   | "toggle"
 > &
-  Partial<
-    Pick<
-      WorkspaceState,
-      "prefetchDiff" | "syncBranch" | "syncNotice" | "syncing"
-    >
-  >;
+  Partial<Pick<WorkspaceState, "prefetchDiff">>;
 
 const PREFETCH_HOVER_MS = 60;
 /** Comparison branch menu width: fits typical remote branch names without crowding. */
@@ -364,46 +359,15 @@ function Baseline(props: {
   comparison: WorkspaceComparison;
   state: ChangesState;
 }) {
-  const host = useHost();
   const c = colors();
   const target = () => props.section.repo.target;
   const info = () => props.comparison;
   const failed = () => info().freshness === "failed";
   const name = () => info().target ?? uiText("workspaceSelectBranch");
   const busy = () => props.state.fetching(target());
-  const syncingAny = () => Boolean(props.state.syncing?.(target()));
-  const syncingRebase = () =>
-    Boolean(props.state.syncing?.(target(), "rebase"));
-  const syncingMerge = () => Boolean(props.state.syncing?.(target(), "merge"));
-  const dirty = () => props.section.working.length > 0;
-  const offline = () => host.state().status !== "open";
   const behind = () => info().behind ?? 0;
   const ahead = () => info().ahead ?? 0;
-  const canSyncState = () => {
-    const st = info().state;
-    if (
-      failed() ||
-      !info().target ||
-      st === "detached" ||
-      st === "unborn" ||
-      st === "unrelated" ||
-      st === "missing" ||
-      st === "error"
-    )
-      return false;
-    return behind() > 0 || st === "diverged" || st === "equivalent";
-  };
-  const showSync = () =>
-    host.can("taskWorkspace.syncBranch") &&
-    Boolean(props.state.syncBranch) &&
-    canSyncState();
-  const isFastForwardOnly = () =>
-    behind() > 0 &&
-    ahead() === 0 &&
-    info().state !== "diverged" &&
-    info().state !== "equivalent";
   const comparisonNotice = () => comparisonAlert(info());
-  const syncAlert = () => props.state.syncNotice?.(target());
   const selectedValue = () => (info().custom ? (info().target ?? "") : "");
   return (
     <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
@@ -423,7 +387,6 @@ function Baseline(props: {
             cover={false}
             disabled={
               props.state.reading() ||
-              syncingAny() ||
               (!info().custom && !info().branches.length)
             }
             items={[
@@ -526,7 +489,7 @@ function Baseline(props: {
           labelTone="muted"
           hoverTone="ink"
           busy={busy()}
-          disabled={(props.state.reading() && !busy()) || syncingAny()}
+          disabled={props.state.reading() && !busy()}
           onPress={() => void props.state.fetchRemote(target())}
         />
       </View>
@@ -535,102 +498,6 @@ function Baseline(props: {
           <View style={{ paddingHorizontal: space[4] }}>
             <Label variant="caption" tone="warning">
               {uiText(key())}
-            </Label>
-          </View>
-        )}
-      </If>
-      <If when={showSync()}>
-        <View
-          style={{
-            ...row,
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: space[4],
-            paddingHorizontal: space[4],
-            paddingTop: space[2],
-          }}
-        >
-          <If
-            when={isFastForwardOnly()}
-            else={
-              <>
-                <Button
-                  label={uiText("workspaceSyncRebase")}
-                  tone="plain"
-                  size={control.sm}
-                  busy={syncingRebase()}
-                  disabled={
-                    offline() ||
-                    dirty() ||
-                    props.state.reading() ||
-                    busy() ||
-                    (syncingAny() && !syncingRebase())
-                  }
-                  tooltip={
-                    dirty() ? uiText("workspaceSyncDirtyHint") : undefined
-                  }
-                  onPress={() =>
-                    void props.state.syncBranch?.(
-                      target(),
-                      "rebase",
-                      info().target ?? undefined,
-                    )
-                  }
-                />
-                <Button
-                  label={uiText("workspaceSyncMerge")}
-                  tone="ghost"
-                  size={control.sm}
-                  busy={syncingMerge()}
-                  disabled={
-                    offline() ||
-                    dirty() ||
-                    props.state.reading() ||
-                    busy() ||
-                    (syncingAny() && !syncingMerge())
-                  }
-                  tooltip={
-                    dirty() ? uiText("workspaceSyncDirtyHint") : undefined
-                  }
-                  onPress={() =>
-                    void props.state.syncBranch?.(
-                      target(),
-                      "merge",
-                      info().target ?? undefined,
-                    )
-                  }
-                />
-              </>
-            }
-          >
-            <Button
-              label={uiText("workspaceSyncFastForward")}
-              tone="plain"
-              size={control.sm}
-              busy={syncingRebase()}
-              disabled={offline() || dirty() || props.state.reading() || busy()}
-              tooltip={dirty() ? uiText("workspaceSyncDirtyHint") : undefined}
-              onPress={() =>
-                void props.state.syncBranch?.(
-                  target(),
-                  "rebase",
-                  info().target ?? undefined,
-                )
-              }
-            />
-          </If>
-          <If when={dirty()}>
-            <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
-              {uiText("workspaceSyncDirtyHint")}
-            </Label>
-          </If>
-        </View>
-      </If>
-      <If when={syncAlert()}>
-        {(alert) => (
-          <View role="alert" style={{ paddingHorizontal: space[4] }}>
-            <Label variant="caption" tone={alert().tone}>
-              {alert().text}
             </Label>
           </View>
         )}

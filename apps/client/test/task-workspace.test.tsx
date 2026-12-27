@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import { monospaceFont, systemFont } from "../src/components/theme";
 import { control, space } from "../src/components/tokens";
 
@@ -986,57 +987,24 @@ test("an ordinary Worker can switch to either a custom agent or a runtime on its
   expect(sent(app)).not.toContain("agents.update");
 });
 
-test("branch sync offers fast-forward, rebase/merge, dirty guard, and safe conflict feedback", async () => {
-  // 1. Behind-only branch offers Fast-forward and updates to merged with 0 behind.
-  const ff = await openAt("sync-ff");
-  await ff.waitFor("label:Changes");
-  await ff.press("label:Changes");
-  await ff.waitFor("label:Fast-forward");
-  expect(ff.shows("label:Rebase")).toBe(false);
-  await ff.press("label:Fast-forward");
-  await ff.waitUntil(() => sent(ff).includes("taskWorkspace.syncBranch"));
-  await ff.waitUntil(() => !ff.shows("label:Fast-forward"));
-
-  // 2. Diverged clean branch offers Rebase and Merge; Rebase clears stale committed list.
-  const rebase = await openAt("sync-rebase");
-  await rebase.waitFor("label:Changes");
-  await rebase.press("label:Changes");
-  await rebase.waitFor("label:Rebase");
-  expect(rebase.shows("label:Merge")).toBe(true);
+test("diverged branch comparison shows compact ahead/behind counts without branch sync buttons", async () => {
+  const app = await openAt("compare-diverged");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
+  await app.waitFor("label:Committed 1");
   // Compact ↑/↓ counts stay visible without verbose Git comparison sentences.
-  expect(rebase.texts()).toContain("↑1");
-  expect(rebase.texts()).toContain("↓3");
-  expect(
-    rebase.texts().some((s) => s.includes("squash/rebase unverified")),
-  ).toBe(false);
-  expect(rebase.texts().some((s) => s.includes("Ahead 1"))).toBe(false);
-  await rebase.press("label:Rebase");
-  await rebase.waitUntil(() =>
-    sent(rebase).includes("taskWorkspace.syncBranch"),
+  expect(app.texts()).toContain("↑1");
+  expect(app.texts()).toContain("↓3");
+  expect(app.texts().some((s) => s.includes("squash/rebase unverified"))).toBe(
+    false,
   );
-  await rebase.waitUntil(() => !rebase.shows("label:Rebase"));
-  await rebase.waitFor("label:Committed 0");
-  expect(rebase.texts()).not.toContain("Merged · target contains HEAD");
-
-  // 3. Conflicting sync surfaces an inline warning naming the conflicted file.
-  const conflict = await openAt("sync-conflict");
-  await conflict.waitFor("label:Changes");
-  await conflict.press("label:Changes");
-  await conflict.waitFor("label:Rebase");
-  await conflict.press("label:Rebase");
-  await conflict.waitFor(
-    "text:Rebase hit conflicts in src/login.ts and was safely aborted. Working tree restored.",
-  );
-
-  // 4. Dirty working tree disables sync controls and shows a clear hint.
-  const dirty = await openAt("sync-dirty");
-  await dirty.waitFor("label:Changes");
-  await dirty.press("label:Changes");
-  await dirty.waitFor("label:Rebase");
-  await dirty.waitFor(
-    "text:Commit or discard uncommitted changes before syncing",
-  );
-  await expect(dirty.press("label:Rebase")).rejects.toThrow("is disabled");
+  expect(app.texts().some((s) => s.includes("Ahead 1"))).toBe(false);
+  expect(app.shows("label:Fast-forward")).toBe(false);
+  expect(app.shows("label:Rebase")).toBe(false);
+  expect(app.shows("label:Merge")).toBe(false);
+  await app.press("label:Fetch remote");
+  await app.waitFor("label:Committed 0");
+  expect(app.texts()).not.toContain("Merged · target contains HEAD");
 });
 
 test("hides redundant absolute paths in favor of the concise repository name and supports collapsible search in Changes", async () => {
