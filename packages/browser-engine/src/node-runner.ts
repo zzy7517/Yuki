@@ -997,13 +997,21 @@ export function createBrowserNodeRunner(
         await entry.engine.close();
       }),
     );
-    tabs.clear();
+    // A concurrent open can already own a replacement engine under the same key.
+    for (const [id, tab] of tabs) {
+      if (entries.includes(tab.engineEntry)) {
+        tabs.delete(id);
+      }
+    }
     unattendedSince = null;
   };
 
   const closeAll = async (reason?: BrowserCloseReason): Promise<void> => {
     if (closingAll !== null) {
       await closingAll;
+      if (engines.size > 0) {
+        await closeAll(reason);
+      }
       return;
     }
     const task = (async (): Promise<void> => {

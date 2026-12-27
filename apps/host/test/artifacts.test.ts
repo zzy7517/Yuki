@@ -1385,7 +1385,6 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     const views = new Views({
       conversations: h.conversations,
       timeline: h.timeline,
-      projects: { get: () => undefined },
       abilities: () => ({
         edit: false,
         reset: "none",

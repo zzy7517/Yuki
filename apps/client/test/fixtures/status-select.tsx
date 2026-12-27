@@ -175,6 +175,16 @@ function Fixture(props: { surface: string }) {
           <View role="button" onPress={() => answer?.(false)}>
             <Text>Fail</Text>
           </View>
+          <If when={props.surface === "concurrent"}>
+            <View
+              role="button"
+              onPress={() => {
+                setStatus("blocked");
+              }}
+            >
+              <Text>Update elsewhere</Text>
+            </View>
+          </If>
           <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
         </View>
         <If

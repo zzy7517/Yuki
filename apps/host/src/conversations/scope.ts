@@ -95,7 +95,7 @@ export interface ConversationPolicyContext {
  */
 export function describeConversation(
   conversation: ConversationPolicyInput,
-  project: { kind: ProjectRecord["kind"]; archived?: boolean } | undefined,
+  project?: { kind: ProjectRecord["kind"]; archived?: boolean },
   context?: ConversationPolicyContext,
 ): ConversationPolicy {
   const taskId =
@@ -242,7 +242,7 @@ export function leaderOf(
     | "directAgentId"
     | "ownContext"
   >,
-  project: Pick<ProjectRecord, "kind"> | undefined,
+  project?: Pick<ProjectRecord, "kind">,
 ): string | null {
   const type = chatType(conversation, project);
   if (type === "project")

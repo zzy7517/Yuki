@@ -8,7 +8,7 @@
 
 复现全部结论只需要一条命令：`pnpm tla`（见 §12）。
 
-任务 #354（2026-12-24）用 TLA-ts 把 TypeScript 源码直接转成 TLA+ 穷举，做了第二轮验证。确认的违规在[TLA-ts 验证清单](tla-ts-findings.md)，其中一条是这份文档和代码已经对不上的地方。
+任务 #354（2026-12-24）用 TLA-ts 把 TypeScript 源码直接转成 TLA+ 穷举，做了第二轮验证。仍待核实的模型和运行时行为见[TLA-ts 验证清单](tla-ts-findings.md)。
 
 ---
 

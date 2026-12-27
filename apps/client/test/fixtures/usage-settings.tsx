@@ -120,7 +120,23 @@ function Fixture() {
   host.everConnected.set(true);
   const noop = () => {};
   const calls = signal<string[]>([]);
-  const customPrices = signal<CustomModelPrice[]>([]);
+  const customPrices = signal<CustomModelPrice[]>(
+    variant.includes("alias")
+      ? [
+          {
+            provider: "anthropic",
+            model: "Claude-Opus-5",
+            input: 7,
+            output: 12,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cacheWrite1h: 0,
+            updatedAt: now,
+            appliesTo: [{ provider: "claude", model: "claude-opus-5" }],
+          },
+        ]
+      : [],
+  );
   const hourly = signal<UsageHourBucket[]>(makeInitialHourly(now));
 
   const pushUsage = () => {

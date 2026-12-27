@@ -1,6 +1,6 @@
 # TLA-ts 验证工具
 
-[TLA-ts 验证清单](../../docs/tla-ts-findings.md)（任务 #354，2026-12-24）列着用 TLA-ts 对仓库自己的 TypeScript 做形式化验证之后确认的违规。这里是那一轮留下的、可以重跑的检查：修之前用它们复现，修完用它们确认。
+这里收录任务 #354 的模型和重放脚本，可用于复现问题和验证修复。待核实的问题见[TLA-ts 验证清单](../../docs/tla-ts-findings.md)。
 
 和旁边的 [`tools/tla/`](../tla/) 是两套工具。那边是照代码手写的 TLA+ 规格，由 JVM 上的 TLC 穷举；这边不另写规格，把 TypeScript 源码直接交给 TLA-ts（npm 包 `tla`），由它转译成 TLA+ 之后穷举。
 

@@ -293,6 +293,7 @@ interface ManagedTab {
   activeAgentOps: number;
   activeAgentLabel: string | undefined;
   state: BrowserTabState;
+  stateRevision: number;
   lastActivityAt: number;
   inputTail: Promise<void>;
 }
@@ -323,6 +324,7 @@ export class TaskBrowsers {
   readonly #clientCommandTimeoutMs: number;
   readonly #localNode: BrowserNodeAdapter;
   readonly #tabs = new Map<string, ManagedTab>();
+  readonly #opening = new Set<{ scope: string; node: BrowserNodeAdapter }>();
   readonly #scopeMeta = new Map<string, ScopeMeta>();
   readonly #inFlightAttachBySocket = new Map<
     number,
@@ -491,55 +493,80 @@ export class TaskBrowsers {
       machineId: where.machineId,
     });
 
-    await this.#enforceTabLimits(where.scope, node);
-
-    // Only forward `workspaceRoot` when the execution node runs on the SAME machine as the
-    // workspace (Scenario A). Cross-machine routing (e.g. Linux dev -> Mac SSH/client) keeps
-    // upload containment strictly fail-closed on the remote node.
-    const sameMachineWorkspace =
-      node.machineId !== undefined && node.machineId === where.machineId;
-
-    const opened = await node.open({
-      scope: where.scope,
-      ...(sameMachineWorkspace ? { workspaceRoot: where.path } : {}),
-      ...(options.url !== undefined ? { url: options.url } : {}),
-      mode,
-      ...(options.attachPort !== undefined
-        ? { attachPort: options.attachPort }
-        : {}),
-      profile: resolvedProfile,
-      viewport,
-    });
-
-    // Re-check lifecycle after async node.open() to prevent orphaned tabs on disposal/disconnect.
-    if (this.#disposed || this.registry.get(node.nodeId) !== node) {
-      try {
-        await node.close({
-          browserId: opened.browserId,
-          reason: "workspace_closed",
-        });
-      } catch {
-        // Ignore cleanup failure when node already went away.
+    // Reserve before the first await, including time spent evicting idle tabs.
+    const slot = { scope: where.scope, node };
+    this.#opening.add(slot);
+    try {
+      await this.#enforceTabLimits(where.scope, node);
+      this.#assertNotDisposed();
+      if (this.registry.get(node.nodeId) !== node) {
+        throw new Refusal(
+          "browser_unavailable",
+          "Browser node is no longer available",
+        );
       }
-      throw new Refusal(
-        "browser_unavailable",
-        "Browser node or host was closed while opening tab",
-      );
+
+      // Only forward `workspaceRoot` when the execution node runs on the SAME machine as the
+      // workspace (Scenario A). Cross-machine routing (e.g. Linux dev -> Mac SSH/client) keeps
+      // upload containment strictly fail-closed on the remote node.
+      const sameMachineWorkspace =
+        node.machineId !== undefined && node.machineId === where.machineId;
+
+      const opened = await node.open({
+        scope: where.scope,
+        ...(sameMachineWorkspace ? { workspaceRoot: where.path } : {}),
+        ...(options.url !== undefined ? { url: options.url } : {}),
+        mode,
+        ...(options.attachPort !== undefined
+          ? { attachPort: options.attachPort }
+          : {}),
+        profile: resolvedProfile,
+        viewport,
+      });
+
+      try {
+        if (this.#disposed || this.registry.get(node.nodeId) !== node) {
+          throw new Refusal(
+            "browser_unavailable",
+            "Browser node or host was closed while opening tab",
+          );
+        }
+        const tab = this.#registerTab({
+          browserId: opened.browserId,
+          scope: where.scope,
+          owner,
+          workspaceRoot: where.path,
+          node,
+          mode: opened.mode,
+          profile: opened.profile,
+          startedAt: opened.startedAt,
+          state: opened.state,
+        });
+
+        return { browser: this.#viewOf(tab) };
+      } catch (error: unknown) {
+        // A duplicate from the same node cannot be addressed independently.
+        // Never let one workspace close another workspace's existing tab.
+        const existing = this.#tabs.get(opened.browserId);
+        if (
+          existing?.nodeId === node.nodeId &&
+          existing.scope !== where.scope
+        ) {
+          throw error;
+        }
+        try {
+          await node.close({
+            browserId: opened.browserId,
+            reason: "workspace_closed",
+          });
+        } catch {
+          // Keep the original registration error if the node went away.
+        }
+        throw error;
+      }
+    } finally {
+      this.#opening.delete(slot);
     }
-
-    const tab = this.#registerTab({
-      browserId: opened.browserId,
-      scope: where.scope,
-      owner,
-      workspaceRoot: where.path,
-      node,
-      mode: opened.mode,
-      profile: opened.profile,
-      startedAt: opened.startedAt,
-      state: opened.state,
-    });
-
-    return { browser: this.#viewOf(tab) };
   }
 
   /** Close a tab belonging to this workspace binding (agents are blocked during human/secretTaint). */
@@ -1231,10 +1258,18 @@ export class TaskBrowsers {
           this.#mergeNodeState(tab, res.state);
         }
       } catch (error: unknown) {
-        // Roll back local control state when the execution node rejects the transition.
-        tab.control = prevControl;
-        tab.activeAgentLabel = prevAgentLabel;
-        tab.state = prevState;
+        // A command or authoritative node event may have advanced the state
+        // while the request was in flight. Never restore an old page snapshot.
+        if (tab.state === prevState) {
+          tab.control =
+            prevControl === "agent" && tab.activeAgentOps === 0
+              ? "idle"
+              : prevControl;
+          tab.activeAgentLabel =
+            tab.control === "agent" ? prevAgentLabel : undefined;
+          tab.state = this.#composeState(tab, tab.state);
+        }
+        this.#emitState(tab);
         throw error;
       }
     }
@@ -1251,7 +1286,10 @@ export class TaskBrowsers {
     const scopeTabs = [...this.#tabs.values()].filter(
       (tab) => tab.open && tab.scope === scope,
     );
-    if (scopeTabs.length >= this.#maxTabsPerScope) {
+    const scopeOpens = [...this.#opening].filter(
+      (slot) => slot.scope === scope,
+    );
+    if (scopeTabs.length + scopeOpens.length > this.#maxTabsPerScope) {
       const victim = this.#pickEvictionVictim(scopeTabs);
       if (victim === undefined) {
         throw new Refusal(
@@ -1266,7 +1304,8 @@ export class TaskBrowsers {
     const nodeTabs = [...this.#tabs.values()].filter(
       (tab) => tab.open && tab.nodeId === node.nodeId,
     );
-    if (nodeTabs.length >= nodeCap) {
+    const nodeOpens = [...this.#opening].filter((slot) => slot.node === node);
+    if (nodeTabs.length + nodeOpens.length > nodeCap) {
       const victim = this.#pickEvictionVictim(nodeTabs);
       if (victim === undefined) {
         throw new Refusal(
@@ -1334,6 +1373,7 @@ export class TaskBrowsers {
           ? input.state.activeAgentLabel
           : undefined,
       state: input.state,
+      stateRevision: 0,
       lastActivityAt: this.#now(),
       inputTail: Promise.resolve(),
     };
@@ -1346,7 +1386,7 @@ export class TaskBrowsers {
             status: { open: tab.open, viewerCount: tab.viewers.size },
           },
           revisions: {
-            state: `${String(tab.state.updatedAt)}:${tab.state.url}:${tab.state.control}:${String(tab.viewers.size)}`,
+            state: String(tab.stateRevision),
             status: `${tab.open ? "open" : "closed"}:${String(tab.viewers.size)}`,
           },
         }),
@@ -1451,6 +1491,7 @@ export class TaskBrowsers {
       return;
     }
     const target = browserEventTarget(tab.browserId);
+    tab.stateRevision += 1;
     const payload: WorkspaceBrowserStateEvent = {
       kind: "state",
       state: tab.state,
@@ -1464,7 +1505,7 @@ export class TaskBrowsers {
       ...tab.state,
       nodeId: tab.nodeId,
       nodeKind: tab.nodeKind,
-      nodeLabel: tab.nodeLabel,
+      nodeLabel: this.registry.get(tab.nodeId)?.label ?? tab.nodeLabel,
       ...(tab.machineId !== undefined ? { machineId: tab.machineId } : {}),
       mode: tab.mode,
       profile: tab.profile,

@@ -1,8 +1,26 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import { palette } from "../src/components/theme";
 
 const fixture = "./fixtures/steward-menu.tsx";
 const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
+
+test("a confirmed steward does not hide a later switch from another window", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    clock: {},
+  });
+  await app.waitFor("label:Steward");
+  await app.press("label:Steward");
+  await app.waitFor("label:No steward");
+  await app.press("label:Ben >> nth=1");
+  await app.waitFor("label:Steward >> text:Ben");
+  await app.press("label:Update elsewhere");
+  expect(app.shows("label:Steward >> text:Ada")).toBe(true);
+});
 
 for (const scheme of ["light", "dark"] as const)
   test(`steward picker hovers without fill and shifts label from muted to ink (${scheme})`, async () => {

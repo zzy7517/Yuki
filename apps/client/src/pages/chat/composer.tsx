@@ -20,7 +20,14 @@ import {
 import { routeMessage } from "@yuki/client-contracts/routing";
 import { computed, effect, signal, untracked, View } from "nsh";
 import { focus } from "nsh/base";
-import { Button, colors, Label, row, textFaces } from "../../components";
+import {
+  Button,
+  colors,
+  Label,
+  type Layout,
+  row,
+  textFaces,
+} from "../../components";
 import { chatText } from "../../components/editor";
 import { StatusDot } from "../../components/status-dot";
 import { border, control, radius, space } from "../../components/tokens";
@@ -65,6 +72,11 @@ import {
   type WorkspaceReviewDraft,
 } from "./workspace-review-draft";
 
+export interface ComposerBlock {
+  reason: "archived" | "empty";
+  resolve: () => void;
+}
+
 interface ComposerProps {
   focus?: {
     active?: boolean;
@@ -102,13 +114,11 @@ interface ComposerProps {
   addressable?: AddressableAgent[];
   /** The Leader is working in another chat of this project just now (as the chat's row says). */
   busy?: BusyView | null;
-  tablet: boolean;
+  layout: Layout;
   writing: boolean;
   latest?: MessageView | undefined;
-  blocked?: "archived" | "empty";
+  blocked?: ComposerBlock;
   missingDirectory?: boolean;
-  onResolveBlock?: () => void;
-  phone: boolean;
   held: MessageView[];
   widgetDraft?: { conversationId: string; text: string } | undefined;
   /** Text the reader selected in a reply: it goes after the draft as a quote. */
@@ -122,13 +132,6 @@ interface ComposerProps {
     | undefined;
   /** Clears the conversation's session context (used by `/clear` and `/new`). */
   onResetContext?: () => Promise<boolean>;
-  /**
-   * For a project's main chat before its first message (`id` is `pendingMainChat(projectId)`):
-   * told the chat the host made with a message, to open it. Files cannot be attached there
-   * until the chat exists (`canAttach` false).
-   */
-  onSent?: (conversationId: string) => void;
-  canAttach?: boolean;
   /** Opens a runtime-native subagent in a read-only central tab when available. */
   onOpenSubagent?:
     | ((child: NativeChildView, sessionId: string) => void)
@@ -181,9 +184,7 @@ export function Composer(props: ComposerProps) {
   const store = props.draft ?? openComposerDraft(origin, conversationId);
   async function retryRead() {
     await store.retryLoad();
-    await drainOutbox(store, host, origin, conversationId, (answer) =>
-      props.onSent?.(answer.message.conversationId),
-    );
+    await drainOutbox(store, host, origin, conversationId);
   }
   return (
     <>
@@ -204,7 +205,10 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
       <If when={!store.readFailed()}>
-        <If when={store.ready()} else={<ComposerShell phone={props.phone} />}>
+        <If
+          when={store.ready()}
+          else={<ComposerShell phone={props.layout === "phone"} />}
+        >
           <If
             when={store.rewinding()}
             else={<ComposerBody {...props} store={store} origin={origin} />}
@@ -274,6 +278,7 @@ function ComposerBody(
   const { store, origin } = props;
   const conversationId = props.id;
 
+  const phone = (): boolean => props.layout === "phone";
   const switching = signal(false);
   const composerWidth = signal<number | undefined>(undefined);
   const cardWidth = signal<number | undefined>(undefined);
@@ -282,9 +287,9 @@ function ComposerBody(
   const delivery = signal<"steer" | "queue">("steer");
 
   const narrow = () =>
-    props.phone ||
+    phone() ||
     (composerWidth() !== undefined && composerWidth()! < narrowStatusAt);
-  const offline = () => props.phone && host.disconnected();
+  const offline = (): boolean => phone() && host.disconnected();
   const blocked = () => !!props.blocked || offline();
 
   const members = computed(() =>
@@ -402,7 +407,7 @@ function ComposerBody(
       const current = outboxSignal();
       if (
         !current ||
-        props.phone ||
+        phone() ||
         props.writing ||
         props.held.length ||
         dictationOpen() ||
@@ -422,7 +427,7 @@ function ComposerBody(
       return reply;
     },
     group: () => props.group,
-    tablet: () => props.tablet,
+    tablet: () => props.layout === "tablet",
     hasTaskTabs: () => Boolean(props.focus?.hasTaskTabs?.()),
     mentionMembers: () =>
       addressable().map((agent) => ({
@@ -590,7 +595,8 @@ function ComposerBody(
 
   const picker = () => {
     const selection = props.agentPicker;
-    return selection?.kind === "temp" && !selection.allowSwitch
+    return (selection?.kind === "temp" || selection?.kind === "task") &&
+      !selection.allowSwitch
       ? undefined
       : selection;
   };
@@ -686,7 +692,7 @@ function ComposerBody(
     kind: () => props.kind ?? "group",
     group: () => props.group,
     leader: () => props.leader,
-    agentPicker: () => picker()?.kind,
+    recipientKind: () => props.agentPicker?.kind,
     members: () => props.members,
     addressableIds: () => addressable().map((agent) => agent.id),
     mentionRefs,
@@ -704,7 +710,6 @@ function ComposerBody(
     artifactsList,
     controlGoal: slash.controlGoal,
     onResetContext: () => props.onResetContext,
-    onSent: () => props.onSent,
   });
   outboxSignal.set(outbox);
 
@@ -820,9 +825,10 @@ function ComposerBody(
   const primaryActionDisabled = () => {
     const editing = outbox.editingQueued();
     if (!editing) return !sendable();
-    const row = props.held.find((m) => m.id === editing.messageId);
+    const heldMessage = props.held.find((m) => m.id === editing.messageId);
     const hasAttachments =
-      Array.isArray(row?.data.attachments) && row.data.attachments.length > 0;
+      Array.isArray(heldMessage?.data.attachments) &&
+      heldMessage.data.attachments.length > 0;
     return (
       outbox.savingQueuedEdit() ||
       limits.tooLong() ||
@@ -840,11 +846,11 @@ function ComposerBody(
         // design-value: order inside the conversation, so the composer's popovers draw over the transcript
         zIndex: 2,
         paddingVertical: space[12],
-        paddingHorizontal: props.phone ? space[12] : chatGutter,
+        paddingHorizontal: phone() ? space[12] : chatGutter,
         paddingTop: space[8],
         gap: space[8],
         flexShrink: 0,
-        borderTopWidth: props.phone ? 1 : 0,
+        borderTopWidth: phone() ? 1 : 0,
         borderColor: c().border,
         backgroundColor: c().canvas,
       }}
@@ -853,16 +859,16 @@ function ComposerBody(
         <View style={{ ...row, gap: space[4] }}>
           <Label variant="small">
             {uiText(
-              props.blocked === "archived"
+              props.blocked?.reason === "archived"
                 ? "archivedComposer"
                 : "emptyComposer",
             )}
           </Label>
           <Button
             label={uiText(
-              props.blocked === "archived" ? "unarchive" : "members",
+              props.blocked?.reason === "archived" ? "unarchive" : "members",
             )}
-            onPress={() => props.onResolveBlock?.()}
+            onPress={() => props.blocked?.resolve()}
           />
         </View>
       </If>
@@ -918,7 +924,7 @@ function ComposerBody(
         onEdit={outbox.restore}
         onDiscard={outbox.discard}
         conversationId={conversationId}
-        phone={props.phone}
+        phone={phone()}
         onPullBack={outbox.prepend}
         onSettled={() => editor.focus()}
       />
@@ -932,12 +938,12 @@ function ComposerBody(
       >
         <ComposerRecipients
           conversationId={props.id}
-          phone={props.phone}
+          phone={phone()}
           agents={addressable()}
           leader={props.leader}
           occupied={occupied()}
           unavailable={!!unavailable().length || slash.goalUnavailable()}
-          tablet={props.tablet}
+          tablet={props.layout === "tablet"}
           everyone={!props.addressable}
           mentions={
             target().kind === "everyone"
@@ -1035,7 +1041,7 @@ function ComposerBody(
       <ComposerSessionTray
         details={details}
         kind={expandedDetail()}
-        archived={props.blocked === "archived"}
+        archived={props.blocked?.reason === "archived"}
         onClose={() => expandedDetail.set(null)}
         onOpenSubagent={props.onOpenSubagent}
       />
@@ -1049,9 +1055,9 @@ function ComposerBody(
         onCardWidth={cardWidth.set}
         actions={
           <ComposerActionBar
-            phone={props.phone}
+            phone={phone()}
             width={cardWidth() ?? composerWidth()}
-            height={props.phone && picker() ? control.touch : footHeight}
+            height={phone() && picker() ? control.touch : footHeight}
             blocked={blocked()}
             composing={editor.composing()}
             writing={props.writing}
@@ -1096,7 +1102,7 @@ function ComposerBody(
                 ]),
               );
             }}
-            canAttach={takesFiles() && props.canAttach !== false}
+            canAttach={takesFiles()}
             onAttach={pickFiles}
             editingQueued={Boolean(outbox.editingQueued())}
             disabled={primaryActionDisabled()}
@@ -1107,7 +1113,7 @@ function ComposerBody(
               {(selection) => (
                 <StewardMenu
                   appearance="composer"
-                  phone={props.phone}
+                  phone={phone()}
                   conversationId={conversationId}
                   members={props.members}
                   current={props.leader}

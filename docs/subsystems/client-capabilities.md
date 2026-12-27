@@ -38,6 +38,8 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [设置 → Beta](../../apps/client/src/pages/settings/beta.tsx)由 `features.beta`（主机声明 `layerfs.status` 或 `rustAcceleration.status`）门控，按主机独立承载 [LayerFS 工作空间](../../apps/client/src/pages/settings/layerfs-panel.tsx)与 [Rust 构建加速（huacnlee/cargo）](../../apps/client/src/pages/settings/rust-acceleration-panel.tsx)面板。单机直接展开分组卡，多机按编辑目标独立探测与开关，切机时丢弃过期回执。验证见 [Beta 设置测试](../../apps/client/test/beta-settings.test.tsx)。
 
+[模型价格](../../apps/host/src/usage/pricing.ts)由主机解析别名、变体和通配优先级。用量快照中的自定义价格可带 `appliesTo`，列出小时记录中实际使用该价格的供应商与模型。空数组表示没有命中。旧主机不提供这个字段时，[编辑器](../../apps/client/src/pages/settings/usage.tsx)沿用原有精确匹配。
+
 [用量](../../apps/client/src/pages/settings/machine-usage.ts)按智能体固定的机器归属筛选小时记录，未指定机器的智能体归本机。无法关联智能体的记录和旧版本的汇总数据只在「全部主机」中统计。模型价格由所有主机共用，Magpie 按行写入对应机器。工作区扫描、清理规则、立即清理和历史记录属于全部主机。单机筛选下仍可逐项移除工作区，返回全局清理区只重置查看范围。见[用量与智能体测试](../../apps/client/test/usage-settings.test.tsx)、[运行方式测试](../../apps/client/test/runtimes.test.tsx)和[工作区测试](../../apps/client/test/workspaces.test.tsx)。
 
 [LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装、停用和调整挂载上限分别检查 `layerfs.install`、`layerfs.disable` 和 `layerfs.setLimit`；工作区页的一键安全卸载已完成挂载检查 `workspaces.unmountFinished`，并在 `workspaces.report.layerfsMachines` 非空时按机器展示挂载槽位进度条（≥80% 警告、满槽错误）及列表项的运行中/已结束/空闲占槽标记。检测和包管理只传机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述和「设置 → Beta」复用同一个面板，直接显示主操作。打开时只检测，点击后按机器发起安装、停用或保存上限并重新读取状态，切换机器时丢弃迟到的结果。命令和检查项按需展开。[设置测试](../../apps/client/test/layerfs.test.tsx)、[工作区测试](../../apps/client/test/workspaces.test.tsx)和 [Beta 设置测试](../../apps/client/test/beta-settings.test.tsx)覆盖中英文、手机、重新检查、槽位释放、上限调整和指定机器的操作。
@@ -54,13 +56,17 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/pages/chat/needs-you-model.ts)过滤。私聊配对同时需要 `channels.confirmPair` 与 `channels.rejectPair`。
 
-主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。
+顶栏双气泡从统一的 `conversations.list` 展示未归档的[自由聊天](../workspace/README.md#任务自由聊天与首发落库)。[任务页菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)按 `workspaceTask.taskId` 筛选当前任务的聊天。
 
 [定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；收件箱里 `kind: "schedule"` 的条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。
 
 [设置 → 提示词](../../apps/client/src/pages/settings/prompts.tsx)归属「工作流」分组紧邻「聊天」，由 `features.prompts`（主机声明 `prompts` 状态目标或 `prompts.*` 操作：`prompts.create`、`prompts.update`、`prompts.delete`）门控；连接未声明该能力的旧主机时静默隐藏导航入口与输入框提示词补全。主机端由 [PromptShortcuts](../../apps/host/src/prompts.ts) 持久化到 `prompt_shortcut` 表（迁移 `0072-prompt-shortcuts.sql`）并随 `hello` 主动推送 `prompts.list`，严格校验字段长度、`/slug` 格式与唯一性（冲突返回 `prompt_slug_conflict`）。设置页始终列出全部提示词（含绑定已归档项目或离线 SSH 机器的条目）供检索、编辑与删除；[聊天与任务输入框](../../apps/client/src/pages/chat/composer-slash.tsx)输入 `/`（或中文 `、`）时按当前会话的「项目 / 机器 / 运行方式」三轴作用域过滤候选（精确输入不兼容 `/slug` 时置灰并说明原因），保留运行时/插件精确原生命令不被劫持，点选或回车后将完整正文展开为可编辑草稿而不静默发送。验证见[契约与作用域单测](../../packages/client-contracts/test/prompt-shortcuts.test.ts)、[主机 CRUD 测试](../../apps/host/test/prompts.test.ts)、[提示词设置测试](../../apps/client/test/prompts-settings.test.tsx)与[输入框展开测试](../../apps/client/test/composer-prompts.test.tsx)。
 
 [设置 → 手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)归属「连接」分组，由 `features.relay`（主机声明 `relay.createPairingCode` 或 `relay.configure`）门控；主机未声明时隐藏导航项，直接进入该页时显示不可用空状态。页内中转配置、生成配对二维码与撤销设备分别按 `relay.configure`、`relay.createPairingCode`、`relay.revokeDevice` 门控。[本机详情弹窗](../../apps/client/src/pages/settings/machines/machine-detail.tsx)不再内嵌中转面板。验证见[手机远程连接设置测试](../../apps/client/test/remote-access-settings.test.tsx)。
+
+[输入框](../../apps/client/src/pages/chat/composer.tsx)按会话接收者选择任务命令。即使不能切换执行者，任务中已声明的插件命令仍可用。切换入口单独检查 `conversations.switchTaskAgent` 和项目归属。见[任务追问测试](../../apps/client/test/task-follow-up.test.tsx)。
+
+[乐观显示](../../apps/client/src/services/host.ts)按行和字段区分修改。任务状态和聊天负责人在各自列表、详情收到目标值后，立即采用该区段后续的更新。请求被拒时撤销对应修改，成功后仍未回显的区段最多保留两秒。
 
 [宿主插件动作槽位](../../apps/client/src/plugins/slot.tsx)（`<PluginActionSlot>`）、命令面板中的插件命令（[workspace.tsx](../../apps/client/src/app/workspace.tsx)）以及宿主拦截 Slash 命令（`/review`、`/explain`、`/triage`，见 [composer.tsx](../../apps/client/src/pages/chat/composer.tsx) 与 [slash.ts](../../apps/host/src/conversations/slash.ts)）严格受 `hello.ops` 中的 `plugins.invokeAction` / `plugins.runSlash` 以及主机 `plugins` 状态目标的 `actions` 节门控（详见 [ADR-0011](../adr/0011-host-plugin-platform-and-review-suite.md)）。连接未声明上述操作的旧主机或停用对应插件时，所有槽位、行间审查卡与分层切换自动隐藏并零报错退回原有体验。验证见[宿主插件三期套件测试](../../apps/host/test/host-plugins-suite.test.ts)与[客户端插件槽位与分诊测试](../../apps/client/test/plugin-slots-and-triage.test.tsx)。
 

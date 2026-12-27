@@ -119,6 +119,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 有执行会话时，聊天正文走 `conversations.<id>` 和 `conversations.history`。无执行会话的旧任务保留只读 `timeline`。见[新旧订阅对照及翻页回归](../../apps/host/test/task-runs.test.ts)和[重连回归](../../packages/client-contracts/test/wire.test.ts)。
 
+在含两轮执行和 48 条长评论的同库测试中，`tasks.<id>` 的首屏 JSON 从 312,068 字节降至 5,151 字节。执行会话另传 262,724 字节，首屏 40 条，向前翻页再读 12 条，序号连续。该测量只覆盖这两个订阅目标。
+
 [工作区](../../apps/client/src/app/workspace.tsx)把当前聊天宽度和对话索引设置传给 `ChatColumn`。[任务详情](../../apps/client/src/pages/tasks/task-detail.tsx)的主会话、临时会话和[子智能体记录](../../apps/client/src/pages/chat/center-subagent-tab.tsx)都从这里读取[阅读栏布局](../DESIGN.md#2-视觉主题)。调整外观后，已打开的任务也随之调整。任务页头、任务总览和文件面板不受影响。见[任务打开期间的宽度切换测试](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 `task_run` 拥有排队与启动前状态，`message` 表只持久化真实因果顺序的消息，不再在 `run_queued` 时提前写入 `queued` 回复行。[任务对话](../../apps/host/src/tasks/conversation.ts)在完成初始提示与记忆装配（并在进入串行队列后合并等待期间新到达的开工前输入）后，同步调用 [TaskChats.reserveReply](../../apps/host/src/tasks/chats.ts) 在时间线末尾创建执行者回复行，由 [Engine.turn](../../apps/host/src/conversations/engine.ts) 转为 `working` 并注册 `work.active` 后再触发 `run_started`，避免推送未就绪的中间帧，并确保开工前到达的所有消息（Leader `record` / `steer` / `queue`、用户消息、跨 Worker 留言和系统提示）在持久化 `seq` 上严格早于执行回复。SSH 重连复挂（`resume`）时复用已有进行中的回复行；在 `queued`/`starting` 阶段即失败或被带原因中断时，[TaskChats.runEvent](../../apps/host/src/tasks/chats.ts)在清空待处理输入前于末尾补写终态回复行并保留 `inputIds`，静默撤回不留空行。排队与启动中的成员状态由 [TaskSchedule.pendingMemberStatus](../../apps/host/src/tasks/schedule.ts) 经 [Views.membersOf](../../apps/host/src/conversations/views.ts) 投影，重试幂等、并发写入守卫与无 `messageId` 停止由 [ConversationSchedule](../../apps/host/src/conversations/execution.ts) 协同 `task_run` 完成。
@@ -149,7 +151,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## LayerFS 工作空间
 
-客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。除[安装任务](#layerfs-安装任务)外，`local` 仍在项目目录工作。已有 Git worktree 原地复用。
+客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。除[安装任务](#layerfs-安装会话与兼容安装任务)外，`local` 仍在项目目录工作。已有 Git worktree 原地复用。
 
 - [系统检查](../../packages/reposcan/src/layerfs/checks.ts)由任务分配和安装引导共用。引导通过 [layerGuide](../../packages/reposcan/src/layerfs/install.ts) 额外识别执行机的发行版、FUSE 设备和工具。第一次查看时按最近的已有父目录检查磁盘，不创建任务目录、下载安装包或试挂载。
 - 选择引擎见 [layerfs/cli.ts](../../packages/reposcan/src/layerfs/cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值禁用 CLI，连已有 LayerFS 任务也无法打开。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。

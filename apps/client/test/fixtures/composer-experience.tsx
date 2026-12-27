@@ -318,9 +318,7 @@ function Fixture() {
                 group
                 commandsEnabled
                 agentPicker={{ kind: "chat" }}
-                canAttach
-                phone={layout() === "phone"}
-                tablet={layout() === "tablet"}
+                layout={layout()}
                 writing
                 focus={{ autoFocus: true, deferFocus: Boolean(question()) }}
                 held={held()}

@@ -422,6 +422,22 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     services.env.HOME || undefined,
     services.env,
   );
+  function notifySchedule(
+    run: ScheduleRunUpdated["run"],
+    scope: string | undefined,
+  ): void {
+    if (scope === undefined) {
+      return;
+    }
+    for (const client of hostClients()) {
+      if (client.scheduleScope === scope) {
+        notify(client, SCHEDULE_RUN_UPDATED, {
+          run,
+          scope,
+        } satisfies ScheduleRunUpdated);
+      }
+    }
+  }
   const remoteSchedules = createRemoteSchedules({
     root: at.root,
     registry: services.registry,
@@ -430,16 +446,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     log: (event, data) => {
       void log("schedules", event, data);
     },
-    onRunUpdated: (run, scope) => {
-      if (scope === undefined) return;
-      for (const client of hostClients()) {
-        if (client.scheduleScope === scope)
-          notify(client, SCHEDULE_RUN_UPDATED, {
-            run,
-            scope,
-          } satisfies ScheduleRunUpdated);
-      }
-    },
+    onRunStarted: notifySchedule,
+    onRunUpdated: notifySchedule,
   });
   await remoteSchedules.init();
   const entries = new Map<string, Entry>();

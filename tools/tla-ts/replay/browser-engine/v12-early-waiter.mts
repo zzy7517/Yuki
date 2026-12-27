@@ -67,7 +67,7 @@ async function a_staleLoadEvent(): Promise<void> {
   console.log("mainFrameId =", tab.mainFrameId());
 
   const nav = settled(
-    tab.navigate("https://new.test/page", { timeoutMs: 3000 }),
+    tab.navigate("https://new.test/page", { timeoutMs: 200 }),
   );
   await settle(200); // Page.navigate replied; the waiter is the only thing keeping navigate() pending
   console.log(
@@ -76,13 +76,22 @@ async function a_staleLoadEvent(): Promise<void> {
     "| navigate() still pending",
   );
   server.emitEvent("Page.loadEventFired", {}, "sess-tab"); // left over from the previous document
-  const outcome = await nav;
-  console.log(
-    "after the stale loadEventFired: navigate()",
-    outcome[0],
-    "after 0ms (timeout 3000ms) ->",
-    outcome[1],
-  );
+  const early = await Promise.race([nav, settle(200)]);
+  if (early) {
+    console.log(
+      "after the stale loadEventFired: navigate()",
+      early[0],
+      "after 0ms ->",
+      early[1],
+    );
+  } else {
+    server.emitEvent(
+      "Page.lifecycleEvent",
+      { name: "load", ...newDocumentPending() },
+      "sess-tab",
+    );
+    console.log("waited for the new loader:", ...(await nav));
+  }
   session.dispose();
   conn.close();
 }
@@ -118,7 +127,7 @@ async function c_staleFrameStoppedSameFrame(): Promise<void> {
   server.onCommand("Page.navigate", newDocumentPending);
   const { conn, session, tab } = await makeTab(server);
   const nav = settled(
-    tab.navigate("https://new.test/page", { timeoutMs: 3000 }),
+    tab.navigate("https://new.test/page", { timeoutMs: 200 }),
   );
   await settle(200);
   server.emitEvent(
@@ -141,7 +150,7 @@ async function d_childFrameWhenMainFrameUnknown(): Promise<void> {
   const { conn, session, tab } = await makeTab(server);
   console.log("mainFrameId =", tab.mainFrameId());
   const nav = settled(
-    tab.navigate("https://new.test/page", { timeoutMs: 3000 }),
+    tab.navigate("https://new.test/page", { timeoutMs: 200 }),
   );
   await settle(200);
   server.emitEvent(

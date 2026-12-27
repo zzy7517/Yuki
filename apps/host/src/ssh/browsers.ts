@@ -250,8 +250,7 @@ export function translateRemoteBrowserError(
 
 interface AttachedSshNodeEntry {
   readonly program: SshBrowserProgram;
-  readonly label: string;
-  readonly aliasSignature: string;
+  readonly names: { label: string; aliases: string[] };
   readonly unregister: () => void;
 }
 
@@ -312,24 +311,25 @@ export function attachSshBrowserNodes(
     const view = hosts.machineView(record);
     const label = view.name;
     const aliases = sshHostAliasesOf(record, label);
-    const aliasSignature = aliases.join("\u0000");
     const existing = attached.get(machineId);
-    if (
-      existing !== undefined &&
-      existing.program === program &&
-      existing.label === label &&
-      existing.aliasSignature === aliasSignature
-    ) {
+    if (existing?.program === program) {
+      existing.names.label = label;
+      existing.names.aliases = aliases;
       return;
     }
     if (existing !== undefined) {
       detachMachine(machineId);
     }
 
+    const names = { label, aliases };
     const rpcClient: SshBrowserRpcClient = {
       machineId,
-      label,
-      aliases,
+      get label() {
+        return names.label;
+      },
+      get aliases() {
+        return names.aliases;
+      },
       platform: program.hello.platform,
       arch: program.hello.arch,
       isOnline: (): boolean =>
@@ -342,7 +342,7 @@ export function attachSshBrowserNodes(
         if (disposed || hosts.program(machineId) !== program) {
           throw new Refusal(
             "browser_unavailable",
-            `SSH browser node "${label}" is offline`,
+            `SSH browser node "${names.label}" is offline`,
             { machineId },
           );
         }
@@ -371,8 +371,7 @@ export function attachSshBrowserNodes(
     const unregister = target.registerSshNode(rpcClient);
     attached.set(machineId, {
       program,
-      label,
-      aliasSignature,
+      names,
       unregister,
     });
   };

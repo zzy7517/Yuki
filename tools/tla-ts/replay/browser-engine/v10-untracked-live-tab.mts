@@ -50,6 +50,10 @@ async function main(): Promise<void> {
         fetchImpl,
         socketFactory: async () => {
           const server = makeMockServer();
+          server.onCommand("Page.navigate", (call) => {
+            server.emitEvent("Page.loadEventFired", {}, call.sessionId);
+            return { frameId: "main" };
+          });
           if (isFirst) {
             server.onCommand("Target.closeTarget", async (call) => {
               if (call.params?.targetId === "tgt_1") {
@@ -151,7 +155,7 @@ async function main(): Promise<void> {
       actor: "agent",
       command: { kind: "navigate", url: "https://example.test/" },
     });
-    console.log("   command(t2): resolved (unexpected)");
+    console.log("   command(t2): resolved");
   } catch (error: unknown) {
     console.log("   command(t2) ->", describeError(error));
   }

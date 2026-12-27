@@ -60,6 +60,7 @@ export interface RemoteSchedulesOptions {
   readonly maxConcurrentRuns?: number;
   readonly statCwd?: (path: string) => Promise<{ isDirectory(): boolean }>;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
+  readonly onRunStarted?: RemoteSchedulesOptions["onRunUpdated"];
   readonly onRunUpdated: (
     run: RemoteScheduleRun,
     scope: string | undefined,
@@ -229,7 +230,7 @@ class ScheduleStore {
   constructor(
     private readonly options: Pick<
       RemoteSchedulesOptions,
-      "root" | "log" | "onRunUpdated"
+      "root" | "log" | "onRunUpdated" | "onRunStarted"
     >,
     private readonly now: () => number,
     private readonly claims: ReadonlyMap<string, AbortController>,
@@ -653,6 +654,7 @@ class ScheduleStore {
       scheduleStatus: claimedSpec.status,
       runCount: spec.runCount,
     };
+    const scope = this.#owners.get(scheduleId);
     this.#pendingRuns.set(runId, runningRun);
     try {
       await this.#persist();
@@ -667,6 +669,7 @@ class ScheduleStore {
       throw error;
     }
 
+    this.options.onRunStarted?.(runningRun, scope);
     return runningRun;
   }
 

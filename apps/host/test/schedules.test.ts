@@ -40,6 +40,11 @@ import { HostSchedules, type LocalScheduleRunner } from "../src/schedules";
 import { Settings } from "../src/settings";
 import { SshHosts } from "../src/ssh/hosts";
 import { Store } from "../src/store";
+import {
+  projectHasWork,
+  agentHasWork,
+  profileHasWork,
+} from "../src/work-in-flight";
 import { TaskInbox } from "../src/tasks/inbox";
 import { section, until } from "./client";
 import { CLAUDE, World, registryOf, runtimeOf } from "./world";
@@ -1385,9 +1390,21 @@ describe("host schedules", () => {
         return { synced: true, deleted: true };
       },
     };
+    let notify:
+      | ((method: string, params: Record<string, unknown>) => void)
+      | undefined = undefined;
     const connection = {
       online: true,
-      list: () => [],
+      list: () => [{ machineId }],
+      watch(_machine: string, handler: NonNullable<typeof notify>) {
+        notify = handler;
+        return () => {
+          notify = undefined;
+        };
+      },
+      update(run: RemoteScheduleRun, scope: string): void {
+        notify?.("schedules.runUpdated", { run, scope });
+      },
       onChange: () => () => undefined,
       program: () => (connection.online ? program : null),
     };
@@ -1540,6 +1557,68 @@ describe("host schedules", () => {
       });
       expect(calls.at(-1)?.method).toBe("schedules.runNow");
       expect(h.schedules.listRuns(id)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("protects verified SSH work until completion without acknowledging or importing a running receipt", async () => {
+    const { h, project, id, machineId, runs, calls, connection, foreign } =
+      remoteSchedule("bound");
+    try {
+      const agent = { id: "remote-worker" };
+      h.store.run(
+        "INSERT INTO runtime_profile(id, machine_id, runtime, label, created_at, updated_at) VALUES ('account', ?, 'claude', 'Work', 1, 1)",
+        machineId,
+      );
+      h.store.run(
+        "INSERT INTO agent(id, machine_id, name, runtime, profile_id, created_at, updated_at) VALUES (?, ?, 'Remote', 'claude', 'account', 1, 1)",
+        agent.id,
+        machineId,
+      );
+      const directory = project.directories[0];
+      if (directory === undefined) {
+        throw new Error("missing test directory");
+      }
+      const scope = `${h.primary.id}:${machineId}`;
+      const run: RemoteScheduleRun = {
+        ...remoteReceipt("active", id, 20),
+        status: "running",
+        finishedAt: null,
+        output: null,
+        definition: {
+          ...foreign,
+          cwd: directory.path,
+          owner: {
+            projectId: project.id,
+            directoryId: directory.id,
+            agentId: agent.id,
+          },
+        },
+      };
+      connection.update(run, "another-host");
+      expect(projectHasWork(h.store, project.id)).toBe(false);
+      runs.push(run);
+      await h.schedules.syncMachine(machineId);
+      expect(projectHasWork(h.store, project.id)).toBe(true);
+      expect(agentHasWork(h.store, agent.id)).toBe(true);
+      expect(agentHasWork(h.store, h.agent.id)).toBe(false);
+      expect(profileHasWork(h.store, "account")).toBe(true);
+      expect(h.schedules.listRuns(id)).toEqual([]);
+      expect(calls.filter((call) => "ackRunIds" in call.params)).toEqual([]);
+      connection.online = false;
+      expect(projectHasWork(h.store, project.id)).toBe(false);
+      connection.online = true;
+      connection.update({ ...run, status: "succeeded", finishedAt: 21 }, scope);
+      expect(h.schedules.listRuns(id)).toHaveLength(1);
+      expect(projectHasWork(h.store, project.id)).toBe(false);
+      // A delayed start cannot resurrect a completed run.
+      connection.update(run, scope);
+      expect(agentHasWork(h.store, agent.id)).toBe(false);
+      connection.update({ ...run, id: "next" }, scope);
+      expect(agentHasWork(h.store, agent.id)).toBe(true);
+      h.schedules.stop();
+      expect(agentHasWork(h.store, agent.id)).toBe(false);
     } finally {
       h.close();
     }

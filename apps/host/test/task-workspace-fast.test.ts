@@ -158,6 +158,20 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     });
   }
 
+  it.skipIf(process.platform === "win32")(
+    "counts untracked names containing separators like the aggregated reader",
+    async () => {
+      writeFileSync(join(work, "draft"), "one\n");
+      writeFileSync(join(work, "draft:two"), "first\nsecond");
+      writeFileSync(join(work, "line\nbreak"), "line\n");
+      writeFileSync(join(work, "empty"), "");
+      writeFileSync(join(work, "image"), Buffer.from([1, 0, 2]));
+      const expected = await makePanel(makeMachine()).status("t1");
+      const actual = await legacyPanel().status("t1");
+      expect(actual.changes).toEqual(expected.changes);
+    },
+  );
+
   it.each(["aggregated", "legacy"])(
     "reads listed untracked files in %s diffs even when git status hides them",
     async (mode) => {

@@ -241,9 +241,13 @@ class RichFakeCdpServer {
         reply({ frameId: "frame-main", loaderId: "loader-1" });
         socket.deliver(
           JSON.stringify({
-            method: "Page.loadEventFired",
+            method: "Page.lifecycleEvent",
             sessionId: req.sessionId,
-            params: { timestamp: Date.now() / 1000 },
+            params: {
+              name: "load",
+              frameId: "frame-main",
+              loaderId: "loader-1",
+            },
           }),
         );
         return;

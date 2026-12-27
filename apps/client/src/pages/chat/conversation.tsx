@@ -93,7 +93,11 @@ import { isActiveRunStatus } from "@yuki/client-contracts";
 import { flashQuestion, questionStripMaxHeight } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
-import { Composer, type AddressableAgent } from "./composer";
+import {
+  Composer,
+  type ComposerBlock,
+  type AddressableAgent,
+} from "./composer";
 import { ReadOnlySubagentsBar } from "./composer-session-details";
 import { PhoneConversationInfo, PhoneSession } from "./conversation-info";
 import {
@@ -391,6 +395,37 @@ export function Conversation(props: {
     summary()?.name ??
     draftSummary()?.name ??
     (props.captain ? "Captain" : "Chat");
+  function composerBlock(): ComposerBlock | undefined {
+    if (archived()) {
+      return {
+        reason: "archived",
+        resolve: () => {
+          void host.action(async () => {
+            await host.optimistic(props.id, { archived: false }, async () => {
+              await host.call("conversations", "update", {
+                conversationId: props.id,
+                archived: false,
+              });
+            });
+          });
+        },
+      };
+    }
+    // Older hosts require a member before a chat can receive a message.
+    if (
+      (info() ?? summary()) !== undefined &&
+      members().length === 0 &&
+      !hasProjectChats(host)
+    ) {
+      return {
+        reason: "empty",
+        resolve: () => {
+          invite.set(true);
+        },
+      };
+    }
+    return undefined;
+  }
   const group = () => capabilities().group;
   const project = () =>
     host
@@ -405,11 +440,13 @@ export function Conversation(props: {
   const agentPicker = computed((): AgentPicker | undefined => {
     if (props.access?.kind === "task") {
       const taskProject = project();
-      if (
-        taskProject?.kind === "project" &&
-        host.can("conversations.switchTaskAgent")
-      )
-        return { kind: "task", project: taskProject };
+      return {
+        kind: "task",
+        project: taskProject,
+        allowSwitch:
+          taskProject?.kind === "project" &&
+          host.can("conversations.switchTaskAgent"),
+      };
     }
     if (props.access?.kind === "temp") {
       // Prompt shortcuts still need the pinned machine when switching is unavailable.
@@ -1598,33 +1635,10 @@ export function Conversation(props: {
                   projectId={
                     project()?.kind === "agent_home" ? undefined : project()?.id
                   }
-                  blocked={
-                    archived()
-                      ? "archived"
-                      : (info() || summary()) &&
-                          !members().length &&
-                          // A project's chat on this host has no members to add: anyone on its
-                          // machine can be named, without having taken part.
-                          !hasProjectChats(host)
-                        ? "empty"
-                        : undefined
-                  }
-                  onResolveBlock={() => {
-                    if (archived())
-                      void host.action(() =>
-                        host.optimistic(props.id, { archived: false }, () =>
-                          host.call("conversations", "update", {
-                            conversationId: props.id,
-                            archived: false,
-                          }),
-                        ),
-                      );
-                    else invite.set(true);
-                  }}
+                  blocked={composerBlock()}
                   writing={runningReplies()}
                   latest={timeline()?.messages.at(-1)}
-                  phone={phone()}
-                  tablet={props.layout === "tablet"}
+                  layout={props.layout}
                   held={timeline()?.held ?? []}
                   kind={
                     info()?.kind ??

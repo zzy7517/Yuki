@@ -455,12 +455,37 @@ export class UsageLedger {
     return totalAcc.toConversationUsage(conversationId, members);
   }
 
+  /** Include only matches for models the ranking can display in this snapshot. */
+  #pricesFor(hourly: readonly UsageHourBucket[]): CustomModelPrice[] {
+    const prices = this.customPrices();
+    if (prices.length === 0) {
+      return prices;
+    }
+    for (const price of prices) {
+      price.appliesTo = [];
+    }
+    const seen = new Set<string>();
+    for (const { provider, model } of hourly) {
+      const key = `${provider}\u0000${model}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const index = this.#pricing.customPriceIndex(provider, model);
+      if (index !== undefined) {
+        prices[index]?.appliesTo?.push({ provider, model });
+      }
+    }
+    return prices;
+  }
+
   /** Publish the `usage` target and actions on `wire`. Returns a teardown function. */
   register(wire: Wire, options?: { timer?: boolean | undefined }): () => void {
     const offs: Array<() => void> = [
       publish(wire, "usage", () => {
         const now = this.#now();
         const hourlyRows = this.#rowsSince(now - HOURLY_WINDOW_MS);
+        const hourly = this.#hourly(hourlyRows);
         const cutoff = now - WINDOW_MS["30d"];
         const recent = hourlyRows.filter((row) => row.at >= cutoff);
         return {
@@ -469,9 +494,9 @@ export class UsageLedger {
           providers: () => this.#providers(recent, now),
           models: () => this.#models(recent),
           routines: () => this.routines(),
-          hourly: () => this.#hourly(hourlyRows),
+          hourly: () => hourly,
           since: () => this.since(),
-          customPrices: () => this.customPrices(),
+          customPrices: () => this.#pricesFor(hourly),
           pricing: () => this.pricingStatus(),
         };
       }),

@@ -17,9 +17,15 @@ import {
   type MessageView,
   type TimelineSection,
 } from "@yuki/client-contracts";
-import type { Projects } from "../projects";
-import { describeConversation, leaderOf } from "./scope";
-import type { Conversations, ConversationRecord, Timeline } from "./store";
+import { describeConversation, leaderOf, type WorkspaceSource } from "./scope";
+import type {
+  Conversations,
+  ConversationRecord,
+  Timeline,
+  MemberActivity,
+  ParticipantRecord,
+  TimelineDigest,
+} from "./store";
 
 const PAGE_SIZE = 40;
 const PAGE_BYTES = 512 * 1024;
@@ -80,8 +86,6 @@ export interface WorkspaceTaskMeta {
 interface ViewDeps {
   conversations: Conversations;
   timeline: Timeline;
-  /** The project each chat is in: what kind of chat it is, and who answers in it. */
-  projects: Pick<Projects, "get">;
   /** What can be done in a chat, as the engine decides it. */
   abilities: (conversation: ConversationRecord) => ChatAbilities;
   /** Batch task metadata lookup for `summaries()` to avoid per-row queries. */
@@ -105,7 +109,6 @@ interface ViewDeps {
 export class Views {
   readonly #conversations: Conversations;
   readonly #timeline: Timeline;
-  readonly #projects: Pick<Projects, "get">;
   readonly #abilities: ViewDeps["abilities"];
   readonly #workspaceTasks: ViewDeps["workspaceTasks"];
   readonly #pendingMemberStatus: ViewDeps["pendingMemberStatus"];
@@ -114,7 +117,6 @@ export class Views {
   constructor(deps: ViewDeps) {
     this.#conversations = deps.conversations;
     this.#timeline = deps.timeline;
-    this.#projects = deps.projects;
     this.#abilities = deps.abilities;
     this.#workspaceTasks = deps.workspaceTasks;
     this.#pendingMemberStatus = deps.pendingMemberStatus;
@@ -122,17 +124,17 @@ export class Views {
   }
 
   #workspaceTaskOf(
-    conversation: ConversationRecord,
+    workspace: WorkspaceSource,
     batch?: ReadonlyMap<string, WorkspaceTaskMeta>,
   ): ConversationWorkspaceTask | undefined {
-    const project = this.#projects.get(conversation.projectId);
-    const policy = describeConversation(conversation, project);
-    if (policy.workspace.kind !== "task_workspace") return undefined;
-    const { taskId, directoryId } = policy.workspace;
+    if (workspace.kind !== "task_workspace") {
+      return undefined;
+    }
+    const { taskId, directoryId } = workspace;
     const meta = (batch ?? this.#workspaceTasks?.([taskId]))?.get(taskId);
     return {
       taskId,
-      directoryId: directoryId ?? conversation.directoryIds[0] ?? "",
+      directoryId: directoryId ?? "",
       number: meta?.number ?? 0,
       title: meta?.title ?? "",
       archived: meta?.archived ?? false,
@@ -158,11 +160,11 @@ export class Views {
     | "stewardId"
     | "busy"
   > {
-    const project = this.#projects.get(conversation.projectId);
-    const policy = describeConversation(conversation, project);
+    // Persisted chats and drafts already carry their scope. Placement needs no project details.
+    const policy = describeConversation(conversation);
     const inProject = policy.scope === "project";
-    const leaderId = leaderOf(conversation, project);
-    const workspaceTask = this.#workspaceTaskOf(conversation, batch);
+    const leaderId = leaderOf(conversation);
+    const workspaceTask = this.#workspaceTaskOf(policy.workspace, batch);
     return {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
       ...(policy.scope === "task" ? {} : { type: policy.scope }),
@@ -187,10 +189,20 @@ export class Views {
 
   /** Where each member stands: its session, how far it has been shown, and what it has in flight. */
   membersOf(conversationId: string): MemberView[] {
-    const conversation = this.#conversations.get(conversationId);
-    const activity = this.#timeline.memberActivity(conversationId);
-    return this.#conversations.participants(conversationId).map((member) => {
-      const live = activity.get(member.agentId);
+    return this.#members(
+      this.#conversations.get(conversationId),
+      this.#conversations.participants(conversationId),
+      this.#timeline.memberActivity(conversationId),
+    );
+  }
+
+  #members(
+    conversation: ConversationRecord | undefined,
+    participants: readonly ParticipantRecord[],
+    activity: MemberActivity | undefined,
+  ): MemberView[] {
+    return participants.map((member) => {
+      const live = activity?.get(member.agentId);
       const status =
         live?.status ??
         (conversation
@@ -210,6 +222,13 @@ export class Views {
   /** What the list shows about every conversation. */
   summaries(archived = false): ConversationSummary[] {
     const rows = this.#conversations.list(archived);
+    if (rows.length === 0) {
+      return [];
+    }
+    const ids = rows.map((row) => row.id);
+    const participants = this.#conversations.participantsByConversation(ids);
+    const activities = this.#timeline.memberActivities(ids);
+    const digests = this.#timeline.digests(rows);
     const taskIds = [
       ...new Set(
         rows
@@ -221,14 +240,42 @@ export class Views {
       taskIds.length > 0 && this.#workspaceTasks !== undefined
         ? this.#workspaceTasks(taskIds)
         : undefined;
-    return rows.map((conversation) => this.summary(conversation, batch));
+    return rows.map((chat) => {
+      const digest = digests.get(chat.id);
+      if (digest === undefined) {
+        throw new Error(`Missing timeline digest for ${chat.id}`);
+      }
+      return this.#summary(
+        chat,
+        digest,
+        this.#members(
+          chat,
+          participants.get(chat.id) ?? [],
+          activities.get(chat.id),
+        ),
+        batch,
+      );
+    });
   }
 
-  summary(
+  summary(conversation: ConversationRecord): ConversationSummary {
+    return this.#summary(
+      conversation,
+      this.#timeline.digest(conversation.id, conversation.readSeq),
+      this.#members(
+        conversation,
+        this.#conversations.participants(conversation.id),
+        this.#timeline.memberActivity(conversation.id),
+      ),
+    );
+  }
+
+  #summary(
     conversation: ConversationRecord,
+    digest: TimelineDigest,
+    participants: MemberView[],
     batch?: ReadonlyMap<string, WorkspaceTaskMeta>,
   ): ConversationSummary {
-    const digest = this.#timeline.digest(conversation.id, conversation.readSeq);
     return {
       id: conversation.id,
       projectId: conversation.projectId,
@@ -244,7 +291,7 @@ export class Views {
         ? {}
         : { archivedAt: conversation.archivedAt }),
       ...this.#placement(conversation, batch),
-      participants: this.membersOf(conversation.id),
+      participants,
       lastSeq: conversation.lastSeq,
       readSeq: conversation.readSeq,
       unread: digest.unread,

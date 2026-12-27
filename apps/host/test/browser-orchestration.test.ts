@@ -196,9 +196,13 @@ class FakeCdpServer {
         reply({ frameId: "main-frame", loaderId: "loader-1" });
         socket.deliver(
           JSON.stringify({
-            method: "Page.loadEventFired",
+            method: "Page.lifecycleEvent",
             sessionId: req.sessionId,
-            params: { timestamp: Date.now() / 1000 },
+            params: {
+              name: "load",
+              frameId: "main-frame",
+              loaderId: "loader-1",
+            },
           }),
         );
         return;
@@ -455,6 +459,40 @@ afterEach(async () => {
 });
 
 describe("TaskBrowsers workspace isolation and policy validation", () => {
+  it.each([{ maxTabsPerScope: 1 }, { maxTotalTabs: 1 }])(
+    "reserves a slot before opening on the node (%j)",
+    async (limits) => {
+      const h = createHarness({ limits });
+      cleanups.push(h.cleanup);
+      const node = h.browsers.registry.get("host:primary-1");
+      if (node === undefined) {
+        throw new Error("Missing local node");
+      }
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const open = node.open.bind(node);
+      const calls = vi
+        .spyOn(node, "open")
+        .mockImplementationOnce(async (params) => {
+          entered.resolve();
+          await gate.promise;
+          return open(params);
+        });
+      const first = h.browsers.open("task-a", undefined);
+      await entered.promise;
+      const second = h.browsers.open(
+        "maxTotalTabs" in limits ? "task-b" : "task-a",
+        undefined,
+      );
+      const result = expect(second).rejects.toMatchObject({
+        problem: { code: "browser_limit_reached" },
+      });
+      gate.resolve();
+      await Promise.all([first, result]);
+      expect(calls).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("isolates tabs by workspace scope and refuses every cross-workspace operation", async () => {
     const h = createHarness();
     cleanups.push(h.cleanup);
@@ -646,6 +684,13 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
     expect(opened.browser.nodeKind).toBe("ssh");
     expect(opened.browser.browserId).toBe("ssh-br-1");
 
+    await expect(h.browsers.open("task-ssh", undefined)).rejects.toMatchObject({
+      problem: { code: "browser_policy_denied" },
+    });
+    expect(sshCalls.splice(1)).toEqual(["browser.open", "browser.close"]);
+    const remaining = await h.browsers.list("task-ssh", undefined);
+    expect(remaining.browsers).toHaveLength(1);
+
     h.wire.subscribe(10, browserEventTarget("ssh-br-1"));
     await h.browsers.attach("task-ssh", undefined, {
       browserId: "ssh-br-1",
@@ -710,6 +755,20 @@ describe("BrowserNodeRegistry 3-node routing (host, ssh, client)", () => {
     expect(reg.nodeId).toBe("client-mac-home");
     expect(reg.commandTarget).toBe(browserHostCommandTarget("client-mac-home"));
     expect(reg.ackWindow).toBe(BROWSER_STREAM_ACK_WINDOW);
+
+    // A desktop display name cannot act as a machine alias after SSH disconnects.
+    const binding = {
+      scope: "test",
+      machineId: "primary-1",
+      local: true,
+      path: h.tempDir,
+    };
+    expect(() =>
+      h.browsers.registry.resolveFor(binding, "MacBook Pro (Client)"),
+    ).toThrow(/Unknown browser node/u);
+    expect(h.browsers.registry.resolveFor(binding, reg.nodeId).nodeId).toBe(
+      reg.nodeId,
+    );
 
     // Another socket cannot hijack or unregister this client node.
     expect(() =>

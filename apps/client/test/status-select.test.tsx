@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 
 // The task panel and the task page change a task's status with one component: the trigger opens
 // "Change status", the seven with a hint under each, and a choice goes to the host.
@@ -24,6 +25,18 @@ async function openOn(surface: string, width: number) {
   await app.waitFor(trigger);
   return app;
 }
+
+test("a newer status wins immediately once this section echoed the edit", async () => {
+  const app = await openOn("concurrent", 1440);
+  await app.press(trigger);
+  await app.press("label:In review");
+  await app.press("text:Update elsewhere");
+  expect(app.texts()).toContain("In review");
+  await app.press("text:Answer");
+  await app.waitUntil(() => app.enabled(trigger));
+  await app.press("text:Update elsewhere");
+  expect(app.texts()).toContain("Blocked");
+});
 
 for (const [surface, width] of surfaces) {
   test(`${surface} at ${width}px: a choice is sent, the trigger waits for the host, then shows it`, async () => {

@@ -211,7 +211,7 @@ export function createComposerOutboxController(options: {
   kind: () => string;
   group: () => boolean;
   leader: () => string | null | undefined;
-  agentPicker: () => AgentPicker["kind"] | undefined;
+  recipientKind: () => AgentPicker["kind"] | undefined;
   members: () => readonly MemberView[];
   addressableIds: () => readonly string[];
   mentionRefs: () => { id: string; label: string }[];
@@ -232,7 +232,6 @@ export function createComposerOutboxController(options: {
   artifactsList: ArtifactsList;
   controlGoal: (command: string) => boolean;
   onResetContext?: () => (() => Promise<boolean>) | undefined;
-  onSent?: () => ((conversationId: string) => void) | undefined;
 }) {
   const { host, store, origin, conversationId } = options;
   const outgoing = () => store.outgoing();
@@ -428,10 +427,8 @@ export function createComposerOutboxController(options: {
     return () => clearInterval(timer);
   });
 
-  const flush = () =>
-    void drainOutbox(store, host, origin, conversationId, (answer) =>
-      options.onSent?.()?.(answer.message.conversationId),
-    );
+  const flush = (): void =>
+    void drainOutbox(store, host, origin, conversationId);
 
   const queuing = computed(() =>
     deliveries({
@@ -533,10 +530,12 @@ export function createComposerOutboxController(options: {
     const sent = options.out.read();
     const slash =
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
-    const isTaskChat = options.agentPicker() === "task";
+    const recipient = options.recipientKind();
     const matchedPluginSlash =
       sent.attachments.length === 0
-        ? matchPluginSlash(host, sent.text, { isTaskChat })
+        ? matchPluginSlash(host, sent.text, {
+            isTaskChat: recipient === "task",
+          })
         : undefined;
     if (matchedPluginSlash) {
       options.clearEditorProgrammatically();
@@ -578,7 +577,6 @@ export function createComposerOutboxController(options: {
       sent.text,
       options.artifactsList.items(),
     );
-    const picker = options.agentPicker();
     const leader = options.leader();
     store.edit({
       sticky: options.group() ? targetAtSend.sticky : undefined,
@@ -588,7 +586,10 @@ export function createComposerOutboxController(options: {
           {
             id: crypto.randomUUID(),
             text: sent.text,
-            ...((picker === "project" || picker === "task") && leader
+            ...((recipient === "project" || recipient === "task") &&
+            leader !== undefined &&
+            leader !== null &&
+            leader !== ""
               ? { expectedAgentId: leader }
               : {}),
             blocks: sent.blocks,

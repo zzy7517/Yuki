@@ -114,8 +114,8 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   let lastStatusTarget: BoardTaskStatus | undefined;
   const phone = () => props.layout === "phone";
   const status = signal(false);
-  /** The status a change is on its way to, until the host answers. */
-  const changing = signal<BoardTaskStatus | undefined>(undefined);
+  /** Locks the trigger until the request settles. The displayed value comes from host.optimistic. */
+  const changing = signal(false);
   /** Why the last status change failed, under the status until the menu opens again. */
   const statusError = signal("");
   const executor = () => {
@@ -182,7 +182,9 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
    * the app's error strip too).
    */
   function change(next: BoardTaskStatus) {
-    if (submitting()) return;
+    if (submitting() || changing()) {
+      return;
+    }
     // The current status again changes nothing: no call, as on the web.
     if (next === task()?.status) {
       status.set(false);
@@ -205,7 +207,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   function applyStatus(next: BoardTaskStatus, expectedCancelledIds?: string[]) {
     lastStatusTarget = next;
     statusError.set("");
-    changing.set(next);
+    changing.set(true);
     status.set(false);
 
     void host
@@ -224,7 +226,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         );
       })
       .finally(() => {
-        if (changing() === next) changing.set(undefined);
+        changing.set(false);
       });
   }
   return {

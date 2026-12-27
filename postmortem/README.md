@@ -115,3 +115,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 060  | 2026-12-27 | [卡片折叠偏好与浏览器配置名在首次读取完成前写入覆盖旧记录](060-preferences-hydration-write-race.md)                   | PR #410 (V18/V19) |
 | 061  | 2026-12-27 | [Worker 向 Leader 请示与汇报的系统消息在聊天流中退化为居中裸摊纯文本](061-worker-leader-system-notice-raw-dump.md)    | Task #464         |
 | 062  | 2026-12-27 | [聊天页底部提问卡正文超长时撑满并溢出视口导致选项与输入框被裁切](062-question-strip-overflow-clipping.md)             | Task #466         |
+| 063  | 2026-12-27 | [其他窗口改了负责人或任务状态，本窗口仍显示旧值](063-optimistic-state-masked-updates.md)                              | 本地排查          |
+| 064  | 2026-12-27 | [页签回收误关了仍在使用的页面](064-browser-tab-lifecycle-races.md)                                                    | #354              |
+| 065  | 2026-12-27 | [接管失败后页签仍显示忙碌，SSH 改名会丢页签](065-browser-host-state-races.md)                                         | #354              |
+| 066  | 2026-12-27 | [删除检查漏掉了正在执行的远端计划](066-ssh-schedule-work-visibility.md)                                               | 本地排查          |

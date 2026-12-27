@@ -113,6 +113,8 @@ function Fixture() {
       { type: "thinking", text: "Private task detail." },
     ];
   const requests = signal(0);
+  const review = url.includes("plugin-review");
+  const calls = signal<string[]>([]);
   const offline = url.includes("offline");
   const saved = signal(false);
   const open = signal(!offline);
@@ -172,7 +174,36 @@ function Fixture() {
     host.state.update((s) => ({
       ...s,
       status: "open",
+      ...(review
+        ? {
+            ops: [
+              "conversations.send",
+              "plugins.invokeAction",
+              "plugins.runSlash",
+            ],
+          }
+        : {}),
       targets: {
+        ...(review
+          ? {
+              plugins: {
+                version: 1,
+                revisions: {},
+                sections: {
+                  actions: [
+                    {
+                      id: "yuki.code-review:run",
+                      pluginId: "yuki.code-review",
+                      label: "Review",
+                      slots: ["diff.toolbar"],
+                      slash: "review",
+                      scopes: ["task", "workspace", "diff"],
+                    },
+                  ],
+                },
+              },
+            }
+          : {}),
         agents: {
           version: 1,
           revisions: {},
@@ -278,11 +309,22 @@ function Fixture() {
       },
     }));
   }
-  host.call = async <T,>(
-    target: string,
-    op: string,
-    args?: unknown,
-  ): Promise<T> => {
+  Object.assign(host, {
+    async call(...args: Parameters<typeof reply>): Promise<unknown> {
+      await Promise.resolve();
+      return reply(...args);
+    },
+  });
+  function reply(target: string, op: string, args?: unknown): unknown {
+    if (review && (op === "send" || op === "runSlash")) {
+      calls.update((log) => [
+        ...log,
+        `${target}.${op} ${JSON.stringify(args)}`,
+      ]);
+    }
+    if (review && op === "runSlash") {
+      return { ok: true, kind: "notice" };
+    }
     if (target === "conversations" && op === "history") {
       const { beforeSeq, aroundMessageId, limit, includeProcess } = args as {
         beforeSeq: number;
@@ -315,16 +357,16 @@ function Fixture() {
               },
             },
           ],
-        } as T;
+        };
       }
       return {
         conversationId: chat,
         messages: rows.slice(beforeSeq - 3, beforeSeq - 1),
         hasMore: beforeSeq > 3,
-      } as T;
+      };
     }
-    return undefined as T;
-  };
+    return undefined;
+  }
   if (url.includes("reopen")) {
     // Four individually valid pages can exceed the disk preview budget together.
     for (const message of rows) {
@@ -369,6 +411,9 @@ function Fixture() {
               />
               <Button label="Switch" onPress={() => open.set(!open())} />
             </View>
+            <If when={review}>
+              <Text>{calls().join("\n")}</Text>
+            </If>
             <If when={deferred}>
               <Text>{`Process requests: ${requests()}`}</Text>
             </If>

@@ -330,7 +330,11 @@ export function TaskChatLayout(props: {
                     conversationId={state.task()?.executionConversationId ?? ""}
                     current={state.executor()?.id}
                     members={[]}
-                    picker={{ kind: "task", project: project() }}
+                    picker={{
+                      kind: "task",
+                      project: project(),
+                      allowSwitch: true,
+                    }}
                     modelOverride={state.task()?.modelOverride}
                   />
                 )}
@@ -431,7 +435,7 @@ export function TaskChatLayout(props: {
                       iconOnly
                       tone="ghost"
                       size={actionSize()}
-                      disabled={state.changing() !== undefined}
+                      disabled={state.changing()}
                       onPress={() => state.change("later")}
                     />
                   </If>

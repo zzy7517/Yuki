@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { test } from "./async-test";
+import { expect, open } from "nsh/test";
 import { FIXED_USAGE_NOW } from "./fixtures/usage-settings";
 
 const fixture = "./fixtures/usage-settings.tsx";
@@ -216,6 +217,33 @@ const request = (app: Awaited<ReturnType<typeof open>>, method: string) => {
     .find((item) => item.startsWith(method + " "));
   return JSON.parse(line?.slice(method.length + 1) ?? "null");
 };
+
+test("the model ranking edits the saved price behind a provider alias", async () => {
+  const app = await openUsage({
+    width: 1280,
+    height: 1200,
+    urlScheme: "yuki://fixture/alias-writes",
+  });
+  try {
+    await app.press("label:By model");
+    await app.waitFor("text:claude-opus-5");
+    // One edit action in the ranking and one in the saved price list.
+    expect(app.count("label:Edit price")).toBe(2);
+    await app.press("label:Edit price >> nth=0");
+    await app.press("label:Save price");
+    expect(request(app, "usage.setCustomPrice")).toEqual({
+      provider: "anthropic",
+      model: "Claude-Opus-5",
+      input: 7,
+      output: 12,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheWrite1h: 0,
+    });
+  } finally {
+    app.dispose();
+  }
+});
 
 test("filtered usage writes global prices and only changes the chosen Magpie machine", async () => {
   const app = await openUsage({

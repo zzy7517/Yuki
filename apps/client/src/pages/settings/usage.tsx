@@ -164,10 +164,30 @@ export function UsageSettings(
     return host.agentDisplay(agentId)?.name ?? uiText("taskDeletedAgent");
   };
 
+  // The host knows which catalog aliases and model variants matched a saved price.
+  const matchedPrices = computed(() => {
+    const prices = customPrices();
+    if (!prices.some((price) => price.appliesTo !== undefined)) {
+      return null;
+    }
+    const matches = new Map<string, CustomModelPrice>();
+    for (const price of prices) {
+      for (const { provider, model } of price.appliesTo ?? []) {
+        matches.set(modelFilterKey(provider, model), price);
+      }
+    }
+    return matches;
+  });
+
   const findCustomPrice = (
     provider: string,
     model: string,
   ): CustomModelPrice | undefined => {
+    const matches = matchedPrices();
+    if (matches !== null) {
+      return matches.get(modelFilterKey(provider, model));
+    }
+    // Older hosts only send the saved keys.
     const p = provider.trim().toLowerCase();
     const m = model.trim().toLowerCase();
     return (
