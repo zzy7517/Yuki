@@ -327,8 +327,8 @@ describe("how git is run", () => {
       });
       // Well before the 20 seconds the sleep was given.
       expect(Date.now() - started).toBeLessThan(10_000);
-      await new Promise((done) => {
-        setTimeout(done, 300);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 300);
       });
       expect(alive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
     } finally {

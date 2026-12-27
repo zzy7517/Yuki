@@ -127,7 +127,8 @@ async function startFakeBroker(
     sockets,
     connectionCount: () => connections,
     close: async () => {
-      for (const sock of [...sockets]) {
+      const openSockets = [...sockets];
+      for (const sock of openSockets) {
         sock.destroy();
       }
       await new Promise<void>((resolve) => {
@@ -213,7 +214,8 @@ describe("LocalDaemon reconnect and legacy dedup", () => {
     );
 
     // Drop the initial connection so #bindCurrent schedules reconnect + reattach.
-    for (const sock of [...broker.sockets]) {
+    const openSockets = [...broker.sockets];
+    for (const sock of openSockets) {
       sock.destroy();
     }
 

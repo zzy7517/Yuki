@@ -334,7 +334,7 @@ describe("LeaderRoundBudget unit", () => {
     );
     expect(typeof jsonWithReminder).toBe("object");
     if (typeof jsonWithReminder === "string") {
-      throw new Error("expected object");
+      throw new TypeError("expected object");
     }
     expect(jsonWithReminder.content).toHaveLength(2);
     expect(jsonWithReminder.content[0]).toEqual({
@@ -364,7 +364,7 @@ describe("LeaderRoundBudget unit", () => {
       SIGNAL,
     );
     if (typeof locRes === "string") {
-      throw new Error("expected object");
+      throw new TypeError("expected object");
     }
     expect(locRes.content).toHaveLength(2);
     expect(locRes.content[0]).toEqual(structuredJson.content[0]);

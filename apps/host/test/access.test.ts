@@ -256,11 +256,13 @@ describe("the host's port, as a stranger and as someone let in", () => {
       const version = await fetch(`${url}/version`, {
         headers: { authorization: `Bearer ${token}` },
       });
-      expect(await version.json()).toEqual({
+      const info: unknown = await version.json();
+      const versionText: unknown = expect.any(String);
+      const checkoutCommit: unknown = expect.stringMatching(/^[0-9a-f]{40}$/u);
+      expect(info).toEqual({
         name: "yuki",
-        version: expect.any(String),
-        // The commit of the checkout this host runs from (the tests run in the working tree).
-        commit: expect.stringMatching(/^[0-9a-f]{40}$/u),
+        version: versionText,
+        commit: checkoutCommit,
       });
 
       // A socket with no token is refused before it is opened.

@@ -189,7 +189,7 @@ it("bounds switch history, omits private tool details, and honors a clear by the
   expect(text).not.toMatch(/secret|hidden|omitted/u);
   const long = projectHandoff(
     [
-      row({ id: "a", seq: 1, text: `start${"a".repeat(120000)}end` }),
+      row({ id: "a", seq: 1, text: `start${"a".repeat(120_000)}end` }),
       row({
         id: "b",
         seq: 2,

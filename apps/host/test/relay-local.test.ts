@@ -73,8 +73,8 @@ async function waitUntil(
     if (check()) {
       return;
     }
-    await new Promise((r) => {
-      setTimeout(r, 20);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
     });
   }
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
@@ -316,8 +316,8 @@ describe("RelayBridge built-in on-demand local relay", () => {
       100,
     ).catch(() => {});
     // Confirm the server actually stopped listening.
-    await new Promise((r) => {
-      setTimeout(r, 80);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 80);
     });
     await expect(
       fetch(`http://127.0.0.1:${port}/up`, {

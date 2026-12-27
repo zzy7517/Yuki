@@ -696,7 +696,9 @@ describe("OAuth concurrency and lifecycle safety", () => {
         );
       }
       if (url.endsWith("/token") && handlers.token !== undefined) {
-        return handlers.token(new URLSearchParams(String(init?.body)));
+        return handlers.token(
+          new URLSearchParams(await new Response(init?.body).text()),
+        );
       }
       return new Response("missing", { status: 404 });
     };

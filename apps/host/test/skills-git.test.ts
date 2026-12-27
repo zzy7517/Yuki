@@ -230,12 +230,12 @@ describe("an address", () => {
       "file::/x",
       "git::x",
     ]) {
-      expect(why(address), address).toMatchObject({
-        code: "gitAddress",
-        params: {
-          detail: expect.stringMatching(/transports?|runs a command/u),
-        },
-      });
+      const problem = why(address);
+      expect(problem, address).toMatchObject({ code: "gitAddress" });
+      expect(problem, address).toHaveProperty(
+        "params.detail",
+        expect.stringMatching(/transports?|runs a command/u),
+      );
     }
     // A password, in either way of writing one.
     for (const address of [
@@ -382,9 +382,12 @@ describe("a skill fetched from git", () => {
             code: "noSkill",
             params: {
               path: `${local(repo)}/skills`,
-              detail: expect.stringMatching(/\bone\b.*\btwo\/deep\b/u),
             },
           });
+          expect(inside).toHaveProperty(
+            "params.detail",
+            expect.stringMatching(/\bone\b.*\btwo\/deep\b/u),
+          );
           const none = await refused(
             client.call("add", { source: "git", url: "owner/collection" }),
           );
@@ -392,9 +395,12 @@ describe("a skill fetched from git", () => {
             code: "noSkill",
             params: {
               path: "owner/collection",
-              detail: expect.stringMatching(/skills\/one/u),
             },
           });
+          expect(none).toHaveProperty(
+            "params.detail",
+            expect.stringMatching(/skills\/one/u),
+          );
           expect(w.list().map((one) => one.name)).toEqual([
             "one",
             "repo-skill",
@@ -594,13 +600,13 @@ describe("a look at the repository", () => {
       const repo = repository(join(w.dir, "repo"));
       const skill = await addGit(w, { url: local(repo) });
       rmSync(repo, { recursive: true, force: true });
-      expect(
-        (await client.call<{ skill: Skill }>("checkUpdate", { id: skill.id }))
-          .skill.update,
-      ).toEqual({
-        state: "failed",
-        note: expect.stringMatching(/does not appear to be a git repository/u),
+      const checked = await client.call<{ skill: Skill }>("checkUpdate", {
+        id: skill.id,
       });
+      const note: unknown = expect.stringMatching(
+        /does not appear to be a git repository/u,
+      );
+      expect(checked.skill.update).toEqual({ state: "failed", note });
       const fromFolder = await client.call<{ skill: Skill }>("add", {
         source: "folder",
         path: skillFolder(join(w.dir, "of-mine", "mine"), { name: "mine" }),
@@ -706,14 +712,10 @@ describe("an update brought in", () => {
       expect(w.backups()).toEqual([
         expect.stringMatching(/-library-from-git$/u),
       ]);
+      const backup = expectPresent(w.backups()[0]);
       expect(
         readFileSync(
-          join(
-            w.dataDir,
-            "skill-backups",
-            expectPresent(w.backups()[0]),
-            "SKILL.md",
-          ),
+          join(w.dataDir, "skill-backups", backup, "SKILL.md"),
           "utf8",
         ),
       ).toBe(mine);
@@ -744,14 +746,10 @@ describe("an update brought in", () => {
         expect(w.backups()).toEqual([
           expect.stringMatching(/-claude-from-git$/u),
         ]);
+        const backup = expectPresent(w.backups()[0]);
         expect(
           readFileSync(
-            join(
-              w.dataDir,
-              "skill-backups",
-              expectPresent(w.backups()[0]),
-              "SKILL.md",
-            ),
+            join(w.dataDir, "skill-backups", backup, "SKILL.md"),
             "utf8",
           ),
         ).toContain("description: came from git");

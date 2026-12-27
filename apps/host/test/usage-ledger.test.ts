@@ -157,7 +157,7 @@ describe("UsageLedger and task usage queries", () => {
 
       const days = ledger.days(now);
       expect(days).toHaveLength(3);
-      expect(expectPresent(days[days.length - 1]).day).toBe("2026-12-12");
+      expect(expectPresent(days.at(-1)).day).toBe("2026-12-12");
 
       // Hourly buckets carry UTC hour boundaries, cacheReportedPrompt/Read, and providerCost
       const hourly = ledger.hourly(now);

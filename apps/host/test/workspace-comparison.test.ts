@@ -96,8 +96,10 @@ afterEach(() => {
   db.close();
   rmSync(root, { recursive: true, force: true });
 });
-const status = async (refresh = false) =>
-  expectPresent((await panel.status("task", "web", refresh)).comparison);
+const status = async (refresh = false) => {
+  const snapshot = await panel.status("task", "web", refresh);
+  return expectPresent(snapshot.comparison);
+};
 function commit(dir: string, file: string, body: string) {
   writeFileSync(join(dir, file), `${body}\n`);
   git(dir, "add", ".");
@@ -405,8 +407,8 @@ it("fetches remote refs before reading working status and coalesces concurrent r
   const first = panel.status("task", "web", true);
   const second = panel.status("task", "web", true);
   await fetchStarted;
-  await new Promise((done) => {
-    setTimeout(done, 50);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 50);
   });
   for (const done of releases) {
     done();

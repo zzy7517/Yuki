@@ -632,14 +632,12 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       taskId,
       expectPresent(detail.workspace.path),
     );
-    expect(
-      describeConversation(
-        world.host.product.engine.conversations.require(
-          expectPresent(detail.executionConversationId),
-        ),
-        { kind: "project" },
-      ).canFork,
-    ).toBe(false);
+    const execution = world.host.product.engine.conversations.require(
+      expectPresent(detail.executionConversationId),
+    );
+    expect(describeConversation(execution, { kind: "project" }).canFork).toBe(
+      false,
+    );
     await refused(
       world.call("sessions", "fork", {
         session: "s-exec-chat",

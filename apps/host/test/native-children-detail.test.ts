@@ -725,12 +725,13 @@ describe("native subagent routing across runtimes", () => {
         reattaching: true,
         replayFromSeq: 50,
       });
+      const taskStarted = expectPresent(ok1[0]);
+      if (taskStarted.kind !== "task_started") {
+        throw new TypeError("Expected a task_started event");
+      }
       reconnected.seePrefix(
         {
-          ...(expectPresent(ok1[0]) as Extract<
-            (typeof ok1)[number],
-            { kind: "task_started" }
-          >),
+          ...taskStarted,
           sessionId: "native-1",
           agentPath: [],
           seq: 5,

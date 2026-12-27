@@ -35,7 +35,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve as absolutePath } from "node:path";
 import process from "node:process";
 
 const lab = process.env.YUKI_LAB;
@@ -78,8 +78,8 @@ if (args[0] === "install") {
     if (!existsSync(join(lab, "hold-install"))) {
       break;
     }
-    await new Promise((done) => {
-      setTimeout(done, 50);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
     });
   }
   console.log("Lockfile is up to date, dependency tree already satisfied");
@@ -92,7 +92,7 @@ if (args[0] === "exec") {
     process.exit(1);
   }
   const out = args.indexOf("--out");
-  const dir = out < 0 ? join(cwd, "dist") : resolve(cwd, args[out + 1]);
+  const dir = out === -1 ? join(cwd, "dist") : absolutePath(cwd, args[out + 1]);
   mkdirSync(dir, { recursive: true });
   if (args.includes("package")) {
     mkdirSync(join(dir, "Yuki"), { recursive: true });
@@ -145,7 +145,7 @@ if (args[0] === "run" && args[1] === "serve") {
   const tsx = process.env.YUKI_LAB_TSX;
   // A host that is not the commit asked for: one from the lab's second clone.
   const checkoutAt = rest.indexOf("--checkout");
-  if (named("wrong-checkout") && checkoutAt >= 0) {
+  if (named("wrong-checkout") && checkoutAt !== -1) {
     rest[checkoutAt + 1] = process.env.YUKI_LAB_OTHER;
   }
   const dataDir = rest[rest.indexOf("--data-dir") + 1] ?? "";
@@ -171,10 +171,11 @@ if (args[0] === "run" && args[1] === "serve") {
     });
     process.on("SIGHUP", () => process.exit(129));
   } else {
-    for (const name of ["SIGINT", "SIGTERM", "SIGHUP"])
+    for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       process.on(name, () => {
         host.kill(name);
       });
+    }
   }
   if (named("die-after-ready")) {
     const statusFile = join(dataDir, "upgrade-status.json");
@@ -206,9 +207,7 @@ if (args[0] === "run" && args[1] === "serve") {
     console.error(error.message);
     process.exit(1);
   });
-  await new Promise(() => {
-    undefined;
-  });
+  await new Promise(() => {});
 }
 
 console.error(`fake pnpm: not told how to answer ${JSON.stringify(args)}`);

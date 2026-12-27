@@ -86,17 +86,17 @@ describe("terminalSize", () => {
   });
 });
 
+/** One macrotask: the keys a turn held have reached the PTY by the time it resolves. */
+const nextTurn = async () =>
+  new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+
 describe("TerminalSet", () => {
   let set: TerminalSet;
   let fake: ReturnType<typeof fakePty>;
   const events: { id: string; text: string; end: number }[] = [];
   const exits: { id: string; code: number | null }[] = [];
-
-  /** One macrotask: the keys a turn held have reached the PTY by the time it resolves. */
-  const nextTurn = () =>
-    new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
 
   beforeEach(() => {
     fake = fakePty();

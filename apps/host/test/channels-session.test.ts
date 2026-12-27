@@ -330,7 +330,7 @@ function until(ready: () => boolean): Promise<void> {
       } else if (left === 0) {
         reject(new Error("it did not happen"));
       } else {
-        void Promise.resolve().then(() => {
+        queueMicrotask(() => {
           look(left - 1);
         });
       }

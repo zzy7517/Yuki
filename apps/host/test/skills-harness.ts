@@ -285,14 +285,15 @@ export async function world(options: WorldOptions = {}): Promise<World> {
   let db = openDatabase(join(dir, "yuki.sqlite"));
   let store = new Store(db);
   applyMigrations(db, loadMigrations(migrations));
-  let wire: WireTransport;
-  let skills: SkillsService;
   /** The frames of each client, by socket: where the wire's sink puts them. */
   let boxes = new Map<number, ServerFrame[]>();
   let sockets = 0;
 
-  const start = async (): Promise<void> => {
-    wire = fastWire();
+  const start = async (): Promise<{
+    wire: WireTransport;
+    skills: SkillsService;
+  }> => {
+    const wire = fastWire();
     boxes = new Map();
     wire.attachSink((addressed) => {
       if (addressed.socketId === undefined) {
@@ -332,21 +333,23 @@ export async function world(options: WorldOptions = {}): Promise<World> {
         ? {}
         : { marketBase: options.marketBase }),
     };
-    skills = await startSkills(deps);
+    const skills = await startSkills(deps);
+    return { wire, skills };
   };
-  await start();
+  let running = await start();
 
-  const state = (): StateSnapshot | undefined => wire.snapshot("skills");
+  const state = (): StateSnapshot | undefined =>
+    running.wire.snapshot("skills");
 
   return {
     dir,
     dataDir,
     home,
     get wire() {
-      return wire;
+      return running.wire;
     },
     get skills() {
-      return skills;
+      return running.skills;
     },
     agents,
     projects,
@@ -379,7 +382,7 @@ export async function world(options: WorldOptions = {}): Promise<World> {
             box.push(frame);
           },
         },
-        { wire, mounted: () => [] },
+        { wire: running.wire, mounted: () => [] },
       );
       void connection.handle(clientHello());
       const hello = expectPresent(box[0]);
@@ -445,16 +448,16 @@ export async function world(options: WorldOptions = {}): Promise<World> {
       return (state()?.sections.list ?? []) as SkillOnWire[];
     },
     async restart(): Promise<void> {
-      skills.stop();
-      wire.dispose();
+      running.skills.stop();
+      running.wire.dispose();
       db.close();
       db = openDatabase(join(dir, "yuki.sqlite"));
       store = new Store(db);
-      await start();
+      running = await start();
     },
     async close(): Promise<void> {
-      skills.stop();
-      wire.dispose();
+      running.skills.stop();
+      running.wire.dispose();
       db.close();
       rmSync(dir, { recursive: true, force: true });
     },

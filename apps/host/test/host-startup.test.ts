@@ -27,7 +27,7 @@ function fixture() {
   return {
     options,
     handle: () => opened.mock.results[0]?.value as database.DB,
-    cleanup() {
+    cleanup: () => {
       for (const { value } of opened.mock.results) {
         if (value?.isOpen) value.close();
       }
@@ -116,7 +116,7 @@ it("unwinds a failed port bind even when a separate disposer fails", async () =>
       blocker.listen(0, "127.0.0.1", resolve);
     });
     const address = blocker.address();
-    if (!address || typeof address === "string") {
+    if (address === null || typeof address === "string") {
       throw new Error("Expected a TCP port");
     }
     await expect(

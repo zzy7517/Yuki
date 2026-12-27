@@ -931,9 +931,8 @@ describe("Host plugins wire & World integration", () => {
     expect(byId.get("call-bad")?.details).toBeUndefined();
 
     expect(byId.get("call-spoof")?.name).toBe("mcp__evil__render_ui");
-    expect(isGenerativeUiTool(expectPresent(byId.get("call-spoof")).name)).toBe(
-      false,
-    );
+    const spoof = expectPresent(byId.get("call-spoof"));
+    expect(isGenerativeUiTool(spoof.name)).toBe(false);
     expect(byId.get("call-spoof")?.details).toBeUndefined();
 
     expect(byId.get("call-list")?.name).toBe("mcp__yuki__list_tasks");
@@ -1297,7 +1296,7 @@ describe("Host plugins wire & World integration", () => {
     plugin.activate(ctx);
     assert.isDefined(handler);
 
-    const resolve = (payload: Record<string, unknown>) =>
+    const resolve = async (payload: Record<string, unknown>) =>
       expectPresent(handler)(
         new Args({
           op: "call",
@@ -1306,7 +1305,7 @@ describe("Host plugins wire & World integration", () => {
           args: payload,
         }),
         undefined,
-      ) as Promise<GenerativeUiDiffRefResult>;
+      );
 
     // Four concurrent DiffRef calls across 2 files share 1 snapshot + 2 file diffs.
     const [aAll, aHunk0, aHunk1, bAll] = await Promise.all([
@@ -1318,12 +1317,10 @@ describe("Host plugins wire & World integration", () => {
     expect(snapshotCalls).toBe(1);
     expect(diffCalls.get("src/a.ts")).toBe(1);
     expect(diffCalls.get("src/b.ts")).toBe(1);
-    expect(aAll.hunks).toHaveLength(2);
-    expect(aHunk0.hunks).toHaveLength(1);
-    expect(aHunk0.hunks[0]?.heading).toBe("hunk0");
-    expect(aHunk1.hunks).toHaveLength(1);
-    expect(aHunk1.hunks[0]?.heading).toBe("hunk1");
-    expect(bAll.hunks).toHaveLength(1);
+    expect(aAll).toHaveProperty("hunks.length", 2);
+    expect(aHunk0).toMatchObject({ hunks: [{ heading: "hunk0" }] });
+    expect(aHunk1).toMatchObject({ hunks: [{ heading: "hunk1" }] });
+    expect(bAll).toHaveProperty("hunks.length", 1);
 
     // Within TTL, sequential reopen hits cache with zero extra git reads.
     now += 1000;
@@ -1342,8 +1339,8 @@ describe("Host plugins wire & World integration", () => {
     });
     expect(snapshotCalls).toBe(2);
     expect(diffCalls.get("src/a.ts")).toBe(2);
-    expect(refreshed.headSha).toBe("sha-v2");
-    expect(refreshed.hunks[0]?.lines[0]?.text).toBe("  return 42;");
+    expect(refreshed).toHaveProperty("headSha", "sha-v2");
+    expect(refreshed).toHaveProperty("hunks.0.lines.0.text", "  return 42;");
 
     // Transient diff failures are never cached.
     failFile = "src/c.ts";
@@ -1352,7 +1349,7 @@ describe("Host plugins wire & World integration", () => {
     ).rejects.toThrow(/transient diff error/u);
     failFile = undefined;
     const recovered = await resolve({ conversationId: "c1", file: "src/c.ts" });
-    expect(recovered.file).toBe("src/c.ts");
+    expect(recovered).toHaveProperty("file", "src/c.ts");
     expect(diffCalls.get("src/c.ts")).toBe(2);
 
     // Deactivation clears caches so reactivation starts clean.

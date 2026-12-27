@@ -333,9 +333,8 @@ describe("automatic worktree base-branch sync on task creation", {
 
     const seenWeb: string[] = [];
     const worker = workerTurn(async (turn, tools) => {
-      seenWeb.push(
-        readFileSync(join(expectPresent(turn.options.cwd), "app.txt"), "utf8"),
-      );
+      const webFile = join(expectPresent(turn.options.cwd), "app.txt");
+      seenWeb.push(readFileSync(webFile, "utf8"));
       await tools.call("finish_task", { summary: "Done." });
     });
 
@@ -395,9 +394,8 @@ describe("automatic worktree base-branch sync on task creation", {
           note: "Local branch local-dev has no upstream tracking branch; started from local commit.",
         },
       });
-      expect(
-        readFileSync(join(expectPresent(apiWs.path), "app.txt"), "utf8"),
-      ).toBe("local-only-v1\n");
+      const apiFile = join(expectPresent(apiWs.path), "app.txt");
+      expect(readFileSync(apiFile, "utf8")).toBe("local-only-v1\n");
 
       // Advance remote AND break remote URL: follow-up and rerun must NOT fetch again.
       commitFile(web.peer, "app.txt", "web-v3-remote\n", "Web v3");
@@ -470,21 +468,17 @@ describe("automatic worktree base-branch sync on task creation", {
       const { project } = await world.project(repo);
 
       // 1. Fixed tag baseline succeeds even while local and remote are diverged.
-      const onTag = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Pinned tag",
-                description: "Check HEAD.",
-                assignee: agent.id,
-                base: "v1.0",
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const onTag = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Pinned tag",
+            description: "Check HEAD.",
+            assignee: agent.id,
+            base: "v1.0",
+          },
+        ],
+      });
       const tagRun = await waitRun(world, onTag.id, "completed");
       expect(git(expectPresent(tagRun.workspace), "rev-parse", "HEAD")).toBe(
         initial,
@@ -494,21 +488,17 @@ describe("automatic worktree base-branch sync on task creation", {
       );
 
       // 2. #task dependency baseline uses task #1's branch without fetching.
-      const onDep = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Depends on #1",
-                description: "Check HEAD.",
-                assignee: agent.id,
-                dependsOn: [{ task: "#1" }],
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const onDep = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Depends on #1",
+            description: "Check HEAD.",
+            assignee: agent.id,
+            dependsOn: [{ task: "#1" }],
+          },
+        ],
+      });
       const depRun = await waitRun(world, onDep.id, "completed");
       expect(git(expectPresent(depRun.workspace), "rev-parse", "HEAD")).toBe(
         initial,
@@ -518,20 +508,16 @@ describe("automatic worktree base-branch sync on task creation", {
       );
 
       // 3. Default base on diverged branch fails with clear recoverable sentence and creates no worktree.
-      const diverged = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Diverged",
-                description: "Should fail cleanly.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const diverged = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Diverged",
+            description: "Should fail cleanly.",
+            assignee: agent.id,
+          },
+        ],
+      });
       const failedRun = await waitRun(world, diverged.id, "failed");
       expect(failedRun.error).toBe(
         "Cannot fast-forward develop from upstream/develop because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.",
@@ -588,20 +574,16 @@ exec "${realGit}" "$@"
     try {
       const agent = await world.agent("Ada");
       const { project } = await world.project(repo);
-      const task = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Auth fail",
-                description: "Check auth.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const task = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Auth fail",
+            description: "Check auth.",
+            assignee: agent.id,
+          },
+        ],
+      });
       const run = await waitRun(world, task.id, "failed");
       expect(run.error).toBe(
         "Authentication failed while syncing develop from upstream/develop. Refresh your Git credentials or SSH agent and retry. Git's own words are in the host's log.",
@@ -625,21 +607,17 @@ exec "${realGit}" "$@"
     try {
       const agent = await world.agent("Ada");
       const { project } = await world.project(repo);
-      const task = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Corrupt",
-                branchSlug: "test-corruption",
-                description: "Test.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const task = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Corrupt",
+            branchSlug: "test-corruption",
+            description: "Test.",
+            assignee: agent.id,
+          },
+        ],
+      });
       await waitRun(world, task.id, "completed");
       world.host.store.run(
         "UPDATE task_workspace SET base_sync = ? WHERE task_id = ?",
@@ -689,27 +667,22 @@ exec "${realGit}" "$@"
 
       // 1. Create new task while project checkout is on `yuki/task-245`:
       //    must start at latest `origin/main` and compare against `origin/main` with 0 committed diff.
-      const first = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Fresh task on origin/main",
-                description: "Verify clean baseline.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const first = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Fresh task on origin/main",
+            description: "Verify clean baseline.",
+            assignee: agent.id,
+          },
+        ],
+      });
       const run1 = await waitRun(world, first.id, "completed");
       expect(git(expectPresent(run1.workspace), "rev-parse", "HEAD")).toBe(
         remoteTip,
       );
-      expect(
-        existsSync(join(expectPresent(run1.workspace), "stale-245.txt")),
-      ).toBe(false);
+      const stale = join(expectPresent(run1.workspace), "stale-245.txt");
+      expect(existsSync(stale)).toBe(false);
       expect(git(repo, "symbolic-ref", "--short", "HEAD")).toBe(
         "yuki/task-245",
       );
@@ -732,20 +705,16 @@ exec "${realGit}" "$@"
       // 2. Detach HEAD and take origin offline: new task safely falls back to cached origin/main.
       git(repo, "checkout", "--quiet", "--detach", staleTip);
       git(repo, "remote", "set-url", "origin", join(dir, "offline.git"));
-      const second = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Offline fallback task",
-                description: "Verify offline cached fallback.",
-                assignee: agent.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const second = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Offline fallback task",
+            description: "Verify offline cached fallback.",
+            assignee: agent.id,
+          },
+        ],
+      });
       const run2 = await waitRun(world, second.id, "completed");
       expect(git(expectPresent(run2.workspace), "rev-parse", "HEAD")).toBe(
         remoteTip,

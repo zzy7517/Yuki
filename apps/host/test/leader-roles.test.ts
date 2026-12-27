@@ -57,7 +57,9 @@ function brain() {
         held = true;
         said.say("Working.");
         await new Promise<void>((resolve) => {
-          said.signal.addEventListener("abort", () => resolve());
+          said.signal.addEventListener("abort", () => {
+            resolve();
+          });
         });
         return;
       }
@@ -511,7 +513,7 @@ describe("one agent as global Leader and task executor", () => {
 
     // What the latest turn in a chat was told, whole.
     const chatPrompt = () =>
-      expectPresent(model.prompts.filter((one) => !one.run).at(-1)).input;
+      expectPresent(model.prompts.findLast((one) => !one.run)).input;
 
     // The door: the global Leader's view of every project, and none of what it knows in the
     // project's own chats.
@@ -554,20 +556,16 @@ describe("one agent as global Leader and task executor", () => {
     // A task it executes: a session of its own that is no chat's, a worktree of its own, and
     // told none of the three chats' words nor the door's line.
     const board = world.host.product.tasks.board;
-    const task = expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: main.id,
-          tasks: [
-            {
-              title: "Ship it",
-              assignee: ada,
-              description: "REPORT in_review ROLES-REPORT-77 the work is done",
-            },
-          ],
-        })
-      ).tasks[0],
-    );
+    const task = await world.createTask({
+      conversationId: main.id,
+      tasks: [
+        {
+          title: "Ship it",
+          assignee: ada,
+          description: "REPORT in_review ROLES-REPORT-77 the work is done",
+        },
+      ],
+    });
     await until(
       () => board.find(task.id)?.status === "in_review",
       "the task to report",
@@ -590,23 +588,22 @@ describe("one agent as global Leader and task executor", () => {
     expect(
       world.host.store.value(
         "SELECT task_id FROM conversation WHERE id = ?",
-        expectPresent(expectPresent(session).conversation_id),
+        expectPresent(session?.conversation_id),
       ),
     ).toBe(task.id);
     expect([doorSession, mainSession, secondSession]).not.toContain(
       run.sessionId,
     );
     expect(detail.workspace.mode).toBe("worktree");
-    expect(
-      readFileSync(join(expectPresent(session).cwd, "evidence.txt"), "utf8"),
-    ).toBe("Worker change");
+    const evidence = join(expectPresent(session).cwd, "evidence.txt");
+    expect(readFileSync(evidence, "utf8")).toBe("Worker change");
     // Global Leader stays in pure-dispatch mode without inspect_repository.
     expect(await askIn(world, doorId, "TOOLS")).not.toContain(
       "inspect_repository",
     );
     expect(detail.workspace.path).not.toBe(repo);
     const runPrompt = expectPresent(
-      model.prompts.filter((one) => one.run).at(-1),
+      model.prompts.findLast((one) => one.run),
     ).input;
     for (const word of [
       CONVENTION,
@@ -629,21 +626,16 @@ describe("one agent as global Leader and task executor", () => {
 
     // Stop and retry are the run's own: a run stopped is interrupted, and the task runs again
     // and reports.
-    const held = expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: main.id,
-          tasks: [
-            {
-              title: "Hold",
-              assignee: ada,
-              description:
-                "HOLDTASK REPORT in_review ROLES-REPORT-88 tried again",
-            },
-          ],
-        })
-      ).tasks[0],
-    );
+    const held = await world.createTask({
+      conversationId: main.id,
+      tasks: [
+        {
+          title: "Hold",
+          assignee: ada,
+          description: "HOLDTASK REPORT in_review ROLES-REPORT-88 tried again",
+        },
+      ],
+    });
     const newest = () =>
       expectPresent(expectPresent(board.detail(held.id)).runs.at(-1));
     await until(() => newest().status === "running", "the run to be under way");
@@ -757,14 +749,12 @@ describe("one agent as global Leader and task executor", () => {
     expect(listedProjects).not.toContain(p.id);
 
     // A project put away is none of the door's to touch: archived tasks return an explicit archived error.
-    const other = expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: q.id,
-          tasks: [{ title: "private", assignee: ada, status: "backlog" }],
-        })
-      ).tasks[0],
-    );
+    const other = await world.createTask({
+      projectId: q.id,
+      status: "backlog",
+      tasks: [{ title: "private", assignee: ada }],
+    });
+    expect(other.status).toBe("backlog");
     await world.call("projects", "update", {
       projectId: q.id,
       archived: true,

@@ -1,6 +1,12 @@
 import { expectPresent } from "../../../test/expect-present";
 import { it, expect } from "vitest";
-import { World, registryOf, runtimeOf, until, WAITING } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  until,
+  WAITING as waitForAbort,
+} from "./world";
 
 it("binds children to the live parent, limits them, follows up and shares only on request", async () => {
   const inputs: string[] = [];
@@ -10,9 +16,9 @@ it("binds children to the live parent, limits them, follows up and shares only o
   });
   const child = runtimeOf("codex", async (turn) => {
     if (turn.input === "wait") {
-      await WAITING(turn);
+      await waitForAbort(turn);
     } else {
-      turn.say("reply " + turn.input);
+      turn.say(`reply ${turn.input}`);
     }
   });
   const world = await World.start({ runtimes: registryOf(parent, child) });

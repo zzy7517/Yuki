@@ -101,9 +101,7 @@ it.each(CHANNEL_PLATFORMS)(
       bot.emit(first, "A", "0", "untrusted");
       bot.emit(first, "A", "2", "first-secret");
       await until(() => Boolean(row()?.lastReplyAt), "sent");
-      const chat = expectPresent(
-        expectPresent(expectPresent(row()).chats)[0],
-      ).conversationId;
+      const chat = expectPresent(row()?.chats?.[0]).conversationId;
       expect(
         world.conversations().find((item) => item.id === chat),
       ).toMatchObject({ projectId: agent.homeProjectId, stewardId: agent.id });
@@ -225,9 +223,7 @@ it("syncs the default, keeps the account on the old agent and replays that chat 
     );
     gate.release();
     await until(() => bot.replies.length === 1, "first reply");
-    const chat = expectPresent(
-      expectPresent(expectPresent(list(world)[0]).chats)[0],
-    ).conversationId;
+    const chat = expectPresent(list(world)[0]?.chats?.[0]).conversationId;
     await world.call("agents", "update", { agentId, runtime: "codex" });
     await until(
       () =>
@@ -292,9 +288,7 @@ it("rejects a replacement bot, repairs a lost binding explicitly and never mirro
       () => world.agents().some((a) => a.status === "working"),
       "DM being answered",
     );
-    const chat = expectPresent(
-      expectPresent(expectPresent(row()).chats)[0],
-    ).conversationId;
+    const chat = expectPresent(row()?.chats?.[0]).conversationId;
     await world.follow(`conversations.${chat}`);
     const follow = await world.send({
       conversationId: chat,

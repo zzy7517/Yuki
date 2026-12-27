@@ -265,8 +265,11 @@ function open(p: ReturnType<typeof puppet>, runtime?: string) {
   return { live, commits, contexts };
 }
 
-const end = (emit: (event: Say, record?: number) => void, record?: number) => {
-  emit({ kind: "turn_ended", outcome: { kind: "completed" } }, record);
+const end = (
+  emit: (event: Say, record?: number) => void,
+  entryRecord?: number,
+) => {
+  emit({ kind: "turn_ended", outcome: { kind: "completed" } }, entryRecord);
 };
 
 /**

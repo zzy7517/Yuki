@@ -93,9 +93,8 @@ function panel(
 
 it("keeps identical files separate across chat projects and task checkout", async () => {
   const api = panel();
-  const version = expectPresent(
-    (await api.file(chat, file, "second")).edit,
-  ).version;
+  const fileState = await api.file(chat, file, "second");
+  const version = expectPresent(fileState.edit).version;
   await expect(
     api.save(chat, file, version, "other", "project"),
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
@@ -169,12 +168,14 @@ it("rejects an external write, a competing save and deletion without recreating 
     api.save(chat, file, expectPresent(before.edit).version, "lost"),
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
   expect(readFileSync(at("project"), "utf8")).toBe("agent");
-  const ver = expectPresent((await api.file(chat, file)).edit).version;
+  const fileState = await api.file(chat, file);
+  const ver = expectPresent(fileState.edit).version;
   const results = await Promise.allSettled(
     ["a", "b"].map((value) => api.save(chat, file, ver, value)),
   );
   expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-  const next = expectPresent((await api.file(chat, file)).edit).version;
+  const afterSave = await api.file(chat, file);
+  const next = expectPresent(afterSave.edit).version;
   rmSync(at("project"));
   await expect(api.save(chat, file, next, "gone")).rejects.toThrow();
   expect((await api.file(chat, file)).kind).toBe("missing");
@@ -247,13 +248,9 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
       workspace: (id: string, op: WorkspaceOp) => {
         expect(id).toBe("ssh");
         expect(op.root).toBe(path("worktree"));
-        calls.push(
-          op.save
-            ? "save"
-            : op.path !== undefined && op.path !== ""
-              ? "file"
-              : "root",
-        );
+        const target =
+          op.path !== undefined && op.path !== "" ? "file" : "root";
+        calls.push(op.save ? "save" : target);
         return workspaceFile(op);
       },
       files: (id: string, dir: string, limit: number, confined: boolean) => {

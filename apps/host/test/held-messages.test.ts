@@ -132,7 +132,7 @@ it("does not include queued text in a steer before its turn", async () => {
     inputs.push(turn.input);
     turn.say("working");
     await gate.promise;
-    if (turn.steered.length) {
+    if (turn.steered.length > 0) {
       steered = [...turn.steered];
     }
     turn.say("done");

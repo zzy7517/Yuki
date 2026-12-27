@@ -77,8 +77,8 @@ async function waitUntil(
     if (check()) {
       return;
     }
-    await new Promise((r) => {
-      setTimeout(r, 25);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
     });
   }
   throw new Error("timed out waiting for condition");
@@ -515,9 +515,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       `${expectPresent(parsedOffer).relay.url}/v1/connect/${expectPresent(parsedOffer).relayHostId}`,
     );
     activeSockets.push(deniedWs);
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       deniedWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     deniedWs.send(
@@ -871,8 +871,8 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       const pendingPair = expectPresent(host.relay).createPairingCode({
         mode: "relay-only",
       });
-      await new Promise((r) => {
-        setTimeout(r, 30);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 30);
       });
       expectPresent(host.relay).configure(null);
       await expect(pendingPair).rejects.toThrow(/relay control disconnected/iu);
@@ -886,8 +886,8 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         expectPresent(host.relay).configure(fakeUrl);
         // Attempt 1 fails immediately -> retry 1 delay is 0ms -> Attempt 2 fails -> retry 2 delay is 2000ms.
         await waitUntil(() => connectTimestamps.length >= 2, 2000);
-        await new Promise((r) => {
-          setTimeout(r, 800);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 800);
         });
         // If #connectedSince === 0 falsely reset backoff, Attempt 3 would already have fired at 0ms.
         expect(connectTimestamps.length).toBe(2);
@@ -1431,8 +1431,8 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
 
       // Now resolve credential-install: host must NOT attach a leaked PipeServer client!
       expectPresent(releaseInstall)();
-      await new Promise((r) => {
-        setTimeout(r, 80);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 80);
       });
       expect(host.clients()).toBe(0);
       expect(expectPresent(host.relay).status().activeClients).toBe(0);

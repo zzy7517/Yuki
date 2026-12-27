@@ -346,7 +346,9 @@ describe("interrupted turn continuation integration", {
           }
           turn.say("partial output");
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       );
@@ -566,7 +568,9 @@ describe("interrupted turn continuation integration", {
           }
           turn.say("holding");
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       );
@@ -1137,7 +1141,9 @@ describe("interrupted turn continuation integration", {
           seenInputs.push(turn.input);
           turn.say("working on task");
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       );

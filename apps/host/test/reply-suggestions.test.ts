@@ -1,6 +1,13 @@
 import type { Runtime, SessionOptions } from "@botiverse/oar";
 import { expect, it } from "vitest";
-import { registryOf, runtimeOf, section, until, WAITING, World } from "./world";
+import {
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+  WAITING as waitForAbort,
+  World,
+} from "./world";
 
 async function exchange(world: World, conversationId: string, text: string) {
   const { message, replies } = await world.send({ conversationId, text });
@@ -126,7 +133,7 @@ it.each(["send", "disable"])(
     const runtime = runtimeOf("claude", async (turn) => {
       if (++count === 2) {
         if (action === "disable") {
-          return WAITING(turn);
+          return waitForAbort(turn);
         }
         await gate.promise;
         turn.say("Try that first");

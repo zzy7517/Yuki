@@ -252,12 +252,13 @@ describe("what a rule never does", () => {
 
   it("leaves one git could not measure against any base, for the merged rule", () => {
     const only = settings({ finished: false, merged: 1, idle: null });
+    const task = expectPresent(input().task);
     expect(
       verdictOf(
         input({
           settings: only,
           facts: facts({ ahead: null }),
-          task: { ...expectPresent(input().task), status: "in_progress" },
+          task: { ...task, status: "in_progress" },
         }),
         NOW,
       ),

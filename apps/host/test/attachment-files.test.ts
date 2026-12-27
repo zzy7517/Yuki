@@ -7,7 +7,6 @@
 import { expectPresent } from "../../../test/expect-present";
 import {
   type AttachmentView,
-  type TaskResults,
   ATTACH_CHUNK_BYTES,
 } from "@yuki/client-contracts";
 
@@ -185,15 +184,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [firstFile.id],
       });
-      expect(
-        (
-          await world.settled(
-            conversation.id,
-            expectPresent(first.replies[0]).id,
-            "done",
-          )
-        ).status,
-      ).toBe("done");
+      const settledReply = await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
+      expect(settledReply.status).toBe("done");
       expect(told[0]).toContain(
         `- shot.png (image/png, ${PICTURE.byteLength} B): open it at `,
       );
@@ -214,15 +210,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [secondFile.id],
       });
-      expect(
-        (
-          await world.settled(
-            conversation.id,
-            expectPresent(second.replies[0]).id,
-            "done",
-          )
-        ).status,
-      ).toBe("done");
+      const secondReply = await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
+      expect(secondReply.status).toBe("done");
       expect(told[1]).toContain("open it at");
       expect(seen).toEqual([1, 1]);
     } finally {
@@ -270,15 +263,12 @@ describe("a message with a file", () => {
         mentions: [agent.id],
         attachments: [made.id],
       });
-      expect(
-        (
-          await world.settled(
-            conversation.id,
-            expectPresent(sent.replies[0]).id,
-            "done",
-          )
-        ).status,
-      ).toBe("done");
+      const settledReply = await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
+      expect(settledReply.status).toBe("done");
       expect(told[0]).toContain(
         `- shot.png (image/png, ${PICTURE.byteLength} B): this runtime takes no images`,
       );
@@ -310,14 +300,10 @@ describe("a message with a file", () => {
       const work = join(world.dataDir, "work-acp");
       mkdirSync(work, { recursive: true });
       const { project } = await world.project(work);
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Inspect screenshot", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const made = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Inspect screenshot", assignee: agent.id }],
+      });
       const file = await attach(
         world,
         "tasks",
@@ -509,14 +495,10 @@ describe("a comment with a file", () => {
       const work = join(world.dataDir, "work");
       mkdirSync(work, { recursive: true });
       const { project } = await world.project(work);
-      const made = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Look at the screenshot", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const made = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Look at the screenshot", assignee: agent.id }],
+      });
       const file = await attach(world, "tasks", made.id, "upload-5", PICTURE);
       const { message } = await world.sendTask(made.id, {
         text: "",
@@ -536,14 +518,10 @@ describe("a comment with a file", () => {
         `open it at ${join(world.dataDir, "attachments", `task-${made.id}`, `${file.id}-shot.png`)}`,
       );
       // A comment cannot name a file of another task's, or one nobody uploaded.
-      const other = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [{ title: "Another one", assignee: agent.id }],
-          })
-        ).tasks[0],
-      );
+      const other = await world.createTask({
+        projectId: project.id,
+        tasks: [{ title: "Another one", assignee: agent.id }],
+      });
       await refused(
         world.sendTask(other.id, { text: "here", attachments: [file.id] }),
         "unknown_attachment",

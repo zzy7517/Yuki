@@ -588,32 +588,24 @@ describe("a conversation", () => {
       ]);
       // The row says where the run starts in the session: before the briefing it began with.
       expect(row.data.runFrom).toBe(0);
-      expect(
-        (expectPresent(transcript[0]).message as { content: unknown }).content,
-      ).toBe("[conversation: hello]\nthe user says:\nhello");
-      const call = expectPresent(transcript[1]).message as {
-        content: { type: string }[];
-        stopReason: string;
-      };
+      expect(expectPresent(transcript[0]).message).toMatchObject({
+        content: "[conversation: hello]\nthe user says:\nhello",
+      });
       // Its thought and its call are one message, ended by the call.
-      expect(call.content.map((part) => part.type)).toEqual([
-        "thinking",
-        "toolCall",
-      ]);
-      expect(call.stopReason).toBe("toolUse");
+      expect(expectPresent(transcript[1]).message).toMatchObject({
+        content: [{ type: "thinking" }, { type: "toolCall" }],
+        stopReason: "toolUse",
+      });
       expect(expectPresent(transcript[2]).message).toMatchObject({
         role: "toolResult",
         toolName: "Bash",
         isError: false,
       });
-      const answer = expectPresent(transcript[3]).message as {
-        content: unknown;
-        stopReason: string;
-      };
-      expect(answer.content).toEqual([
+      const answer = expectPresent(transcript[3]).message;
+      expect(answer).toHaveProperty("content", [
         { type: "text", text: "Here is what I found." },
       ]);
-      expect(answer.stopReason).toBe("stop");
+      expect(answer).toHaveProperty("stopReason", "stop");
     } finally {
       await world.stop();
     }
@@ -1826,7 +1818,9 @@ describe("reading back", () => {
             turn.say("partial output");
           }
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       ),

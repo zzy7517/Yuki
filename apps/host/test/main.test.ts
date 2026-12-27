@@ -68,7 +68,7 @@ async function entry(): Promise<{
   let port = 0;
   await until(
     () => {
-      port = Number(said.match(/is on http:\/\/[\d.]+:(\d+)/u)?.[1]);
+      port = Number(/is on http:\/\/[\d.]+:(\d+)/u.exec(said)?.[1]);
       return port > 0;
     },
     `the entry's first line (${said.slice(0, 300)})`,

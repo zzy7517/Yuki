@@ -156,15 +156,15 @@ describe("a chat named through an agent", () => {
     const one = await World.start({ runtimes: registryOf(agent.runtime) });
     try {
       const { conversation } = await one.chat();
+      const availableAgents = one.agents();
+      const agentId = expectPresent(availableAgents[0]).id;
       const { settings } = await one.call<ConversationResults["setSettings"]>(
         "conversations",
         "setSettings",
-        { mode: "refined", agentId: expectPresent((await one.agents())[0]).id },
+        { mode: "refined", agentId },
       );
       expect(settings.mode).toBe("refined");
-      expect(settingsOf(one)?.agentId).toBe(
-        expectPresent((await one.agents())[0]).id,
-      );
+      expect(settingsOf(one)?.agentId).toBe(agentId);
 
       const first = await one.send({
         conversationId: conversation.id,
@@ -317,7 +317,9 @@ describe("a chat named through an agent", () => {
           }
           // Never answers: the host has to stop waiting by itself.
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
         }),
       ),

@@ -105,7 +105,7 @@ function lab(): Lab {
 async function standIn(): Promise<{
   url: string;
   token: string;
-  close(): void;
+  close(): Promise<void>;
 }> {
   const token = "the-token-of-the-test";
   const server: Server = createServer((request, response) => {
@@ -123,8 +123,8 @@ async function standIn(): Promise<{
   return {
     url: `http://127.0.0.1:${port}`,
     token,
-    close: () => {
-      new Promise<void>((resolve) => {
+    close: async () => {
+      await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();
         });
@@ -182,9 +182,14 @@ async function checkOf(host: Host): Promise<UpgradeCheckView> {
 }
 
 describe("upgrade.check", () => {
-  let remote: { url: string; token: string; close(): void };
+  const remote = { url: "", token: "" };
   beforeAll(async () => {
-    remote = await standIn();
+    const server = await standIn();
+    remote.url = server.url;
+    remote.token = server.token;
+    return async () => {
+      await server.close();
+    };
   });
 
   it("a checkout behind its upstream: what it would bring, and nothing in the way", async () => {
@@ -821,8 +826,9 @@ it("verifies only the running clean checkout for an upgrade across a protocol ch
     upgrade: { root: one.checkout },
   });
   try {
-    const verify = () => fetch(`${host.url}/upgrade/verification`);
-    expect((await verify()).status).toBe(204);
+    const verify = async () => fetch(`${host.url}/upgrade/verification`);
+    const verification = await verify();
+    expect(verification.status).toBe(204);
     writeUpgradeStatus(dataDir, {
       id: "u2",
       from: "previous",
@@ -834,11 +840,14 @@ it("verifies only the running clean checkout for an upgrade across a protocol ch
       startedAt: Date.now(),
       log: [],
     });
-    expect(await (await verify()).json()).toEqual({ id: "u2", commit: to });
+    const verifiedCheckout = await verify();
+    expect(await verifiedCheckout.json()).toEqual({ id: "u2", commit: to });
     writeFileSync(join(one.checkout, "user-file.txt"), "keep");
-    expect((await verify()).status).toBe(204);
+    const dirtyCheckout = await verify();
+    expect(dirtyCheckout.status).toBe(204);
     commit(one.checkout, "later.txt", "later", "move checkout");
-    expect((await verify()).status).toBe(204);
+    const movedCheckout = await verify();
+    expect(movedCheckout.status).toBe(204);
   } finally {
     await host.stop();
     rmSync(dataDir, { recursive: true, force: true });

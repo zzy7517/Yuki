@@ -130,10 +130,9 @@ describe("Lane 3 architecture & smell regressions", () => {
       );
 
       // 3. Discovery eligibility and machine formatting handle Git projects accurately
-      const primaryId =
-        expectPresent(
-          section<MachineView[]>(world.client, "machines", "list")?.[0],
-        ).id ?? "";
+      const primaryId = expectPresent(
+        section<MachineView[]>(world.client, "machines", "list")?.[0],
+      ).id;
       const gitRecord = new Projects(world.host.store).require(
         first.project.id,
       );
@@ -203,7 +202,7 @@ describe("Lane 3 architecture & smell regressions", () => {
       await refused(
         world.call("projects", "unbindCheckout", {
           projectId: first.project.id,
-          repoId: expectPresent(expectPresent(first.project.repos)[0]).id,
+          repoId: expectPresent(first.project.repos?.[0]).id,
         }),
         "directory_in_use",
       );

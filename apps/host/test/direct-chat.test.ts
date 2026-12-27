@@ -34,7 +34,7 @@ import {
   section,
   until,
   type Turn,
-  WAITING,
+  WAITING as waitForAbort,
   World,
 } from "./world";
 
@@ -712,7 +712,7 @@ describe("a direct chat", () => {
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
       if (inputs.length === 1) {
-        return WAITING(turn);
+        return waitForAbort(turn);
       }
       turn.say("done");
     });
@@ -778,8 +778,8 @@ describe("a direct chat", () => {
       turn.say("working");
       const started = Date.now();
       while (turn.steered.length === 0 && Date.now() - started < 4000) {
-        await new Promise((done) => {
-          setTimeout(done, 15);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 15);
         });
       }
       steered = turn.steered.join("\n");

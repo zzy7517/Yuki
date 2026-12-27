@@ -5,10 +5,10 @@ import { clientHello, type ServerFrame } from "@yuki/client-wire-proto";
  * `registry.ts`): hello, calls, order, subscriptions, and what is refused.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createConnection } from "../src/pipe/connection";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
-import { publish, publishRaw, Refusal } from "@yuki/host-core/wire";
+import { type publish, publishRaw, Refusal } from "@yuki/host-core/wire";
 
 type Wire = ReturnType<typeof createWire>;
 
@@ -244,8 +244,8 @@ describe("calls", () => {
   });
 
   it("refuses a second registration under one name, and a name that is not one", () => {
-    const { wire } = host((wire) => {
-      wire.handle("things", "make", () => undefined);
+    const { wire } = host((connection) => {
+      connection.handle("things", "make", () => undefined);
     });
     expect(() => wire.handle("things", "make", () => undefined)).toThrow(
       /already registered/u,
@@ -359,10 +359,9 @@ describe("state", () => {
 
   it("keeps the host up when a section cannot be read", () => {
     const peer = host((wire) => {
-      if (false) {
-        // @ts-expect-error Catalogued `publish` rejects targets absent from `STATE_TARGET_SECTIONS`.
-        publish(wire, "unlistedTarget", { count: () => 0 });
-      }
+      expectTypeOf<"unlistedTarget">().not.toExtend<
+        Parameters<typeof publish>[1]
+      >();
       publishRaw(
         wire,
         "broken",
@@ -554,13 +553,12 @@ describe("state", () => {
   });
 
   it("V-59: distinct dotted target/action pairs do not collide in registry", async () => {
-    let remove = (): void => {};
     const { wire, connect } = host((w) => {
       w.handle("a.b", "c", () => ({ result: "from_ab_c" }), {
         unordered: true,
       });
-      remove = w.handle("a", "b.c", () => ({ result: "from_a_bc" }));
     });
+    const remove = wire.handle("a", "b.c", () => ({ result: "from_a_bc" }));
     expect(wire.isUnordered("a.b", "c")).toBe(true);
     expect(wire.isUnordered("a", "b.c")).toBe(false);
 

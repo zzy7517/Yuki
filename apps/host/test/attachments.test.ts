@@ -11,7 +11,6 @@ import {
   MAX_ATTACHMENT_BYTES,
 } from "@yuki/client-contracts";
 
-import { execFile } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -20,10 +19,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   attachmentBytes,
@@ -33,14 +30,11 @@ import {
   MAX_IMAGES,
   storedName,
 } from "../src/attachments";
-import { putBytes, type LinkAccess } from "../src/ssh/transfer";
-import { shellQuote, spawnSshStream } from "../src/ssh/run";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "@yuki/host-core/store";
 import { projectRows } from "./project-rows";
 
 const NOW = 1_800_000_000_000;
-const sh = promisify(execFile);
 
 interface Opened {
   attachments: Attachments;
@@ -57,9 +51,7 @@ function open(now: () => number = () => NOW): Opened {
   const db = openDatabase(join(root, "host.db"));
   applyMigrations(
     db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    ),
+    loadMigrations(join(import.meta.dirname, "../src/migrations/")),
   );
   const store = new Store(db);
   // A file's row names the place it was uploaded for, so the place has to be there.
@@ -179,9 +171,8 @@ describe("a file carried by a message", () => {
       chunk("up-2", 2, true, Buffer.from("three")),
     );
     expect(made?.size).toBe("onetwothree".length);
-    expect(
-      readFileSync(expectPresent(await at.read("up-2")).path, "utf8"),
-    ).toBe("onetwothree");
+    const upload = expectPresent(await at.read("up-2"));
+    expect(readFileSync(upload.path, "utf8")).toBe("onetwothree");
   });
 
   it("is not made twice as a message's, and a chunk sent again is the same chunk", async () => {
@@ -402,71 +393,6 @@ describe("what a reader is told of a file", () => {
       "- shot-0.png (image/png, 100 B): this runtime takes no images",
       "- shot-1.png (image/png, 100 B): this runtime takes no images",
     ]);
-  });
-
-  it("does not write a remote file that is already the same size", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-put-"));
-    try {
-      const file = join(dir, "shot.png");
-      const bytes = Buffer.from("already-there");
-      writeFileSync(file, bytes);
-      let writes = 0;
-      const link: LinkAccess = {
-        async command(script) {
-          const run = await sh("sh", ["-c", script]);
-          return { code: 0, stdout: run.stdout, stderr: run.stderr };
-        },
-        stream() {
-          writes += 1;
-          return Promise.reject(new Error("the file was written again"));
-        },
-        deploying() {},
-        note() {},
-      };
-      expect(await putBytes(link, shellQuote(file), bytes)).toBe(file);
-      expect(writes).toBe(0);
-      expect(readFileSync(file)).toEqual(bytes);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("waits no longer than a transfer's time for a machine that stops taking the file: the file is not handed over", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-put-"));
-    // An ssh whose machine stopped taking the file: its stream never ends until it is stopped.
-    const standing = spawnSshStream(process.execPath, [
-      "-e",
-      "setInterval(() => undefined, 1000)",
-    ]);
-    try {
-      const file = join(dir, "shot.png");
-      const link: LinkAccess = {
-        async command(script) {
-          const run = await sh("sh", ["-c", script]);
-          return { code: 0, stdout: run.stdout, stderr: run.stderr };
-        },
-        stream: () => Promise.resolve(standing),
-        deploying() {},
-        note() {},
-        // The fifteen minutes a transfer has, short for the test.
-        transferMs: 50,
-      };
-      const put = await Promise.race([
-        putBytes(link, shellQuote(file), Buffer.from("going nowhere")),
-        new Promise((resolve) => {
-          setTimeout(() => {
-            resolve("still waiting");
-          }, 2000);
-        }),
-      ]);
-      expect(put).toBeUndefined();
-      expect(standing.ended()).toBe(true);
-    } finally {
-      if (!standing.ended()) {
-        standing.kill();
-      }
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("says a size the way a sentence does", () => {

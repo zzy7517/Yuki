@@ -43,7 +43,9 @@ function fakeOpener() {
     opened.push(input);
     return {
       write: (data) => {
-        opened[opened.length - 1] && writes.push(data);
+        if (opened.length > 0) {
+          writes.push(data);
+        }
       },
       resize: (cols, rows) => {
         resizes.push([cols, rows]);
@@ -182,7 +184,7 @@ describe("TaskTerminals", () => {
     expect(spawn.args).toContain("-F");
     expect(spawn.args).toContain("/tmp/test-config");
     // The remote command cds to the quoted directory and execs the login shell there.
-    const command = expectPresent(spawn.args[spawn.args.length - 1]);
+    const command = expectPresent(spawn.args.at(-1));
     expect(command).toContain("sh -c");
     expect(command).toContain("'/ws/dir with spaces'");
     expect(command).toContain('exec "${SHELL:-/bin/sh}" -l');

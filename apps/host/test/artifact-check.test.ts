@@ -76,7 +76,7 @@ function fixture() {
   ): Promise<HostToolResult> {
     const tool = tools.find((t) => t.name === name);
     if (!tool) {
-      throw new Error("Missing artifact tool " + name);
+      throw new Error(`Missing artifact tool ${name}`);
     }
     return tool.handler(args, { signal: AbortSignal.timeout(50_000) });
   }
@@ -406,7 +406,7 @@ it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
     await once(sink, "listening");
     try {
       const address = sink.address();
-      if (!address || typeof address === "string") {
+      if (address === null || typeof address === "string") {
         throw new Error("No local listener");
       }
       await write({

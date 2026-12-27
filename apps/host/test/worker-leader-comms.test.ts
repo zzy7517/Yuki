@@ -325,20 +325,16 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       const worker = await world.agent("Worker", "claude");
 
       // 1. Before configuring Global Leader, Worker calls fail cleanly.
-      const noLeaderTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: project.id,
-            tasks: [
-              {
-                title: "No leader task",
-                description: "NO_LEADER_TEST",
-                assignee: worker.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const noLeaderTask = await world.createTask({
+        projectId: project.id,
+        tasks: [
+          {
+            title: "No leader task",
+            description: "NO_LEADER_TEST",
+            assignee: worker.id,
+          },
+        ],
+      });
       await world.follow(`tasks.${noLeaderTask.id}`);
       await waitRun(world, noLeaderTask.id, "completed", 0);
       expect(workerResults.noLeaderReport?.refused).toBe(true);
@@ -350,21 +346,17 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       await world.call("tasks", "setSettings", { reactToResults: true });
       const { agent: reviewer, conversation: freeChat } =
         await world.freeChat("Reviewer");
-      const reviewTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: freeChat.id,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Review visibility",
-                description: "NO_LEADER_TEST",
-                assignee: worker.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const reviewTask = await world.createTask({
+        conversationId: freeChat.id,
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Review visibility",
+            description: "NO_LEADER_TEST",
+            assignee: worker.id,
+          },
+        ],
+      });
       // Make reviewer the creator of reviewTask so reactToResults wakes reviewer.
       world.host.store.run(
         "UPDATE task SET created_by_agent = ? WHERE id = ?",
@@ -423,21 +415,17 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
 
       // 4. Create a normal task (no parent) and verify report_to_leader + ask_leader wake Global Leader.
       workerTurnCount = 0;
-      const mainTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Payments migration",
-                description: "Check payments schema.",
-                assignee: worker.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const mainTask = await world.createTask({
+        conversationId: doorId,
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Payments migration",
+            description: "Check payments schema.",
+            assignee: worker.id,
+          },
+        ],
+      });
       // Fix task number in Leader reply handler by matching actual number dynamically? No: mainTask is #3.
       await world.follow(`tasks.${mainTask.id}`);
       await waitRun(world, mainTask.id, "completed", 0);
@@ -602,21 +590,17 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const parentTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            conversationId: doorId,
-            projectId: project.id,
-            tasks: [
-              {
-                title: "Parent task",
-                description: "Create a subtask and supervise it.",
-                assignee: parentWorker.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const parentTask = await world.createTask({
+        conversationId: doorId,
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Parent task",
+            description: "Create a subtask and supervise it.",
+            assignee: parentWorker.id,
+          },
+        ],
+      });
       await world.follow(`tasks.${parentTask.id}`);
       await waitRun(world, parentTask.id, "completed", 0);
 
@@ -1248,7 +1232,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       });
       await world.send({
         conversationId: expectPresent(
-          expectPresent(taskDetail(world, taskA.id)).executionConversationId,
+          taskDetail(world, taskA.id)?.executionConversationId,
         ),
         text: "TASK_A_ROUND_2",
       });

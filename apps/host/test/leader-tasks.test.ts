@@ -359,8 +359,8 @@ describe("a Leader's view of the project's tasks", () => {
     expect(whole[0]).toMatch(
       new RegExp(`^Open tasks of the 2 projects you manage`),
     );
-    expect(whole[0]).toContain(`Project \"${staged.p.name}\":`);
-    expect(whole[0]).toContain(`Project \"${staged.q.name}\":`);
+    expect(whole[0]).toContain(`Project "${staged.p.name}":`);
+    expect(whole[0]).toContain(`Project "${staged.q.name}":`);
     const every = new Set(whole.flatMap(listed));
     expect(every).toEqual(
       new Set([...staged.open, ...staged.elsewhere.map((one) => one.number)]),
@@ -461,13 +461,13 @@ describe("a Leader's view of the project's tasks", () => {
     ).toContain("you are not the global Leader in this chat");
     const whole = await readAll(world, { scope: "leading" }, door);
     expect(whole[0]).toContain("Open tasks of the 2 projects you manage");
-    expect(whole[0]).toContain(`Project \"${staged.p.name}\":`);
-    expect(whole[0]).toContain(`Project \"${staged.q.name}\":`);
+    expect(whole[0]).toContain(`Project "${staged.p.name}":`);
+    expect(whole[0]).toContain(`Project "${staged.q.name}":`);
     // The projects' groups come in the order the host lists the projects, not mixed by number.
     expect(
-      expectPresent(whole[0]).indexOf(`Project \"${staged.p.name}\"`),
+      expectPresent(whole[0]).indexOf(`Project "${staged.p.name}"`),
     ).toBeLessThan(
-      expectPresent(whole[0]).indexOf(`Project \"${staged.q.name}\"`),
+      expectPresent(whole[0]).indexOf(`Project "${staged.q.name}"`),
     );
     const every = new Set(whole.flatMap(listed));
     expect(every).toEqual(
@@ -554,9 +554,10 @@ describe("a Leader's view of the project's tasks", () => {
         `- #${staged.parent.number} \\[todo\\] .* — does not run itself: its status is its subtasks' — subtasks 0/3 done — `,
       ),
     );
-    for (const _child of staged.children) {
-      expect(all).toContain(`subtask of #${staged.parent.number}`);
-    }
+    const subtasks = all
+      .split("\n")
+      .filter((line) => line.includes(`subtask of #${staged.parent.number}`));
+    expect(subtasks).toHaveLength(staged.children.length);
     // One made on the project's page and said in a free chat is the project's, and says where.
     const linked = all
       .split("\n")

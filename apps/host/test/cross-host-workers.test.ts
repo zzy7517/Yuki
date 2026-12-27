@@ -505,15 +505,11 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       });
       await world.call("tasks", "archive", { taskId: expectPresent(archT).id });
 
-      const archProjTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projArchived.id,
-            status: "backlog",
-            tasks: [{ title: "Archived project work", assignee: lin.id }],
-          })
-        ).tasks[0],
-      );
+      const archProjTask = await world.createTask({
+        projectId: projArchived.id,
+        status: "backlog",
+        tasks: [{ title: "Archived project work", assignee: lin.id }],
+      });
       archivedProjectTaskNumber = archProjTask.number;
       await world.call("projects", "update", {
         projectId: projArchived.id,
@@ -521,39 +517,31 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       });
 
       // Start P2 Worker and hold it mid-turn.
-      const p2Task = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projB.id,
-            tasks: [
-              {
-                title: "Build Beta API",
-                description: "TARGET-P2-WORKER",
-                assignee: lin.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const p2Task = await world.createTask({
+        projectId: projB.id,
+        tasks: [
+          {
+            title: "Build Beta API",
+            description: "TARGET-P2-WORKER",
+            assignee: lin.id,
+          },
+        ],
+      });
       p2TaskNumber = p2Task.number;
       await followTask(world, p2Task.id);
       await p2TurnStarted.wait;
 
       // Start P1 Worker while P2 Worker is actively running.
-      const p1Task = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projA.id,
-            tasks: [
-              {
-                title: "Integrate Alpha UI",
-                description: "SOURCE-P1-WORKER",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const p1Task = await world.createTask({
+        projectId: projA.id,
+        tasks: [
+          {
+            title: "Integrate Alpha UI",
+            description: "SOURCE-P1-WORKER",
+            assignee: ada.id,
+          },
+        ],
+      });
       p1TaskNumber = p1Task.number;
       await followTask(world, p1Task.id);
       await waitRun(world, p1Task.id, "completed", 0);
@@ -570,12 +558,9 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         p2Task.id,
       );
       expect(queuedMsgRow).toBeDefined();
-      const queuedData = JSON.parse(expectPresent(queuedMsgRow).data) as Record<
-        string,
-        unknown
-      >;
-      expect(queuedData.delivery).toBe("queue");
-      expect(queuedData.joined).toBeUndefined();
+      const queuedData: unknown = JSON.parse(expectPresent(queuedMsgRow).data);
+      expect(queuedData).toMatchObject({ delivery: "queue" });
+      expect(queuedData).not.toHaveProperty("joined");
 
       // Release P2's turn 1 -> P2 finishes turn 1, then automatically runs turn 2 with queued message from P1.
       // Same-turn reverse message_worker back to P1 is refused immediately.
@@ -776,15 +761,11 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         assignee: string,
         status: "todo" | "backlog",
       ) =>
-        expectPresent(
-          (
-            await world.call<TaskResults["create"]>("tasks", "create", {
-              projectId: project.id,
-              status,
-              tasks: [{ title, assignee }],
-            })
-          ).tasks[0],
-        );
+        world.createTask({
+          projectId: project.id,
+          status,
+          tasks: [{ title, assignee }],
+        });
       const parent = await create("Plan", ada.id, "todo");
       await followTask(world, parent.id);
       await until(
@@ -885,20 +866,16 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       await world.call("conversations", "setSettings", { adhdMode: true });
       // 1. Direct mode (`createTasksDirectly: true`).
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const parentDirect = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projA.id,
-            tasks: [
-              {
-                title: "Alpha parent direct",
-                description: "DELEGATE-DIRECT",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const parentDirect = await world.createTask({
+        projectId: projA.id,
+        tasks: [
+          {
+            title: "Alpha parent direct",
+            description: "DELEGATE-DIRECT",
+            assignee: ada.id,
+          },
+        ],
+      });
       await followTask(world, parentDirect.id);
       await waitRun(world, parentDirect.id, "completed");
       expect(toolResults.directSub?.refused).toBe(false);
@@ -924,31 +901,22 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       );
       expect(childDirect.workspace.base).toBeNull();
       // Child worktree lives in beta-repo (has beta.txt, NOT alpha.txt).
-      expect(
-        existsSync(join(expectPresent(childDirect.workspace.path), "beta.txt")),
-      ).toBe(true);
-      expect(
-        existsSync(
-          join(expectPresent(childDirect.workspace.path), "alpha.txt"),
-        ),
-      ).toBe(false);
+      const childPath = expectPresent(childDirect.workspace.path);
+      expect(existsSync(join(childPath, "beta.txt"))).toBe(true);
+      expect(existsSync(join(childPath, "alpha.txt"))).toBe(false);
 
       // 2. Draft mode (`createTasksDirectly: false`).
       await world.call("tasks", "setSettings", { createTasksDirectly: false });
-      const parentDraft = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projA.id,
-            tasks: [
-              {
-                title: "Alpha parent draft",
-                description: "DELEGATE-DRAFT",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const parentDraft = await world.createTask({
+        projectId: projA.id,
+        tasks: [
+          {
+            title: "Alpha parent draft",
+            description: "DELEGATE-DRAFT",
+            assignee: ada.id,
+          },
+        ],
+      });
       const parentDraftPage = await followTask(world, parentDraft.id);
       await waitRun(world, parentDraft.id, "completed");
       expect(toolResults.draftSub?.refused).toBe(false);
@@ -1134,20 +1102,16 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       captainName = captain.name;
 
       // Prepare ask_user blocked task in projB.
-      const askTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projB.id,
-            tasks: [
-              {
-                title: "Waiting on user",
-                description: "ASK-USER-TARGET",
-                assignee: lin.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const askTask = await world.createTask({
+        projectId: projB.id,
+        tasks: [
+          {
+            title: "Waiting on user",
+            description: "ASK-USER-TARGET",
+            assignee: lin.id,
+          },
+        ],
+      });
       askBlockedTaskNum = askTask.number;
       await followTask(world, askTask.id);
       await waitRun(world, askTask.id, "completed", 0);
@@ -1158,15 +1122,11 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       );
 
       // Prepare task whose executor is deleted.
-      const ghostTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projB.id,
-            status: "backlog",
-            tasks: [{ title: "Orphan executor task", assignee: ghost.id }],
-          })
-        ).tasks[0],
-      );
+      const ghostTask = await world.createTask({
+        projectId: projB.id,
+        status: "backlog",
+        tasks: [{ title: "Orphan executor task", assignee: ghost.id }],
+      });
       deletedExecTaskNum = ghostTask.number;
       await world.call("tasks", "update", {
         taskId: ghostTask.id,
@@ -1175,20 +1135,16 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       world.host.store.run("DELETE FROM agent WHERE id = ?", ghost.id);
 
       // Run main guardrail checker task in projA.
-      const mainTask = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projA.id,
-            tasks: [
-              {
-                title: "Guardrail checker",
-                description: "CHECK-GUARDRAILS",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const mainTask = await world.createTask({
+        projectId: projA.id,
+        tasks: [
+          {
+            title: "Guardrail checker",
+            description: "CHECK-GUARDRAILS",
+            assignee: ada.id,
+          },
+        ],
+      });
       projATaskNum = mainTask.number;
       await followTask(world, mainTask.id);
       await waitRun(world, mainTask.id, "completed", 0);
@@ -1253,35 +1209,27 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(replies.depthExceeded?.text).toMatch(/depth limit/iu);
 
       // Same-project archived check: archive projC while a task runs in it (or before reading a peer).
-      const peerC = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projC.id,
-            status: "backlog",
-            tasks: [{ title: "Peer in C", assignee: ada.id }],
-          })
-        ).tasks[0],
-      );
+      const peerC = await world.createTask({
+        projectId: projC.id,
+        status: "backlog",
+        tasks: [{ title: "Peer in C", assignee: ada.id }],
+      });
       archivedSameProjPeerNum = peerC.number;
       await world.call("tasks", "update", {
         taskId: peerC.id,
         status: "blocked",
       });
-      const runnerC = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: projC.id,
-            status: "backlog",
-            tasks: [
-              {
-                title: "Runner in C",
-                description: "ARCHIVED-SAME-PROJECT",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const runnerC = await world.createTask({
+        projectId: projC.id,
+        status: "backlog",
+        tasks: [
+          {
+            title: "Runner in C",
+            description: "ARCHIVED-SAME-PROJECT",
+            assignee: ada.id,
+          },
+        ],
+      });
       await world.call("projects", "update", {
         projectId: projC.id,
         archived: true,
@@ -1416,39 +1364,31 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       remoteAgentName = far.name;
 
       // Start an open Worker on SSH Host B first so Host A can discover and message it.
-      const remoteExisting = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: remoteProject.id,
-            tasks: [
-              {
-                title: "Remote service daemon",
-                description: "Run on SSH host.",
-                assignee: far.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const remoteExisting = await world.createTask({
+        projectId: remoteProject.id,
+        tasks: [
+          {
+            title: "Remote service daemon",
+            description: "Run on SSH host.",
+            assignee: far.id,
+          },
+        ],
+      });
       remoteTaskNumber = remoteExisting.number;
       await sshRunIs(world, remoteExisting.id, "completed");
 
       // Direct mode: Host A Worker discovers, messages, hits mismatch guardrails, and delegates subtask to Host B.
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const localParent = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: localProject.id,
-            tasks: [
-              {
-                title: "Local coordinator",
-                description: "SSH-COORDINATE-DIRECT",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const localParent = await world.createTask({
+        projectId: localProject.id,
+        tasks: [
+          {
+            title: "Local coordinator",
+            description: "SSH-COORDINATE-DIRECT",
+            assignee: ada.id,
+          },
+        ],
+      });
       await followTask(world, localParent.id);
       await waitRun(world, localParent.id, "completed");
 
@@ -1536,20 +1476,16 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
 
       // 5. Draft mode (`createTasksDirectly: false`) across SSH hosts.
       await world.call("tasks", "setSettings", { createTasksDirectly: false });
-      const draftParent = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: localProject.id,
-            tasks: [
-              {
-                title: "Local drafter",
-                description: "SSH-DRAFT-CHECK",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const draftParent = await world.createTask({
+        projectId: localProject.id,
+        tasks: [
+          {
+            title: "Local drafter",
+            description: "SSH-DRAFT-CHECK",
+            assignee: ada.id,
+          },
+        ],
+      });
       const draftParentPage = await followTask(world, draftParent.id);
       await waitRun(world, draftParent.id, "completed");
       expect(replies.remoteImplicitRefused?.refused).toBe(true);
@@ -1641,20 +1577,16 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       remoteAgentName = far.name;
 
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
-      const parent = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: localProject.id,
-            tasks: [
-              {
-                title: "Local parent",
-                description: "Create backlog child on remote.",
-                assignee: ada.id,
-              },
-            ],
-          })
-        ).tasks[0],
-      );
+      const parent = await world.createTask({
+        projectId: localProject.id,
+        tasks: [
+          {
+            title: "Local parent",
+            description: "Create backlog child on remote.",
+            assignee: ada.id,
+          },
+        ],
+      });
       await followTask(world, parent.id);
       await waitRun(world, parent.id, "completed");
       const parentDetail = await followTask(world, parent.id);

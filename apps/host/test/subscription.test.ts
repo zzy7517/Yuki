@@ -587,10 +587,10 @@ describe("the cache a machine's readings are kept in", () => {
     await usage.refresh(args);
     release(available([window("Weekly", 0.9)]));
     await pending;
-    expect(
-      readingOf(expectPresent(usage.machines()[0]), "codex").pools[0]
-        ?.windows[0]?.usedRatio,
-    ).toBe(0.1);
+    const current = expectPresent(usage.machines()[0]);
+    expect(readingOf(current, "codex").pools[0]?.windows[0]?.usedRatio).toBe(
+      0.1,
+    );
   });
 
   it("invalidating a profile drops its pending reading and keeps the machine card", async () => {
@@ -642,10 +642,11 @@ describe("the cache a machine's readings are kept in", () => {
     expect(asks.every((ask) => ask.machineId === "here")).toBe(true);
 
     await usage.refresh({ machineId: "elsewhere" });
-    expect(readingOf(expectPresent(usage.machines()[1]), "claude").status).toBe(
+    const [localMachine, otherMachine] = usage.machines();
+    expect(readingOf(expectPresent(otherMachine), "claude").status).toBe(
       "unavailable",
     );
-    expect(readingOf(expectPresent(usage.machines()[0]), "claude").status).toBe(
+    expect(readingOf(expectPresent(localMachine), "claude").status).toBe(
       "idle",
     );
   });
@@ -766,10 +767,7 @@ describe("the cache a machine's readings are kept in", () => {
 
   it("answers timeout for an ask that never comes back", async () => {
     const { route } = routeOf({
-      cursor: () =>
-        new Promise<AccountRead>(() => {
-          undefined;
-        }),
+      cursor: async () => new Promise<AccountRead>(() => {}),
     });
     const usage = new SubscriptionUsage(route, {
       now: () => NOW,

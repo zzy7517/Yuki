@@ -32,7 +32,7 @@ interface Supervisor {
   /** Optional gate that holds the `/restart` response until resolved. */
   holdRestart?: Promise<void> | undefined;
   onRestartAsked?: (() => void) | undefined;
-  close(): void;
+  close(): Promise<void>;
 }
 
 async function standIn(): Promise<Supervisor> {
@@ -43,8 +43,8 @@ async function standIn(): Promise<Supervisor> {
     token,
     asked: () => asked,
     refuse: false,
-    close: () => {
-      new Promise<void>((resolve) => {
+    close: async () => {
+      await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();
         });
@@ -104,7 +104,7 @@ afterEach(async () => {
     await one.host.stop();
   }
   for (const one of bosses.splice(0)) {
-    one.close();
+    await one.close();
   }
   for (const one of labs.splice(0)) {
     one.remove();

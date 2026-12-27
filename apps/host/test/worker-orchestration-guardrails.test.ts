@@ -342,7 +342,7 @@ describe("Worker orchestration guardrails host integration", () => {
     });
     await world.send({
       conversationId: expectPresent(
-        expectPresent(taskDetail(world, taskB.id)).executionConversationId,
+        taskDetail(world, taskB.id)?.executionConversationId,
       ),
       text: "HUMAN_UNBLOCK_B",
     });
@@ -617,7 +617,7 @@ describe("Worker orchestration guardrails host integration", () => {
     await waitRun(world, depth16TaskId, "completed", 1);
     await world.send({
       conversationId: expectPresent(
-        expectPresent(taskDetail(world, depth16TaskId)).executionConversationId,
+        taskDetail(world, depth16TaskId)?.executionConversationId,
       ),
       text: "HUMAN_RESET_WORKER",
     });

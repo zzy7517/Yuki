@@ -155,14 +155,11 @@ describe("a built web client on the port", () => {
       expect(
         (await answer(served, "/assets/theme.css", takes("br"))).body,
       ).toBe("body{}");
-      const head = expectPresent(
-        await served(
-          new Request(`http://127.0.0.1:8788${app}`, {
-            method: "HEAD",
-            ...takes("br"),
-          }),
-        ),
-      );
+      const request = new Request(`http://127.0.0.1:8788${app}`, {
+        method: "HEAD",
+        ...takes("br"),
+      });
+      const head = expectPresent(await served(request));
       expect(head.headers.get("content-encoding")).toBe("br");
       expect(await head.text()).toBe("");
     } finally {

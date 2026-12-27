@@ -723,7 +723,8 @@ it("does not export old queued text with a new key after SQLite aborts the chang
   const mock = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (url, init) => {
-      if (String(url).endsWith("/add")) {
+      const endpoint = url instanceof Request ? url.url : url.toString();
+      if (endpoint.endsWith("/add")) {
         requests.push(
           new Headers(init?.headers).get("Authorization") + " " + init?.body,
         );
@@ -793,8 +794,9 @@ it.each(["archived", "restored", "archived during provider setup"])(
     const mock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (url, init) => {
-        if (String(url).endsWith("/add")) {
-          requests.push(String(init?.body));
+        const endpoint = url instanceof Request ? url.url : url.toString();
+        if (endpoint.endsWith("/add")) {
+          requests.push(await new Response(init?.body).text());
         }
         return Response.json({ data: { episodes: [] } });
       });

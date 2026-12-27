@@ -17,6 +17,8 @@ import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
 import type {
   AgentResults,
   AgentView,
+  BoardTaskDetail,
+  TaskArgs,
   ConversationArgs,
   ConversationResults,
   ConversationSections,
@@ -75,7 +77,9 @@ export function gated(said = "Working"): { turn: Turn; release: () => void } {
 export const WAITING: Turn = async (turn) => {
   turn.say("so far");
   await new Promise<void>((resolve) => {
-    turn.signal.addEventListener("abort", () => resolve());
+    turn.signal.addEventListener("abort", () => {
+      resolve();
+    });
   });
 };
 
@@ -265,6 +269,13 @@ export class World {
 
   get call(): Client["call"] {
     return this.client.call;
+  }
+
+  /** Create one task and fail at setup if the host did not return it. */
+  async createTask(input: TaskArgs["create"]): Promise<BoardTaskDetail> {
+    const { tasks } = await this.call("tasks", "create", input);
+    expect(tasks).toHaveLength(1);
+    return expectPresent(tasks[0], "created task");
   }
 
   /** An agent on the `claude` runtime (unless named otherwise). */

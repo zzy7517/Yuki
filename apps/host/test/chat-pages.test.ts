@@ -95,9 +95,8 @@ it("pages long chats in either direction, including multibyte and oversized mess
     });
     expect(forward.messages).toEqual(all.slice(10, 15));
     expect(forward.hasNewer).toBe(true);
-    expect(
-      (await page({ afterSeq: expectPresent(all.at(-1)).seq })).hasNewer,
-    ).toBe(false);
+    const nextPage = await page({ afterSeq: expectPresent(all.at(-1)).seq });
+    expect(nextPage.hasNewer).toBe(false);
     await expect(page({ afterSeq: 1, beforeSeq: 2 })).rejects.toThrow(
       /one history cursor/u,
     );

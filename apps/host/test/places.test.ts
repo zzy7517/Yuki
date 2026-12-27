@@ -219,15 +219,20 @@ describe("places", () => {
         message: "places: not_absolute",
         problem: { code: "not_absolute" },
       });
-      await expect(
-        world.call("places", "resolve", { path: `/${"a".repeat(300)}` }),
-      ).rejects.toMatchObject({
-        message: expect.stringMatching(/^places: other: ENAMETOOLONG/u),
-        problem: {
-          code: "other",
-          params: { detail: expect.stringContaining("ENAMETOOLONG") },
-        },
+      const tooLong = world.call("places", "resolve", {
+        path: `/${"a".repeat(300)}`,
       });
+      await expect(tooLong).rejects.toMatchObject({
+        problem: { code: "other" },
+      });
+      await expect(tooLong).rejects.toHaveProperty(
+        "message",
+        expect.stringMatching(/^places: other: ENAMETOOLONG/u),
+      );
+      await expect(tooLong).rejects.toHaveProperty(
+        "problem.params.detail",
+        expect.stringContaining("ENAMETOOLONG"),
+      );
       await expect(
         world.call("places", "mkdir", {
           parent: world.dataDir,

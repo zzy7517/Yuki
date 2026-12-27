@@ -1,19 +1,14 @@
 import { expectPresent } from "../../../test/expect-present";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { hostDatabase } from "./host-database";
+import { requestSessions } from "./request-usage-sessions";
 import { afterEach, it, expect, vi } from "vitest";
-import { nativeUsage, offered } from "@yuki/runtimes";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "@yuki/host-core/pipe/wire-service";
-import { Sessions } from "../src/sessions";
-import { Store } from "@yuki/host-core/store";
-import { projectRows } from "./project-rows";
+import { nativeUsage } from "@yuki/runtimes";
+import { openDatabase } from "../src/db";
 import { computeTaskUsage, computeTaskUsageBrief } from "../src/tasks/usage";
 import { UsageLedger } from "../src/usage";
 import { PriceCatalog, parseModelsDevApi } from "../src/usage/pricing";
-import { puppet, registryOf } from "./world";
 import samples from "./fixtures/request-counts.json";
 
 const model = "gpt-6.3-astra";
@@ -46,30 +41,23 @@ const count = (total: unknown, last?: unknown) =>
     type: "token_count",
     info: { total_token_usage: total, last_token_usage: last },
   });
-const dirs: string[] = [];
+const databases: ReturnType<typeof hostDatabase>[] = [];
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0)) {
     await close();
   }
   vi.unstubAllEnvs();
-  for (const dir of dirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+  for (const database of databases.splice(0)) {
+    database.cleanup();
   }
 });
 
 function setup() {
-  const dir = mkdtempSync(join(tmpdir(), "request-test-"));
-  dirs.push(dir);
+  const database = hostDatabase("request-test-");
+  databases.push(database);
+  const { dir } = database;
   vi.stubEnv("CODEX_HOME", dir);
-  const db = openDatabase(":memory:");
-  applyMigrations(
-    db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations", import.meta.url)),
-    ),
-  );
-  const store = new Store(db);
   const pricing = new PriceCatalog({
     catalog: parseModelsDevApi({
       openai: {
@@ -95,78 +83,13 @@ function setup() {
       },
     }),
   });
-  const p = puppet("codex");
-  const wire = createWire();
-  const agent = {
-    id: "a",
-    name: "a",
-    instructions: "",
-    persona: "",
-    runtime: "codex",
-    model: `codex:${model}`,
-    thinkingLevel: null,
-    machineId: null,
-    systemRole: null,
-    avatarSeed: null,
-    avatarSeeds: [],
-    createdAt: now,
-    updatedAt: now,
-  };
-  store.run(
-    "INSERT INTO agent(id,name,runtime,created_at,updated_at) VALUES('a','a','codex',?,?)",
-    now,
-    now,
-  );
-  store.run(
-    "INSERT INTO task(id,title,description,status,assignee_agent,created_at,updated_at) VALUES('t','t','','in_progress','a',?,?)",
-    now,
-    now,
-  );
-  const sessions = new Sessions(store, {
-    wire,
-    runtimes: offered({ registry: registryOf(p.runtime) }),
+  const { p, store, sessions, record, run, agent, close } = requestSessions(
+    database,
     pricing,
-    primary: { id: "here" },
-    agentOf: () => agent,
-    remote: () => {
-      throw Error("unexpected remote");
-    },
-    warn: () => {},
-    now: () => now,
-    conversationTools: async () => ({
-      server: { type: "http", name: "tools", url: "http://localhost" },
-      close: async () => {},
-    }),
-  });
-  cleanup.push(async () => {
-    await sessions.releaseAgent(agent.id);
-    wire.dispose();
-    db.close();
-  });
-  db.exec(
-    `INSERT INTO machine(id,kind,name,created_at) VALUES('m','primary','local',1);`,
-  );
-  projectRows(db, {
-    id: "p",
-    machineId: "m",
-    path: ".",
-    name: "Project",
-    at: 1,
-  });
-  db.exec(
-    `INSERT INTO conversation(id,project_id,task_id,name,kind,created_at,updated_at) VALUES('chat','p','t','Task','group',1,1);`,
-  );
-  const record = sessions.ensure(agent, "chat", dir);
-  expect(record.taskId).toBe("t");
-  expect(sessions.of(agent.id, "chat")?.id).toBe(record.id);
-  store.run(
-    "INSERT INTO task_run(id,task_id,status,session_id,created_at,started_at) VALUES('r','t','running',?,?,?)",
-    record.id,
-    now,
+    model,
     now,
   );
-  const run = () =>
-    sessions.run(record, agent, "go", "test", { taskRunId: "r" });
+  cleanup.push(close);
   const task = () => computeTaskUsage(store, "t", false, pricing);
   const replay = () => sessions.recoverUsage(record.id, "r", null);
   const index = openDatabase(join(dir, "state_5.sqlite"));
@@ -410,7 +333,7 @@ it("keeps partial legacy totals, promotes late responses and counts compaction o
       entry("token_usage_record", response("first", u)) +
       entry("token_usage_record", compaction) +
       entry("token_usage_record", response("second", u)) +
-      count(tokens(300000, 20), u)
+      count(tokens(300_000, 20), u)
     }{`,
   );
   await replay();
@@ -472,11 +395,9 @@ it("splits a missed live interval and keeps the original run when a response arr
     });
   });
   await run();
-  expect(task().totals.tokens).toMatchObject({
-    requests: 2,
-    total: 367_150,
-    cost: expect.closeTo((367_140 * 8 + 10 * 40) / 1e6, 9),
-  });
+  const charged = expectPresent(task().totals.tokens);
+  expect(charged).toMatchObject({ requests: 2, total: 367_150 });
+  expect(charged.cost).toBeCloseTo((367_140 * 8 + 10 * 40) / 1e6, 9);
   await sessions.releaseAgent("a");
   store.run(
     "UPDATE task_run SET status='completed',finished_at=? WHERE id='r'",
@@ -529,20 +450,16 @@ it("upgrades a cumulative-only checkpoint as detail arrives and keeps real provi
     estimatedRequests: 1,
     cost: expect.closeTo(2.4804, 9),
   });
-  appendFileSync(
-    file(root),
-    entry("token_usage_record", response("a", tokens(160_000, 5))),
-  );
+  const usageA = response("a", tokens(160_000, 5));
+  appendFileSync(file(root), entry("token_usage_record", usageA));
   await replay();
   expect(task().totals.tokens).toMatchObject({
     total: 310_010,
     estimatedRequests: 1,
     requests: 2,
   });
-  appendFileSync(
-    file(root),
-    entry("token_usage_record", response("b", tokens(150_000, 5))),
-  );
+  const usageB = response("b", tokens(150_000, 5));
+  appendFileSync(file(root), entry("token_usage_record", usageB));
   await replay();
   await replay();
   expect(task().totals.tokens).toMatchObject({

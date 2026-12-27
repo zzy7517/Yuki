@@ -55,7 +55,6 @@ interface Yard {
   /** A directory under the host's worktrees root that no task claims. */
   leftover: (number: number) => string;
   list: () => WorkspaceView[];
-  sections: () => WorkspaceSections | undefined;
 }
 
 async function yard(): Promise<Yard> {
@@ -74,11 +73,6 @@ async function yard(): Promise<Yard> {
   );
   const list = () =>
     section<WorkspaceView[]>(world.client, "workspaces", "list") ?? [];
-  const sections = () =>
-    world.client.state().targets.workspaces === undefined
-      ? undefined
-      : (expectPresent(world.client.state().targets.workspaces)
-          .sections as unknown as WorkspaceSections);
   const task = async (title: string) => {
     const { tasks } = await world.call<TaskResults["create"]>(
       "tasks",
@@ -125,8 +119,7 @@ async function yard(): Promise<Yard> {
     task,
     place,
     leftover,
-    list: list as () => WorkspaceView[],
-    sections,
+    list,
   };
 }
 
@@ -158,7 +151,7 @@ const rowOf = async (
 
 describe("the worktrees' cleanup", () => {
   it("reads what each one holds, and says what would happen to it", async () => {
-    const { world, repo, task, place, list, sections } = await yard();
+    const { world, repo, task, place, list } = await yard();
     try {
       const one = await task("First");
       const path = place(one);
@@ -189,7 +182,9 @@ describe("the worktrees' cleanup", () => {
         waiting: { elapsedDays: 0, afterDays: 1 },
       });
       // What the list says is what the sections say: one shape, read whole.
-      expect(sections()?.list).toHaveLength(1);
+      expect(
+        world.client.state().targets.workspaces?.sections.list,
+      ).toHaveLength(1);
       expect(existsSync(path)).toBe(true);
       expect(git(repo, "branch", "--list", "yuki/task-1")).toMatch(
         /yuki\/task-1/u,

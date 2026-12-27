@@ -32,7 +32,11 @@ function slowPlatform(): AbortSignal[] {
         signal.addEventListener(
           "abort",
           () => {
-            reject(signal.reason);
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error("Aborted"),
+            );
           },
           {
             once: true,

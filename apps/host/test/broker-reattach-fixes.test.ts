@@ -198,12 +198,13 @@ async function startEchoHttpMcpServer(replyText: string): Promise<{
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls: () => calls,
-    close: () =>
-      new Promise<void>((resolve) => {
+    close: async () => {
+      await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();
         });
-      }),
+      });
+    },
   };
 }
 

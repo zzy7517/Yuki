@@ -109,9 +109,7 @@ describe("the title a first message gives a chat", () => {
     );
     // An ellipsis the message already ended with is not kept twice.
     const ended = `${"c".repeat(40)}…`;
-    expect([...expectPresent(deriveTitle(ended))]).toHaveLength(
-      DERIVED_TITLE_MAX + 1,
-    );
+    expect(deriveTitle(ended)).toBe(`${"c".repeat(DERIVED_TITLE_MAX)}…`);
   });
 
   it("is a slash command as it was typed, and a file's name when nothing was said", () => {

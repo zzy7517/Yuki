@@ -19,7 +19,6 @@ import {
 } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Artifacts } from "../src/artifacts";
 import { ArtifactSharing, privateIPv4 } from "../src/artifacts/lan";
@@ -93,9 +92,7 @@ beforeEach(async () => {
   const db = openDatabase(join(root, "host.db"));
   applyMigrations(
     db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    ),
+    loadMigrations(join(import.meta.dirname, "../src/migrations/")),
   );
   store = new Store(db);
   art = new Artifacts(store, { dir: join(root, "artifacts") });
@@ -218,16 +215,16 @@ it("separates shell and page credentials, serves local libraries and blocks othe
   expect(entry.headers["referrer-policy"]).toBe("no-referrer");
   expect(entry.text).not.toContain(key(url));
   expect(entry.text).not.toMatch(/yuki_session|access-token|ShellToken/u);
-  expect((await get(`${page}_libs/react.js`, { origin: "null" })).status).toBe(
-    200,
-  );
-  expect((await get(`${page}inside.js`)).text).toContain("document.referrer");
-  expect((await get(`${page}../state.json`)).status).toBe(404);
+  const library = await get(`${page}_libs/react.js`, { origin: "null" });
+  expect(library.status).toBe(200);
+  const insideScript = await get(`${page}inside.js`);
+  expect(insideScript.text).toContain("document.referrer");
+  const parentState = await get(`${page}../state.json`);
+  expect(parentState.status).toBe(404);
   expect((await get(page.replace(key(page), key(url)))).status).toBe(404);
   expect((await get(url.replace(key(url), key(page)))).status).toBe(404);
-  expect((await get(page.replace(/1\/$/u, "app.webmanifest?v=1"))).status).toBe(
-    404,
-  );
+  const manifest = await get(page.replace(/1\/$/u, "app.webmanifest?v=1"));
+  expect(manifest.status).toBe(404);
   for (const headers of [
     { host: "rebound.test" },
     { origin: "null" },
@@ -237,7 +234,8 @@ it("separates shell and page credentials, serves local libraries and blocks othe
   ]) {
     expect((await get(url, headers)).status).toBe(404);
   }
-  expect((await get(`${url}comments`)).status).toBe(404);
+  const comments = await get(`${url}comments`);
+  expect(comments.status).toBe(404);
   expect((await get(url, {}, "{}")).status).toBe(404);
 });
 
@@ -265,7 +263,8 @@ it("keeps PWA scope and install address across restart without restoring network
     expect(icon.bytes.readUInt32BE(20)).toBe(size);
   }
   const lan = await start();
-  expect((await get(`${lan}app.webmanifest`)).status).toBe(404);
+  const lanManifest = await get(`${lan}app.webmanifest`);
+  expect(lanManifest.status).toBe(404);
   expect(
     readFileSync(join(art.directory, ".browser.json"), "utf8"),
   ).not.toContain(key(lan));
@@ -314,7 +313,8 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   nic.peer = "203.0.113.2";
   expect((await get(url)).status).toBe(404);
   nic.peer = "10.1.1.1";
-  expect((await get(`${page}comments`, headers, message)).status).toBe(404);
+  const sentComment = await get(`${page}comments`, headers, message);
+  expect(sentComment.status).toBe(404);
   expect(
     (
       await get(
@@ -339,7 +339,8 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   expect(
     store.readValue(sqlNumber, "SELECT count(*) FROM artifact_comment"),
   ).toBe(0);
-  expect((await get(`${page}visitors.json`)).status).toBe(404);
+  const visitors = await get(`${page}visitors.json`);
+  expect(visitors.status).toBe(404);
   await expect(art.readSource(id, 1, "visitors.json")).rejects.toThrow();
   await art.write({
     artifactId: id,
@@ -353,7 +354,8 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   await expect(get(url)).rejects.toThrow();
   const next = await start();
   expect(key(next)).not.toBe(key(url));
-  expect((await get(`${next}comments`)).text).toBe("[]");
+  const nextComments = await get(`${next}comments`);
+  expect(nextComments.text).toBe("[]");
   writeFileSync(disk, "broken");
   expect(
     (
@@ -454,7 +456,7 @@ it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
           flatten: true,
         });
         if (typeof sessionId !== "string") {
-          throw new Error("Missing session");
+          throw new TypeError("Missing session");
         }
         const session = new CdpSession(cdp, sessionId);
         try {

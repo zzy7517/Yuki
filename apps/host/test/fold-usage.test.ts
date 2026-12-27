@@ -1,25 +1,15 @@
 import { expectPresent } from "../../../test/expect-present";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { restartingSessions } from "./fold-usage-sessions";
 import { describe, expect, it } from "vitest";
 import type { Event, TokenTotals, UsageReport } from "@botiverse/oar";
 import type { AssistantMessage } from "@yuki/client-contracts";
-import { offered } from "@yuki/runtimes";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   Fold,
   isCounterReset,
   parseChargedBaseline,
   usageBetween,
 } from "../src/sessions/fold";
-import { Sessions } from "../src/sessions";
-import { Store } from "@yuki/host-core/store";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
-import { projectRows } from "./project-rows";
-import { puppet } from "./world";
 
 function usageEvent(
   usage: UsageReport,
@@ -449,8 +439,6 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
   });
 
   it("persists session charged_usage across restart/resume, avoids double-billing, and handles counter reset (200k + 10k = 210k)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-session-baseline-"));
-    const dbPath = join(dir, "test.sqlite");
     const now = Date.UTC(2026, 11, 14, 10, 0, 0);
     const pricing = new PriceCatalog({
       catalog: parseModelsDevApi({
@@ -470,87 +458,10 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       }),
     });
 
-    const p = puppet("claude");
-    const warnings: string[] = [];
-    const makeSessions = () => {
-      const db = openDatabase(dbPath);
-      applyMigrations(
-        db,
-        loadMigrations(
-          fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-        ),
-      );
-      const store = new Store(db);
-      const wire = createWire();
-      const registry = {
-        get: (id: string) => (id === "claude" ? p.runtime : undefined),
-        list: () => [p.runtime],
-      };
-      const runtimes = offered({ registry });
-      const agent = {
-        id: "agent-1",
-        name: "Ada",
-        instructions: "",
-        persona: "",
-        runtime: "claude",
-        model: "claude:claude-opus-5",
-        thinkingLevel: null,
-        machineId: null,
-        systemRole: null,
-        avatarSeed: null,
-        avatarSeeds: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-      const primary = {
-        id: "m1",
-        kind: "primary" as const,
-        name: "here",
-        status: "online" as const,
-        fingerprint: null,
-        home: dir,
-        os: "linux",
-        createdAt: now,
-        lastSeenAt: now,
-      };
-      store.run(
-        "INSERT OR IGNORE INTO machine (id, kind, name, created_at) VALUES ('m1', 'primary', 'here', ?)",
-        now,
-      );
-      store.run(
-        "INSERT OR IGNORE INTO agent (id, name, runtime, model, created_at, updated_at) VALUES ('agent-1', 'Ada', 'claude', 'claude:claude-opus-5', ?, ?)",
-        now,
-        now,
-      );
-      projectRows(db, {
-        id: "proj-1",
-        machineId: "m1",
-        path: dir,
-        name: "p1",
-        at: now,
-      });
-      store.run(
-        "INSERT OR IGNORE INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('conv-1', 'proj-1', 'group', 'Chat', ?, ?)",
-        now,
-        now,
-      );
-      const sessions = new Sessions(store, {
-        wire,
-        runtimes,
-        agentOf: (id) => (id === "agent-1" ? agent : undefined),
-        primary,
-        remote: () => {
-          throw new Error("no remote");
-        },
-        warn: (line: string) => {
-          warnings.push(line);
-        },
-        pricing,
-        now: () => now,
-      });
-      return { db, store, wire, sessions, agent };
-    };
-
+    const { dir, p, warnings, makeSessions, database } = restartingSessions(
+      now,
+      pricing,
+    );
     try {
       // Boot 1: Turn 1 uses 190k input + 10k output = 200k tokens (incl. 10k 1h cache write).
       const boot1 = makeSessions();
@@ -668,8 +579,8 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       // The kept baseline goes bad on disk (a write cut short). What was counted before is
       // then not known, and the next turn's report, which sums the counter's whole past
       // (9k + 11k in, 1k + 3k out), is where the counter stands: nothing of it is counted.
-      const rawDb = openDatabase(dbPath);
-      new Store(rawDb).run(
+      const { db: rawDb, store: corrupted } = database.open();
+      corrupted.run(
         "UPDATE session SET charged_usage = ? WHERE id = ?",
         '{"root":{"input":9000,"out',
         rec1.id,
@@ -756,7 +667,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       boot5.wire.dispose();
       boot5.db.close();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      database.cleanup();
     }
   });
 });

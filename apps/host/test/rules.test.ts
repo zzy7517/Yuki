@@ -322,10 +322,10 @@ describe("what a runtime's events fold into", () => {
     const silent = new Fold("claude", "opus", undefined);
     silent.see(see({ kind: "text_delta", text: "x" }));
     silent.end({ status: "completed" });
-    const row = expectPresent(assistant(silent.take())[0]);
+    const entry = expectPresent(assistant(silent.take())[0]);
     // A runtime that reported no total said nothing: that is told apart from a zero.
-    expect(row.usage).toEqual(emptyUsage());
-    expect(silent.reported(row)).toBe(false);
+    expect(entry.usage).toEqual(emptyUsage());
+    expect(silent.reported(entry)).toBe(false);
     expect(usageBetween(undefined, undefined)).toBeUndefined();
     expect(usageBetween(undefined, { input: 0, output: 0 })).toMatchObject({
       input: 0,

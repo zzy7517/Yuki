@@ -23,7 +23,6 @@ import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
   ProjectView,
-  TaskResults,
   TaskWorkspaceResults,
 } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
@@ -111,20 +110,16 @@ async function task(
   summary: string,
   options: { status?: "in_review" | "blocked" } = {},
 ): Promise<BoardTaskDetail> {
-  return expectPresent(
-    (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: from,
-        tasks: [
-          {
-            title: `Do ${summary.slice(0, 30)}`,
-            assignee,
-            description: `REPORT ${options.status ?? "in_review"} ${summary}`,
-          },
-        ],
-      })
-    ).tasks[0],
-  );
+  return world.createTask({
+    conversationId: from,
+    tasks: [
+      {
+        title: `Do ${summary.slice(0, 30)}`,
+        assignee,
+        description: `REPORT ${options.status ?? "in_review"} ${summary}`,
+      },
+    ],
+  });
 }
 
 /** Wait until the task's run has reported, and give the task as it then reads. */
@@ -485,20 +480,16 @@ describe("what a project shares of its agents' task reports", () => {
       projectId: other.id,
       path: join(dataDir, "repo"),
     });
-    const elsewhere = expectPresent(
-      (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: other.id,
-          tasks: [
-            {
-              title: "Elsewhere",
-              assignee: bob,
-              description: "REPORT in_review Q1 another project's report",
-            },
-          ],
-        })
-      ).tasks[0],
-    );
+    const elsewhere = await world.createTask({
+      projectId: other.id,
+      tasks: [
+        {
+          title: "Elsewhere",
+          assignee: bob,
+          description: "REPORT in_review Q1 another project's report",
+        },
+      ],
+    });
     await until(
       () =>
         world.host.product.tasks.board.find(elsewhere.id)?.status ===

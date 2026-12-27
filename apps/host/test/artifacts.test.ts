@@ -1164,9 +1164,8 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
         artifactId: fromWidget.artifact.id,
       });
       expect(readHtml.text).toBe("<html><body><h1>Latency</h1></body></html>");
-      expect(
-        messageArtifactsOf(expectPresent(h.timeline.get(widgetMsg.id)).data),
-      ).toHaveLength(1);
+      const storedWidget = expectPresent(h.timeline.get(widgetMsg.id));
+      expect(messageArtifactsOf(storedWidget.data)).toHaveLength(1);
 
       // Fallback code works when block is not in persisted activity or transcript.
       const fromFallback = await call<{ artifact: ArtifactDetail }>(
@@ -1487,9 +1486,9 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     const rejected = settled.filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect((expectPresent(rejected[0]).reason as Refusal).problem.code).toBe(
-      "version_conflict",
-    );
+    expect(expectPresent(rejected[0]).reason).toMatchObject({
+      problem: { code: "version_conflict" },
+    });
 
     // The winning v2 bytes on disk must survive intact (not deleted by the losing writer).
     const v2Text = await h.artifacts.readText(initial.artifact.id, 2);
@@ -1877,9 +1876,9 @@ describe("Backend hardening regressions", () => {
     expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const rejected = race.filter((r) => r.status === "rejected");
     expect(rejected).toHaveLength(1);
-    expect((expectPresent(rejected[0]).reason as Refusal).problem.code).toBe(
-      "file_exists",
-    );
+    expect(expectPresent(rejected[0]).reason).toMatchObject({
+      problem: { code: "file_exists" },
+    });
 
     // 2. Oversized Base64 pre-check and FK violation -> not_found in artifacts.create.
     const workspaceCalls: {
@@ -2177,10 +2176,12 @@ describe("Interactive HTML integration", () => {
     const meta = await get(path, "HEAD");
     expect(meta?.headers.get("content-length")).toBe("5");
     expect(await meta?.text()).toBe("");
-    expect(
-      (await h.artifacts.blob(artifact.id, expectPresent(asset).id, true)).bytes
-        .length,
-    ).toBe(0);
+    const assetBlob = await h.artifacts.blob(
+      artifact.id,
+      expectPresent(asset).id,
+      true,
+    );
+    expect(assetBlob.bytes.length).toBe(0);
     h.artifacts.softDelete(artifact.id);
     expect((await get(path))?.status).toBe(404);
   });
@@ -2296,16 +2297,18 @@ it("scopes the one-use inspection URL to one immutable file set, without parent 
       /allow-same-origin|access-token|yuki_session|ShellToken/u,
     );
     expect((await get("")).status).toBe(404);
-    expect((await get(`_blob/${asset?.id}`)).status).toBe(404);
+    const response = await get(`_blob/${asset?.id}`);
+    expect(response.status).toBe(404);
     expect((await get("state.json")).status).toBe(404);
     expect((await get("%2e%2e%2fmeta.json")).status).toBe(404);
     expect((await get("_libs/react.js")).status).toBe(200);
     const js = await get("demo.ts");
     expect(js.headers.get("content-type")).toContain("javascript");
     expect(await js.text()).toContain("window.demo");
-    expect(
-      (await fetch(`${inspection.url}demo.ts`, { method: "POST" })).status,
-    ).toBe(404);
+    const postResponse = await fetch(`${inspection.url}demo.ts`, {
+      method: "POST",
+    });
+    expect(postResponse.status).toBe(404);
   } finally {
     await inspection.close();
   }

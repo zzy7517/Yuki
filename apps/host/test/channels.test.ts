@@ -732,7 +732,7 @@ describe("channels", () => {
       await expect(
         Promise.race([
           firstPoll,
-          new Promise((_, reject) => {
+          new Promise((_resolve, reject) => {
             setTimeout(() => {
               reject(new Error("poll ignored per-call signal"));
             }, 150);
@@ -745,7 +745,7 @@ describe("channels", () => {
       await expect(
         Promise.race([
           secondPoll,
-          new Promise((_, reject) => {
+          new Promise((_resolve, reject) => {
             setTimeout(() => {
               reject(new Error("poll ignored session.close"));
             }, 150);

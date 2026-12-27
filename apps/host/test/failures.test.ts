@@ -460,15 +460,12 @@ describe("the runtime's side of a conversation", () => {
         conversationId: conversation.id,
         text: "one",
       });
-      expect(
-        (
-          await world.settled(
-            conversation.id,
-            expectPresent(one.replies[0]).id,
-            "done",
-          )
-        ).text,
-      ).toBe("on a new session");
+      const settledReply = await world.settled(
+        conversation.id,
+        expectPresent(one.replies[0]).id,
+        "done",
+      );
+      expect(settledReply.text).toBe("on a new session");
       const firstSession = await world.session(conversation.id, agent.id);
 
       // The runtime's process ends between the turns. The next turn opens the conversation again,
@@ -618,7 +615,9 @@ describe("the runtime's side of a conversation", () => {
         runtimeOf("claude", async (turn) => {
           turn.say("working");
           await new Promise<void>((resolve) => {
-            turn.signal.addEventListener("abort", () => resolve());
+            turn.signal.addEventListener("abort", () => {
+              resolve();
+            });
           });
           gate.release();
         }),

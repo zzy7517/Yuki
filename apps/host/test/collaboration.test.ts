@@ -139,7 +139,9 @@ function brain() {
       if (input.includes("SLOW")) {
         said.say("thinking");
         await new Promise<void>((resolve) => {
-          said.signal.addEventListener("abort", () => resolve());
+          said.signal.addEventListener("abort", () => {
+            resolve();
+          });
         });
         return;
       }
@@ -158,7 +160,9 @@ function brain() {
     if (last === "HOLD") {
       said.say("thinking");
       await new Promise<void>((resolve) => {
-        said.signal.addEventListener("abort", () => resolve());
+        said.signal.addEventListener("abort", () => {
+          resolve();
+        });
       });
       return;
     }
