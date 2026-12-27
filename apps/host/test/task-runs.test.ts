@@ -1,3 +1,10 @@
+import {
+  sqlText,
+  sqlNullableText,
+  rowOf,
+  sqlNumber,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import * as workspace from "../src/tasks/workspace";
 /*
  * Tasks run (`tasks/runner.ts` with `runs.ts`, `workspace.ts` and `tools.ts`): a task made
@@ -12,8 +19,8 @@ import {
   type Runtime,
   type UserQuestionAnswer,
 } from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
+
 import type {
   AgentResults,
   AgentView,
@@ -100,9 +107,12 @@ interface Told {
 
 async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined) return undefined;
-  if (!("url" in server))
+  if (server === undefined) {
+    return undefined;
+  }
+  if (!("url" in server)) {
     throw new Error("the host's tools were not served over http");
+  }
   let id = 0;
   const ask = async <T>(
     method: string,
@@ -116,13 +126,16 @@ async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
     });
-    if (response.status !== 200)
+    if (response.status !== 200) {
       throw new Error(`the tools' server answered ${response.status}`);
+    }
     const reply = (await response.json()) as {
       result: T;
       error?: { message: string } | undefined;
     };
-    if (reply.error !== undefined) throw new Error(reply.error.message);
+    if (reply.error !== undefined) {
+      throw new Error(reply.error.message);
+    }
     return reply.result;
   };
   return {
@@ -159,7 +172,10 @@ function model(...acts: Act[]): { turn: Turn; told: Told[] } {
     };
     told.push(entry);
     try {
-      await acts[Math.min(told.length - 1, acts.length - 1)]!(turn, tools);
+      await expectPresent(acts[Math.min(told.length - 1, acts.length - 1)])(
+        turn,
+        tools,
+      );
     } finally {
       entry.steered = [...turn.steered];
     }
@@ -172,14 +188,17 @@ function model(...acts: Act[]): { turn: Turn; told: Told[] } {
  * served the tools it dispatches work through (`conversation-tools.ts`), and holds no `finish_task`.
  */
 async function servesRun(tools: Tools | undefined): Promise<boolean> {
-  if (tools === undefined) return false;
+  if (tools === undefined) {
+    return false;
+  }
   return (await tools.names()).includes("finish_task");
 }
 
 /** The tools of a task's session; a turn that has none was opened wrong. */
 function served(tools: Tools | undefined): Tools {
-  if (tools === undefined)
+  if (tools === undefined) {
     throw new Error("the session was opened without the host's tools");
+  }
   return tools;
 }
 
@@ -204,9 +223,9 @@ const finishes =
 /** Works until something stops it. */
 const holds: Act = async (turn) => {
   turn.say("Working.");
-  await new Promise<void>((resolve) =>
-    turn.signal.addEventListener("abort", () => resolve(), { once: true }),
-  );
+  await new Promise<void>((resolve) => {
+    turn.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
 };
 
 /** A turn that fails, as a runtime's does when its model cannot be reached. */
@@ -218,9 +237,9 @@ const fails: Act = async () => {
 function waitFor(turn: ScriptedTurn, what: Promise<void>): Promise<void> {
   return Promise.race([
     what,
-    new Promise<void>((resolve) =>
-      turn.signal.addEventListener("abort", () => resolve(), { once: true }),
-    ),
+    new Promise<void>((resolve) => {
+      turn.signal.addEventListener("abort", () => resolve(), { once: true });
+    }),
   ]);
 }
 
@@ -231,7 +250,9 @@ const see = (turn: ScriptedTurn, ready: () => boolean, what: string) =>
 /** A promise a test opens when it is ready: a turn waits on it. */
 function latch(): { wait: Promise<void>; open(): void } {
   let open!: () => void;
-  const wait = new Promise<void>((resolve) => (open = resolve));
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
   return { wait, open };
 }
 
@@ -248,7 +269,7 @@ async function holdsUntil(
 
 /** The number of the task a run's prompt is about. */
 const numberOf = (input: string): number =>
-  Number(/#\d+/.exec(input)?.[0]?.slice(1));
+  Number(/#\d+/u.exec(input)?.[0]?.slice(1));
 
 /** The turns a model was given, by the task each is about. */
 const tasksTold = (worker: { told: Told[] }): number[] =>
@@ -264,7 +285,9 @@ const git = (cwd: string, ...args: string[]): string =>
 
 /** A repository with one commit on `main`; one that is there already is left as it is. */
 function repository(dir: string): void {
-  if (existsSync(join(dir, ".git"))) return;
+  if (existsSync(join(dir, ".git"))) {
+    return;
+  }
   mkdirSync(dir, { recursive: true });
   git(dir, "init", "--quiet", "-b", "main");
   writeFileSync(join(dir, "README.md"), "# Repo\n");
@@ -286,8 +309,8 @@ function worktrees(repo: string): { path: string; branch: string | null }[] {
   return git(repo, "worktree", "list", "--porcelain")
     .split("\n\n")
     .map((block) => ({
-      path: /^worktree (.+)$/m.exec(block)![1]!,
-      branch: /^branch refs\/heads\/(.+)$/m.exec(block)?.[1] ?? null,
+      path: expectPresent(expectPresent(/^worktree (.+)$/mu.exec(block))[1]),
+      branch: /^branch refs\/heads\/(.+)$/mu.exec(block)?.[1] ?? null,
     }));
 }
 
@@ -315,12 +338,13 @@ const logOf = (world: World, id: string): TaskActivityView[] => {
       "activity",
     ) ?? [];
   // Every run's end on a timeline says why in a sentence a page reads: said here, for each test.
-  for (const entry of log)
+  for (const entry of log) {
     if (
       (entry.kind === "run_failed" || entry.kind === "run_interrupted") &&
       entry.body != null
     )
       expect(reads(entry.body), entry.body).toBe(true);
+  }
   return log;
 };
 
@@ -340,7 +364,7 @@ const endsOf = (world: World, id: string): [string, string | null][] =>
 async function page(world: World, id: string) {
   world.client.wire.subscribe(`tasks.${id}`);
   await until(() => heldTask(world, id) !== undefined, `the page of ${id}`);
-  return heldTask(world, id)!;
+  return expectPresent(heldTask(world, id));
 }
 
 /** Wait until the task reads `status`, and give its page. */
@@ -349,7 +373,7 @@ async function taskIs(world: World, id: string, status: string) {
     () => heldTask(world, id)?.status === status,
     `task ${id} to read ${status} (it reads ${heldTask(world, id)?.status})`,
   );
-  return heldTask(world, id)!;
+  return expectPresent(heldTask(world, id));
 }
 
 /** Wait until a task's run (`at`: the last by default) is one of `statuses`, and give it. */
@@ -369,10 +393,12 @@ async function runIs(
       read()?.error ?? ""
     })`,
   );
-  const ended = read()!;
+  const ended = expectPresent(read());
   // Why it ended badly, where it says why, is a sentence a page shows. (A run the board
   // withdrew says nothing of its own: the entry beside it does.)
-  if (ended.error !== null) expect(reads(ended.error), ended.error).toBe(true);
+  if (ended.error !== null) {
+    expect(reads(ended.error), ended.error).toBe(true);
+  }
   return ended;
 }
 
@@ -434,7 +460,9 @@ function slowToOpen(runtime: Runtime, ms: number): Runtime {
   return {
     ...runtime,
     session: async (...args: Parameters<Runtime["session"]>) => {
-      await new Promise((resolve) => setTimeout(resolve, ms));
+      await new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      });
       return runtime.session(...args);
     },
   } as unknown as Runtime;
@@ -503,21 +531,27 @@ async function yard(options: {
     ...(options.git === undefined ? {} : { git: options.git }),
   });
   const repo = join(world.dataDir, "repo");
-  if (options.plain === true) mkdirSync(repo, { recursive: true });
-  else repository(repo);
+  if (options.plain === true) {
+    mkdirSync(repo, { recursive: true });
+  } else {
+    repository(repo);
+  }
   const agent = await world.agent(options.name ?? "Ada", options.runtime);
   const others: AgentView[] = [];
-  for (const other of options.others ?? [])
+  for (const other of options.others ?? []) {
     others.push(await world.agent(other.name, other.runtime));
+  }
   const { project } = await world.project(repo);
   const conversation = await world.conversation(project.id, [agent.id]);
   const task = async (fields: Record<string, unknown>) =>
-    (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: conversation.id,
-        tasks: [{ assignee: agent.id, ...fields }],
-      })
-    ).tasks[0]!;
+    expectPresent(
+      (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: conversation.id,
+          tasks: [{ assignee: agent.id, ...fields }],
+        })
+      ).tasks[0],
+    );
   return { world, repo, agent, others, project, conversation, task };
 }
 
@@ -539,22 +573,24 @@ it.each([true, false])(
     try {
       await world.call("conversations", "setSettings", {
         mode: "session",
-        agentId: others[0]!.id,
+        agentId: expectPresent(others[0]).id,
       });
       let later!: () => void;
       p.play((emit, send) => {
-        later = () =>
+        later = () => {
           send({
             type: "system",
             subtype: "session_title_changed",
             title: "Later name",
           });
-        if (native)
+        };
+        if (native) {
           send({
             type: "system",
             subtype: "session_title_changed",
             title: "Fix  login",
           });
+        }
         send({
           type: "system",
           subtype: "session_title_changed",
@@ -571,9 +607,11 @@ it.each([true, false])(
           (native ? "Fix login" : "Generated name"),
         "the task session title",
       );
-      expect(launch.mock.calls[0]![1].name).toBeUndefined();
+      expect(expectPresent(launch.mock.calls[0])[1].name).toBeUndefined();
       expect(asked).toHaveLength(native ? 0 : 1);
-      if (!native) expect(asked[0]).toContain("Original task");
+      if (!native) {
+        expect(asked[0]).toContain("Original task");
+      }
       later();
       expect(detail()?.runs[0]?.sessionTitle).toBe("Later name");
       expect(detail()?.title).toBe("Original task");
@@ -696,18 +734,22 @@ describe("one execution flow for single-agent conversations", () => {
         const made =
           kind === "task" ? await task({ title: "Start" }) : undefined;
         const conversationId = made
-          ? (await page(world, made.id)).executionConversationId!
+          ? expectPresent((await page(world, made.id)).executionConversationId)
           : conversation.id;
         await world.follow(`conversations.${conversationId}`);
         const timeline = () => world.timeline(conversationId);
-        if (!made) await world.send({ conversationId, text: "Start" });
+        if (!made) {
+          await world.send({ conversationId, text: "Start" });
+        }
         await until(
           () =>
             ada.told.length === 1 &&
             timeline().some((row) => row.status === "working"),
           "a running turn",
         );
-        const active = timeline().find((row) => row.status === "working")!;
+        const active = expectPresent(
+          timeline().find((row) => row.status === "working"),
+        );
         const steer = {
           conversationId,
           text: "Clarification",
@@ -718,9 +760,16 @@ describe("one execution flow for single-agent conversations", () => {
         await world.send({ conversationId, text: "Do not run", mode: "queue" });
         await world.call("conversations", "stop", { conversationId });
         await world.settled(conversationId, active.id, "stopped");
-        if (made) await runIs(world, made.id, "interrupted");
-        await until(() => ada.told[0]!.steered.length === 1, "one steer");
-        expect(ada.told[0]!.steered[0]).toContain("Clarification");
+        if (made) {
+          await runIs(world, made.id, "interrupted");
+        }
+        await until(
+          () => expectPresent(ada.told[0]).steered.length === 1,
+          "one steer",
+        );
+        expect(expectPresent(ada.told[0]).steered[0]).toContain(
+          "Clarification",
+        );
         const { message } = await world.send({
           conversationId,
           text: "Try again",
@@ -732,10 +781,14 @@ describe("one execution flow for single-agent conversations", () => {
             ),
           "a failed reply",
         );
-        if (made) await runIs(world, made.id, "failed", 1);
-        const failed = timeline().find(
-          (row) => row.replyToId === message.id && row.status === "failed",
-        )!;
+        if (made) {
+          await runIs(world, made.id, "failed", 1);
+        }
+        const failed = expectPresent(
+          timeline().find(
+            (row) => row.replyToId === message.id && row.status === "failed",
+          ),
+        );
         const retry = { conversationId, messageId: failed.id };
         await world.call("conversations", "retry", retry);
         await world.call("conversations", "retry", retry);
@@ -765,11 +818,61 @@ describe("one execution flow for single-agent conversations", () => {
         await world.stop();
       }
     },
-    20000,
+    20_000,
   );
 });
 
 describe("a task's execution chat", () => {
+  it("publishes a finish_task report only after the entire run transaction commits", async () => {
+    const available = Promise.withResolvers<Tools>();
+    const finish = Promise.withResolvers<void>();
+    const ada = model(async (turn, tools) => {
+      available.resolve(served(tools));
+      await waitFor(turn, finish.promise);
+      turn.say("Ready.");
+    });
+    const { world, task } = await yard({
+      runtimes: [runtimeOf("claude", ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Publish an atomic update" });
+      await page(world, made.id);
+      const tools = await available.promise;
+      const { board } = world.host.product.tasks;
+      const observed: string[] = [];
+      const off = board.onChange(({ taskId }) => {
+        if (taskId === made.id) {
+          observed.push(board.find(taskId)?.status ?? "");
+        }
+      });
+      world.host.store.run(`CREATE TEMP TRIGGER refuse_report BEFORE UPDATE OF reported ON task_run
+        WHEN NEW.reported = 1 BEGIN SELECT RAISE(ABORT, 'report refused'); END`);
+      const rejected = await tools.call("finish_task", {
+        summary: "Premature",
+      });
+      expect(rejected.refused).toBe(true);
+      expect(rejected.text).toContain("report refused");
+      expect(board.find(made.id)?.status).toBe("in_progress");
+      expect(observed).toEqual([]);
+      expect(heldTask(world, made.id)?.status).toBe("in_progress");
+
+      world.host.store.run("DROP TRIGGER refuse_report");
+      const retry = await tools.call("finish_task", { summary: "Published" });
+      expect(retry.refused).toBe(false);
+      off();
+      expect(observed).toContain("in_review");
+      expect(observed).not.toContain("in_progress");
+      await taskIs(world, made.id, "in_review");
+      expect(world.host.product.tasks.inbox.review(made.id)?.summary).toBe(
+        "Published",
+      );
+    } finally {
+      finish.resolve();
+      await world.stop();
+    }
+  });
+
   it.each(["pi", "grok", "codex", "claude", "vibe"])(
     "keeps public notes and the full answer alongside the task report on %s",
     async (runtime) => {
@@ -802,7 +905,9 @@ describe("a task's execution chat", () => {
       });
       try {
         const made = await task({ title: "Prepare prompts" });
-        const chat = (await page(world, made.id)).executionConversationId!;
+        const chat = expectPresent(
+          (await page(world, made.id)).executionConversationId,
+        );
         await world.follow(`conversations.${chat}`);
         const run = await runIs(world, made.id, "completed");
         await taskIs(world, made.id, "in_review");
@@ -864,7 +969,9 @@ describe("a task's execution chat", () => {
     });
     try {
       const made = await task({ title: "Check the configuration" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await taskIs(world, made.id, "in_review");
       await world.follow(`conversations.${chat}`);
       const active = world
@@ -887,7 +994,7 @@ describe("a task's execution chat", () => {
       ]);
       expect(ada.told).toHaveLength(1);
       expect(replies[0]).toMatchObject({
-        id: active[0]!.id,
+        id: expectPresent(active[0]).id,
         status: "done",
         data: {
           taskRunId: run.id,
@@ -900,7 +1007,7 @@ describe("a task's execution chat", () => {
           "SELECT message_id FROM task_activity WHERE task_id=? AND kind='comment'",
           made.id,
         ),
-      ).toBe(replies[0]!.id);
+      ).toBe(expectPresent(replies[0]).id);
       expect(
         world.host.product.tasks.board
           .activity(made.id)
@@ -978,8 +1085,10 @@ describe("a task's execution chat", () => {
       const second = await runIs(world, made.id, "completed", 1);
       expect(second.sessionId).toBe(runOf(world, made.id, 0)?.sessionId);
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[0]!.steered).toEqual([]);
-      expect(ada.told[1]!.input).toBe(chatInput(made, input.text));
+      expect(expectPresent(ada.told[0]).steered).toEqual([]);
+      expect(expectPresent(ada.told[1]).input).toBe(
+        chatInput(made, input.text),
+      );
     } finally {
       close.open();
       await world.stop();
@@ -1004,7 +1113,9 @@ describe("a task's execution chat", () => {
         mode: "queue" as const,
         clientId: `retry-${index}`,
       }));
-      for (const input of inputs) await before.world.sendTask(made.id, input);
+      for (const input of inputs) {
+        await before.world.sendTask(made.id, input);
+      }
       expect(
         before.world.host.store.value(
           "SELECT count(*) FROM conversation_input",
@@ -1018,9 +1129,9 @@ describe("a task's execution chat", () => {
       try {
         await page(world, made.id);
         await runIs(world, made.id, "completed", 1);
-        await world.sendTask(made.id, inputs[0]!);
+        await world.sendTask(made.id, expectPresent(inputs[0]));
         expect(ada.told).toHaveLength(2);
-        expect(ada.told[1]!.input).toBe(
+        expect(expectPresent(ada.told[1]).input).toBe(
           inputs.map((input) => chatInput(made, input.text)).join("\n\n"),
         );
         expect(
@@ -1033,7 +1144,7 @@ describe("a task's execution chat", () => {
       gate.open();
       await end(true);
     }
-  }, 30000);
+  }, 30_000);
 
   it.each(["reported", "ordinary"])(
     "keeps a %s reply tied to the original request when another message is queued",
@@ -1041,8 +1152,11 @@ describe("a task's execution chat", () => {
       const gate = latch();
       const ada = model(async (turn, tools) => {
         await holdsUntil(turn, gate);
-        if (result === "reported") await finishes("First.")(turn, tools);
-        else turn.say("No report.");
+        if (result === "reported") {
+          await finishes("First.")(turn, tools);
+        } else {
+          turn.say("No report.");
+        }
       }, finishes("Second."));
       const { world, task } = await yard({
         runtimes: [claude(ada.turn)],
@@ -1050,11 +1164,13 @@ describe("a task's execution chat", () => {
       });
       try {
         const made = await task({ title: "First request" });
-        const chat = (await page(world, made.id)).executionConversationId!;
+        const chat = expectPresent(
+          (await page(world, made.id)).executionConversationId,
+        );
         await world.follow(`conversations.${chat}`);
         const first = await runIs(world, made.id, "running");
-        await turnUnderWay(world, first.sessionId!);
-        const request = world.timeline(chat)[0]!;
+        await turnUnderWay(world, expectPresent(first.sessionId));
+        const request = expectPresent(world.timeline(chat)[0]);
         const queued = await world.sendTask(made.id, {
           text: "Only next",
           mode: "queue",
@@ -1065,19 +1181,23 @@ describe("a task's execution chat", () => {
         const rows = world.timeline(chat);
         const original = rows.filter((row) => row.data.taskRunId === first.id);
         expect(ada.told).toHaveLength(2);
-        expect(ada.told[1]!.input).toBe(chatInput(made, "Only next"));
+        expect(expectPresent(ada.told[1]).input).toBe(
+          chatInput(made, "Only next"),
+        );
         expect(original).toHaveLength(1);
-        if (result === "reported")
+        if (result === "reported") {
           expect(original[0]).toMatchObject({
             text: "First.",
             status: "done",
             data: { taskReport: true },
           });
-        for (const row of original)
+        }
+        for (const row of original) {
           expect(row).toMatchObject({
             replyToId: request.id,
             rootMessageId: request.id,
           });
+        }
         expect(
           rows.filter((row) => row.replyToId === queued.message.id),
         ).toMatchObject([{ data: { taskRunId: next.id } }]);
@@ -1100,10 +1220,12 @@ describe("a task's execution chat", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const first = await runIs(world, made.id, "running");
-      await turnUnderWay(world, first.sessionId!);
+      await turnUnderWay(world, expectPresent(first.sessionId));
       const queued = await world.sendTask(made.id, {
         text: "Later",
         mode: "queue",
@@ -1113,8 +1235,10 @@ describe("a task's execution chat", () => {
       expect(steer.joined).toHaveLength(1);
       gate.open();
       const second = await runIs(world, made.id, "completed", 1);
-      expect(ada.told[0]!.steered).toEqual([chatInput(made, "Now")]);
-      expect(ada.told[1]!.input).toBe(chatInput(made, "Later"));
+      expect(expectPresent(ada.told[0]).steered).toEqual([
+        chatInput(made, "Now"),
+      ]);
+      expect(expectPresent(ada.told[1]).input).toBe(chatInput(made, "Later"));
       expect(
         world.timeline(chat).find((row) => row.data.taskRunId === second.id)
           ?.replyToId,
@@ -1141,19 +1265,22 @@ describe("a task's execution chat", () => {
         assigneeAgent: "gone",
         status: "in_review",
       });
-      for (const item of [note, task])
+      for (const item of [note, task]) {
         store.record(
           item.id,
           "comment",
           { kind: "user", agentId: null },
           { body: "Keep this history." },
         );
+      }
       await world.halt();
       next = await World.start({
         dataDir: world.dataDir,
         runtimes: registryOf(claude(ada.turn)),
       });
-      const id = (await page(next, task.id)).executionConversationId!;
+      const id = expectPresent(
+        (await page(next, task.id)).executionConversationId,
+      );
       await next.follow(`conversations.${id}`);
       expect(next.members(id)).toEqual([]);
       expect(next.timeline(id).map((m) => m.text)).toEqual([
@@ -1224,15 +1351,17 @@ describe("a task's execution chat", () => {
       world.host.store.run(
         "UPDATE session SET conversation_id=NULL, task_id=?, purpose='task' WHERE id=?",
         made.id,
-        run.sessionId!,
+        expectPresent(run.sessionId),
       );
       world.host.store.run(
         "DELETE FROM conversation WHERE id=?",
-        detail.executionConversationId!,
+        expectPresent(detail.executionConversationId),
       );
       await world.halt();
       next = await World.start({ dataDir: world.dataDir, runtimes });
-      const chat = (await page(next, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(next, made.id)).executionConversationId,
+      );
       await next.follow(`conversations.${chat}`);
       await next.follow(`conversations.${conversation.id}`);
       expect(next.timeline(conversation.id)).toEqual(reports);
@@ -1272,14 +1401,18 @@ describe("a task's execution chat", () => {
       plain: true,
     });
     try {
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          projectId: project.id,
-          status: "backlog",
-          tasks: [{ title: "Files", assignee: agent.id }],
-        })
-      ).tasks[0]!;
-      const id = (await page(world, made.id)).executionConversationId!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            status: "backlog",
+            tasks: [{ title: "Files", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
+      const id = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${id}`);
       const draft = await uploadTaskFile(world, id, "draft.txt");
       const remove = (conversationId: string) =>
@@ -1360,13 +1493,13 @@ describe("a task's execution chat", () => {
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
       const detail = await page(world, made.id);
-      const id = detail.executionConversationId!;
+      const id = expectPresent(detail.executionConversationId);
       expect(id).toBeTruthy();
       expect(id).not.toBe(conversation.id);
       expect(detail.originConversationId).toBe(conversation.id);
       await world.follow(`conversations.${id}`);
       const first = await runIs(world, made.id, "running");
-      await turnUnderWay(world, first.sessionId!);
+      await turnUnderWay(world, expectPresent(first.sessionId));
       expect(world.conversations().map((c) => c.id)).toEqual([conversation.id]);
       expect(world.members(id)).toMatchObject([
         { agentId: agent.id, sessionId: first.sessionId, status: "working" },
@@ -1409,7 +1542,9 @@ describe("a task's execution chat", () => {
       expect(
         world.timeline(id).filter((m) => m.id === input.clientId),
       ).toHaveLength(1);
-      expect(ada.told[0]!.steered).toEqual([chatInput(made, input.text)]);
+      expect(expectPresent(ada.told[0]).steered).toEqual([
+        chatInput(made, input.text),
+      ]);
       expect(world.timeline(id)[1]?.status).toBe("done");
       expect(world.timeline(id)[1]?.data.process).toMatchObject([
         { type: "text", text: "Working." },
@@ -1419,7 +1554,7 @@ describe("a task's execution chat", () => {
       await world.send({ conversationId: id, text: "Keep working." });
       const next = await runIs(world, made.id, "running", 1);
       expect(next.sessionId).toBe(first.sessionId);
-      await turnUnderWay(world, next.sessionId!);
+      await turnUnderWay(world, expectPresent(next.sessionId));
       await world.call("conversations", "stop", { conversationId: id });
       await runIs(world, made.id, "interrupted", 1);
       await until(
@@ -1447,7 +1582,10 @@ describe("a task's run", () => {
     "keeps the task path and saves the worker's uncommitted files in LayerFS at the end of the run",
     async () => {
       const ada = model(async (turn, tools) => {
-        writeFileSync(join(turn.options.cwd!, "draft"), "not committed");
+        writeFileSync(
+          join(expectPresent(turn.options.cwd), "draft"),
+          "not committed",
+        );
         await finishes("Draft ready.")(turn, tools);
       });
       const { world, task, repo } = await yard({
@@ -1492,7 +1630,7 @@ describe("a task's run", () => {
         await world.stop();
       }
     },
-    20000,
+    20_000,
   );
 
   it("starts a new task on the selected project branch while the main checkout stays on main", async () => {
@@ -1506,7 +1644,7 @@ describe("a task's run", () => {
       git(repo, "checkout", "-q", "main");
       await world.call("projects", "setDirectoryDefaultBranch", {
         projectId: project.id,
-        directoryId: project.primaryDirectoryId!,
+        directoryId: expectPresent(project.primaryDirectoryId),
         defaultBranch: "release/v3",
       });
       const made = await task({
@@ -1515,13 +1653,13 @@ describe("a task's run", () => {
       });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      expect(git(run.workspace!, "rev-parse", "HEAD")).toBe(
+      expect(git(expectPresent(run.workspace), "rev-parse", "HEAD")).toBe(
         git(repo, "rev-parse", "release/v3"),
       );
       expect(git(repo, "branch", "--show-current")).toBe("main");
-      expect(git(run.workspace!, "branch", "--show-current")).toBe(
-        fallbackBranch(made),
-      );
+      expect(
+        git(expectPresent(run.workspace), "branch", "--show-current"),
+      ).toBe(fallbackBranch(made));
     } finally {
       await world.stop();
     }
@@ -1556,11 +1694,16 @@ describe("a task's run", () => {
           path,
         },
       });
-      expect(heldTask(world, made.id)!.runStartedAt).toBe(run.startedAt);
-      expect(heldTask(world, made.id)!.runFinishedAt).toBeUndefined();
+      expect(expectPresent(heldTask(world, made.id)).runStartedAt).toBe(
+        run.startedAt,
+      );
+      expect(
+        expectPresent(heldTask(world, made.id)).runFinishedAt,
+      ).toBeUndefined();
       expect(run).toMatchObject({
         agentId: null,
-        machineId: world.host.store.value<string>(
+        machineId: world.host.store.readValue(
+          sqlText,
           "SELECT id FROM machine WHERE kind = 'primary'",
         ),
         queueReason: null,
@@ -1584,27 +1727,31 @@ describe("a task's run", () => {
       // What the executor was told, and where: in a session of the task's own, in no conversation.
       expect(ada.told).toHaveLength(1);
       expect(ada.told[0]).toMatchObject({ cwd: path, served: true });
-      expect(ada.told[0]!.input).toBe(
+      expect(expectPresent(ada.told[0]).input).toBe(
         brief(made, conversation, path, fallbackBranch(made)),
       );
-      const sessionId = run.sessionId!;
+      const sessionId = expectPresent(run.sessionId);
       expect(
-        world.host.store.get<{
-          conversation_id: string | null;
-          task_id: string | null;
-          cwd: string;
-        }>(
+        world.host.store.readOne(
+          rowOf({
+            conversation_id: sqlNullableText,
+            task_id: sqlNullableText,
+            cwd: sqlText,
+          }),
           "SELECT conversation_id, task_id, cwd FROM session WHERE id = ?",
           sessionId,
         ),
       ).toEqual({
-        conversation_id: world.host.product.tasks.board.detail(made.id)!
-          .executionConversationId,
+        conversation_id: expectPresent(
+          world.host.product.tasks.board.detail(made.id),
+        ).executionConversationId,
         task_id: null,
         cwd: path,
       });
       // The conversation's own member still points at no session: this one is nobody's side of it.
-      expect(world.members(conversation.id)[0]!.sessionId).toBe(null);
+      expect(expectPresent(world.members(conversation.id)[0]).sessionId).toBe(
+        null,
+      );
 
       // The run's log is the session's transcript, which the client follows.
       await turnUnderWay(world, sessionId);
@@ -1730,7 +1877,7 @@ describe("a task's run", () => {
         nudged: false,
       });
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[1]!.input).toBe(
+      expect(expectPresent(ada.told[1]).input).toBe(
         chatInput(made, "Please add a goodbye too."),
       );
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
@@ -1777,7 +1924,7 @@ describe("a task's run", () => {
           ],
         },
       );
-      const made = tasks[0]!;
+      const made = expectPresent(tasks[0]);
       await page(world, made.id);
       const first = await runIs(world, made.id, "completed");
       expect(heldTask(world, made.id)).toMatchObject({
@@ -1788,7 +1935,7 @@ describe("a task's run", () => {
       });
       // The brief: the task, the project as the user described it, where it works, how to report.
       expect(ada.told).toHaveLength(1);
-      expect(ada.told[0]!.input).toBe(
+      expect(expectPresent(ada.told[0]).input).toBe(
         brief(
           made,
           undefined,
@@ -1803,8 +1950,10 @@ describe("a task's run", () => {
       const second = await runIs(world, made.id, "completed", 1);
       expect(second).toMatchObject({ continuesRunId: first.id });
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[1]!.input).toBe(chatInput(made, "Add a goodbye too."));
-      expect(ada.told[1]!.input).not.toContain("## The project");
+      expect(expectPresent(ada.told[1]).input).toBe(
+        chatInput(made, "Add a goodbye too."),
+      );
+      expect(expectPresent(ada.told[1]).input).not.toContain("## The project");
     } finally {
       await world.stop();
     }
@@ -1824,7 +1973,7 @@ describe("a task's run", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       await world.sendTask(made.id, { text: "Make it two lines." });
       await runIs(world, made.id, "completed");
@@ -1832,16 +1981,18 @@ describe("a task's run", () => {
       // One run: the comment joined the turn that was working.
       expect(runsOf(world, made.id)).toHaveLength(1);
       expect(ada.told).toHaveLength(1);
-      expect(ada.told[0]!.steered).toEqual([
+      expect(expectPresent(ada.told[0]).steered).toEqual([
         chatInput(made, "Make it two lines."),
       ]);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
       });
       expect(
-        logOf(world, made.id).find(
-          (entry) => entry.kind === "comment" && entry.actor.kind === "agent",
-        )!.body,
+        expectPresent(
+          logOf(world, made.id).find(
+            (entry) => entry.kind === "comment" && entry.actor.kind === "agent",
+          ),
+        ).body,
       ).toBe(`Done, with: ${chatInput(made, "Make it two lines.")}`);
     } finally {
       await world.stop();
@@ -1867,10 +2018,12 @@ describe("a task's run", () => {
       .mockResolvedValue(false);
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       await world.host.product.tasks.board.postMessage(
         made.id,
         "From the board",
@@ -1884,7 +2037,7 @@ describe("a task's run", () => {
       ).toBe(2);
       gate.open();
       await runIs(world, made.id, "failed", 1);
-      const failed = world.timeline(chat).at(-1)!;
+      const failed = expectPresent(world.timeline(chat).at(-1));
       await world.call("conversations", "retry", {
         conversationId: chat,
         messageId: failed.id,
@@ -1925,9 +2078,11 @@ describe("a task's run", () => {
         const made =
           kind === "task" ? await task({ title: "Start" }) : undefined;
         const conversationId = made
-          ? (await page(world, made.id)).executionConversationId!
+          ? expectPresent((await page(world, made.id)).executionConversationId)
           : conversation.id;
-        if (!made) await world.send({ conversationId, text: "Start" });
+        if (!made) {
+          await world.send({ conversationId, text: "Start" });
+        }
         await until(() => worker.told.length === 1, "the first turn");
         const pending = world.send({
           conversationId,
@@ -1940,7 +2095,9 @@ describe("a task's run", () => {
         await peer.wire.call("conversations", "stop", { conversationId });
         const next = { conversationId, text: "New instruction." };
         // A new task message can arrive while the old steer is still in flight.
-        if (made) await peer.wire.call("conversations", "send", next);
+        if (made) {
+          await peer.wire.call("conversations", "send", next);
+        }
         gate.open();
         const result = await pending;
         expect(result.joined).toEqual([]);
@@ -1953,11 +2110,18 @@ describe("a task's run", () => {
           expect(
             world.host.product.tasks.board.detail(made.id)?.runs,
           ).toHaveLength(2);
-        } else await world.send(next);
+        } else {
+          await world.send(next);
+        }
         await until(() => worker.told.length === 2, "the new turn");
-        expect(worker.told[1]!.input).toContain("New instruction.");
-        if (made)
-          expect(worker.told[1]!.input).not.toContain("Old instruction.");
+        expect(expectPresent(worker.told[1]).input).toContain(
+          "New instruction.",
+        );
+        if (made) {
+          expect(expectPresent(worker.told[1]).input).not.toContain(
+            "Old instruction.",
+          );
+        }
       } finally {
         gate.open();
         steer.mockRestore();
@@ -1976,9 +2140,11 @@ describe("a task's run", () => {
     const stop = vi.spyOn(world.host.product.sessions, "stop");
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       await world.sendTask(made.id, { text: "Later", mode: "queue" });
       await world.call("conversations", "stop", { conversationId: chat });
       await runIs(world, made.id, "interrupted");
@@ -2004,20 +2170,22 @@ describe("a task's run", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       const { message } = await world.sendTask(made.id, {
         text: "Add a goodbye.",
         mode: "queue",
       });
-      expect(ada.told[0]!.steered).toEqual([]);
+      expect(expectPresent(ada.told[0]).steered).toEqual([]);
       gate.open();
 
       const second = await runIs(world, made.id, "completed", 1);
       expect(second.continuesRunId).toBe(run.id);
       expect(second.sessionId).toBe(run.sessionId);
-      const chat = world.host.product.tasks.board.detail(made.id)!
-        .executionConversationId!;
+      const chat = expectPresent(
+        expectPresent(world.host.product.tasks.board.detail(made.id))
+          .executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       expect(
         world.timeline(chat).filter((row) => row.data.taskRunId),
@@ -2029,8 +2197,10 @@ describe("a task's run", () => {
           data: { taskRunId: second.id },
         },
       ]);
-      expect(ada.told[0]!.steered).toEqual([]);
-      expect(ada.told[1]!.input).toContain(chatInput(made, "Add a goodbye."));
+      expect(expectPresent(ada.told[0]).steered).toEqual([]);
+      expect(expectPresent(ada.told[1]).input).toContain(
+        chatInput(made, "Add a goodbye."),
+      );
     } finally {
       await world.stop();
     }
@@ -2043,7 +2213,7 @@ describe("a task's run", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       await world.host.product.tasks.board.postMessage(
         made.id,
@@ -2056,8 +2226,8 @@ describe("a task's run", () => {
       });
       const second = await runIs(world, made.id, "completed", 1);
       expect(second.continuesRunId).toBeNull();
-      expect(ada.told[0]!.steered).toEqual([]);
-      expect(ada.told[1]!.input).toContain(
+      expect(expectPresent(ada.told[0]).steered).toEqual([]);
+      expect(expectPresent(ada.told[1]).input).toContain(
         chatInput(made, "Start from the new brief."),
       );
     } finally {
@@ -2072,7 +2242,7 @@ describe("a task's run", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       await world.host.product.tasks.board.postMessage(
         made.id,
@@ -2088,7 +2258,7 @@ describe("a task's run", () => {
           ),
         "the note to be on the timeline",
       );
-      expect(ada.told[0]!.steered).toEqual([]);
+      expect(expectPresent(ada.told[0]).steered).toEqual([]);
       expect(runsOf(world, made.id)).toEqual([
         expect.objectContaining({ id: run.id, status: "running" }),
       ]);
@@ -2112,10 +2282,12 @@ describe("a task's run", () => {
         title: "Sidebar cleanup",
         description: "Start.",
       });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       await world.host.product.tasks.board.postMessage(
         made.id,
@@ -2137,9 +2309,9 @@ describe("a task's run", () => {
             ),
         "Leader steered comment to record joined on timeline",
       );
-      const leaderRow = world
-        .timeline(chat)
-        .find((row) => row.agentId === "leader-1")!;
+      const leaderRow = expectPresent(
+        world.timeline(chat).find((row) => row.agentId === "leader-1"),
+      );
       expect(leaderRow.data).toMatchObject({ joined: [agent.id], woke: [] });
       // Task activity strips joined/woke metadata cleanly.
       const comment = logOf(world, made.id).find(
@@ -2150,8 +2322,10 @@ describe("a task's run", () => {
       // Finish the run; a subsequent default-steer comment with no executing run records joined: [].
       gate.open();
       await runIs(world, made.id, "completed");
-      expect(ada.told[0]!.steered).toHaveLength(1);
-      expect(ada.told[0]!.steered[0]).toContain("Additional Leader scope.");
+      expect(expectPresent(ada.told[0]).steered).toHaveLength(1);
+      expect(expectPresent(ada.told[0]).steered[0]).toContain(
+        "Additional Leader scope.",
+      );
       await world.host.product.tasks.board.postMessage(
         made.id,
         "Post-run Leader note.",
@@ -2169,9 +2343,11 @@ describe("a task's run", () => {
             ),
         "post-run Leader note to record joined: []",
       );
-      const afterRow = world
-        .timeline(chat)
-        .find((row) => row.text === "Post-run Leader note.")!;
+      const afterRow = expectPresent(
+        world
+          .timeline(chat)
+          .find((row) => row.text === "Post-run Leader note."),
+      );
       expect(afterRow.data.joined).toEqual([]);
     } finally {
       gate.open();
@@ -2209,23 +2385,27 @@ describe("a task's run", () => {
         title: "Investigate slow queries",
         description: "Check Prometheus metrics.",
       });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       await afterFirstReport.wait;
 
-      const replyRow = world
-        .timeline(chat)
-        .find((row) => row.data.taskRunId === run.id)!;
+      const replyRow = expectPresent(
+        world.timeline(chat).find((row) => row.data.taskRunId === run.id),
+      );
       expect(replyRow.data).toMatchObject({
         taskRunId: run.id,
         taskRole: "executor",
       });
 
-      const firstReportRow = world
-        .timeline(chat)
-        .find((row) => row.text === "Initial report from executor.")!;
+      const firstReportRow = expectPresent(
+        world
+          .timeline(chat)
+          .find((row) => row.text === "Initial report from executor."),
+      );
       expect(firstReportRow.agentId).toBe(agent.id);
       expect(firstReportRow.data).toMatchObject({
         taskRole: "executor",
@@ -2258,14 +2438,18 @@ describe("a task's run", () => {
       await runIs(world, made.id, "completed");
 
       const timeline = world.timeline(chat);
-      const leaderRow = timeline.find(
-        (row) =>
-          row.text === "Expand scope to worktree optimization and tests.",
-      )!;
-      const secondReportRow = timeline.find(
-        (row) => row.text === "Second report after steers.",
-      )!;
-      const doneReply = timeline.find((row) => row.id === replyRow.id)!;
+      const leaderRow = expectPresent(
+        timeline.find(
+          (row) =>
+            row.text === "Expand scope to worktree optimization and tests.",
+        ),
+      );
+      const secondReportRow = expectPresent(
+        timeline.find((row) => row.text === "Second report after steers."),
+      );
+      const doneReply = expectPresent(
+        timeline.find((row) => row.id === replyRow.id),
+      );
 
       // Same agent ID on all agent rows, but cleanly differentiated by taskRole & reply links.
       expect(leaderRow.agentId).toBe(agent.id);
@@ -2292,7 +2476,7 @@ describe("a task's run", () => {
       expect(userSteer.message.seq).toBeLessThan(leaderRow.seq);
       expect(leaderRow.seq).toBeLessThan(secondReportRow.seq);
       expect(ada.told).toHaveLength(1);
-      expect(ada.told[0]!.steered).toHaveLength(2);
+      expect(expectPresent(ada.told[0]).steered).toHaveLength(2);
 
       // Task activity strips internal timeline/routing metadata cleanly.
       const activity = logOf(world, made.id);
@@ -2315,7 +2499,9 @@ describe("a task's run", () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number < 3) await holdsUntil(turn, gates[number - 1]!);
+      if (number < 3) {
+        await holdsUntil(turn, expectPresent(gates[number - 1]));
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, conversation, task } = await yard({
@@ -2331,60 +2517,68 @@ describe("a task's run", () => {
           dependsOn: [{ task: "#1" }],
         }),
       ];
-      for (const one of made) await page(world, one.id);
-      await runIs(world, made[0]!.id, "running");
-      await runIs(world, made[1]!.id, "running");
+      for (const one of made) {
+        await page(world, one.id);
+      }
+      await runIs(world, expectPresent(made[0]).id, "running");
+      await runIs(world, expectPresent(made[1]).id, "running");
       await until(
-        () => runOf(world, made[2]!.id)?.queueReason === "waiting_deps",
+        () =>
+          runOf(world, expectPresent(made[2]).id)?.queueReason ===
+          "waiting_deps",
         "the third run to wait for the first task",
       );
-      expect(await taskIs(world, made[2]!.id, "todo")).toMatchObject({
+      expect(
+        await taskIs(world, expectPresent(made[2]).id, "todo"),
+      ).toMatchObject({
         runStatus: "queued",
       });
       // The board says why too, as the page does of the run: a card can say what the task waits
       // for. The two that run wait for nothing.
       await until(
         () =>
-          boardOf(world).find((one) => one.id === made[2]!.id)?.queueReason ===
-          "waiting_deps",
+          boardOf(world).find((one) => one.id === expectPresent(made[2]).id)
+            ?.queueReason === "waiting_deps",
         "the board to say why the third task waits",
       );
       expect(
         boardOf(world)
-          .filter((one) => one.id !== made[2]!.id)
+          .filter((one) => one.id !== expectPresent(made[2]).id)
           .map((one) => one.queueReason),
       ).toEqual([null, null]);
       // The two that run do so together: which of them the model hears first is no promise.
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
 
       // Said while nothing can read it: it waits with the run, and does not ask for another.
-      await world.sendTask(made[2]!.id, { text: "Also say goodbye." });
+      await world.sendTask(expectPresent(made[2]).id, {
+        text: "Also say goodbye.",
+      });
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
-      expect(runsOf(world, made[2]!.id)).toHaveLength(1);
+      expect(runsOf(world, expectPresent(made[2]).id)).toHaveLength(1);
 
-      gates[0]!.open();
-      await runIs(world, made[0]!.id, "completed");
-      await runIs(world, made[2]!.id, ["running", "completed"]);
+      expectPresent(gates[0]).open();
+      await runIs(world, expectPresent(made[0]).id, "completed");
+      await runIs(world, expectPresent(made[2]).id, ["running", "completed"]);
       // Once it has started, the board says it waits for nothing.
       await until(
         () =>
-          boardOf(world).find((one) => one.id === made[2]!.id)?.queueReason ===
-          null,
+          boardOf(world).find((one) => one.id === expectPresent(made[2]).id)
+            ?.queueReason === null,
         "the board to say the third task waits for nothing",
       );
       const path = join(world.dataDir, "worktrees", "task-3");
       const third = made[2];
       assert.isDefined(third);
-      expect(ada.told[2]!.input).toBe(
+      expect(expectPresent(ada.told[2]).input).toBe(
         `${brief(third, conversation, path, fallbackBranch(third))}\n\n${chatInput(third, "Also say goodbye.")}`,
       );
-      gates[1]!.open();
-      await runIs(world, made[1]!.id, "completed");
-      await runIs(world, made[2]!.id, "completed");
+      expectPresent(gates[1]).open();
+      await runIs(world, expectPresent(made[1]).id, "completed");
+      await runIs(world, expectPresent(made[2]).id, "completed");
       expect(tasksTold(ada).toSorted()).toEqual([1, 2, 3]);
     } finally {
-      gates[0]!.open();
-      gates[1]!.open();
+      expectPresent(gates[0]).open();
+      expectPresent(gates[1]).open();
       await world.stop();
     }
   });
@@ -2396,7 +2590,9 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "completed");
       expect(run).toMatchObject({ nudged: false, error: null });
@@ -2556,12 +2752,13 @@ describe("a task's run", () => {
 
   it("keeps tool-heavy task replies together and loads the original process only on demand", async () => {
     const inspect = async (turn: ScriptedTurn) => {
-      for (let i = 0; i < 24; i++)
+      for (let i = 0; i < 24; i++) {
         await turn.tool(
           "inspect",
           JSON.stringify({ path: "config.json", body: "Only in details." }),
           () => "测".repeat(4000),
         );
+      }
     };
     const closing = latch();
     const followUp = latch();
@@ -2586,14 +2783,18 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await taskIs(world, made.id, "in_review");
-      const active = world.timeline(chat).find((row) => row.data.taskReport)!;
+      const active = expectPresent(
+        world.timeline(chat).find((row) => row.data.taskReport),
+      );
       expect(active.text).toBe("Ready.");
       closing.open();
       const first = await runIs(world, made.id, "completed");
-      const report = world.row(chat, active.id)!;
+      const report = expectPresent(world.row(chat, active.id));
       expect(report).toMatchObject({
         status: "done",
         text: "Ready.",
@@ -2612,7 +2813,7 @@ describe("a task's run", () => {
         });
       const details = () =>
         history({ aroundMessageId: report.id, limit: 1, includeProcess: true });
-      const full = (await details()).messages[0]!;
+      const full = expectPresent((await details()).messages[0]);
       expect(full).toEqual(world.host.product.engine.timeline.get(report.id));
       expect(full.data.process).toEqual(
         expect.arrayContaining([{ type: "text", text: "Closing." }]),
@@ -2637,7 +2838,9 @@ describe("a task's run", () => {
       ]);
       expect(live[1]).toEqual(report);
       expect(
-        (await history({ beforeSeq: live[2]!.seq })).messages.at(-1),
+        (await history({ beforeSeq: expectPresent(live[2]).seq })).messages.at(
+          -1,
+        ),
       ).toEqual(report);
       expect((await details()).messages).toEqual([full]);
       await world.sendTask(made.id, { text: "What changed?" });
@@ -2677,8 +2880,10 @@ describe("a task's run", () => {
         large.slice(1).map((row) => row.id),
       );
       expect(
-        views.history(chat, { beforeSeq: large[1]!.seq }).messages.at(-1)?.id,
-      ).toBe(large[0]!.id);
+        views
+          .history(chat, { beforeSeq: expectPresent(large[1]).seq })
+          .messages.at(-1)?.id,
+      ).toBe(expectPresent(large[0]).id);
     } finally {
       closing.open();
       followUp.open();
@@ -2693,7 +2898,9 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await world.follow("inbox");
       const review = () =>
@@ -2757,14 +2964,18 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Review the migration" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "completed");
       expect(run.nudged).toBe(true);
       expect(runsOf(world, made.id)).toHaveLength(1);
       expect(pi.told).toHaveLength(2);
-      expect(pi.told[1]!.input).not.toContain("Review the migration");
-      expect(pi.told[1]!.input).toContain("Do not use tools");
+      expect(expectPresent(pi.told[1]).input).not.toContain(
+        "Review the migration",
+      );
+      expect(expectPresent(pi.told[1]).input).toContain("Do not use tools");
       const replies = world
         .timeline(chat)
         .filter((row) => row.author === "agent");
@@ -2798,7 +3009,9 @@ describe("a task's run", () => {
     });
     try {
       const made = await task({ title: "Review" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       const run = await runIs(world, made.id, "failed");
       expect(world.timeline(chat).at(-1)?.data.code).toBe("pi_no_answer");
@@ -2835,9 +3048,9 @@ describe("a task's run", () => {
   it("does not follow up after the user stops Pi during reasoning", async () => {
     const pi = model(async (turn) => {
       turn.think("Considering.");
-      await new Promise<void>((resolve) =>
-        turn.signal.addEventListener("abort", () => resolve(), { once: true }),
-      );
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
     });
     const { world, task } = await yard({
       runtime: "pi",
@@ -2883,7 +3096,8 @@ describe("a task's run", () => {
 describe("what a run reports back to the chat", () => {
   /** Whether the session's row says it was retired: what a client does not follow any more. */
   const retired = (world: World, sessionId: string): boolean => {
-    const row = world.host.store.get<{ retired: number }>(
+    const row = world.host.store.readOne(
+      rowOf({ retired: sqlNumber }),
       "SELECT retired FROM session WHERE id = ?",
       sessionId,
     );
@@ -2892,7 +3106,8 @@ describe("what a run reports back to the chat", () => {
 
   /** The session a member of the chat holds now, as the host kept it. */
   const sideOf = (world: World, conversationId: string, agentId: string) =>
-    world.host.store.value<string | null>(
+    world.host.store.readValue(
+      sqlNullableText,
       "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
       conversationId,
       agentId,
@@ -2902,8 +3117,11 @@ describe("what a run reports back to the chat", () => {
     const ada = model(async (turn, tools) => {
       // A conversation's session is opened with the tools it dispatches work through; a run's
       // with its task's, which are the ones that report.
-      if (!(await servesRun(tools))) turn.say("Here, and ready.");
-      else await finishes("Added hello.txt.")(turn, tools);
+      if (!(await servesRun(tools))) {
+        turn.say("Here, and ready.");
+      } else {
+        await finishes("Added hello.txt.")(turn, tools);
+      }
     });
     const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
@@ -2914,7 +3132,11 @@ describe("what a run reports back to the chat", () => {
         conversationId: conversation.id,
         text: "say hello when you can",
       });
-      await world.settled(conversation.id, spoke.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(spoke.replies[0]).id,
+        "done",
+      );
 
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
@@ -2928,8 +3150,14 @@ describe("what a run reports back to the chat", () => {
         conversationId: conversation.id,
         text: "how did the task go?",
       });
-      await world.settled(conversation.id, asked.replies[0]!.id, "done");
-      expect(ada.told.at(-1)!.input).not.toContain("Added hello.txt.");
+      await world.settled(
+        conversation.id,
+        expectPresent(asked.replies[0]).id,
+        "done",
+      );
+      expect(expectPresent(ada.told.at(-1)).input).not.toContain(
+        "Added hello.txt.",
+      );
     } finally {
       await world.stop();
     }
@@ -2954,26 +3182,30 @@ describe("what a run reports back to the chat", () => {
         conversationId: conversation.id,
         text: "say hello when you can",
       });
-      await world.settled(conversation.id, spoke.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(spoke.replies[0]).id,
+        "done",
+      );
       const chat = sideOf(world, conversation.id, agent.id);
       expect(chat).not.toBe(null);
 
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       // The agent is put on another runtime while its run holds a session. The settings' op
       // refuses that while an agent works, so the change is made where it would be: what the run
       // is in is left to the run, and what the chat held is given up now.
       world.host.product.sessions.retireAgent(agent.id);
-      expect(retired(world, chat!)).toBe(true);
-      expect(retired(world, run.sessionId!)).toBe(false);
+      expect(retired(world, expectPresent(chat))).toBe(true);
+      expect(retired(world, expectPresent(run.sessionId))).toBe(false);
 
       held.open();
       await runIs(world, made.id, "completed");
       await until(
-        () => retired(world, run.sessionId!),
+        () => retired(world, expectPresent(run.sessionId)),
         "the run's session to be retired",
       );
 
@@ -2982,11 +3214,15 @@ describe("what a run reports back to the chat", () => {
         conversationId: conversation.id,
         text: "how did the task go?",
       });
-      await world.settled(conversation.id, asked.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(asked.replies[0]).id,
+        "done",
+      );
       const after = sideOf(world, conversation.id, agent.id);
       expect(after).not.toBe(null);
       expect(after).not.toBe(chat);
-      const told = ada.told.at(-1)!.input;
+      const told = expectPresent(ada.told.at(-1)).input;
       // A fresh direct chat receives the full handoff, without task reports.
       expect(told).toContain("Every message of this conversation is below");
       expect(told).toContain("say hello when you can");
@@ -3011,7 +3247,9 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "completed");
       const sent = await world.sendTask(made.id, { text: "Also in French" });
@@ -3020,9 +3258,9 @@ describe("what a run does not change", () => {
       expect(world.host.product.tasks.inbox.review(made.id)).toBeUndefined();
       const retry = {
         conversationId: chat,
-        messageId: world
-          .timeline(chat)
-          .find((row) => row.data.taskRunId === failed.id)!.id,
+        messageId: expectPresent(
+          world.timeline(chat).find((row) => row.data.taskRunId === failed.id),
+        ).id,
       };
       await world.call("conversations", "retry", retry);
       await world.call("conversations", "retry", retry);
@@ -3053,8 +3291,9 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet" });
-      const conversationId = (await page(world, made.id))
-        .executionConversationId!;
+      const conversationId = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await runIs(world, made.id, "failed");
       await world.call("tasks", "update", {
         taskId: made.id,
@@ -3063,10 +3302,12 @@ describe("what a run does not change", () => {
       await world.call("conversations", "switchTaskAgent", {
         conversationId,
         previousAgentId: agent.id,
-        agentId: others[0]!.id,
+        agentId: expectPresent(others[0]).id,
       });
       await until(
-        () => heldTask(world, made.id)?.assigneeAgentId === others[0]!.id,
+        () =>
+          heldTask(world, made.id)?.assigneeAgentId ===
+          expectPresent(others[0]).id,
         "new executor",
       );
       expect(heldTask(world, made.id)?.status).toBe("cancelled");
@@ -3085,18 +3326,20 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "completed");
       await world.sendTask(made.id, { text: "Also in French" });
       const failed = await runIs(world, made.id, "failed", 1);
-      const reply = world
-        .timeline(chat)
-        .find((row) => row.data.taskRunId === failed.id)!;
+      const reply = expectPresent(
+        world.timeline(chat).find((row) => row.data.taskRunId === failed.id),
+      );
       const change = {
         conversationId: chat,
         previousAgentId: agent.id,
-        agentId: others[0]!.id,
+        agentId: expectPresent(others[0]).id,
       };
       await world.call("conversations", "switchTaskAgent", change);
       await refused(
@@ -3127,8 +3370,10 @@ describe("what a run does not change", () => {
       expect(next.sessionId).not.toBe(failed.sessionId);
       expect(next.workspace).toBe(failed.workspace);
       expect(ben.told).toHaveLength(1);
-      expect(ben.told[0]!.input).toContain("First result.");
-      expect(ben.told[0]!.input.match(/Also in French/g)).toHaveLength(1);
+      expect(expectPresent(ben.told[0]).input).toContain("First result.");
+      expect(
+        expectPresent(ben.told[0]).input.match(/Also in French/gu),
+      ).toHaveLength(1);
       expect(
         world.timeline(chat).find((row) => row.id === reply.id)?.agentId,
       ).toBe(agent.id);
@@ -3146,8 +3391,10 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Continue" });
-      const chat = (await page(world, made.id)).executionConversationId!;
-      await world.follow("conversations." + chat);
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
+      await world.follow(`conversations.${chat}`);
       const before = await runIs(world, made.id, "completed");
       const { agent: binding } = await world.call<
         AgentResults["resolveRuntime"]
@@ -3180,16 +3427,20 @@ describe("what a run does not change", () => {
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await runIs(world, made.id, "failed");
-      const failed = world.timeline(chat).at(-1)!;
+      const failed = expectPresent(world.timeline(chat).at(-1));
       await world.call("conversations", "retry", {
         conversationId: chat,
         messageId: failed.id,
       });
       await runIs(world, made.id, "completed", 1);
-      expect(ada.told[1]!.input).toBe(ada.told[0]!.input);
+      expect(expectPresent(ada.told[1]).input).toBe(
+        expectPresent(ada.told[0]).input,
+      );
       expect(
         world.timeline(chat).filter((row) => row.author === "user"),
       ).toHaveLength(1);
@@ -3207,7 +3458,7 @@ describe("what a run does not change", () => {
       const failed = await runIs(world, made.id, "failed");
       // Why, in a sentence a person reads; the runtime's own words go to the host's log.
       expect(failed.sessionId).not.toBe(null);
-      expect(failed.error).toMatch(/Claude Code/);
+      expect(failed.error).toMatch(/Claude Code/u);
       expect(world.logs.join("\n")).toContain("the model could not be reached");
       expect(kindsOf(world, made.id)).toEqual([
         "created",
@@ -3233,7 +3484,7 @@ describe("what a run does not change", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
 
       const { task: after } = await world.call<TaskResults["interrupt"]>(
         "tasks",
@@ -3253,7 +3504,7 @@ describe("what a run does not change", () => {
         }),
       );
       await until(
-        () => world.core(run.sessionId!)?.running === false,
+        () => world.core(expectPresent(run.sessionId))?.running === false,
         "the stopped run's session to be quiet",
       );
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
@@ -3266,13 +3517,13 @@ describe("what a run does not change", () => {
           taskId: made.id,
           runId: run.id,
         }),
-      ).rejects.toThrow(/this run has already ended/);
+      ).rejects.toThrow(/this run has already ended/u);
       await expect(
         world.call("tasks", "interrupt", {
           taskId: made.id,
           runId: "no-such-run",
         }),
-      ).rejects.toThrow(/no such run: no-such-run/);
+      ).rejects.toThrow(/no such run: no-such-run/u);
     } finally {
       await world.stop();
     }
@@ -3280,7 +3531,9 @@ describe("what a run does not change", () => {
 
   it("stops a run that waits before it ever starts", async () => {
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) < 3) await holds(turn, tools);
+      if (numberOf(turn.input) < 3) {
+        await holds(turn, tools);
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3290,24 +3543,32 @@ describe("what a run does not change", () => {
         await task({ title: "Two" }),
         await task({ title: "Three", dependsOn: [{ task: "#1" }] }),
       ];
-      for (const one of made) await page(world, one.id);
-      await runIs(world, made[0]!.id, "running");
-      await runIs(world, made[1]!.id, "running");
-      const waiting = runOf(world, made[2]!.id)!;
+      for (const one of made) {
+        await page(world, one.id);
+      }
+      await runIs(world, expectPresent(made[0]).id, "running");
+      await runIs(world, expectPresent(made[1]).id, "running");
+      const waiting = expectPresent(runOf(world, expectPresent(made[2]).id));
       await until(
-        () => runOf(world, made[2]!.id)?.queueReason === "waiting_deps",
+        () =>
+          runOf(world, expectPresent(made[2]).id)?.queueReason ===
+          "waiting_deps",
         "the third run to wait",
       );
       await world.call("tasks", "interrupt", {
-        taskId: made[2]!.id,
+        taskId: expectPresent(made[2]).id,
         runId: waiting.id,
       });
-      expect(await runIs(world, made[2]!.id, "interrupted")).toMatchObject({
+      expect(
+        await runIs(world, expectPresent(made[2]).id, "interrupted"),
+      ).toMatchObject({
         id: waiting.id,
         sessionId: null,
         error: "Stopped by the user.",
       });
-      expect(await taskIs(world, made[2]!.id, "todo")).toMatchObject({
+      expect(
+        await taskIs(world, expectPresent(made[2]).id, "todo"),
+      ).toMatchObject({
         runStatus: "interrupted",
       });
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
@@ -3325,7 +3586,7 @@ describe("runs by hand", () => {
     const looked = latch();
     const ada = model(
       async (turn, tools) => {
-        const cwd = turn.options.cwd!;
+        const cwd = expectPresent(turn.options.cwd);
         writeFileSync(join(cwd, "hello.txt"), "Hello.\n");
         git(cwd, "add", ".");
         git(cwd, "commit", "--quiet", "-m", "Greet");
@@ -3333,7 +3594,10 @@ describe("runs by hand", () => {
       },
       async (turn, tools) => {
         // The first run's commit is where it left it.
-        kept = readFileSync(join(turn.options.cwd!, "hello.txt"), "utf8");
+        kept = readFileSync(
+          join(expectPresent(turn.options.cwd), "hello.txt"),
+          "utf8",
+        );
         turn.say("On it again.");
         await waitFor(turn, looked.wait);
         await finishes("Second pass.")(turn, tools);
@@ -3350,8 +3614,8 @@ describe("runs by hand", () => {
       const first = await runIs(world, made.id, ["running", "completed"]);
       await runIs(world, made.id, "completed");
       await taskIs(world, made.id, "in_review");
-      const path = first.workspace!;
-      expect(git(path, "log", "--oneline", "-1")).toMatch(/Greet$/);
+      const path = expectPresent(first.workspace);
+      expect(git(path, "log", "--oneline", "-1")).toMatch(/Greet$/u);
 
       const again = await world.call<TaskResults["rerun"]>("tasks", "rerun", {
         taskId: made.id,
@@ -3377,7 +3641,9 @@ describe("runs by hand", () => {
       expect(ada.told).toHaveLength(2);
       expect(ada.told[1]).toMatchObject({ cwd: path, steered: [] });
       // Told the whole brief again: it remembers nothing.
-      expect(ada.told[1]!.input).toBe(ada.told[0]!.input);
+      expect(expectPresent(ada.told[1]).input).toBe(
+        expectPresent(ada.told[0]).input,
+      );
       looked.open();
       await runIs(world, made.id, "completed", 1);
       expect(kept).toBe("Hello.\n");
@@ -3400,19 +3666,21 @@ describe("runs by hand", () => {
       await runIs(world, made.id, "running");
       await refused(
         world.call("conversations", "switchTaskAgent", {
-          conversationId: heldTask(world, made.id)!.executionConversationId!,
-          previousAgentId: made.assigneeAgentId!,
-          agentId: made.assigneeAgentId!,
+          conversationId: expectPresent(
+            expectPresent(heldTask(world, made.id)).executionConversationId,
+          ),
+          previousAgentId: expectPresent(made.assigneeAgentId),
+          agentId: expectPresent(made.assigneeAgentId),
         }),
         "leader_busy",
       );
       await expect(
         world.call("tasks", "rerun", { taskId: made.id }),
-      ).rejects.toThrow(/this task already has a run that has not ended/);
+      ).rejects.toThrow(/this task already has a run that has not ended/u);
       expect(runsOf(world, made.id)).toHaveLength(1);
       await expect(
         world.call("tasks", "rerun", { taskId: "no-such-task" }),
-      ).rejects.toThrow(/no such task: no-such-task/);
+      ).rejects.toThrow(/no such task: no-such-task/u);
     } finally {
       await world.stop();
     }
@@ -3485,7 +3753,9 @@ describe("the queue", () => {
   it("waits to start until what the task waits for is resolved", async () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) === 1) await holdsUntil(turn, gate);
+      if (numberOf(turn.input) === 1) {
+        await holdsUntil(turn, gate);
+      }
       await finishes(`Done: ${numberOf(turn.input)}.`)(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3530,7 +3800,7 @@ describe("the queue", () => {
     const gates = [latch(), latch(), latch()];
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      await holdsUntil(turn, gates[number - 1]!);
+      await holdsUntil(turn, expectPresent(gates[number - 1]));
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3540,9 +3810,13 @@ describe("the queue", () => {
         await task({ title: "Two" }),
         await task({ title: "Three" }),
       ];
-      for (const one of made) await page(world, one.id);
+      for (const one of made) {
+        await page(world, one.id);
+      }
       // No run waits for another: all three are going together.
-      for (const one of made) await runIs(world, one.id, "running");
+      for (const one of made) {
+        await runIs(world, one.id, "running");
+      }
       expect(tasksTold(ada).toSorted()).toEqual([1, 2, 3]);
       for (const one of made) {
         expect(await taskIs(world, one.id, "in_progress")).toMatchObject({
@@ -3550,10 +3824,16 @@ describe("the queue", () => {
         });
       }
 
-      for (const gate of gates) gate.open();
-      for (const one of made) await runIs(world, one.id, "completed");
+      for (const gate of gates) {
+        gate.open();
+      }
+      for (const one of made) {
+        await runIs(world, one.id, "completed");
+      }
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
@@ -3581,21 +3861,26 @@ describe("the queue", () => {
         expect(runOf(world, downstream.id)?.queueReason).toBe("waiting_deps");
         const send = () =>
           world.sendTask(downstream.id, { text: "Do not edit project files." });
-        if (when === "before") await send();
+        if (when === "before") {
+          await send();
+        }
         await world.call("tasks", "update", {
           taskId: upstream.id,
           status: "cancelled",
         });
         await runIs(world, downstream.id, "interrupted");
-        if (when === "after") await send();
+        if (when === "after") {
+          await send();
+        }
         const detail = () =>
           world.host.product.tasks.board.detail(downstream.id);
         expect(detail()?.runs).toHaveLength(1);
         expect(detail()?.status).toBe("blocked");
-        if (stop)
+        if (stop) {
           await world.call("conversations", "stop", {
-            conversationId: executionConversationId!,
+            conversationId: expectPresent(executionConversationId),
           });
+        }
         await world.call("tasks", "removeDependency", {
           taskId: downstream.id,
           dependsOn: "#1",
@@ -3604,7 +3889,9 @@ describe("the queue", () => {
         expect(detail()?.runs).toHaveLength(2);
         expect(worker.told).toHaveLength(2);
         expect(
-          worker.told[1]!.input.match(/Do not edit project files\./g) ?? [],
+          expectPresent(worker.told[1]).input.match(
+            /Do not edit project files\./gu,
+          ) ?? [],
         ).toHaveLength(stop ? 0 : 1);
       } finally {
         await world.stop();
@@ -3629,7 +3916,7 @@ describe("the queue", () => {
         title: "Downstream",
         dependsOn: [{ task: "#1" }],
       });
-      const first = (await page(world, downstream.id)).runs[0]!;
+      const first = expectPresent((await page(world, downstream.id)).runs[0]);
       await world.call("tasks", "interrupt", {
         taskId: downstream.id,
         runId: first.id,
@@ -3639,7 +3926,7 @@ describe("the queue", () => {
       expect(detail?.runs[1]?.queueReason).toBe("waiting_deps");
       gate.open();
       await runIs(world, downstream.id, "completed", 1);
-      expect(worker.told[1]!.input).toContain("Include tests.");
+      expect(expectPresent(worker.told[1]).input).toContain("Include tests.");
     } finally {
       gate.open();
       await world.stop();
@@ -3648,7 +3935,9 @@ describe("the queue", () => {
 
   it("blocks a task whose dependency is cancelled, and starts it once the dependency is gone", async () => {
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) === 1) return holds(turn, tools);
+      if (numberOf(turn.input) === 1) {
+        return holds(turn, tools);
+      }
       await finishes("Done: second.")(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3737,7 +4026,7 @@ describe("the queue", () => {
       expect(await taskIs(world, parent.id, "in_review")).toMatchObject({
         runStatus: null,
       });
-      expect(heldTask(world, parent.id)!.runStartedAt).toBe(null);
+      expect(expectPresent(heldTask(world, parent.id)).runStartedAt).toBe(null);
       expect(tasksTold(ada)).toEqual([2]);
     } finally {
       await world.stop();
@@ -3770,7 +4059,8 @@ describe("the queue", () => {
       expect(ada.told).toEqual([]);
       expect(
         Number(
-          world.host.store.value<number>(
+          world.host.store.readValue(
+            sqlNumber,
             "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
             made.id,
           ),
@@ -3809,13 +4099,14 @@ describe("the queue", () => {
       });
       // What went wrong is the runtime's own words, in the host's log.
       expect(world.logs.join("\n")).toMatch(
-        /could not be asked whether it takes the host's tools: .*claude --version timed out/,
+        /could not be asked whether it takes the host's tools: .*claude --version timed out/u,
       );
       // Not knowing is not taken as knowing: nothing was opened for it, no turn, no session.
       expect(ada.told).toEqual([]);
       expect(
         Number(
-          world.host.store.value<number>(
+          world.host.store.readValue(
+            sqlNumber,
             "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
             made.id,
           ),
@@ -3838,7 +4129,9 @@ describe("the queue", () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number === 1) await holdsUntil(turn, gate);
+      if (number === 1) {
+        await holdsUntil(turn, gate);
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const runtimes = [claude(ada.turn)];
@@ -3850,8 +4143,9 @@ describe("the queue", () => {
         dependsOn: [{ task: "#1" }],
       });
       await page(before.world, held.id);
-      const waitingChat = (await page(before.world, waiting.id))
-        .executionConversationId!;
+      const waitingChat = expectPresent(
+        (await page(before.world, waiting.id)).executionConversationId,
+      );
       await runIs(before.world, held.id, "running");
       await until(
         () => runOf(before.world, waiting.id)?.queueReason === "waiting_deps",
@@ -3943,7 +4237,9 @@ describe("the queue", () => {
         await finishes("Dep done.")(turn, tools);
       },
       async (turn, tools) => {
-        await tools!.call("comment_task", { body: "Mid-run progress note." });
+        await expectPresent(tools).call("comment_task", {
+          body: "Mid-run progress note.",
+        });
         await see(turn, () => turn.steered.length > 0, "a mid-run user steer");
         await holdsUntil(turn, runGate);
         await finishes("Task 2 finished.")(turn, tools);
@@ -3955,7 +4251,7 @@ describe("the queue", () => {
       others: [{ name: "Leader", runtime: "claude" }],
       plain: true,
     });
-    const leaderId = others[0]!.id;
+    const leaderId = expectPresent(others[0]).id;
     let holdStarting: ReturnType<typeof vi.spyOn> | undefined;
     try {
       const dep = await task({ title: "Upstream dep" });
@@ -3965,7 +4261,7 @@ describe("the queue", () => {
       });
       await page(world, dep.id);
       const targetDetail = await page(world, target.id);
-      const chat = targetDetail.executionConversationId!;
+      const chat = expectPresent(targetDetail.executionConversationId);
       await world.follow(`conversations.${chat}`);
       await runIs(world, dep.id, "running");
       await until(
@@ -4031,7 +4327,7 @@ describe("the queue", () => {
         "Pre-start leader steer",
         "Pre-start user follow-up",
       ]);
-      const preLastSeq = preRows.at(-1)!.seq;
+      const preLastSeq = expectPresent(preRows.at(-1)).seq;
       await world.call("conversations", "read", {
         conversationId: chat,
         seq: preLastSeq,
@@ -4040,7 +4336,7 @@ describe("the queue", () => {
       // Release `starting` so target run emits `run_started` and consumes pre-start inputs.
       startGate.open();
       const run1 = await runIs(world, target.id, "running");
-      await turnUnderWay(world, run1.sessionId!);
+      await turnUnderWay(world, expectPresent(run1.sessionId));
       await until(
         () =>
           world
@@ -4057,9 +4353,15 @@ describe("the queue", () => {
       runGate.open();
       await runIs(world, target.id, "completed");
 
-      expect(ada.told[1]!.input).toContain("Pre-start leader queue");
-      expect(ada.told[1]!.input).toContain("Pre-start leader steer");
-      expect(ada.told[1]!.input).toContain("Pre-start user follow-up");
+      expect(expectPresent(ada.told[1]).input).toContain(
+        "Pre-start leader queue",
+      );
+      expect(expectPresent(ada.told[1]).input).toContain(
+        "Pre-start leader steer",
+      );
+      expect(expectPresent(ada.told[1]).input).toContain(
+        "Pre-start user follow-up",
+      );
 
       const rows = world.timeline(chat);
       expect(rows.map((row) => row.text)).toEqual([
@@ -4075,10 +4377,14 @@ describe("the queue", () => {
       const seqs = rows.map((row) => row.seq);
       expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 
-      const reply1 = rows.find((row) => row.data.taskRunId === run1.id)!;
-      const startedEvent = logOf(world, target.id).find(
-        (event) => event.kind === "run_started" && event.runId === run1.id,
-      )!;
+      const reply1 = expectPresent(
+        rows.find((row) => row.data.taskRunId === run1.id),
+      );
+      const startedEvent = expectPresent(
+        logOf(world, target.id).find(
+          (event) => event.kind === "run_started" && event.runId === run1.id,
+        ),
+      );
       expect(reply1.createdAt).toBeGreaterThanOrEqual(
         preUser.message.createdAt,
       );
@@ -4111,7 +4417,7 @@ describe("the queue", () => {
         "history",
         {
           conversationId: chat,
-          beforeSeq: page1.messages[0]!.seq,
+          beforeSeq: expectPresent(page1.messages[0]).seq,
           limit: 3,
         },
       );
@@ -4120,7 +4426,7 @@ describe("the queue", () => {
         "history",
         {
           conversationId: chat,
-          beforeSeq: page2.messages[0]!.seq,
+          beforeSeq: expectPresent(page2.messages[0]).seq,
           limit: 3,
         },
       );
@@ -4136,7 +4442,9 @@ describe("the queue", () => {
       });
       const run2 = await runIs(world, target.id, "completed", 1);
       const afterRound2 = world.timeline(chat);
-      const reply2 = afterRound2.find((row) => row.data.taskRunId === run2.id)!;
+      const reply2 = expectPresent(
+        afterRound2.find((row) => row.data.taskRunId === run2.id),
+      );
       expect(reply2.seq).toBeGreaterThan(round2User.message.seq);
       expect(reply2.replyToId).toBe(round2User.message.id);
     } finally {
@@ -4160,7 +4468,7 @@ describe("the queue", () => {
       others: [{ name: "Leader", runtime: "claude" }],
       plain: true,
     });
-    const leaderId = others[0]!.id;
+    const leaderId = expectPresent(others[0]).id;
     let refuseOnce: ReturnType<typeof vi.spyOn> | undefined;
     try {
       // 1. Stopping a queued run via conversations.stop places stopped row after pre-start comments and returns it.
@@ -4170,8 +4478,9 @@ describe("the queue", () => {
         dependsOn: [{ task: "#1" }],
       });
       await page(world, dep.id);
-      const stoppedChat = (await page(world, stoppedTask.id))
-        .executionConversationId!;
+      const stoppedChat = expectPresent(
+        (await page(world, stoppedTask.id)).executionConversationId,
+      );
       await world.follow(`conversations.${stoppedChat}`);
       await runIs(world, dep.id, "running");
       await until(
@@ -4198,9 +4507,9 @@ describe("the queue", () => {
         ["Leader note before stop", "done"],
         ["Stopped by the user.", "stopped"],
       ]);
-      expect(stoppedRows[2]!.data.taskRunId).toBe(interrupted.id);
+      expect(expectPresent(stoppedRows[2]).data.taskRunId).toBe(interrupted.id);
       expect(stopResult.stopped.map((row) => row.id)).toEqual([
-        stoppedRows[2]!.id,
+        expectPresent(stoppedRows[2]).id,
       ]);
 
       // 2. Startup failure after pre-start comment + user message appends at tail with inputIds and retries idempotently.
@@ -4213,8 +4522,9 @@ describe("the queue", () => {
           return { mcpServers: "refused" };
         });
       const failTask = await task({ title: "Fail on start" });
-      const failChat = (await page(world, failTask.id))
-        .executionConversationId!;
+      const failChat = expectPresent(
+        (await page(world, failTask.id)).executionConversationId,
+      );
       await world.follow(`conversations.${failChat}`);
       await runIs(world, failTask.id, "starting");
       await world.host.product.tasks.board.postMessage(
@@ -4236,11 +4546,11 @@ describe("the queue", () => {
         "User note before start failure",
         expect.stringContaining("takes no tools from the host"),
       ]);
-      const failedReply = failRows.find(
-        (row) => row.data.taskRunId === failedRun.id,
-      )!;
+      const failedReply = expectPresent(
+        failRows.find((row) => row.data.taskRunId === failedRun.id),
+      );
       expect(failedReply.status).toBe("failed");
-      expect(failedReply.seq).toBe(failRows.at(-1)!.seq);
+      expect(failedReply.seq).toBe(expectPresent(failRows.at(-1)).seq);
       expect(failedReply.replyToId).toBe(preFailUser.message.id);
       expect(failedReply.data.inputIds).toHaveLength(2);
       expect(world.members(failChat)).toMatchObject([
@@ -4258,15 +4568,17 @@ describe("the queue", () => {
       ]);
       const retriedRun = await runIs(world, failTask.id, "completed", 1);
       expect(runsOf(world, failTask.id)).toHaveLength(2);
-      expect(ada.told.at(-1)!.input).toContain(
+      expect(expectPresent(ada.told.at(-1)).input).toContain(
         "Leader note before start failure",
       );
-      expect(ada.told.at(-1)!.input).toContain(
+      expect(expectPresent(ada.told.at(-1)).input).toContain(
         "User note before start failure",
       );
-      const retriedReply = world
-        .timeline(failChat)
-        .find((row) => row.data.taskRunId === retriedRun.id)!;
+      const retriedReply = expectPresent(
+        world
+          .timeline(failChat)
+          .find((row) => row.data.taskRunId === retriedRun.id),
+      );
       expect(retriedReply.seq).toBeGreaterThan(failedReply.seq);
       expect(retriedReply.status).toBe("done");
     } finally {
@@ -4294,7 +4606,7 @@ describe("the queue", () => {
       others: [{ name: "Leader", runtime: "claude" }],
       plain: true,
     });
-    const leaderId = others[0]!.id;
+    const leaderId = expectPresent(others[0]).id;
     let holdMemory: ReturnType<typeof vi.spyOn> | undefined;
     try {
       // 1. A Leader comment arriving while memoryNote awaits is folded into Run 1 (no orphan Run 2).
@@ -4306,7 +4618,9 @@ describe("the queue", () => {
           return "";
         });
       const target = await task({ title: "Late pre-start input" });
-      const chat = (await page(world, target.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, target.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await memoryEntered.wait;
       await world.host.product.tasks.board.postMessage(
@@ -4318,7 +4632,9 @@ describe("the queue", () => {
       memoryGate.open();
       const run = await runIs(world, target.id, "completed");
       expect(runsOf(world, target.id)).toHaveLength(1);
-      expect(ada.told[0]!.input).toContain("Leader note during memoryNote");
+      expect(expectPresent(ada.told[0]).input).toContain(
+        "Leader note during memoryNote",
+      );
       expect(world.timeline(chat).map((row) => row.text)).toEqual([
         "Late pre-start input",
         "Leader note during memoryNote",
@@ -4335,16 +4651,17 @@ describe("the queue", () => {
         dependsOn: [{ task: `#${depTask.number}` }],
       });
       await page(world, depTask.id);
-      const legacyChat = (await page(world, legacyTask.id))
-        .executionConversationId!;
+      const legacyChat = expectPresent(
+        (await page(world, legacyTask.id)).executionConversationId,
+      );
       await world.follow(`conversations.${legacyChat}`);
       await until(
         () => runOf(world, legacyTask.id)?.queueReason === "waiting_deps",
         "legacy queued run waiting on dep",
       );
-      const waitingRun = runOf(world, legacyTask.id)!;
+      const waitingRun = expectPresent(runOf(world, legacyTask.id));
       const timeline = world.host.product.engine.timeline;
-      const firstRequest = timeline.firstUserMessage(legacyChat)!;
+      const firstRequest = expectPresent(timeline.firstUserMessage(legacyChat));
       const legacyRow = timeline.reply(legacyChat, agent.id, firstRequest);
       timeline.setData(legacyRow.id, {
         taskRunId: waitingRun.id,
@@ -4462,12 +4779,14 @@ describe("the worktree", () => {
 
   it("takes a finished task's worktree away when it is clean, keeps a dirty one, and keeps every branch", async () => {
     const ada = model(async (turn, tools) => {
-      const cwd = turn.options.cwd!;
+      const cwd = expectPresent(turn.options.cwd);
       if (turn.input.includes('"Clean"')) {
         writeFileSync(join(cwd, "clean.txt"), "clean\n");
         git(cwd, "add", ".");
         git(cwd, "commit", "--quiet", "-m", "Clean");
-      } else writeFileSync(join(cwd, "dirty.txt"), "dirty\n");
+      } else {
+        writeFileSync(join(cwd, "dirty.txt"), "dirty\n");
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, repo, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -4478,8 +4797,12 @@ describe("the worktree", () => {
         await page(world, one.id);
         await runIs(world, one.id, "completed");
       }
-      const cleanAt = runOf(world, clean.id)!.workspace!;
-      const dirtyAt = runOf(world, dirty.id)!.workspace!;
+      const cleanAt = expectPresent(
+        expectPresent(runOf(world, clean.id)).workspace,
+      );
+      const dirtyAt = expectPresent(
+        expectPresent(runOf(world, dirty.id)).workspace,
+      );
       expect(
         worktrees(repo)
           .map((one) => one.path)
@@ -4506,7 +4829,9 @@ describe("the worktree", () => {
         status: "done",
       });
       await taskIs(world, dirty.id, "done");
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
       expect(
         worktrees(repo)
           .map((one) => one.path)
@@ -4517,7 +4842,7 @@ describe("the worktree", () => {
         git(repo, "branch", "--list", "yuki/*")
           .split("\n")
           // `*` is the checkout's own; `+` is one a worktree is on.
-          .map((line) => line.replace(/^[*+]?\s*/, "").trim())
+          .map((line) => line.replace(/^[*+]?\s*/u, "").trim())
           .sort(),
       ).toEqual([fallbackBranch(clean), fallbackBranch(dirty)].toSorted());
     } finally {
@@ -4528,7 +4853,7 @@ describe("the worktree", () => {
   it("takes the next of its names when another task of the repository has the first, is found again on it, and is built on under that name", async () => {
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      const cwd = turn.options.cwd!;
+      const cwd = expectPresent(turn.options.cwd);
       // Once: a run again finds the work committed.
       if (number === 1 && !existsSync(join(cwd, "on-task.txt"))) {
         writeFileSync(join(cwd, "on-task.txt"), "on the task's branch\n");
@@ -4576,7 +4901,7 @@ describe("the worktree", () => {
       const path = join(world.dataDir, "worktrees", "task-1");
       const startHead = git(repo, "rev-parse", "HEAD");
       await runIs(world, first.id, "completed", 0);
-      expect(heldTask(world, first.id)!.workspace).toEqual({
+      expect(expectPresent(heldTask(world, first.id)).workspace).toEqual({
         mode: "worktree",
         base: null,
         baseRef: "main",
@@ -4591,7 +4916,7 @@ describe("the worktree", () => {
         path,
         branch: marked,
       });
-      expect(git(path, "log", "--oneline", "-1")).toMatch(/On task$/);
+      expect(git(path, "log", "--oneline", "-1")).toMatch(/On task$/u);
       // The other's is left as it was.
       expect(git(other, "status", "--porcelain")).toBe("");
       // The second began where the first worked, under the name the first took; its own is the
@@ -4601,7 +4926,11 @@ describe("the worktree", () => {
         "yuki/test-login",
       );
       expect(
-        git(runOf(world, second.id)!.workspace!, "rev-parse", "HEAD"),
+        git(
+          expectPresent(expectPresent(runOf(world, second.id)).workspace),
+          "rev-parse",
+          "HEAD",
+        ),
       ).toBe(git(repo, "rev-parse", marked));
       expect(
         worktrees(repo)
@@ -4613,7 +4942,9 @@ describe("the worktree", () => {
         taskId: first.id,
       });
       await runIs(world, first.id, "completed", 1);
-      expect(heldTask(world, first.id)!.workspace.branch).toBe(marked);
+      expect(expectPresent(heldTask(world, first.id)).workspace.branch).toBe(
+        marked,
+      );
       // The worktree gone with the task's finishing, and the task back: made again on its branch,
       // with what it holds, and on no other name.
       await world.call("tasks", "update", {
@@ -4629,8 +4960,10 @@ describe("the worktree", () => {
         taskId: first.id,
       });
       await runIs(world, first.id, "completed", 2);
-      expect(heldTask(world, first.id)!.workspace.branch).toBe(marked);
-      expect(git(path, "log", "--oneline", "-1")).toMatch(/On task$/);
+      expect(expectPresent(heldTask(world, first.id)).workspace.branch).toBe(
+        marked,
+      );
+      expect(git(path, "log", "--oneline", "-1")).toMatch(/On task$/u);
       // (`+` is a branch a worktree is on.)
       expect(
         git(repo, "branch", "--list", "yuki/add-login-*").replaceAll(
@@ -4647,7 +4980,7 @@ describe("the worktree", () => {
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
       if (number === 1) {
-        const cwd = turn.options.cwd!;
+        const cwd = expectPresent(turn.options.cwd);
         writeFileSync(join(cwd, "on-task.txt"), "on the task's branch\n");
         git(cwd, "add", ".");
         git(cwd, "commit", "--quiet", "-m", "On task");
@@ -4673,18 +5006,21 @@ describe("the worktree", () => {
         await page(world, one.id);
         await runIs(world, one.id, "completed");
       }
-      expect(heldTask(world, named.id)!.workspace).toMatchObject({
+      expect(expectPresent(heldTask(world, named.id)).workspace).toMatchObject({
         base: "feature",
       });
-      expect(heldTask(world, waiting.id)!.workspace).toMatchObject({
+      expect(
+        expectPresent(heldTask(world, waiting.id)).workspace,
+      ).toMatchObject({
         base: fallbackBranch(named),
       });
-      expect(heldTask(world, plain.id)!.workspace).toMatchObject({
+      expect(expectPresent(heldTask(world, plain.id)).workspace).toMatchObject({
         base: null,
       });
 
       // Each worktree is where its base was when it was made.
-      const at = (made: BoardTaskDetail) => runOf(world, made.id)!.workspace!;
+      const at = (made: BoardTaskDetail) =>
+        expectPresent(expectPresent(runOf(world, made.id)).workspace);
       // The first began at `feature`, and committed once there.
       expect(
         git(at(named), "log", "--format=%s", "--reverse").split("\n"),
@@ -4724,7 +5060,7 @@ describe("the worktree", () => {
         const made = await notedWorld.task({ title: "Greet" });
         await page(notedWorld.world, made.id);
         const path = await runIs(notedWorld.world, made.id, "completed").then(
-          (run) => run.workspace!,
+          (run) => expectPresent(run.workspace),
         );
         const asked = readFileSync(calls, "utf8").trim().split("\n");
         const head = git(notedWorld.repo, "rev-parse", "HEAD");
@@ -4757,7 +5093,7 @@ describe("the worktree", () => {
           error: NO_GIT,
         });
         expect(noGit.world.logs.join("\n")).toMatch(
-          /the worktree could not be made: git could not be run: spawn .* ENOENT/,
+          /the worktree could not be made: git could not be run: spawn .* ENOENT/u,
         );
         expect(far.told).toEqual([]);
         expect(heldTask(noGit.world, made.id)).toMatchObject({
@@ -4784,15 +5120,17 @@ describe("the worktree", () => {
       await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
       expect(run.workspace).toBe(repo);
-      expect(heldTask(world, made.id)!.workspace).toEqual({
+      expect(expectPresent(heldTask(world, made.id)).workspace).toEqual({
         mode: "local",
         base: null,
         path: null,
         branch: null,
       });
       expect(ada.told).toHaveLength(1);
-      expect(ada.told[0]!.cwd).toBe(repo);
-      expect(ada.told[0]!.input).toBe(brief(made, conversation, repo, null));
+      expect(expectPresent(ada.told[0]).cwd).toBe(repo);
+      expect(expectPresent(ada.told[0]).input).toBe(
+        brief(made, conversation, repo, null),
+      );
       expect(existsSync(join(world.dataDir, "worktrees"))).toBe(false);
     } finally {
       await world.stop();
@@ -4810,7 +5148,9 @@ describe("stopping", () => {
       const cancelled = await task({ title: "Cancel me" });
       const away = await task({ title: "Put me away" });
       const done = await task({ title: "Finish me" });
-      for (const one of [cancelled, away, done]) await page(world, one.id);
+      for (const one of [cancelled, away, done]) {
+        await page(world, one.id);
+      }
       await runIs(world, cancelled.id, "running");
       await runIs(world, away.id, "running");
       await runIs(world, done.id, "running");
@@ -4819,9 +5159,11 @@ describe("stopping", () => {
       await expect(
         world.call("tasks", "archive", { taskId: away.id }),
       ).rejects.toThrow(
-        /#2 has a run that has not ended; archiving stops it \(stopRuns\)/,
+        /#2 has a run that has not ended; archiving stops it \(stopRuns\)/u,
       );
-      expect(heldTask(world, away.id)!.archivedAt ?? null).toBe(null);
+      expect(expectPresent(heldTask(world, away.id)).archivedAt ?? null).toBe(
+        null,
+      );
       await world.call("tasks", "archive", {
         taskId: away.id,
         stopRuns: true,
@@ -4869,7 +5211,7 @@ describe("stopping", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       // An agent that is running a task is not deleted while it does (the work would have
       // nobody to answer for it): the project needs no configuration for that.
       await refused(
@@ -5116,9 +5458,12 @@ describe("the host's tools", () => {
         },
       ]);
       // What the reading tool says of a task being worked on.
-      expect(said[0]!.refused).toBe(false);
+      expect(expectPresent(said[0]).refused).toBe(false);
       expect(
-        said[0]!.text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, "<when>"),
+        expectPresent(said[0]).text.replaceAll(
+          /\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu,
+          "<when>",
+        ),
       ).toBe(
         [
           "#1 [in_progress] Greet — run running, created by the user, assigned to Ada",
@@ -5169,7 +5514,7 @@ describe("the host's tools", () => {
       });
       const reply = await world.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "done",
       );
       expect(reply.text).toBe("Hello.");
@@ -5205,7 +5550,9 @@ describe("the host's tools", () => {
         "show_widget",
         "write_artifact",
       ]);
-      expect(world.timeline(conversation.id).at(-1)!.text).toBe("Hello.");
+      expect(expectPresent(world.timeline(conversation.id).at(-1)).text).toBe(
+        "Hello.",
+      );
     } finally {
       await world.stop();
     }
@@ -5248,13 +5595,17 @@ describe("the host's tools", () => {
       await world.call("agents", "setDefault", { agentId: next.id });
       bot.emit(channel.id, "9", "1", "Create a task in external-repo");
       await until(() => bot.replies.length === 1, "draft reply");
-      const conversation = world
-        .conversations()
-        .find((item) => item.projectId === agent.homeProjectId)!;
-      await world.follow("conversations." + conversation.id);
-      const draft = world
-        .timeline(conversation.id)
-        .find((row) => row.kind === "task_draft")!;
+      const conversation = expectPresent(
+        world
+          .conversations()
+          .find((item) => item.projectId === agent.homeProjectId),
+      );
+      await world.follow(`conversations.${conversation.id}`);
+      const draft = expectPresent(
+        world
+          .timeline(conversation.id)
+          .find((row) => row.kind === "task_draft"),
+      );
       expect(draft.data).toMatchObject({
         assignee: agent.id,
         projectId: repo.id,
@@ -5381,29 +5732,33 @@ describe("the host's tools", () => {
         conversationId: conversation.id,
         text: "Please draft a task in app-repo.",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
 
-      expect(calls[0]!.refused).toBe(false);
-      expect(calls[0]!.text).toContain("app-repo");
-      expect(calls[0]!.text).not.toContain(agent.homeProjectId);
-      expect(calls[1]!.refused).toBe(true);
-      expect(calls[1]!.text).toContain("list_projects");
-      expect(calls[2]!.refused).toBe(true);
-      expect(calls[2]!.text).toContain("runs on another machine");
-      expect(calls[3]!.refused).toBe(false);
+      expect(expectPresent(calls[0]).refused).toBe(false);
+      expect(expectPresent(calls[0]).text).toContain("app-repo");
+      expect(expectPresent(calls[0]).text).not.toContain(agent.homeProjectId);
+      expect(expectPresent(calls[1]).refused).toBe(true);
+      expect(expectPresent(calls[1]).text).toContain("list_projects");
+      expect(expectPresent(calls[2]).refused).toBe(true);
+      expect(expectPresent(calls[2]).text).toContain("runs on another machine");
+      expect(expectPresent(calls[3]).refused).toBe(false);
 
       const draft = world
         .timeline(conversation.id)
         .find((row) => row.kind === "task_draft");
       expect(draft).toBeDefined();
-      expect(draft!.data.projectId).toBe(repo.id);
+      expect(expectPresent(draft).data.projectId).toBe(repo.id);
 
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
         {
           conversationId: conversation.id,
-          messageId: draft!.id,
+          messageId: expectPresent(draft).id,
           edits: { status: "backlog" },
         },
       );
@@ -5417,9 +5772,15 @@ describe("the host's tools", () => {
         conversationId: conversation.id,
         text: "Create one directly in app-repo.",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
-      expect(calls[4]!.refused).toBe(false);
-      expect(calls[4]!.text).toContain('Created #2 "Direct widget"');
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
+      expect(expectPresent(calls[4]).refused).toBe(false);
+      expect(expectPresent(calls[4]).text).toContain(
+        'Created #2 "Direct widget"',
+      );
       const direct = boardOf(world).find(
         (task) => task.title === "Direct widget",
       );
@@ -5456,7 +5817,10 @@ describe("the host's tools", () => {
       await page(world, parent.id);
       await runIs(world, parent.id, "completed");
       const above = await taskIs(world, parent.id, "in_review");
-      const child = await page(world, above.children![0]!.taskId);
+      const child = await page(
+        world,
+        expectPresent(expectPresent(above.children)[0]).taskId,
+      );
       expect(child.parentId).toBe(parent.id);
       const run = await runIs(world, child.id, "running");
       await world.call("tasks", "update", {
@@ -5488,7 +5852,7 @@ describe("the host's tools", () => {
         status: "backlog",
         projectId: project.id,
         createdByAgent: agent.id,
-        conversationId: detail.executionConversationId!,
+        conversationId: expectPresent(detail.executionConversationId),
       });
       expect(legacy.parentId).toBeNull();
       expect(legacy.originTaskId).toBe(parent.id);
@@ -5504,7 +5868,7 @@ describe("the host's tools", () => {
       });
       store.update(
         other.id,
-        { conversationId: detail.executionConversationId! },
+        { conversationId: expectPresent(detail.executionConversationId) },
         user,
       );
       expect(store.get(other.id)?.originTaskId).toBeUndefined();
@@ -5560,27 +5924,34 @@ describe("the host's tools", () => {
       await page(world, first.id);
       await runIs(world, first.id, "completed");
 
-      expect(drafted[0]!.refused).toBe(false);
-      expect(drafted[0]!.text).toContain('Drafted "Wave"');
-      expect(drafted[2]!.refused).toBe(true);
-      expect(drafted[2]!.text).toContain('no agent is "Nobody At All"');
+      expect(expectPresent(drafted[0]).refused).toBe(false);
+      expect(expectPresent(drafted[0]).text).toContain('Drafted "Wave"');
+      expect(expectPresent(drafted[2]).refused).toBe(true);
+      expect(expectPresent(drafted[2]).text).toContain(
+        'no agent is "Nobody At All"',
+      );
 
       const rows = world.timeline(conversation.id);
       const drafts = rows.filter((row) => row.kind === "task_draft");
       expect(drafts).toHaveLength(2);
-      expect(drafts[0]!.author).toBe("agent");
-      expect(drafts[0]!.agentId).toBe(agent.id);
-      expect(drafts[0]!.data.title).toBe("Wave");
-      expect(drafts[0]!.data.workspace).toBeUndefined();
-      expect(String(drafts[0]!.data.description)).toContain("**Done when**");
-      expect(drafts[1]!.data.status).toBe("backlog");
+      expect(expectPresent(drafts[0]).author).toBe("agent");
+      expect(expectPresent(drafts[0]).agentId).toBe(agent.id);
+      expect(expectPresent(drafts[0]).data.title).toBe("Wave");
+      expect(expectPresent(drafts[0]).data.workspace).toBeUndefined();
+      expect(String(expectPresent(drafts[0]).data.description)).toContain(
+        "**Done when**",
+      );
+      expect(expectPresent(drafts[1]).data.status).toBe("backlog");
       // A draft alone is not work: the board has what the user made, and nothing else.
       expect(boardOf(world)).toHaveLength(1);
 
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: conversation.id, messageId: drafts[0]!.id },
+        {
+          conversationId: conversation.id,
+          messageId: expectPresent(drafts[0]).id,
+        },
       );
       expect(confirmed.task.title).toBe("Wave");
       expect(confirmed.task.parentId).toBe(first.id);
@@ -5601,7 +5972,10 @@ describe("the host's tools", () => {
       const again = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: conversation.id, messageId: drafts[0]!.id },
+        {
+          conversationId: conversation.id,
+          messageId: expectPresent(drafts[0]).id,
+        },
       );
       expect(again.task.id).toBe(confirmed.task.id);
       expect(boardOf(world)).toHaveLength(2);
@@ -5609,16 +5983,19 @@ describe("the host's tools", () => {
       const discarded = await world.call<TaskResults["discardDraft"]>(
         "tasks",
         "discardDraft",
-        { conversationId: conversation.id, messageId: drafts[1]!.id },
+        {
+          conversationId: conversation.id,
+          messageId: expectPresent(drafts[1]).id,
+        },
       );
       expect(discarded.message.kind).toBe("task_draft");
       expect(discarded.message.data.discarded).toBe(true);
       await expect(
         world.call("tasks", "confirmDraft", {
           conversationId: conversation.id,
-          messageId: drafts[1]!.id,
+          messageId: expectPresent(drafts[1]).id,
         }),
-      ).rejects.toThrow(/discarded/);
+      ).rejects.toThrow(/discarded/u);
       expect(boardOf(world)).toHaveLength(2);
     } finally {
       await world.stop();
@@ -5654,10 +6031,10 @@ describe("the host's tools", () => {
           tasks: [{ title: "Fix", assignee: agent.id }],
         },
       );
-      const parent = await page(world, tasks[0]!.id);
+      const parent = await page(world, expectPresent(tasks[0]).id);
       await runIs(world, parent.id, "completed");
       expect(results[0]?.refused).toBe(false);
-      const conversationId = parent.executionConversationId!;
+      const conversationId = expectPresent(parent.executionConversationId);
       await world.follow(`conversations.${conversationId}`);
       const draft = world
         .timeline(conversationId)
@@ -5668,7 +6045,7 @@ describe("the host's tools", () => {
         "confirmDraft",
         {
           conversationId,
-          messageId: draft!.id,
+          messageId: expectPresent(draft).id,
           edits: { status: "backlog" },
         },
       );
@@ -5706,7 +6083,10 @@ describe("the host's tools", () => {
       await page(world, parent.id);
       await runIs(world, parent.id, "completed");
       const above = await taskIs(world, parent.id, "in_review");
-      const child = await page(world, above.children![0]!.taskId);
+      const child = await page(
+        world,
+        expectPresent(expectPresent(above.children)[0]).taskId,
+      );
       expect(child.description).toContain("code-review");
       expect(above.assigneeAgentId).toBe(agent.id);
       expect(
@@ -5753,7 +6133,10 @@ describe("the host's tools", () => {
       const above = await taskIs(world, parent.id, "in_review");
       expect(results.map((r) => r.refused)).toEqual([false, false]);
       expect(above.runsWithChildren).toBe(true);
-      const child = await page(world, above.children![0]!.taskId);
+      const child = await page(
+        world,
+        expectPresent(expectPresent(above.children)[0]).taskId,
+      );
       expect(child.status).toBe("backlog");
       await world.call("tasks", "update", { taskId: child.id, status: "todo" });
       const childRun = await runIs(world, child.id, "completed");
@@ -5766,7 +6149,10 @@ describe("the host's tools", () => {
         false,
         false,
       ]);
-      const grandchild = await page(world, nested.children![0]!.taskId);
+      const grandchild = await page(
+        world,
+        expectPresent(expectPresent(nested.children)[0]).taskId,
+      );
       expect(grandchild.status).toBe("backlog");
       await world.halt();
       next = await World.start({
@@ -5819,12 +6205,12 @@ describe("the host's tools", () => {
         .timeline(conversation.id)
         .find((row) => row.kind === "task_draft");
       expect(draft).toBeDefined();
-      expect(draft!.data.parentId).toBe(parent.id);
+      expect(expectPresent(draft).data.parentId).toBe(parent.id);
 
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
-        { conversationId: conversation.id, messageId: draft!.id },
+        { conversationId: conversation.id, messageId: expectPresent(draft).id },
       );
       expect(confirmed.task.parentId).toBe(parent.id);
       await page(world, confirmed.task.id);
@@ -5864,22 +6250,28 @@ describe("the host's tools", () => {
       others: [{ name: "Bo", runtime: "claude" }],
     });
     try {
-      const bo = others[0]!;
+      const bo = expectPresent(others[0]);
       const { replies } = await world.send({
         conversationId: conversation.id,
         text: "Ask Bo to wave, please.",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       // The proposal names the agent that is not in this chat, and the turn it came out of.
-      expect(drafted[0]!.refused).toBe(false);
-      expect(drafted[0]!.text).toContain("for Bo");
-      const draft = world
-        .timeline(conversation.id)
-        .find((row) => row.kind === "task_draft")!;
+      expect(expectPresent(drafted[0]).refused).toBe(false);
+      expect(expectPresent(drafted[0]).text).toContain("for Bo");
+      const draft = expectPresent(
+        world
+          .timeline(conversation.id)
+          .find((row) => row.kind === "task_draft"),
+      );
       expect(draft.agentId).toBe(agent.id);
       expect(draft.data.assignee).toBe(bo.id);
       expect(draft.data.branchSlug).toBe("add-greeting");
-      expect(draft.data.turnMessageId).toBe(replies[0]!.id);
+      expect(draft.data.turnMessageId).toBe(expectPresent(replies[0]).id);
       // Nothing is on the board yet: the user decides.
       expect(boardOf(world)).toHaveLength(0);
 
@@ -5891,14 +6283,14 @@ describe("the host's tools", () => {
           messageId: draft.id,
           edits: { workspace: "cloud" },
         }),
-      ).rejects.toThrow(/edits\.workspace is not configurable, got "cloud"/);
+      ).rejects.toThrow(/edits\.workspace is not configurable, got "cloud"/u);
       await expect(
         world.call("tasks", "confirmDraft", {
           conversationId: conversation.id,
           messageId: draft.id,
           edits: { assignee: "Bo", workspace: "local" },
         }),
-      ).rejects.toThrow(/edits\.workspace cannot be "local"/);
+      ).rejects.toThrow(/edits\.workspace cannot be "local"/u);
       expect(boardOf(world)).toHaveLength(0);
       // Legacy clients that still send `edits.workspace: "worktree"` remain compatible; the host
       // always resolves the workspace mode from the target directory (worktree for Git repos).
@@ -5958,27 +6350,31 @@ describe("the host's tools", () => {
       others: [{ name: "Bo", runtime: "claude" }],
     });
     try {
-      const bo = others[0]!;
+      const bo = expectPresent(others[0]);
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
       const { replies } = await world.send({
         conversationId: conversation.id,
         text: "Give Bo the wave.",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
 
       // The answer says what happened, with the number, and that nobody waits.
-      expect(said[0]!.refused).toBe(false);
-      expect(said[0]!.text).toContain(
+      expect(expectPresent(said[0]).refused).toBe(false);
+      expect(expectPresent(said[0]).text).toContain(
         'Created #1 "Wave" and assigned it to Bo [todo].',
       );
-      expect(said[0]!.text).toContain("It starts now.");
+      expect(expectPresent(said[0]).text).toContain("It starts now.");
       // The card is in the chat where the draft would have waited, in the turn that asked.
-      const card = world
-        .timeline(conversation.id)
-        .find((row) => row.kind === "task_card")!;
+      const card = expectPresent(
+        world.timeline(conversation.id).find((row) => row.kind === "task_card"),
+      );
       expect(card.author).toBe("agent");
       expect(card.agentId).toBe(agent.id);
-      expect(card.data.turnMessageId).toBe(replies[0]!.id);
+      expect(card.data.turnMessageId).toBe(expectPresent(replies[0]).id);
       const taskId = String(card.data.taskId);
       const made = await page(world, taskId);
       expect(made.number).toBe(1);
@@ -6068,14 +6464,18 @@ describe("the host's tools", () => {
         conversationId: conversation.id,
         text: "Dispatch work.",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
 
-      expect(leaderReplies[0]!.refused).toBe(true);
-      expect(leaderReplies[0]!.text).toContain("workspace");
-      expect(leaderReplies[1]!.refused).toBe(false);
-      const isolated = boardOf(world).find(
-        (one) => one.title === "Isolated Work",
-      )!;
+      expect(expectPresent(leaderReplies[0]).refused).toBe(true);
+      expect(expectPresent(leaderReplies[0]).text).toContain("workspace");
+      expect(expectPresent(leaderReplies[1]).refused).toBe(false);
+      const isolated = expectPresent(
+        boardOf(world).find((one) => one.title === "Isolated Work"),
+      );
       expect(isolated.workspaceMode).toBe("worktree");
       await page(world, isolated.id);
       const isolatedRun = await runIs(world, isolated.id, "completed");
@@ -6124,62 +6524,70 @@ describe("the host's tools", () => {
         },
         { kind: "user", agentId: null },
       );
-      expect(legacyLocal!.workspace.mode).toBe("local");
-      const legacyDetail = await page(world, legacyLocal!.id);
-      const legacyRun = await runIs(world, legacyLocal!.id, "completed");
+      expect(expectPresent(legacyLocal).workspace.mode).toBe("local");
+      const legacyDetail = await page(world, expectPresent(legacyLocal).id);
+      const legacyRun = await runIs(
+        world,
+        expectPresent(legacyLocal).id,
+        "completed",
+      );
       expect(legacyRun.workspace).toBe(repo);
       // `tasks.workspaceFor({ parent })` probes the parent's Git directory instead of inheriting
       // its legacy `local` mode.
       expect(
         await world.call<TaskResults["workspaceFor"]>("tasks", "workspaceFor", {
-          parent: legacyLocal!.id,
+          parent: expectPresent(legacyLocal).id,
         }),
       ).toEqual({ mode: "worktree" });
 
-      expect(workerReplies[0]!.refused).toBe(true);
-      expect(workerReplies[0]!.text).toContain("workspace");
-      expect(workerReplies[1]!.refused).toBe(true);
-      expect(workerReplies[1]!.text).toContain("workspace");
-      expect(workerReplies[2]!.refused).toBe(false);
-      const childFromWorker = boardOf(world).find(
-        (one) => one.title === "Isolated Subtask",
-      )!;
+      expect(expectPresent(workerReplies[0]).refused).toBe(true);
+      expect(expectPresent(workerReplies[0]).text).toContain("workspace");
+      expect(expectPresent(workerReplies[1]).refused).toBe(true);
+      expect(expectPresent(workerReplies[1]).text).toContain("workspace");
+      expect(expectPresent(workerReplies[2]).refused).toBe(false);
+      const childFromWorker = expectPresent(
+        boardOf(world).find((one) => one.title === "Isolated Subtask"),
+      );
       expect(childFromWorker.workspaceMode).toBe("worktree");
       await page(world, childFromWorker.id);
       await runIs(world, childFromWorker.id, "completed");
 
-      const childFromRpc = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          parent: legacyLocal!.id,
-          status: "backlog",
-          tasks: [{ title: "RPC Subtask", assignee: agent.id }],
-        })
-      ).tasks[0]!;
+      const childFromRpc = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            parent: expectPresent(legacyLocal).id,
+            status: "backlog",
+            tasks: [{ title: "RPC Subtask", assignee: agent.id }],
+          })
+        ).tasks[0],
+      );
       expect(childFromRpc.workspace.mode).toBe("worktree");
 
       // Legacy local task can continue conversing (follow-up turn in the same local workspace),
       // then be marked done and archived cleanly.
       await world.send({
-        conversationId: legacyDetail.executionConversationId!,
+        conversationId: expectPresent(legacyDetail.executionConversationId),
         text: "Follow up on legacy local task.",
       });
       await until(
         () =>
-          runsOf(world, legacyLocal!.id).filter(
+          runsOf(world, expectPresent(legacyLocal).id).filter(
             (run) => run.status === "completed",
           ).length >= 2,
         "legacy local follow-up run completed",
       );
-      expect(runsOf(world, legacyLocal!.id).at(-1)?.workspace).toBe(repo);
+      expect(
+        runsOf(world, expectPresent(legacyLocal).id).at(-1)?.workspace,
+      ).toBe(repo);
 
       await world.call("tasks", "update", {
-        taskId: legacyLocal!.id,
+        taskId: expectPresent(legacyLocal).id,
         status: "done",
       });
       const archived = await world.call<TaskResults["archive"]>(
         "tasks",
         "archive",
-        { taskId: legacyLocal!.id },
+        { taskId: expectPresent(legacyLocal).id },
       );
       expect(archived.task.archivedAt).not.toBeNull();
 
@@ -6207,7 +6615,7 @@ describe("the host's tools", () => {
           messageId: plainDraft.id,
           edits: { workspace: "worktree" },
         }),
-      ).rejects.toThrow(/edits\.workspace cannot be "worktree"/);
+      ).rejects.toThrow(/edits\.workspace cannot be "worktree"/u);
       const confirmedPlain = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
@@ -6274,11 +6682,15 @@ describe("the host's tools", () => {
         conversationId: mixedConv.id,
         text: "Create a task in mixed project.",
       });
-      await world.settled(mixedConv.id, first.replies[0]!.id, "done");
-      expect(replies[0]!.refused).toBe(false);
-      const directTask = boardOf(world).find(
-        (one) => one.title === "Mixed Direct Task",
-      )!;
+      await world.settled(
+        mixedConv.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
+      expect(expectPresent(replies[0]).refused).toBe(false);
+      const directTask = expectPresent(
+        boardOf(world).find((one) => one.title === "Mixed Direct Task"),
+      );
       expect(directTask.workspaceMode).toBe("local");
       await page(world, directTask.id);
       const directRun = await runIs(world, directTask.id, "completed");
@@ -6290,14 +6702,21 @@ describe("the host's tools", () => {
         conversationId: mixedConv.id,
         text: "Draft another task in mixed project.",
       });
-      await world.settled(mixedConv.id, second.replies[0]!.id, "done");
-      expect(replies[1]!.refused).toBe(false);
-      const draftRow = world
-        .timeline(mixedConv.id)
-        .find(
-          (row) =>
-            row.kind === "task_draft" && row.data.title === "Mixed Draft Task",
-        )!;
+      await world.settled(
+        mixedConv.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
+      expect(expectPresent(replies[1]).refused).toBe(false);
+      const draftRow = expectPresent(
+        world
+          .timeline(mixedConv.id)
+          .find(
+            (row) =>
+              row.kind === "task_draft" &&
+              row.data.title === "Mixed Draft Task",
+          ),
+      );
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
@@ -6320,7 +6739,7 @@ describe("the host's tools", () => {
           tasks: [{ title: "Nested Git Repo Only", assignee: agent.id }],
         })
       ).tasks;
-      expect(gitOnly!.workspace.mode).toBe("worktree");
+      expect(expectPresent(gitOnly).workspace.mode).toBe("worktree");
     } finally {
       await world.stop();
     }
@@ -6360,7 +6779,7 @@ describe("the host's tools", () => {
         "confirmDraft",
         { conversationId: conversation.id, messageId: draft.id },
       );
-      const second = otherClient.wire.call<TaskResults["confirmDraft"]>(
+      const second = otherClient.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
         { conversationId: conversation.id, messageId: draft.id },
@@ -6424,11 +6843,11 @@ describe("the host's tools", () => {
         author: "agent",
         agentId: agent.id,
       });
-      expect(rows[0]!.data.title).toBe("Wave");
+      expect(expectPresent(rows[0]).data.title).toBe("Wave");
       // The list of conversations says so too: one row there that its reader has not seen.
       expect(
         world.conversations().find((one) => one.id === conversation.id),
-      ).toMatchObject({ lastSeq: rows[0]!.seq, unread: 1 });
+      ).toMatchObject({ lastSeq: expectPresent(rows[0]).seq, unread: 1 });
 
       finishing.open();
       await runIs(world, made.id, "completed");
@@ -6484,7 +6903,7 @@ describe("the host's tools", () => {
       runtimes: [claude(ada.turn)],
       others: [{ name: "Bob", runtime: "claude" }],
     });
-    const bob = others[0]!;
+    const bob = expectPresent(others[0]);
     try {
       // An agent that exists, on this machine, and is not the bot's own.
       const cara = await world.agent("Cara");
@@ -6493,7 +6912,9 @@ describe("the host's tools", () => {
       await runIs(world, made.id, "completed");
 
       // The chat's agent does not limit who the work is for: a name, another case, a subtask.
-      for (const drafted of said) expect(drafted.refused).toBe(false);
+      for (const drafted of said) {
+        expect(drafted.refused).toBe(false);
+      }
       expect(said[2]).toEqual({
         text: 'Drafted "For a member" for the user to confirm, for Bob. It is a subtask of #1.',
         refused: false,
@@ -6534,7 +6955,7 @@ describe("the host's tools", () => {
       others: [{ name: "Grace", runtime: "codex" }],
     });
     try {
-      const maker = others[0]!;
+      const maker = expectPresent(others[0]);
       // A task an agent made. Nothing here makes one (the board takes a task from the user only;
       // an agent's tools in a conversation are a later step), so the row is made as the user's and
       // then said to be the maker's, as such a tool's row would read.
@@ -6561,15 +6982,21 @@ describe("the host's tools", () => {
 
       // Free chat delivery and its explicitly enabled review still work.
       const { conversation } = await world.freeChat("Free");
-      const again = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: conversation.id,
-          projectId: project.id,
-          tasks: [
-            { title: "Wave", description: "Wave goodbye.", assignee: agent.id },
-          ],
-        })
-      ).tasks[0]!;
+      const again = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: conversation.id,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Wave",
+                description: "Wave goodbye.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       madeBy(world, again, maker);
       await page(world, again.id);
       const run = await runIs(world, again.id, "completed", 0);
@@ -6580,7 +7007,7 @@ describe("the host's tools", () => {
       expect(review.agentId).toBe(maker.id);
       expect(review.sessionId).not.toBe(run.sessionId);
       expect(grace.told).toHaveLength(1);
-      expect(grace.told[0]!.input).toBe(
+      expect(expectPresent(grace.told[0]).input).toBe(
         `${reviewBrief(again, "Grace", "Ada", workspacePath(run), fallbackBranch(again), "Wave goodbye.")}\n\nThis is not a comment from the user. Ada finished its work on task #3, "Wave", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.\n\n## Result (status: in review)\n\nAll said.\n\n## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
       );
       expect(logOf(world, again.id)).toContainEqual(
@@ -6620,19 +7047,21 @@ describe("the host's tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Fix chat timeline",
-              description: "Fix both bugs.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Fix chat timeline",
+                description: "Fix both bugs.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
@@ -6673,7 +7102,7 @@ describe("the host's tools", () => {
         .timeline(doorId)
         .filter((row) => row.data.event === "task_result");
       expect(delivered).toHaveLength(1);
-      expect(delivered[0]!.text).toBe(
+      expect(expectPresent(delivered[0]).text).toBe(
         `#${made.number} Fix chat timeline\n\nPR created and merged.`,
       );
 
@@ -6698,8 +7127,12 @@ describe("the host's tools", () => {
 
   it("delivers the latest ordinary executor reply instead of a stale earlier finish_task report on done", async () => {
     const leader = model(
-      async (turn) => turn.say("Ready."),
-      async (turn) => turn.say("Noted."),
+      async (turn) => {
+        turn.say("Ready.");
+      },
+      async (turn) => {
+        turn.say("Noted.");
+      },
     );
     const worker = model(
       async (turn, tools) => {
@@ -6730,7 +7163,7 @@ describe("the host's tools", () => {
       plain: true,
     });
     try {
-      const executor = others[0]!;
+      const executor = expectPresent(others[0]);
       const opened = await world.call<{
         globalLeader: { conversationId: string; agentId: string };
       }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
@@ -6746,19 +7179,21 @@ describe("the host's tools", () => {
         "leader first turn to settle",
       );
 
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Investigate prod switch",
-              description: "Check whether the boost switch is enabled.",
-              assignee: executor.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Investigate prod switch",
+                description: "Check whether the boost switch is enabled.",
+                assignee: executor.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
@@ -6794,24 +7229,32 @@ describe("the host's tools", () => {
         .timeline(doorId)
         .filter((row) => row.data.event === "task_result");
       expect(delivered).toHaveLength(1);
-      expect(delivered[0]!.text).toContain(
+      expect(expectPresent(delivered[0]).text).toContain(
         "Switch is off on master. Enabled prod switch and opened PR #121.",
       );
-      expect(delivered[0]!.text).toContain(`get_task #${made.number}`);
-      expect(delivered[0]!.text).not.toContain("Round 1 investigation report");
-      expect(delivered[0]!.text).not.toContain(
+      expect(expectPresent(delivered[0]).text).toContain(
+        `get_task #${made.number}`,
+      );
+      expect(expectPresent(delivered[0]).text).not.toContain(
+        "Round 1 investigation report",
+      );
+      expect(expectPresent(delivered[0]).text).not.toContain(
         "Checking the actual master switch value first.",
       );
-      expect(delivered[0]!.text).not.toContain("INTERNAL_TOOL_OUTPUT_ONLY");
+      expect(expectPresent(delivered[0]).text).not.toContain(
+        "INTERNAL_TOOL_OUTPUT_ONLY",
+      );
 
       await world.send({
         conversationId: doorId,
         text: "What was the outcome?",
       });
       await until(() => leader.told.length >= 2, "leader briefing turn");
-      expect(leader.told[1]!.input).toContain("Since you last looked:");
-      expect(leader.told[1]!.input).toContain("PR #121");
-      expect(leader.told[1]!.input).not.toContain(
+      expect(expectPresent(leader.told[1]).input).toContain(
+        "Since you last looked:",
+      );
+      expect(expectPresent(leader.told[1]).input).toContain("PR #121");
+      expect(expectPresent(leader.told[1]).input).not.toContain(
         "Round 1 investigation report",
       );
     } finally {
@@ -6820,7 +7263,9 @@ describe("the host's tools", () => {
   });
 
   it("ignores progress notes, subtask drafts, non-executor notes, and interrupted follow-ups when picking completion delivery", async () => {
-    const leader = model(async (turn) => turn.say("Ready."));
+    const leader = model(async (turn) => {
+      turn.say("Ready.");
+    });
     const worker = model(async (turn, tools) => {
       await served(tools).call("comment_task", {
         body: "Progress note that has a higher seq than the reply row.",
@@ -6838,26 +7283,28 @@ describe("the host's tools", () => {
       plain: true,
     });
     try {
-      const executor = others[0]!;
+      const executor = expectPresent(others[0]);
       const opened = await world.call<{
         globalLeader: { conversationId: string; agentId: string };
       }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Enable switch cleanly",
-              description: "Turn on prod switch.",
-              assignee: executor.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Enable switch cleanly",
+                description: "Turn on prod switch.",
+                assignee: executor.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
 
@@ -6896,7 +7343,7 @@ describe("the host's tools", () => {
         .timeline(doorId)
         .filter((row) => row.data.event === "task_result");
       expect(delivered).toHaveLength(1);
-      expect(delivered[0]!.text).toBe(
+      expect(expectPresent(delivered[0]).text).toBe(
         `#${made.number} Enable switch cleanly\n\nFinal executor delivery: prod switch enabled in PR #121.`,
       );
     } finally {
@@ -6927,19 +7374,21 @@ describe("the host's tools", () => {
       const doorId = opened.globalLeader.conversationId;
       await world.follow(`conversations.${doorId}`);
 
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: doorId,
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Roll out boost switch",
-              description: "Open PR and roll out.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: doorId,
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Roll out boost switch",
+                description: "Open PR and roll out.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await page(world, made.id);
       await runIs(world, made.id, "completed", 0);
 
@@ -6958,10 +7407,12 @@ describe("the host's tools", () => {
         .timeline(doorId)
         .filter((row) => row.data.event === "task_result");
       expect(first).toHaveLength(1);
-      expect(first[0]!.text).toBe(
+      expect(expectPresent(first[0]).text).toBe(
         `#${made.number} Roll out boost switch\n\nFormal report: prod switch enabled in PR #121.`,
       );
-      expect(typeof first[0]!.data.sourceMessageId).toBe("string");
+      expect(typeof expectPresent(first[0]).data.sourceMessageId).toBe(
+        "string",
+      );
 
       // Reopen, edit title without running a new turn, and mark done again: still deduplicated.
       await world.call("tasks", "update", {
@@ -6994,11 +7445,11 @@ describe("the host's tools", () => {
       const both = world
         .timeline(doorId)
         .filter((row) => row.data.event === "task_result");
-      expect(both[1]!.text).toContain(
+      expect(expectPresent(both[1]).text).toContain(
         "Second delivery after reopen: worker deployed to prod.",
       );
-      expect(both[1]!.data.sourceMessageId).not.toBe(
-        both[0]!.data.sourceMessageId,
+      expect(expectPresent(both[1]).data.sourceMessageId).not.toBe(
+        expectPresent(both[0]).data.sourceMessageId,
       );
     } finally {
       await world.stop();
@@ -7020,7 +7471,7 @@ describe("the agent at work", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       // The list says so as soon as the run starts, with no reply anywhere.
       await until(
         () => world.agents()[0]?.status === "working",
@@ -7034,10 +7485,11 @@ describe("the agent at work", () => {
         { model: "claude:opus" },
         { runtime: "codex" },
         { instructions: "Answer in French." },
-      ])
+      ]) {
         await expect(
           world.call("agents", "update", { agentId: agent.id, ...fields }),
-        ).rejects.toThrow(/the agent is working on a task/);
+        ).rejects.toThrow(/the agent is working on a task/u);
+      }
 
       // What does not change how it answers does not wait.
       await world.call("agents", "update", {
@@ -7095,8 +7547,9 @@ describe("the agent at work", () => {
       });
       const number = numberOf(turn.input);
       // A first turn of a task waits; a continuation does not.
-      if (!turn.input.includes(", again."))
-        await holdsUntil(turn, gates[number - 1]!);
+      if (!turn.input.includes(", again.")) {
+        await holdsUntil(turn, expectPresent(gates[number - 1]));
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const { world, agent, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -7104,21 +7557,22 @@ describe("the agent at work", () => {
       const greet = await task({ title: "Greet" });
       await page(world, greet.id);
       const first = await runIs(world, greet.id, "running");
-      await turnUnderWay(world, first.sessionId!);
+      await turnUnderWay(world, expectPresent(first.sessionId));
       const sessions = world.host.product.sessions;
 
       // The model changes under the run. The turn is not touched, and the run goes on to report.
       await sessions.remodel(agent.id, "opus");
-      expect(world.core(first.sessionId!)?.running).toBe(true);
+      expect(world.core(expectPresent(first.sessionId))?.running).toBe(true);
       expect(await runIs(world, greet.id, "running")).toMatchObject({
         id: first.id,
       });
-      gates[0]!.open();
+      expectPresent(gates[0]).open();
       expect(await runIs(world, greet.id, "completed")).toMatchObject({
         error: null,
       });
       expect(
-        world.host.store.value<string>(
+        world.host.store.readValue(
+          sqlNullableText,
           "SELECT model FROM session WHERE id = ?",
           first.sessionId,
         ),
@@ -7133,7 +7587,8 @@ describe("the agent at work", () => {
         { model: undefined, resume: undefined },
         {
           model: "opus",
-          resume: world.host.store.value<string>(
+          resume: world.host.store.readValue(
+            sqlNullableText,
             "SELECT native_id FROM session WHERE id = ?",
             first.sessionId,
           ),
@@ -7145,19 +7600,20 @@ describe("the agent at work", () => {
       const wave = await task({ title: "Wave" });
       await page(world, wave.id);
       const waveRun = await runIs(world, wave.id, "running");
-      await turnUnderWay(world, waveRun.sessionId!);
+      await turnUnderWay(world, expectPresent(waveRun.sessionId));
       await sessions.retireAgent(agent.id);
       await world.call("sessions", "resync", { session: waveRun.sessionId });
-      expect(world.core(waveRun.sessionId!)?.running).toBe(true);
-      gates[1]!.open();
+      expect(world.core(expectPresent(waveRun.sessionId))?.running).toBe(true);
+      expectPresent(gates[1]).open();
       expect(await runIs(world, wave.id, "completed")).toMatchObject({
         error: null,
       });
       await expect(
         world.call("sessions", "resync", { session: waveRun.sessionId }),
-      ).rejects.toThrow(/no session/);
+      ).rejects.toThrow(/no session/u);
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT retired FROM session WHERE id = ?",
           waveRun.sessionId,
         ),
@@ -7174,11 +7630,13 @@ describe("the agent at work", () => {
         { model: undefined, resume: undefined },
         { model: undefined, resume: undefined },
       ]);
-      expect(ada.told[3]!.input).toBe(
+      expect(expectPresent(ada.told[3]).input).toBe(
         `${brief(wave, world.conversations()[0], workspacePath(again), fallbackBranch(wave))}\n\n${chatInput(wave, "Wave in Spanish too.")}`,
       );
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
@@ -7197,7 +7655,7 @@ describe("a run that was stopped", () => {
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
       turn.say("Working.");
-      await stops[number - 1]!.wait;
+      await expectPresent(stops[number - 1]).wait;
       // The stop is in and the turn is still going: the model gets its last calls in.
       const host = served(tools);
       for (const [name, args] of [
@@ -7233,7 +7691,9 @@ describe("a run that was stopped", () => {
     try {
       const cancelled = await task({ title: "Cancel me" });
       const away = await task({ title: "Put me away" });
-      for (const one of [cancelled, away]) await page(world, one.id);
+      for (const one of [cancelled, away]) {
+        await page(world, one.id);
+      }
       const cancelledRun = await runIs(world, cancelled.id, "running");
       const awayRun = await runIs(world, away.id, "running");
 
@@ -7250,7 +7710,9 @@ describe("a run that was stopped", () => {
         runsOf(world, cancelled.id).at(-1)?.status === "running" &&
           runsOf(world, away.id).at(-1)?.status === "running",
       ).toBe(true);
-      for (const stop of stops) stop.open();
+      for (const stop of stops) {
+        stop.open();
+      }
 
       expect(await runIs(world, cancelled.id, "interrupted")).toMatchObject({
         id: cancelledRun.id,
@@ -7299,29 +7761,33 @@ describe("a run that was stopped", () => {
         title: "Put me away",
         runStatus: "interrupted",
       });
-      expect(heldTask(world, away.id)!.archivedAt).not.toBe(null);
+      expect(expectPresent(heldTask(world, away.id)).archivedAt).not.toBe(null);
       expect(
         (await world.call<TaskResults["list"]>("tasks", "list", {})).tasks.map(
           (one) => one.id,
         ),
       ).not.toContain(away.id);
-      for (const one of [cancelled, away])
+      for (const one of [cancelled, away]) {
         expect(
           logOf(world, one.id).filter((entry) => entry.kind === "comment"),
         ).toEqual([]);
+      }
       expect(world.timeline(conversation.id)).toEqual([]);
       // Nor was a draft left in the conversation, for the user to find after the stop. The rows
       // are read from the store, not from what a client holds.
       expect(
         world.host.store
-          .all<{ kind: string }>(
+          .readAll(
+            rowOf({ kind: sqlText }),
             "SELECT kind FROM message WHERE conversation_id = ?",
             conversation.id,
           )
           .map((row) => row.kind),
       ).toEqual([]);
     } finally {
-      for (const stop of stops) stop.open();
+      for (const stop of stops) {
+        stop.open();
+      }
       await world.stop();
     }
   });
@@ -7333,10 +7799,10 @@ describe("a run that was stopped", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       // Something else stopped the session's turn under the run, as an agent's change of model
       // once did: the run did not stop it, and the task did not ask for it.
-      await world.host.product.sessions.stop(run.sessionId!);
+      await world.host.product.sessions.stop(expectPresent(run.sessionId));
       expect(await runIs(world, made.id, "interrupted")).toMatchObject({
         id: run.id,
         error: STOPPED_OUTSIDE,
@@ -7345,7 +7811,7 @@ describe("a run that was stopped", () => {
         ["run_interrupted", STOPPED_OUTSIDE],
       ]);
       expect(world.logs.join("\n")).toMatch(
-        /was interrupted: its session's turn was stopped, and nothing here stopped the run/,
+        /was interrupted: its session's turn was stopped, and nothing here stopped the run/u,
       );
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
         runStatus: "interrupted",
@@ -7415,7 +7881,9 @@ describe("a run that is still starting", () => {
           () => existsSync(worktree(opening)),
           "the worktree to be made",
         );
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 300);
+        });
         await world.call("tasks", "update", {
           taskId: opening.id,
           status: "cancelled",
@@ -7469,7 +7937,7 @@ describe("the host going away", () => {
       // there to be told, and its last report is not taken.
       await end();
       expect(before.world.logs.join("\n")).not.toMatch(
-        /could not be settled|could not be carried out/,
+        /could not be settled|could not be carried out/u,
       );
 
       const after = await yard({
@@ -7516,7 +7984,7 @@ describe("the host going away", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
+      await turnUnderWay(world, expectPresent(run.sessionId));
       // Done under the run: the worktree is tidied once the run has wound down, and that is
       // asked again five seconds later.
       await world.call("tasks", "update", {
@@ -7526,12 +7994,14 @@ describe("the host going away", () => {
       expect(await runIs(world, made.id, "interrupted")).toMatchObject({
         error: "The task is done.",
       });
-      expect(existsSync(run.workspace!)).toBe(true);
+      expect(existsSync(expectPresent(run.workspace))).toBe(true);
 
       // The host goes away inside that minute. The question is dropped with it, not asked of a
       // board that is closed (which would be an error nobody catches).
       await end();
-      await new Promise((resolve) => setTimeout(resolve, 5500));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5500);
+      });
     } finally {
       await end(true);
     }
@@ -7582,7 +8052,7 @@ describe("a task carried on", () => {
 
       // The runtime's process ends while the host still holds the session open, and the runtime
       // no longer has the conversation.
-      firstTurn!.exit(1);
+      expectPresent(firstTurn).exit(1);
       lost = true;
       await before.world.sendTask(made.id, { text: "Greet in Spanish too." });
       const second = await runIs(before.world, made.id, "completed", 1);
@@ -7591,23 +8061,23 @@ describe("a task carried on", () => {
         workspace: first.workspace,
       });
       expect(second.sessionId).not.toBe(first.sessionId);
-      expect(before.world.logs.join("\n")).toMatch(/no longer has session/);
+      expect(before.world.logs.join("\n")).toMatch(/no longer has session/u);
       // Told the whole brief again, then what was said on the task: it remembers nothing.
-      expect(ada.told[1]!.input).toBe(
+      expect(expectPresent(ada.told[1]).input).toBe(
         `${brief(made, before.conversation, workspacePath(second), fallbackBranch(made))}\n\n${chatInput(made, "Greet in Spanish too.")}`,
       );
       // The old session is not followed any more; the new one holds this run alone.
       await expect(
         before.world.call("sessions", "resync", { session: first.sessionId }),
-      ).rejects.toThrow(/no session/);
+      ).rejects.toThrow(/no session/u);
       before.world.client.wire.subscribe(`sessions.${second.sessionId}`);
       await until(
-        () => before.world.core(second.sessionId!) !== undefined,
+        () => before.world.core(expectPresent(second.sessionId)) !== undefined,
         "the new session's state",
       );
       expect(
         before.world
-          .transcript(second.sessionId!)
+          .transcript(expectPresent(second.sessionId))
           .map((entry) => entry.message.role),
       ).toEqual(["user", "assistant"]);
 
@@ -7627,7 +8097,9 @@ describe("a task carried on", () => {
           continuesRunId: second.id,
           sessionId: second.sessionId,
         });
-        expect(ada.told[2]!.input).toBe(chatInput(made, "And in French."));
+        expect(expectPresent(ada.told[2]).input).toBe(
+          chatInput(made, "And in French."),
+        );
       } finally {
         await after.world.halt();
       }
@@ -7679,13 +8151,13 @@ describe("a worktree that could not be made", () => {
         error: NO_BASE("no-such-branch"),
       });
       expect(world.logs.join("\n")).toMatch(
-        /the worktree could not be made: fatal: invalid reference: no-such-branch/,
+        /the worktree could not be made: fatal: invalid reference: no-such-branch/u,
       );
 
       // A base derived from the one task it depends on, which is past review but whose branch
       // is gone (merged, and taken away with its worktree): that work is in the project's
       // checkout, so the run starts there rather than failing on a name that is gone.
-      git(repo, "worktree", "remove", done.workspace!);
+      git(repo, "worktree", "remove", expectPresent(done.workspace));
       git(repo, "branch", "-D", fallbackBranch(first));
       const waiting = await task({
         title: "Waiting",
@@ -7704,7 +8176,7 @@ describe("a worktree that could not be made", () => {
       });
       // Said on each timeline, in the host's own name: the run was to start from a branch that
       // is gone, and a run that quietly starts elsewhere is a thing a person should be told.
-      for (const gone of [waiting, named2])
+      for (const gone of [waiting, named2]) {
         expect(
           logOf(world, gone.id)
             .filter(
@@ -7715,6 +8187,7 @@ describe("a worktree that could not be made", () => {
         ).toEqual([
           `This run starts from the project's checkout: the base it was to start from, ${fallbackBranch(first)}, is no longer in the repository.`,
         ]);
+      }
       expect(tasksTold(ada)).toEqual([1, 3, 4]);
     } finally {
       await world.stop();
@@ -7725,7 +8198,7 @@ describe("a worktree that could not be made", () => {
 describe("a parent's worktree", () => {
   it("stays while the parent is made done by its subtasks, and goes when the parent is archived", async () => {
     const ada = model(async (turn, tools) => {
-      const cwd = turn.options.cwd!;
+      const cwd = expectPresent(turn.options.cwd);
       if (numberOf(turn.input) === 1) {
         writeFileSync(join(cwd, "parent.txt"), "parent\n");
         git(cwd, "add", ".");
@@ -7740,7 +8213,9 @@ describe("a parent's worktree", () => {
       // A task that ran before it was given a subtask has a worktree of its own.
       const parent = await task({ title: "Parent", description: "Oversee." });
       await page(world, parent.id);
-      const worktree = (await runIs(world, parent.id, "completed")).workspace!;
+      const worktree = expectPresent(
+        (await runIs(world, parent.id, "completed")).workspace,
+      );
       const { tasks: children } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -7750,7 +8225,7 @@ describe("a parent's worktree", () => {
           tasks: [{ title: "Child", assignee: agent.id }],
         },
       );
-      const child = children[0]!;
+      const child = expectPresent(children[0]);
       await page(world, child.id);
       expect(await runIs(world, child.id, "completed")).toMatchObject({
         error: null,
@@ -7828,10 +8303,11 @@ describe("a runtime that cannot start a run", () => {
       expect(failed).toMatchObject({ sessionId: null, error: NOT_OPENED });
       // The runtime's own words are in the host's log, and what sort of failure it is on the run.
       expect(closed.world.logs.join("\n")).toMatch(
-        /could not run: claude could not open the session: spawn claude ENOENT/,
+        /could not run: claude could not open the session: spawn claude ENOENT/u,
       );
       expect(
-        closed.world.host.store.value<string | null>(
+        closed.world.host.store.readValue(
+          sqlNullableText,
           "SELECT error_code FROM task_run WHERE id = ?",
           failed.id,
         ),
@@ -7854,7 +8330,9 @@ describe("deleting a task", () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number <= 2) await holdsUntil(turn, gates[number - 1]!);
+      if (number <= 2) {
+        await holdsUntil(turn, expectPresent(gates[number - 1]));
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -7867,8 +8345,12 @@ describe("deleting a task", () => {
         title: "Waiting",
         dependsOn: [{ task: "#1" }],
       });
-      for (const one of [...held, waiting]) await page(world, one.id);
-      for (const one of held) await runIs(world, one.id, "running");
+      for (const one of [...held, waiting]) {
+        await page(world, one.id);
+      }
+      for (const one of held) {
+        await runIs(world, one.id, "running");
+      }
       await until(
         () => runOf(world, waiting.id)?.queueReason === "waiting_deps",
         "the third run to wait for the first task",
@@ -7876,9 +8358,9 @@ describe("deleting a task", () => {
 
       // A run that is going keeps its task from being deleted.
       await expect(
-        world.call("tasks", "delete", { taskId: held[0]!.id }),
+        world.call("tasks", "delete", { taskId: expectPresent(held[0]).id }),
       ).rejects.toThrow(
-        /a run is working on this task; stop it before deleting/,
+        /a run is working on this task; stop it before deleting/u,
       );
 
       // A run that only waits does not. It goes with the task, and what was said for it too.
@@ -7886,33 +8368,42 @@ describe("deleting a task", () => {
       await world.call("tasks", "delete", { taskId: waiting.id });
       expect(world.host.product.tasks.board.detail(waiting.id)).toBeUndefined();
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM task_run WHERE task_id = ?",
           waiting.id,
         ),
       ).toBe(0);
 
-      for (const gate of gates) gate.open();
-      for (const one of held) await runIs(world, one.id, "completed");
+      for (const gate of gates) {
+        gate.open();
+      }
+      for (const one of held) {
+        await runIs(world, one.id, "completed");
+      }
       // Nothing of the deleted task started once what it waited for resolved.
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
 
       // A task whose run has ended goes too, and its session with it: the runtime process still
       // open for it is let go at once, and clients stop following it.
-      const done = await runIs(world, held[0]!.id, "completed");
+      const done = await runIs(world, expectPresent(held[0]).id, "completed");
       const sessions = world.host.product.sessions;
-      expect(sessions.live(done.sessionId!)).not.toBe(undefined);
-      await world.call("tasks", "delete", { taskId: held[0]!.id });
-      expect(sessions.live(done.sessionId!)).toBe(undefined);
-      expect(sessions.get(done.sessionId!)).toBeUndefined();
+      expect(sessions.live(expectPresent(done.sessionId))).not.toBe(undefined);
+      await world.call("tasks", "delete", {
+        taskId: expectPresent(held[0]).id,
+      });
+      expect(sessions.live(expectPresent(done.sessionId))).toBe(undefined);
+      expect(sessions.get(expectPresent(done.sessionId))).toBeUndefined();
       await expect(
         world.call("sessions", "resync", { session: done.sessionId }),
-      ).rejects.toThrow(/no session/);
+      ).rejects.toThrow(/no session/u);
       // The other task's session is not touched.
-      const kept = await runIs(world, held[1]!.id, "completed");
-      expect(sessions.get(kept.sessionId!)).not.toBe(undefined);
+      const kept = await runIs(world, expectPresent(held[1]).id, "completed");
+      expect(sessions.get(expectPresent(kept.sessionId))).not.toBe(undefined);
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
@@ -7925,10 +8416,11 @@ describe("where a worktree starts", () => {
     const ada = model(finishes("Done."));
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
     try {
-      for (const base of ["--lock", " --no-checkout", "-b"])
+      for (const base of ["--lock", " --no-checkout", "-b"]) {
         await expect(task({ title: "Option", base })).rejects.toThrow(
-          /a base is a branch, a commit or a task's number \(#N\), not an option of git/,
+          /a base is a branch, a commit or a task's number \(#N\), not an option of git/u,
         );
+      }
       expect(
         (await world.call<TaskResults["list"]>("tasks", "list", {})).tasks,
       ).toEqual([]);
@@ -7948,7 +8440,8 @@ describe("where a worktree starts", () => {
         fallbackBranch(first),
       );
       expect(
-        world.host.store.value<string | null>(
+        world.host.store.readValue(
+          sqlNullableText,
           "SELECT base_branch FROM task WHERE id = ?",
           empty.id,
         ),
@@ -7999,7 +8492,9 @@ describe("how a run says it ended", () => {
       "The run ended without a reply or a task report.",
       REMEMBERED,
     ];
-    for (const sentence of said) expect(reads(sentence), sentence).toBe(true);
+    for (const sentence of said) {
+      expect(reads(sentence), sentence).toBe(true);
+    }
 
     // What the page would not show, and so is not written any more: a path first, a runtime's
     // own words, an agent's name as its user wrote it.
@@ -8008,8 +8503,9 @@ describe("how a run says it ended", () => {
       "claude could not open the session: spawn claude ENOENT",
       "Agent Bob [reviewer] was deleted.",
       "The worktree could not be made: /data/worktrees/p/task-400 is not a git repository",
-    ])
+    ]) {
       expect(reads(sentence), sentence).toBe(false);
+    }
   });
 });
 /* ---------------------------------------------------------------- a task in several directories */
@@ -8046,8 +8542,11 @@ async function pair(options: {
   const webDir = join(world.dataDir, "web");
   const apiDir = join(world.dataDir, "api");
   repository(webDir);
-  if (options.plainApi === true) mkdirSync(apiDir, { recursive: true });
-  else repository(apiDir);
+  if (options.plainApi === true) {
+    mkdirSync(apiDir, { recursive: true });
+  } else {
+    repository(apiDir);
+  }
   const agent = await world.agent("Ada");
   const web = (await world.project(webDir)).project;
   // The api is a second directory of the one project, not a project of its own: a project works in
@@ -8057,7 +8556,7 @@ async function pair(options: {
     "addDirectory",
     { projectId: web.id, path: apiDir },
   );
-  const webDirectoryId = web.primaryDirectoryId!;
+  const webDirectoryId = expectPresent(web.primaryDirectoryId);
   const { conversation } = await world.call<ConversationResults["create"]>(
     "conversations",
     "create",
@@ -8072,13 +8571,15 @@ async function pair(options: {
     fields: Record<string, unknown>,
     args: Record<string, unknown> = {},
   ) =>
-    (
-      await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: conversation.id,
-        tasks: [{ assignee: agent.id, ...fields }],
-        ...args,
-      })
-    ).tasks[0]!;
+    expectPresent(
+      (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: conversation.id,
+          tasks: [{ assignee: agent.id, ...fields }],
+          ...args,
+        })
+      ).tasks[0],
+    );
   return {
     world,
     web,
@@ -8092,7 +8593,8 @@ async function pair(options: {
 
 /** Where a task's worktree in one of its directories is, as the host keeps it. */
 const pathOf = (world: World, taskId: string, directoryId: string) =>
-  world.host.store.value<string | null>(
+  world.host.store.readValue(
+    sqlNullableText,
     "SELECT path FROM task_workspace WHERE task_id = ? AND directory_id = ?",
     taskId,
     directoryId,
@@ -8106,7 +8608,7 @@ const markOf = (directory: { id: string }): string =>
 function several(
   where: readonly { name: string; cwd: string; branch: string | null }[],
 ): string {
-  const first = where[0]!;
+  const first = expectPresent(where[0]);
   const each =
     first.branch === null
       ? "each in a directory of its own"
@@ -8146,8 +8648,8 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       ]);
       // The session is the first directory's, and the run says nothing else of the other.
       expect(run.workspace).toBe(webAt);
-      expect(ada.told[0]!.cwd).toBe(webAt);
-      expect(ada.told[0]!.input).toContain(
+      expect(expectPresent(ada.told[0]).cwd).toBe(webAt);
+      expect(expectPresent(ada.told[0]).input).toContain(
         several([
           { name: web.name, cwd: webAt, branch },
           { name: api.name, cwd: apiAt, branch },
@@ -8155,7 +8657,7 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       );
       // Each directory's worktree is on the task, in the project's order, and the task belongs to
       // the one project however many of its directories it works in.
-      const detail = heldTask(world, made.id)!;
+      const detail = expectPresent(heldTask(world, made.id));
       const webHead = git(web.path, "rev-parse", "HEAD");
       const apiHead = git(api.path, "rev-parse", "HEAD");
       const noUpstream = (commit: string) => ({
@@ -8223,7 +8725,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       expect(existsSync(webAt)).toBe(false);
       expect(existsSync(apiAt)).toBe(false);
       expect(
-        heldTask(world, made.id)!.workspaces!.map((one) => one.branch),
+        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
+          (one) => one.branch,
+        ),
       ).toEqual([branch, branch]);
     } finally {
       await world.stop();
@@ -8244,14 +8748,16 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       // No worktree anywhere: the session is the first directory's own.
       expect(run.workspace).toBe(web.path);
       expect(worktrees(web.path)).toEqual([{ path: web.path, branch: "main" }]);
-      expect(ada.told[0]!.input).toContain(
+      expect(expectPresent(ada.told[0]).input).toContain(
         several([
           { name: web.name, cwd: web.path, branch: null },
           { name: api.name, cwd: api.path, branch: null },
         ]),
       );
       expect(
-        heldTask(world, made.id)!.workspaces!.map((one) => one.path),
+        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
+          (one) => one.path,
+        ),
       ).toEqual([null, null]);
     } finally {
       await world.stop();
@@ -8286,7 +8792,8 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       );
       expect(pathOf(world, made.id, api.id)).toBe(apiAt);
       expect(
-        world.host.store.value<string | null>(
+        world.host.store.readValue(
+          sqlNullableText,
           "SELECT worktree_path FROM task WHERE id = ?",
           made.id,
         ),
@@ -8348,24 +8855,28 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       // The API repository alone has the requested name already.
       git(api.path, "branch", "yuki/update-schema");
       const made = async (args: Record<string, unknown>) =>
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            tasks: [
-              {
-                title: "Builds on it",
-                branchSlug: "update-schema",
-                assignee: agent.id,
-              },
-            ],
-            ...args,
-          })
-        ).tasks[0]!;
+        expectPresent(
+          (
+            await world.call<TaskResults["create"]>("tasks", "create", {
+              tasks: [
+                {
+                  title: "Builds on it",
+                  branchSlug: "update-schema",
+                  assignee: agent.id,
+                },
+              ],
+              ...args,
+            })
+          ).tasks[0],
+        );
       const first = await made({ conversationId: conversation.id });
       await page(world, first.id);
       await runIs(world, first.id, "completed");
       const marked = "yuki/update-schema-2";
       const branches = (id: string) =>
-        heldTask(world, id)!.workspaces!.map((one) => one.branch);
+        expectPresent(expectPresent(heldTask(world, id)).workspaces).map(
+          (one) => one.branch,
+        );
       expect(branches(first.id)).toEqual(["yuki/update-schema", marked]);
 
       // One waiting for it starts at its branch in each of the two: the name each worktree is on.
@@ -8382,7 +8893,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       await page(world, second.id);
       await runIs(world, second.id, "completed");
       expect(
-        heldTask(world, second.id)!.workspaces!.map((one) => one.base),
+        expectPresent(expectPresent(heldTask(world, second.id)).workspaces).map(
+          (one) => one.base,
+        ),
       ).toEqual(["yuki/update-schema", marked]);
 
       // One whose dependency works in the first directory alone starts there from its branch, and
@@ -8413,7 +8926,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       await page(world, fourth.id);
       await runIs(world, fourth.id, "completed");
       expect(
-        heldTask(world, fourth.id)!.workspaces!.map((one) => one.base),
+        expectPresent(expectPresent(heldTask(world, fourth.id)).workspaces).map(
+          (one) => one.base,
+        ),
       ).toEqual([fallbackBranch(third), null]);
     } finally {
       await world.stop();
@@ -8442,7 +8957,7 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       expect(run.error).toBe(
         `${api.name}: The project's directory is not there, so the task's worktree could not be made.`,
       );
-      expect(reads(run.error!)).toBe(true);
+      expect(reads(expectPresent(run.error))).toBe(true);
       // What the first run made in the first directory is still there, and is used as it is.
       expect(existsSync(webAt)).toBe(true);
       expect(worktrees(web.path)).toEqual([
@@ -8474,28 +8989,32 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
         "create",
         {
           projectId: web.id,
-          directoryIds: [web.primaryDirectoryId!, api.id],
+          directoryIds: [expectPresent(web.primaryDirectoryId), api.id],
           agentIds: [agent.id],
         },
       );
-      const made = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: conversation.id,
-          tasks: [
-            {
-              title: "One repository",
-              branchSlug: "update-schema",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const made = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: conversation.id,
+            tasks: [
+              {
+                title: "One repository",
+                branchSlug: "update-schema",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
       expect(run.error).toBeNull();
       const marked = "yuki/update-schema-2";
       expect(
-        heldTask(world, made.id)!.workspaces!.map((one) => one.branch),
+        expectPresent(expectPresent(heldTask(world, made.id)).workspaces).map(
+          (one) => one.branch,
+        ),
       ).toEqual(["yuki/update-schema", marked]);
       expect(
         worktrees(webDir)
@@ -8569,7 +9088,7 @@ describe("a task's inbox row", () => {
       const row = (id: string) =>
         inboxItems(world).find((each) => each.taskId === id);
       await until(() => row(made.id)?.kind === "review", "the review row");
-      expect(row(made.id)!.unread).toBe(true);
+      expect(expectPresent(row(made.id)).unread).toBe(true);
 
       // The chat's agent tidies the inbox with its own tool, not through a call of the client's.
       // The row is published all the same: the inbox says when it moved.
@@ -8579,7 +9098,7 @@ describe("a task's inbox row", () => {
       });
       const reply = await world.settled(
         conversation.id,
-        replies[0]!.id,
+        expectPresent(replies[0]).id,
         "done",
       );
       expect(reply.text).toBe("Marked 1 inbox row read.");
@@ -8603,19 +9122,20 @@ const inboxOf = (world: World): InteractionView[] =>
 function pendingIn(world: World): InteractionView {
   const waiting = inboxOf(world).filter((one) => one.status === "pending");
   expect(waiting).toHaveLength(1);
-  return waiting[0]!;
+  return expectPresent(waiting[0]);
 }
 
 /** The questions of a task as the table keeps them, oldest first. */
 const questionsOf = (world: World, taskId: string) =>
-  world.host.store.all<{
-    id: string;
-    run_id: string | null;
-    session_id: string | null;
-    status: string;
-    answer: string | null;
-    prompt: string;
-  }>(
+  world.host.store.readAll(
+    rowOf({
+      id: sqlText,
+      run_id: sqlNullableText,
+      session_id: sqlNullableText,
+      status: sqlText,
+      answer: sqlNullableText,
+      prompt: sqlText,
+    }),
     "SELECT id, run_id, session_id, status, answer, prompt FROM task_question WHERE task_id = ? ORDER BY created_at, rowid",
     taskId,
   );
@@ -8665,7 +9185,7 @@ async function runsAre(
       runsOf(world, id).length === count && runOf(world, id)?.status === status,
     `run ${count} of task ${id} to be ${status} (there are ${runsOf(world, id).length}, the last reads ${runOf(world, id)?.status ?? "nothing"})`,
   );
-  return runOf(world, id)!;
+  return expectPresent(runOf(world, id));
 }
 
 /** Answer a question as the user does, from the inbox. */
@@ -8737,7 +9257,9 @@ describe("a task's question to the user", () => {
     try {
       await world.follow("inbox");
       const made = await task({ title: "Greet" });
-      const chat = (await page(world, made.id)).executionConversationId!;
+      const chat = expectPresent(
+        (await page(world, made.id)).executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
       await until(
         () =>
@@ -8752,8 +9274,10 @@ describe("a task's question to the user", () => {
       expect(pending.ask?.requestId).toBe(pending.questionId);
       expect(pending.ask?.questions[0]?.question).toBe("Ship it?");
       expect(host).toBe("host");
-      expect(ada.told[0]!.disallowed).toBeUndefined();
-      expect(ada.told[0]!.input).toContain("built-in question tool");
+      expect(expectPresent(ada.told[0]).disallowed).toBeUndefined();
+      expect(expectPresent(ada.told[0]).input).toContain(
+        "built-in question tool",
+      );
       expect(questionsOf(world, made.id)).toEqual([]);
       // A second client can see the same request while the runtime is accepting the first reply.
       const sessions = world.host.product.sessions;
@@ -8779,14 +9303,16 @@ describe("a task's question to the user", () => {
           "runtime receiving answer",
         );
         await peer.greeted;
-        const duplicate = await peer.wire.call<
-          ConversationResults["answerAsk"]
-        >("conversations", "answerAsk", {
-          conversationId: chat,
-          messageId: pending.replyId,
-          requestId: pending.questionId,
-          answer: { kind: "declined" },
-        });
+        const duplicate = await peer.call<ConversationResults["answerAsk"]>(
+          "conversations",
+          "answerAsk",
+          {
+            conversationId: chat,
+            messageId: pending.replyId,
+            requestId: pending.questionId,
+            answer: { kind: "declined" },
+          },
+        );
         expect(duplicate.answered).toBe(false);
         expect(sent).toHaveBeenCalledTimes(1);
       } finally {
@@ -8892,7 +9418,7 @@ describe("a task's question to the user", () => {
         answer: null,
         revision: 1,
       });
-      expect(inboxOf(world)[0]!.id).toBe(pendingIn(world).id);
+      expect(expectPresent(inboxOf(world)[0]).id).toBe(pendingIn(world).id);
     } finally {
       await world.stop();
     }
@@ -8952,7 +9478,9 @@ describe("a task's question to the user", () => {
       );
       // The answer goes into the same session as a normal chat message.
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[1]!.input).toBe(chatInput(made, "greeting.txt"));
+      expect(expectPresent(ada.told[1]).input).toBe(
+        chatInput(made, "greeting.txt"),
+      );
     } finally {
       await world.stop();
     }
@@ -9060,7 +9588,7 @@ describe("a task's question to the user", () => {
           (entry) => entry.kind === "comment" && entry.actor.kind === "user",
         ),
       ).toEqual([]);
-      expect(ada.told[1]!.input).toBe(
+      expect(expectPresent(ada.told[1]).input).toBe(
         `The user did not answer your question: "Which name should the file have?". Go on as you think best. If you cannot, call finish_task with status blocked.`,
       );
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
@@ -9107,7 +9635,10 @@ describe("a task's question to the user", () => {
       });
       expect(answered.answered).toBe(true);
       await until(
-        () => under!.steered.some((words) => words.includes("hello.txt")),
+        () =>
+          expectPresent(under).steered.some((words) =>
+            words.includes("hello.txt"),
+          ),
         "the answer to reach the run",
       );
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
@@ -9130,7 +9661,7 @@ describe("a task's question to the user", () => {
       held.open();
       await until(() => again.text !== "", "the second question to be refused");
       expect(again.refused).toBe(true);
-      expect(again.text).toMatch(/#1 has subtasks/);
+      expect(again.text).toMatch(/#1 has subtasks/u);
       expect((await runIs(world, made.id, "completed")).error).toBe(null);
     } finally {
       held.open();
@@ -9145,12 +9676,12 @@ describe("a task's question to the user", () => {
         options: Array.from({ length: 200 }, (_, index) => `option ${index}`),
       });
       expect(many.refused).toBe(true);
-      expect(many.text).toMatch(/at most 12 options/);
+      expect(many.text).toMatch(/at most 12 options/u);
       const long = await served(tools).call("ask_user", {
-        question: "q".repeat(4_001),
+        question: "q".repeat(4001),
       });
       expect(long.refused).toBe(true);
-      expect(long.text).toMatch(/at most 4000 characters/);
+      expect(long.text).toMatch(/at most 4000 characters/u);
       const said = await served(tools).call("finish_task", {
         summary: "Did not ask.",
       });
@@ -9186,7 +9717,7 @@ describe("a task's question to the user", () => {
       await runIs(world, made.id, "completed");
       // The second question of one turn is refused: the first is still waiting.
       expect(second.refused).toBe(true);
-      expect(second.text).toMatch(/this run has already asked the user/);
+      expect(second.text).toMatch(/this run has already asked the user/u);
       expect(questionsOf(world, made.id)).toHaveLength(1);
 
       // Answered, it may ask again: the run it wakes asks a new question and waits for that.
@@ -9274,19 +9805,21 @@ describe("a task's question to the user", () => {
         inboxOf(world).filter((one) => one.status === "pending"),
       ).toHaveLength(4);
 
-      for (const [at, work] of works.entries()) await work.end(made[at]!.id);
+      for (const [at, work] of works.entries()) {
+        await work.end(expectPresent(made[at]).id);
+      }
       // The task says it is not being worked on any more, and the question goes with it.
-      expect(questionsOf(world, made[0]!.id).map((one) => one.status)).toEqual([
-        "canceled",
-      ]);
-      expect(questionsOf(world, made[1]!.id).map((one) => one.status)).toEqual([
-        "canceled",
-      ]);
-      expect(questionsOf(world, made[2]!.id).map((one) => one.status)).toEqual([
-        "canceled",
-      ]);
+      expect(
+        questionsOf(world, expectPresent(made[0]).id).map((one) => one.status),
+      ).toEqual(["canceled"]);
+      expect(
+        questionsOf(world, expectPresent(made[1]).id).map((one) => one.status),
+      ).toEqual(["canceled"]);
+      expect(
+        questionsOf(world, expectPresent(made[2]).id).map((one) => one.status),
+      ).toEqual(["canceled"]);
       // A deleted task takes its questions with it (the row cascades).
-      expect(questionsOf(world, made[3]!.id)).toEqual([]);
+      expect(questionsOf(world, expectPresent(made[3]).id)).toEqual([]);
       await until(
         () =>
           inboxOf(world).filter((one) => one.status === "pending").length === 0,
@@ -9321,7 +9854,9 @@ describe("a task's question to the user", () => {
         continuesRunId: first.id,
         sessionId: first.sessionId,
       });
-      expect(ada.told[1]!.input).toBe(chatInput(made, "Use greeting.txt."));
+      expect(expectPresent(ada.told[1]).input).toBe(
+        chatInput(made, "Use greeting.txt."),
+      );
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
       });
@@ -9430,7 +9965,9 @@ describe("a task's question to the user", () => {
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       await runIs(world, made.id, "completed");
-      expect(ada.told[0]!.disallowed).toEqual(["AskUserQuestion"]);
+      expect(expectPresent(ada.told[0]).disallowed).toEqual([
+        "AskUserQuestion",
+      ]);
       // A runtime that says it cannot filter its tools is given none of this.
       expect(disallowedToolsFor("claude", {})).toEqual(["AskUserQuestion"]);
       expect(
@@ -9456,7 +9993,8 @@ describe("a task's question to the user", () => {
       await world.follow("inbox");
       await answer(
         world,
-        inboxOf(world).find((one) => one.status === "pending")!.id,
+        expectPresent(inboxOf(world).find((one) => one.status === "pending"))
+          .id,
         {
           kind: "freeform",
           text: "hello.txt",
@@ -9506,7 +10044,7 @@ describe("a task's question to the user", () => {
       others: [{ name: "Grace", runtime: "codex" }],
     });
     try {
-      const mention = others[0]!;
+      const mention = expectPresent(others[0]);
       const made = await task({ title: "Greet", description: "Say hello." });
       await page(world, made.id);
       const first = await runIs(world, made.id, "completed");
@@ -9540,7 +10078,7 @@ describe("a task's question to the user", () => {
         continuesRunId: first.id,
         sessionId: first.sessionId,
       });
-      expect(ada.told[1]!.input).toContain("Use greeting.txt.");
+      expect(expectPresent(ada.told[1]).input).toContain("Use greeting.txt.");
     } finally {
       await world.stop();
     }
@@ -9607,7 +10145,7 @@ describe("a task's question to the user", () => {
       await world.sendTask(made.id, { text: "Use greeting.txt." });
       await until(
         () =>
-          (under!.steered ?? []).some((words) =>
+          (expectPresent(under).steered ?? []).some((words) =>
             words.includes("Use greeting.txt."),
           ),
         "the comment to reach the run",
@@ -9689,11 +10227,13 @@ describe("a task's question to the user", () => {
       await world.follow("inbox");
       // The report was refused, so the task is not finished: the question is still what stands.
       expect(finish.refused).toBe(true);
-      expect(finish.text).toMatch(/finish_task needs a summary/);
+      expect(finish.text).toMatch(/finish_task needs a summary/u);
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "pending",
       ]);
-      expect(pendingIn(world).id).toBe(questionsOf(world, made.id)[0]!.id);
+      expect(pendingIn(world).id).toBe(
+        expectPresent(questionsOf(world, made.id)[0]).id,
+      );
       expect(logOf(world, made.id).at(-1)).toMatchObject({
         kind: "run_completed",
         runId: run.id,
@@ -9758,7 +10298,9 @@ it("keeps a replacement branch when the checkout has changed since the last run"
   try {
     const made = await task({ title: "Rename" });
     await page(world, made.id);
-    const cwd = (await runIs(world, made.id, "completed")).workspace!;
+    const cwd = expectPresent(
+      (await runIs(world, made.id, "completed")).workspace,
+    );
     const original = git(cwd, "branch", "--show-current");
     git(cwd, "branch", "-m", "my-work");
     git(repo, "branch", original);
@@ -9816,7 +10358,9 @@ it.each(["renamed", "switched"])(
         branchSlug: "add-login",
       });
       await page(world, first.id);
-      const cwd = (await runIs(world, first.id, "completed")).workspace!;
+      const cwd = expectPresent(
+        (await runIs(world, first.id, "completed")).workspace,
+      );
       const {
         tasks: [follow],
       } = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -9829,14 +10373,20 @@ it.each(["renamed", "switched"])(
       const branch =
         change === "renamed"
           ? "renamed"
-          : "yuki/task-1-" +
-            project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8);
-      if (change === "renamed") git(cwd, "branch", "-m", branch);
-      else git(cwd, "switch", "-q", "-c", branch);
+          : `yuki/task-1-${expectPresent(project.primaryDirectoryId)
+              .replaceAll("-", "")
+              .slice(0, 8)}`;
+      if (change === "renamed") {
+        git(cwd, "branch", "-m", branch);
+      } else {
+        git(cwd, "switch", "-q", "-c", branch);
+      }
       await world.call("tasks", "rerun", { taskId: first.id });
       await until(() => runsOf(world, first.id).length === 2, "two runs");
       expect((await runIs(world, first.id, "completed")).workspace).toBe(cwd);
-      expect(heldTask(world, first.id)!.workspace.branch).toBe(branch);
+      expect(expectPresent(heldTask(world, first.id)).workspace.branch).toBe(
+        branch,
+      );
       // A saved #1 follows the actual branch even if the old one still exists.
       await page(world, follow.id);
       await world.call("tasks", "update", {
@@ -9859,7 +10409,7 @@ it.each(["renamed", "switched"])(
       await world.stop();
     }
   },
-  30000,
+  30_000,
 );
 
 it("stops before preparing the next directory and remembers the first worktree", async () => {
@@ -9883,7 +10433,7 @@ it("stops before preparing the next directory and remembers the first worktree",
     await started.wait;
     await world.call("tasks", "interrupt", {
       taskId: made.id,
-      runId: runOf(world, made.id)!.id,
+      runId: expectPresent(runOf(world, made.id)).id,
     });
     release.open();
     await runIs(world, made.id, "interrupted");
@@ -9898,7 +10448,7 @@ it("stops before preparing the next directory and remembers the first worktree",
     spy.mockRestore();
     await world.stop();
   }
-}, 30000);
+}, 30_000);
 
 describe("attached Bug Review", () => {
   const finding = {
@@ -9942,8 +10492,9 @@ describe("attached Bug Review", () => {
           await review("needs_fix", [finding])(turn, tools);
         },
         async (turn, tools) => {
-          if (existsSync(join(turn.options.cwd, "review-junk")))
+          if (existsSync(join(turn.options.cwd, "review-junk"))) {
             throw new Error("unrestored");
+          }
           writeFileSync(join(turn.options.cwd, "repair"), "repaired");
           await finishes("second")(turn, tools);
         },
@@ -10018,12 +10569,16 @@ describe("attached Bug Review", () => {
         });
         await page(world, made.id);
         const done = await taskIs(world, made.id, "in_review");
-        const root = done.workspace.path!;
+        const root = expectPresent(done.workspace.path);
         expect(worker.told.map((t) => t.cwd)).toEqual(
           inside ? [root, join(root, "nested")] : [root],
         );
         expect(done.bugReview?.phase).toBe(inside ? "passed" : "escalated");
-        expect(!!done.bugReview?.conversationId).toBe(inside);
+        expect(
+          done.bugReview?.conversationId !== undefined &&
+            done.bugReview?.conversationId !== null &&
+            done.bugReview?.conversationId !== "",
+        ).toBe(inside);
       } finally {
         await world.stop();
       }
@@ -10083,11 +10638,12 @@ describe("attached Bug Review", () => {
         ).toEqual([]);
         // Simulate losing the host after the skip request was persisted but
         // before the run could drain and release its pending submission.
-        if (phase === "cancelled")
+        if (phase === "cancelled") {
           before.world.host.store.run(
             "UPDATE task_bug_review SET phase='cancelled' WHERE task_id=?",
             made.id,
           );
+        }
         before.world.client.close();
         const after = await yard({
           runtimes,
@@ -10142,35 +10698,40 @@ describe("attached Bug Review", () => {
           "review is writing",
         );
         expect(heldTask(world, made.id)?.status).toBe("in_progress");
-        if (action === "steer")
+        if (action === "steer") {
           await world.send({
-            conversationId: made.executionConversationId!,
+            conversationId: expectPresent(made.executionConversationId),
             text: "new instructions",
           });
-        else if (action === "skip")
+        } else if (action === "skip") {
           await world.call("tasks", "skipBugReview", { taskId: made.id });
-        else if (action === "archive")
+        } else if (action === "archive") {
           await world.call("tasks", "archive", {
             taskId: made.id,
             stopRuns: true,
           });
-        else
+        } else {
           await world.call("tasks", "update", {
             taskId: made.id,
             status: action,
           });
+        }
         await runIs(world, made.id, "interrupted", 1);
         expect(existsSync(join(worker.told[1]?.cwd ?? "", "junk"))).toBe(false);
         const current = heldTask(world, made.id);
         expect(current?.bugReview?.phase).toBe(
           action === "steer" ? "idle" : "cancelled",
         );
-        if (action === "archive") expect(current?.archivedAt).toBeTruthy();
+        if (action === "archive") {
+          expect(current?.archivedAt).toBeTruthy();
+        }
         if (action === "steer") {
           await runIs(world, made.id, "completed", 2);
           expect(worker.told[2]?.input).toContain("new instructions");
         }
-        if (action === "skip") expect(current?.status).toBe("in_review");
+        if (action === "skip") {
+          expect(current?.status).toBe("in_review");
+        }
       } finally {
         await world.stop();
       }
@@ -10205,7 +10766,7 @@ it("limits attached Bug Review to one selected sibling and never inherits it", a
     expect((await child("selected", true)).tasks[0]?.bugReview?.phase).toBe(
       "idle",
     );
-    await expect(child("second", true)).rejects.toThrow(/one subtask/);
+    await expect(child("second", true)).rejects.toThrow(/one subtask/u);
   } finally {
     await world.stop();
   }
@@ -10235,7 +10796,7 @@ it("carries the draft Bug Review configuration into confirmation and escalates a
       conversationId,
       text: "Draft a task",
     });
-    await world.settled(conversationId, replies[0]!.id, "done");
+    await world.settled(conversationId, expectPresent(replies[0]).id, "done");
     const draft = world
       .timeline(conversationId)
       .find((row) => row.kind === "task_draft");
@@ -10302,7 +10863,7 @@ it.each(["explicit", "default"])(
         conversationId,
         text: "Draft a task",
       });
-      await world.settled(conversationId, replies[0]!.id, "done");
+      await world.settled(conversationId, expectPresent(replies[0]).id, "done");
       const draft = world
         .timeline(conversationId)
         .find((row) => row.kind === "task_draft");
@@ -10346,10 +10907,10 @@ it("uses the saved Bug Review choice only on opt-in and preserves explicit assig
       });
     const choice = { agentId: agent.id };
     expect((await set(choice)).settings.defaultBugReviewer).toEqual(choice);
-    await expect(set({ tier: "complex" })).rejects.toThrow(/tier/);
-    await expect(set({ agentId: "missing" })).rejects.toThrow(/agent/);
+    await expect(set({ tier: "complex" })).rejects.toThrow(/tier/u);
+    await expect(set({ agentId: "missing" })).rejects.toThrow(/agent/u);
     await expect(set({ ...choice, tier: "simple" })).rejects.toThrow(
-      /reviewer/,
+      /reviewer/u,
     );
     expect((await task({ title: "Routine" })).bugReview).toBeUndefined();
     const selected = await task({
@@ -10364,7 +10925,7 @@ it("uses the saved Bug Review choice only on opt-in and preserves explicit assig
     });
     expect(override.bugReview?.spec.runtime).toBe("claude");
     expect(override.bugReview?.agentId).not.toBe(agent.id);
-    const runtimeId = override.bugReview!.agentId;
+    const runtimeId = expectPresent(override.bugReview).agentId;
     await set({ agentId: runtimeId });
     expect(
       (await task({ title: "Preset", bugReview: { enabled: true } })).bugReview
@@ -10397,7 +10958,7 @@ it("keeps an automatic Bug Review draft stable after a preference change", async
       conversationId,
       text: "Draft a task",
     });
-    await world.settled(conversationId, replies[0]!.id, "done");
+    await world.settled(conversationId, expectPresent(replies[0]).id, "done");
     const draft = world
       .timeline(conversationId)
       .find((row) => row.kind === "task_draft");
@@ -10510,7 +11071,9 @@ describe("later status during execution", () => {
         "reviews",
       );
       expect(reviews).toBeDefined();
-      expect(reviews!.some((r) => r.taskId === created.id)).toBe(false);
+      expect(expectPresent(reviews).some((r) => r.taskId === created.id)).toBe(
+        false,
+      );
       const items = section<readonly InboxItemView[]>(
         world.client,
         "inbox",
@@ -10518,12 +11081,16 @@ describe("later status during execution", () => {
       );
       expect(items).toBeDefined();
       expect(
-        items!.filter((i) => i.taskId === created.id && !i.archived),
+        expectPresent(items).filter(
+          (i) => i.taskId === created.id && !i.archived,
+        ),
       ).toEqual([]);
 
       // User sends a follow-up message in the task chat: moves to in_progress and runs again.
-      const execChatId = world.host.product.tasks.board.detail(created.id)!
-        .executionConversationId!;
+      const execChatId = expectPresent(
+        expectPresent(world.host.product.tasks.board.detail(created.id))
+          .executionConversationId,
+      );
       await world.follow(`conversations.${execChatId}`);
       await until(
         () =>
@@ -10589,22 +11156,18 @@ describe("later status during execution", () => {
           ).some((q) => q.taskId === created.id && q.status === "pending"),
         "pending question on later task",
       );
-      const pending = section<readonly InteractionView[]>(
-        world.client,
-        "inbox",
-        "list",
-      )!.find((q) => q.taskId === created.id && q.status === "pending");
+      const pending = expectPresent(
+        section<readonly InteractionView[]>(world.client, "inbox", "list"),
+      ).find((q) => q.taskId === created.id && q.status === "pending");
       expect(pending).toBeDefined();
       expect(
-        section<readonly InboxItemView[]>(
-          world.client,
-          "inbox",
-          "items",
-        )!.filter((i) => i.taskId === created.id && !i.archived),
+        expectPresent(
+          section<readonly InboxItemView[]>(world.client, "inbox", "items"),
+        ).filter((i) => i.taskId === created.id && !i.archived),
       ).toEqual([]);
 
       // Answering as user moves it to in_progress and runs the next turn.
-      await answer(world, pending!.id, {
+      await answer(world, expectPresent(pending).id, {
         kind: "selection",
         selections: ["A"],
       });

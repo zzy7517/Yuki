@@ -129,6 +129,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 074  | 2026-12-27 | [技能复制回退误写用户目录](074-skill-copy-conflict.md)                                                                | 本地排查          |
 | 075  | 2026-12-27 | [切换配置目录后 MCP 误认同名条目](075-mcp-config-ownership.md)                                                        | 本地排查          |
 | 076  | 2026-12-27 | [工作区差异转义后超出远端帧上限](076-workspace-diff-frame.md)                                                         | 本地排查          |
+| 077  | 2026-12-27 | [任务汇报回滚后客户端仍收到审核通知](077-task-report-before-commit.md)                                                | 本地排查          |
 | 086  | 2026-12-27 | [技能预览沿父目录软链接越界](086-skill-preview-directory-link.md)                                                     | 本地排查          |
 | 087  | 2026-12-27 | [Cursor 清理临时目录误删同名前缀的数据](087-cursor-home-ownership.md)                                                 | 本地排查          |
 | 088  | 2026-12-27 | [Cursor 模型旧探测覆盖新结果](088-cursor-model-refresh.md)                                                            | 本地排查          |
