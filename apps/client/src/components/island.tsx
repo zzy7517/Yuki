@@ -238,6 +238,12 @@ export function Island(props: {
   };
   const width = (): number =>
     props.phone ? windowSize().width - space[24] : islandWidth;
+  const maximumWidth = (): number | "100%" | undefined => {
+    if (props.phone) {
+      return width();
+    }
+    return props.inline === true ? "100%" : undefined;
+  };
   return (
     <If when={notes.island()}>
       <View
@@ -288,11 +294,7 @@ export function Island(props: {
                   style={{
                     ...row,
                     gap: space[8],
-                    maxWidth: props.phone
-                      ? width()
-                      : props.inline === true
-                        ? "100%"
-                        : undefined,
+                    maxWidth: maximumWidth(),
                     height: floatHeight(),
                     paddingVertical: space[4],
                     paddingHorizontal:

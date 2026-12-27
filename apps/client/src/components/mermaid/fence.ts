@@ -29,7 +29,7 @@ export function hasUnclosedMermaidFence(markdown: string): boolean {
       const marker = match[1]!;
       const info = match[2]!.trim();
       // Backtick fences cannot contain backticks in their info string (CommonMark §4.5).
-      if (marker[0] === "`" && info.includes("`")) {
+      if (marker.startsWith("`") && info.includes("`")) {
         continue;
       }
       const language = info.split(/\s+/u)[0]?.toLowerCase() ?? "";

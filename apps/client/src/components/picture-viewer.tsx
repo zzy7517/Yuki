@@ -362,7 +362,7 @@ function LightboxDialog(props: {
   const insets = screenInsets();
   const actual = signal(false);
   const count = (): number => props.pictures().length;
-  const picture = (): ViewedPicture => props.pictures()[props.index()]!;
+  const picture = (): ViewedPicture => props.pictures()[props.index()];
   let closed = false;
   const close = (): void => {
     if (closed) {

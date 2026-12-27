@@ -16,7 +16,7 @@ export function useContextUsage(
   return computed(() => {
     const id = session();
     if (id === undefined || id === "") {
-      return undefined;
+      return;
     }
     const reading = host.section<ContextReading>(`sessions.${id}`, "context");
     return displayContext(reading, id, formatLocale());

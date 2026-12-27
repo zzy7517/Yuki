@@ -83,7 +83,8 @@ export function Markdown(props: {
   const reading = (): boolean =>
     (variant() === "body" || variant() === "reading") && props.dense !== true;
   /** Where compact: a table's cells and a code block in the body's size, at its tight line. */
-  const fit = (): {} => (compact() ? textStyle(body()) : {});
+  const fit = (): Partial<ReturnType<typeof textStyle>> =>
+    compact() ? textStyle(body()) : {};
   const heading = () => {
     const face = type(
       props.heading?.variant ?? (compact() ? variant() : "subtitle"),

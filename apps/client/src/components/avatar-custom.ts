@@ -107,7 +107,7 @@ export const avatarInitial = (name: string): string => {
 export const avatarFill = (name: string): string => {
   let h = 0;
   for (const ch of avatarInitial(name)) {
-    h = (h * 31 + ch.codePointAt(0)!) >>> 0;
+    h = (h * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
   }
   return AVATAR_FILLS[h % AVATAR_FILLS.length]!;
 };

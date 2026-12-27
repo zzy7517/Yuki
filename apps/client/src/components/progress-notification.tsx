@@ -383,7 +383,8 @@ function isEntryVisible(entry: ProgressEntry): boolean {
   return entry.revealed;
 }
 
-const visibleEntries = (): ProgressEntry[] => entries().filter(isEntryVisible);
+const visibleEntries = (): ProgressEntry[] =>
+  entries().filter((entry) => isEntryVisible(entry));
 
 /** Whether any progress notification is currently revealed and visible. */
 export function hasVisibleProgress(): boolean {

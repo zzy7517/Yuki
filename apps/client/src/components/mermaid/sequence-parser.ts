@@ -89,7 +89,7 @@ const VALID_DIVIDER: Record<SequenceBlockOperator, string | undefined> = {
 function stripFrontmatter(source: string): { title?: string; body: string } {
   const lines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
   let index = 0;
-  while (index < lines.length && !lines[index]!.trim()) {
+  while (index < lines.length && !lines[index].trim()) {
     index++;
   }
   if (lines[index]?.trim() !== "---") {
@@ -98,9 +98,9 @@ function stripFrontmatter(source: string): { title?: string; body: string } {
   let end = index + 1;
   let title: string | undefined;
   while (end < lines.length && lines[end]!.trim() !== "---") {
-    const match = /^title\s*:\s*(.+)$/iu.exec(lines[end]!.trim());
+    const match = /^title\s*:\s*(.+)$/iu.exec(lines[end].trim());
     if (match) {
-      title = match[1]!.trim().replace(/^["']|["']$/gu, "");
+      title = match[1].trim().replaceAll(/^["']|["']$/gu, "");
     }
     end++;
   }
@@ -223,7 +223,7 @@ export function parseMermaid(source: string): MermaidParseResult {
 
     const dividerMatch = BLOCK_DIVIDER_RE.exec(line);
     if (dividerMatch) {
-      const top = stack[stack.length - 1];
+      const top = stack.at(-1);
       if (!top || top.kind !== "block") {
         return { ok: false, reason: "syntax" };
       }
@@ -290,7 +290,7 @@ export function parseMermaid(source: string): MermaidParseResult {
 
     const noteMatch = NOTE_RE.exec(line);
     if (noteMatch) {
-      const rawPlacement = noteMatch[1]!.toLowerCase().replaceAll(/\s+/gu, " ");
+      const rawPlacement = noteMatch[1].toLowerCase().replaceAll(/\s+/gu, " ");
       const placement: SequenceNotePlacement =
         rawPlacement === "left of"
           ? "left"
@@ -320,7 +320,7 @@ export function parseMermaid(source: string): MermaidParseResult {
     }
 
     const colonIndex = line.indexOf(":");
-    if (colonIndex < 0) {
+    if (colonIndex === -1) {
       return { ok: false, reason: "syntax" };
     }
     const lhs = line.slice(0, colonIndex).trim();

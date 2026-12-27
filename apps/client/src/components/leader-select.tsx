@@ -84,10 +84,14 @@ export function LeaderSelect(props: {
   /** The rows in the order drawn: those that can be a Leader by name, then the rest. */
   const rows = (): AgentView[] => {
     const all = candidates();
-    return [...all.filter(canLead), ...all.filter((agent) => !canLead(agent))];
+    return [
+      ...all.filter((agent) => canLead(agent)),
+      ...all.filter((agent) => !canLead(agent)),
+    ];
   };
   /** The machine has agents, and not one of them can be a Leader. */
-  const noneCanLead = (): boolean => rows().length > 0 && !rows().some(canLead);
+  const noneCanLead = (): boolean =>
+    rows().length > 0 && !rows().some((agent) => canLead(agent));
   // Two agents of one name are told apart as `@` tells them: by the start of their id.
   const items = () =>
     noneCanLead()
@@ -103,14 +107,16 @@ export function LeaderSelect(props: {
    * What the empty list says: the machine's name, as a person knows it, for "no agent on it yet";
    * a project with no folder yet is on no machine, and says to link one.
    */
-  const machine = (): string =>
-    props.machineId === ""
-      ? uiText("noFolderTitle")
-      : props.machineId !== undefined && props.machineId !== ""
-        ? (host
-            .list<MachineView>("machines")
-            .find((one) => one.id === props.machineId)?.name ?? props.machineId)
-        : uiText("sshHostThisComputer");
+  const machine = (): string => {
+    if (props.machineId === "") {
+      return uiText("noFolderTitle");
+    }
+    return props.machineId !== undefined && props.machineId !== ""
+      ? (host
+          .list<MachineView>("machines")
+          .find((one) => one.id === props.machineId)?.name ?? props.machineId)
+      : uiText("sshHostThisComputer");
+  };
   const item = (id: string, title: string): JSX.Element => {
     // Dimmed and saying so: the agent is on the machine, and is no Leader.
     const noLeader = !canLead(candidates().find((agent) => agent.id === id));

@@ -276,7 +276,7 @@ export const sequenceDiagramRenderer: MermaidRenderer = {
   prepare(code) {
     const result = parseMermaid(code);
     if (!result.ok) {
-      return undefined;
+      return;
     }
     const layout = layoutSequenceDiagram(result.diagram);
     return {

@@ -30,14 +30,15 @@ function hexOf([r, g, b]: Rgb): string {
     .join("")}`;
 }
 
+const linear = (value: number): number => {
+  const channel = value / 255;
+  return channel <= 0.03928
+    ? channel / 12.92
+    : ((channel + 0.055) / 1.055) ** 2.4;
+};
+
 /** WCAG's relative luminance. */
 function luminance([r, g, b]: Rgb): number {
-  const linear = (value: number): number => {
-    const channel = value / 255;
-    return channel <= 0.03928
-      ? channel / 12.92
-      : ((channel + 0.055) / 1.055) ** 2.4;
-  };
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 }
 

@@ -128,16 +128,11 @@ const BLOCK_MARGIN_Y = 8;
 
 /** Approximate pixel width of a single Unicode character at `fontSize`. */
 function charWidth(char: string, fontSize: number): number {
-  const code = char.codePointAt(0) ?? 0;
-  // CJK Unified Ideographs, punctuation, fullwidth forms, Hiragana/Katakana/Hangul.
+  // CJK ideographs, punctuation, fullwidth forms, kana and Hangul.
   if (
-    (code >= 0x2e80 && code <= 0x9f_ff) ||
-    (code >= 0xac_00 && code <= 0xd7_af) ||
-    (code >= 0xf9_00 && code <= 0xfa_ff) ||
-    (code >= 0xfe_30 && code <= 0xfe_6f) ||
-    (code >= 0xff00 && code <= 0xff_60) ||
-    (code >= 0xff_e0 && code <= 0xff_e6) ||
-    (code >= 0x30_00 && code <= 0x30_3f)
+    /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/u.test(
+      char,
+    )
   ) {
     return fontSize * 1.04;
   }
@@ -150,7 +145,7 @@ function charWidth(char: string, fontSize: number): number {
   if ("mwMW@%#".includes(char)) {
     return fontSize * 0.82;
   }
-  if (code >= 0x41 && code <= 0x5a) {
+  if (/[A-Z]/u.test(char)) {
     return fontSize * 0.66;
   }
   return fontSize * 0.58;
@@ -221,11 +216,9 @@ function breakAfterIndex(
   ) {
     return index + 1;
   }
-  const code = ch.codePointAt(0) ?? 0;
   // Avoid splitting short bracketed Chinese tags like `[模型]` or `<答复>`.
   if (
-    code >= 0x2e_80 &&
-    code <= 0x9f_ff &&
+    /[\u2E80-\u9FFF]/u.test(ch) &&
     chars[index - 1] !== "[" &&
     chars[index - 1] !== "<"
   ) {

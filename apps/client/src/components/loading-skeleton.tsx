@@ -52,17 +52,17 @@ export function SkeletonReveal(props: {
   const reduced = reduceMotion();
   const playing = signal(!reduced);
   const fade = createMotion({ initial: reduced ? undefined : { opacity: 0 } });
+  const reveal = async (): Promise<void> => {
+    await fade.play({
+      keyframes: { opacity: [0, 1] },
+      duration: REVEAL_FADE_MS,
+      delay: (props.index ?? 0) * REVEAL_STAGGER_MS,
+      easing: "easeOut",
+    });
+    playing.set(false);
+  };
   if (!reduced) {
-    void fade
-      .play({
-        keyframes: { opacity: [0, 1] },
-        duration: REVEAL_FADE_MS,
-        delay: (props.index ?? 0) * REVEAL_STAGGER_MS,
-        easing: "easeOut",
-      })
-      .then(() => {
-        playing.set(false);
-      });
+    void reveal();
   }
   cleanup(() => {
     fade.stop();

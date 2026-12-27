@@ -313,7 +313,7 @@ export function MermaidBlock(props: {
 
   const prepared = computed(() => {
     if (props.incomplete === true) {
-      return undefined;
+      return;
     }
     return resolveMermaidDiagram(
       props.code,

@@ -1,4 +1,5 @@
 import type { ThemeColors } from "@yuki/client-contracts/themes";
+import { isRecord, isList, parseJson } from "@yuki/json";
 import { signal, Storage } from "nsh";
 import { readStored } from "../services/stored";
 
@@ -45,10 +46,10 @@ const hex = /^#[0-9a-f]{6}$/iu;
 
 /** A set as a file gives it: each role a `#rrggbb`. What is wrong with it, or the set. */
 function readSet(value: unknown): [string, ThemeColors?] {
-  if (!value || typeof value !== "object") {
+  if (!isRecord(value)) {
     return ["a set is missing"];
   }
-  const held = value as Record<string, unknown>;
+  const held = value;
   const set = {} as Record<keyof ThemeColors, string>;
   for (const role of roles) {
     const color = held[role];
@@ -77,14 +78,14 @@ export function parseThemeFile(
 ): { theme: Omit<LocalTheme, "id"> } | { problem: string } {
   let saved: unknown;
   try {
-    saved = JSON.parse(text);
+    saved = parseJson(text);
   } catch {
     return { problem: "the file is not JSON" };
   }
-  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+  if (!isRecord(saved)) {
     return { problem: "the file does not hold a theme" };
   }
-  const held = saved as Record<string, unknown>;
+  const held = saved;
   const name =
     typeof held.name === "string" && held.name.trim()
       ? held.name.trim().slice(0, themeNameMax)
@@ -128,17 +129,17 @@ function load(): void {
       if (chosen || raw === null || raw === "") {
         return;
       }
-      const saved: unknown = JSON.parse(raw);
-      if (!Array.isArray(saved)) {
+      const saved: unknown = parseJson(raw);
+      if (!isList(saved)) {
         return;
       }
       themes.set(
         saved.flatMap((item) => {
-          if (!item || typeof item !== "object") {
+          if (!isRecord(item)) {
             return [];
           }
           const read = parseThemeFile(JSON.stringify(item));
-          const id = (item as { id?: unknown }).id;
+          const { id } = item;
           return "theme" in read &&
             read.theme &&
             typeof id === "string" &&
