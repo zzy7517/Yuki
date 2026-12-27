@@ -291,3 +291,20 @@ test("Web keeps the original site for retry after a 401 clears the socket", asyn
   await app.press("label:Retry");
   await app.waitFor(`text:connected:${origin}|relay:none`);
 });
+
+test("the mobile app can pair after reading a malformed saved relay without replacing it", async () => {
+  const damaged = JSON.stringify({
+    origin: "https://missing.relay.yuki.invalid",
+    relay: { resumeBundle: null },
+  });
+  const app = await open("../App.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    storage: { "yuki.host": damaged },
+  });
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.shows("id:app-safe-area")).toBe(true);
+  expect(app.storage()["yuki.host"]).toBe(damaged);
+});

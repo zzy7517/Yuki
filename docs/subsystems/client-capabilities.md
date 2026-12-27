@@ -125,7 +125,9 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 桌面启动
 
-非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
+[应用入口](../../apps/client/App.tsx)在一层[服务上下文](../../apps/client/src/app/app-services.tsx)和[窗口](../../apps/client/src/app/app-frame.tsx)中切换加载页、连接页和工作区。恢复连接前[检查本地存储里的主机与 Relay 凭据](../../apps/client/src/services/remembered-host.ts)，异常时保留原始记录，不能把损坏的 Relay 地址当作直连。只有最后一次启动或配对仍然有效时才使用异步结果。
+
+非 Flatpak 桌面端由 [bootLocalHost](../../apps/client/src/app/connection.ts) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
 
 [ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。Web 默认连接当前站点，保留开发联调用的 `?host=`。断网后重试原地址，授权失败时提示打开主机启动时给出的链接。启动页和重连横幅均不提供手动切换主机、填写地址或令牌的入口。Flatpak 仍禁止启动内置主机，本轮不提供 Linux 桌面发行包。
 
@@ -153,7 +155,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。如果本次更新改变了协议，旧客户端无法再执行业务调用。直连客户端用已鉴权的 [HTTP 核验](../../apps/client/src/services/upgrade-watch.ts)核对本次更新 ID、目标提交和新主机的实际检出。核验失败或没有证明时应用保持打开。每次异步核验返回后还需要检查一次草稿和上传状态。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
 
-[App](../../apps/client/App.tsx) 在更新和重开前检查内存中的[工作区文件草稿和未发送的批注](../workspace/README.md#遇到外部修改)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
+[应用的主机连接](../../apps/client/src/app/application-host.ts)在更新和重开前检查内存中的[工作区文件草稿和未发送的批注](../workspace/README.md#遇到外部修改)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
 
 ## 约束
 

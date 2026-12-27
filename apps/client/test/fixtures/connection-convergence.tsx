@@ -1,5 +1,5 @@
-import { isRecord, isStringArray, parseJson } from "@yuki/json";
-import type { RelayHostProfile } from "../../src/services/relay-transport";
+import { parseJson } from "@yuki/json";
+import { isHostAddress } from "../../src/services/remembered-host";
 import { Screen } from "../../src/ui";
 import { platform, mount, signal, Storage, Text, View, windowSize } from "nsh";
 
@@ -12,51 +12,15 @@ import { LocalHostError } from "../../src/pages/connection/local-host";
 import { ReconnectingBanner } from "../../src/pages/connection/reconnecting-banner";
 import { createHost, Host, type HostAddress } from "../../src/services/host";
 
-/** The fixture starts with a direct host or a freshly paired relay, before any resume token exists. */
-function isFreshRelay(value: unknown): value is RelayHostProfile {
-  if (
-    !isRecord(value) ||
-    !isRecord(value.pair) ||
-    !isRecord(value.resumeBundle)
-  ) {
-    return false;
-  }
-  return (
-    typeof value.url === "string" &&
-    typeof value.relayHostId === "string" &&
-    typeof value.relayEpoch === "number" &&
-    typeof value.hostName === "string" &&
-    typeof value.hostX25519PubB64 === "string" &&
-    typeof value.hostEd25519PubB64 === "string" &&
-    isStringArray(value.directOrigins) &&
-    typeof value.deviceId === "string" &&
-    typeof value.deviceEd25519PubB64 === "string" &&
-    typeof value.deviceEd25519PrivatePkcs8B64 === "string" &&
-    (value.mode === "relay-only" || value.mode === "auto") &&
-    Object.keys(value.resumeBundle).length === 0 &&
-    typeof value.pair.pairNonce === "string" &&
-    typeof value.pair.inviteToken === "string" &&
-    typeof value.pair.inviteExpiresAt === "number" &&
-    typeof value.pair.deviceName === "string"
-  );
-}
-
 function initialHost(raw: string | null): HostAddress | null {
   if (raw === null || raw === "") {
     return null;
   }
   const value = parseJson(raw);
-  if (!isRecord(value) || typeof value.origin !== "string") {
-    throw new TypeError("Expected an initial host address");
+  if (!isHostAddress(value)) {
+    throw new TypeError("Expected a stored host address");
   }
-  const { origin, relay } = value;
-  if (relay === undefined) {
-    return { origin };
-  }
-  if (!isFreshRelay(relay)) {
-    throw new TypeError("Expected a fresh relay profile");
-  }
-  return { origin, relay };
+  return value;
 }
 
 interface FixtureOptions {

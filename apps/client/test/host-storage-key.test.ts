@@ -1,3 +1,6 @@
+import { Storage } from "nsh";
+import { test as asyncTest } from "./async-test";
+import { rememberHost, rememberedHost } from "../src/services/remembered-host";
 import { expect, test } from "nsh/test";
 import {
   hostDisplayHost,
@@ -147,3 +150,53 @@ test("shouldPersistHostAddress persists pending pairing credentials and secure W
     }),
   ).toBe(false);
 });
+
+asyncTest(
+  "the remembered host keeps local, pending and committed relay addresses intact",
+  async () => {
+    const relay = makeRelayProfile("test-host", {
+      resumeBundle: {
+        pending: { reqId: "install", token: "next", createdAt: 100 },
+        current: { token: "current", expiresAt: 200 },
+        grace: { token: "grace", expiresAt: 150 },
+      },
+      pair: {
+        pairNonce: "nonce",
+        inviteToken: "token",
+        inviteExpiresAt: 100,
+        deviceName: "phone",
+      },
+    });
+    for (const address of [
+      { origin: "http://127.0.0.1:8788", token: "local", local: true },
+      { origin: "https://test-host.relay.yuki.invalid", relay },
+    ]) {
+      await rememberHost(address);
+      expect(await rememberedHost()).toEqual(address);
+    }
+  },
+);
+
+asyncTest(
+  "invalid stored credentials never downgrade to a direct connection or erase the original",
+  async () => {
+    const relay = makeRelayProfile("test-host");
+    for (const raw of [
+      "{",
+      "[]",
+      '{"origin":0}',
+      JSON.stringify({
+        origin: "https://test",
+        relay: { ...relay, resumeBundle: { pending: null } },
+      }),
+      JSON.stringify({
+        origin: "https://test",
+        relay: { ...relay, directOrigins: [null] },
+      }),
+    ]) {
+      await Storage.setItem("yuki.host", raw);
+      expect(await rememberedHost()).toBeUndefined();
+      expect(await Storage.getItem("yuki.host")).toBe(raw);
+    }
+  },
+);
