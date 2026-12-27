@@ -9,6 +9,7 @@
  * setting when opening or resuming a session, without mutating process-global environment variables.
  */
 import type {
+  MachineView,
   RustHostEffectiveStatus,
   RustHostProbe,
   RustHostStatusView,
@@ -25,7 +26,6 @@ import {
   type RustSessionEnvResolution,
 } from "@yuki/remote/rust-acceleration";
 import { join } from "node:path";
-import type { MachineRecord } from "./machines";
 import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { ProjectRecord } from "./projects";
 import type { Settings } from "./settings";
@@ -89,7 +89,7 @@ function mapError(error: unknown, fallbackCode: string): never {
 
 export class RustAccelerationService {
   readonly #localToolRoot: string;
-  readonly #primary: MachineRecord;
+  readonly #primary: Pick<MachineView, "id" | "name">;
   readonly #settings: Settings;
   readonly #ssh: SshHosts;
   readonly #wire: Wire;
@@ -99,7 +99,7 @@ export class RustAccelerationService {
 
   constructor(deps: {
     dataDir: string;
-    primary: MachineRecord;
+    primary: Pick<MachineView, "id" | "name">;
     settings: Settings;
     ssh: SshHosts;
     wire: Wire;

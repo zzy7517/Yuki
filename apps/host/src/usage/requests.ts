@@ -90,6 +90,9 @@ function sameTokens(a: ReturnType<typeof parseRawUsageRow>, b: Usage): boolean {
   );
 }
 
+const identity = (thread: string, key: string): string =>
+  JSON.stringify([thread, key]);
+
 // Reconcile in a single SQLite transaction. Each new identity consumes at
 // most one live observation. Missing files never invalidate prior evidence.
 // An old merged row can cover several requests: keep its unobserved remainder.
@@ -100,7 +103,11 @@ export function reconcileRequests(
   batch: readonly NativeUsage[],
   runId: string | null,
 ): number {
-  if (!batch.length || record.nativeId === null || record.nativeId === "") {
+  if (
+    batch.length === 0 ||
+    record.nativeId === null ||
+    record.nativeId === ""
+  ) {
     return 0;
   }
   return store.transaction(() => {
@@ -112,8 +119,6 @@ export function reconcileRequests(
         record.nativeId,
       )
       .map(parseRawUsageRow);
-    const identity = (thread: string, key: string): string =>
-      JSON.stringify([thread, key]);
     const known = new Map(
       rows
         .filter((r) => r.requestKey && r.thread)

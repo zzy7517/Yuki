@@ -37,7 +37,7 @@
  * (`markerRoot`, `markedRepository`), for a walk that asks of many directories whether each is a
  * repository and would have a git process for each (`@yuki/reposcan`'s `scanNested`).
  */
-import { runGit, type GitError } from "@yuki/host-core/git";
+import { runGit } from "@yuki/host-core/git";
 import { stat } from "node:fs/promises";
 import {
   compareKey,
@@ -130,7 +130,12 @@ export async function inspect(path: string, git = "git"): Promise<Repository> {
     } catch (error) {
       // A code that is not a number is a process that did not start (there is no git) or one that
       // was killed (the time ran out). A number is git's own answer, and it is no.
-      if (typeof (error as GitError).code !== "number") {
+      if (
+        typeof error !== "object" ||
+        error === null ||
+        !("code" in error) ||
+        typeof error.code !== "number"
+      ) {
         asked = false;
       }
       return undefined;

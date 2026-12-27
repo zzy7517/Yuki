@@ -138,8 +138,7 @@ function lastChars(text: string, room: number): string {
     return text;
   }
   let start = text.length - room;
-  const first = text.charCodeAt(start);
-  if (first >= 0xdc_00 && first <= 0xdf_ff) {
+  if (/[\uDC00-\uDFFF]/u.test(text.charAt(start))) {
     start += 1;
   }
   return text.slice(start);
@@ -316,7 +315,7 @@ export class TerminalSet {
   /** End every terminal: the host is going away. */
   dispose(): void {
     this.#disposed = true;
-    for (const id of [...this.#terminals.keys()]) {
+    for (const id of this.#terminals.keys()) {
       this.close(id);
     }
   }

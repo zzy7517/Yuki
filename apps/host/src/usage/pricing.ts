@@ -564,13 +564,13 @@ export function parseModelsDevApi(raw: unknown): ParsedCatalog {
   entries.sort(([a], [b]) => {
     const ia = CANONICAL_PROVIDERS.indexOf(a.toLowerCase());
     const ib = CANONICAL_PROVIDERS.indexOf(b.toLowerCase());
-    if (ia >= 0 && ib >= 0) {
+    if (ia !== -1 && ib !== -1) {
       return ia - ib;
     }
-    if (ia >= 0) {
+    if (ia !== -1) {
       return -1;
     }
-    if (ib >= 0) {
+    if (ib !== -1) {
       return 1;
     }
     return a.localeCompare(b);

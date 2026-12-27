@@ -403,8 +403,6 @@ export interface ClassifiedRemoteBranchFailure {
 
 const SYMREF_HEAD_RE = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/u;
 const REF_HEAD_RE = /^[0-9a-fA-F]{40,64}\s+refs\/heads\/(\S+)$/u;
-const UNSAFE_TARGET_RE = /[\s\r\n\0\u0000-\u001f\u007f]/u;
-
 /** Parse `git ls-remote --symref -- <target> HEAD refs/heads/*` output into sorted branch names. */
 export function parseLsRemoteHeads(stdout: string): {
   branches: string[];
@@ -490,9 +488,16 @@ export function classifyRemoteBranchFailure(
 }
 
 function isSafeRemoteTarget(target: string): boolean {
-  return (
-    target !== "" && !target.startsWith("-") && !UNSAFE_TARGET_RE.test(target)
-  );
+  if (target === "" || target.startsWith("-") || /\s/u.test(target)) {
+    return false;
+  }
+  for (const char of target) {
+    const code = char.codePointAt(0);
+    if (code !== undefined && (code < 32 || code === 127)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

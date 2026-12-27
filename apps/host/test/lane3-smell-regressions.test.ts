@@ -340,17 +340,7 @@ describe("Lane 3 architecture & smell regressions", () => {
       );
       const service = new RustAccelerationService({
         dataDir: world.dataDir,
-        primary: {
-          id: primary.id,
-          kind: "primary",
-          name: primary.name,
-          status: "online",
-          home: null,
-          os: "linux",
-          fingerprint: null,
-          createdAt: 0,
-          lastSeenAt: 0,
-        },
+        primary,
         settings: new Settings(world.host.store),
         ssh: world.host.ssh,
         wire: {

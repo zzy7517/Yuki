@@ -95,6 +95,16 @@ export function registerProductTargets({
   offs.push(() => {
     admin.dispose();
   });
+  async function refreshSubscription(
+    target: Parameters<SubscriptionUsage["refresh"]>[0],
+  ): Promise<void> {
+    try {
+      await subscription.refresh(target);
+      wire.pushNow("subscription");
+    } catch {
+      // The login result remains valid even if the usage source is temporarily unavailable.
+    }
+  }
   const manage = async (
     runtimeId: string,
     machineId: string | undefined,
@@ -121,17 +131,12 @@ export function registerProductTargets({
           subscription.invalidate(targetMachineId, runtimeId, profile?.id);
           wire.pushNow("subscription");
           if (result.status === "logged_in") {
-            void subscription
-              .refresh({
-                machineId: targetMachineId,
-                source: runtimeId,
-                ...(profile === undefined ? {} : { profileId: profile.id }),
-                force: true,
-              })
-              .then(() => {
-                wire.pushNow("subscription");
-              })
-              .catch(() => undefined);
+            void refreshSubscription({
+              machineId: targetMachineId,
+              source: runtimeId,
+              ...(profile === undefined ? {} : { profileId: profile.id }),
+              force: true,
+            });
           }
         }
       }
@@ -208,7 +213,7 @@ export function registerProductTargets({
     diskPath: deps.dataDir,
     timer: deps.timer,
     now: deps.now,
-    onPrimaryChanged: () => {
+    onPrimaryChanged: (): void => {
       wire.push("machines");
     },
   });
@@ -301,16 +306,20 @@ export function registerProductTargets({
                 return "This account is used by the global Leader. Switch the global Leader configuration first.";
               }
               const defAgent = defaultAgent();
+              const namingAgent = namingSettings(settings).agentId;
+              const memoryAgent = memory.view().agentId;
               const usedIn = [
                 typeof defAgent === "string" && idSet.has(defAgent)
                   ? "default agent"
                   : undefined,
-                (namingSettings(settings).agentId ?? "") !== "" &&
-                idSet.has(namingSettings(settings).agentId!)
+                typeof namingAgent === "string" &&
+                namingAgent !== "" &&
+                idSet.has(namingAgent)
                   ? "chat naming"
                   : undefined,
-                (memory.view().agentId ?? "") !== "" &&
-                idSet.has(memory.view().agentId!)
+                typeof memoryAgent === "string" &&
+                memoryAgent !== "" &&
+                idSet.has(memoryAgent)
                   ? "memory"
                   : undefined,
                 projects
@@ -426,7 +435,12 @@ export function registerProductTargets({
       wire,
       "machines",
       "resources",
-      async (args) => machineResources.sampleMachine(args.string("machineId")),
+      async (args) => {
+        const sample = await machineResources.sampleMachine(
+          args.string("machineId"),
+        );
+        return sample;
+      },
       { unordered: true },
     ),
   );

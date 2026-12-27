@@ -146,32 +146,42 @@ export class SubscriptionUsage {
 
   /** What the cache holds, one entry per machine and per source; it asks nothing. */
   machines(): SubscriptionMachine[] {
-    return this.#route.machines().map((machineId) => {
-      const cards = this.#cards.get(machineId);
-      const profiles = this.#route.profiles?.(machineId) ?? [];
-      const profileReadings: SubscriptionReading[] = profiles.map((profile) => {
-        const stored = this.#sources.get(
-          key(machineId, profile.source, profile.id),
-        )?.kept?.reading;
-        const base = stored ?? idle(profile.source);
-        return {
-          ...base,
-          profileId: profile.id,
-          profileLabel: profile.label,
-        };
-      });
-      return {
-        machineId,
-        magpieDetected: cards?.cached?.detected ?? false,
-        ...(cards?.unread === true ? { magpieUnread: true as const } : {}),
-        useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
-        readings: SUBSCRIPTION_SOURCES.map((source) => {
-          const state = this.#sources.get(key(machineId, source));
-          return state?.shown ?? state?.kept?.reading ?? idle(source);
-        }),
-        ...(profileReadings.length > 0 ? { profileReadings } : {}),
-      };
-    });
+    return this.#route
+      .machines()
+      .map((machineId) => this.#machineReading(machineId));
+  }
+
+  #profileReading(
+    machineId: string,
+    profile: SubscriptionProfileDescriptor,
+  ): SubscriptionReading {
+    const stored = this.#sources.get(key(machineId, profile.source, profile.id))
+      ?.kept?.reading;
+    const base = stored ?? idle(profile.source);
+    return {
+      ...base,
+      profileId: profile.id,
+      profileLabel: profile.label,
+    };
+  }
+
+  #machineReading(machineId: string): SubscriptionMachine {
+    const cards = this.#cards.get(machineId);
+    const profiles = this.#route.profiles?.(machineId) ?? [];
+    const profileReadings = profiles.map((profile) =>
+      this.#profileReading(machineId, profile),
+    );
+    return {
+      machineId,
+      magpieDetected: cards?.cached?.detected ?? false,
+      ...(cards?.unread === true ? { magpieUnread: true as const } : {}),
+      useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
+      readings: SUBSCRIPTION_SOURCES.map((source) => {
+        const state = this.#sources.get(key(machineId, source));
+        return state?.shown ?? state?.kept?.reading ?? idle(source);
+      }),
+      ...(profileReadings.length > 0 ? { profileReadings } : {}),
+    };
   }
 
   /**
