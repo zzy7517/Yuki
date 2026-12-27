@@ -300,7 +300,7 @@ interface WorkspaceCleanupDeps {
   /** The path a task's workspace is cleared from once the directory is gone. */
   clearWorktree: TaskStore["clearWorktree"];
   settings: Pick<Settings, "get" | "set">;
-  store: Store;
+  store: Pick<Store, "readAll" | "run">;
   /** The worktrees' root of this host: what a leftover of the local machine is found under. */
   localRoot: string;
   /** Told when what a page draws has moved. */

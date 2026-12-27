@@ -160,9 +160,9 @@ function yard(over: {
     },
     // No run is kept here but the one a case reads back: a store that remembers the last is enough.
     store: {
-      all: () => [],
+      readAll: () => [],
       run: () => ({ changes: 0 }),
-    } as unknown as ConstructorParameters<typeof WorkspaceCleanup>[0]["store"],
+    },
     localRoot: "/worktrees",
     now: () => NOW,
   });
@@ -538,11 +538,9 @@ describe("the rules at work against a machine", () => {
       },
       settings: { get: () => null, set: () => {} },
       store: {
-        all: () => [],
+        readAll: () => [],
         run: () => ({ changes: 0 }),
-      } as unknown as ConstructorParameters<
-        typeof WorkspaceCleanup
-      >[0]["store"],
+      },
       localRoot: "/worktrees",
       now: () => NOW,
     });
