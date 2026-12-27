@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+/**
+ * The macOS Computer Use helper a packaged Yuki.app carries: a Swift app bundle with an
+ * identity of its own. macOS grants Accessibility and Screen Recording to it alone, so no
+ * other Yuki process inherits them, not the host and not the agent runtimes or shells it
+ * starts.
+ *
+ * Layout inside Yuki.app/Contents/Resources:
+ *   computer-use/Yuki Computer Use.app/Contents/MacOS/yuki-computer-use   universal binary
+ *   computer-use/Yuki Computer Use.app/Contents/Info.plist
+ *
+ * Nothing here is checked in. The sources are native/computer-use: its core builds and tests
+ * on any platform with `swift test`; the app layer needs the macOS SDK, so it only compiles
+ * on a Mac.
+ *
+ *   node scripts/mac-computer-use.mjs --out <dir>          build the app bundle into <dir>
+ *   node scripts/mac-computer-use.mjs smoke --app <path>   start it, shake hands, stop it
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createConnection } from "node:net";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = resolve(import.meta.dirname, "..");
+
+/** The helper reports this in its handshake; the host shows it on its settings page. */
+export const COMPUTER_USE_VERSION = "0.1.0";
+export const COMPUTER_USE_BUNDLE_ID = "dev.yuki.computer-use";
+export const COMPUTER_USE_EXECUTABLE = "yuki-computer-use";
+export const COMPUTER_USE_BUNDLE_NAME = "Yuki Computer Use.app";
+/** The app layer uses nothing newer than ScreenCaptureKit's single-window still capture. */
+export const COMPUTER_USE_MIN_MACOS = "14.0";
+
+const USAGE = {
+  accessibility:
+    "Yuki lets an agent you asked operate the controls of apps on this Mac.",
+  screenRecording:
+    "Yuki shows an agent you asked one window at a time, so it can see what it is doing.",
+};
+
+export function computerUseApp(resources) {
+  return join(resources, "computer-use", COMPUTER_USE_BUNDLE_NAME);
+}
+
+export function computerUseBinary(app) {
+  return join(app, "Contents", "MacOS", COMPUTER_USE_EXECUTABLE);
+}
+
+/** System Settings names the helper by this file, and the two prompts quote it. */
+export function computerUseInfoPlist() {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>${COMPUTER_USE_EXECUTABLE}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${COMPUTER_USE_BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Yuki Computer Use</string>
+  <key>CFBundleDisplayName</key>
+  <string>Yuki Computer Use</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${COMPUTER_USE_VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${COMPUTER_USE_VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>${COMPUTER_USE_MIN_MACOS}</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>${USAGE.accessibility}</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>${USAGE.screenRecording}</string>
+</dict>
+</plist>
+`;
+}
+
+/** Every Swift file of the package, core first, in a fixed order so builds repeat. */
+export function helperSources(repoRoot = root) {
+  const pkg = join(repoRoot, "native", "computer-use");
+  const list = (relative) => {
+    const dir = join(pkg, relative);
+    if (!existsSync(dir)) {
+      throw new Error(`Computer Use sources are missing ${dir}`);
+    }
+    const files = readdirSync(dir)
+      .filter((name) => name.endsWith(".swift"))
+      .toSorted();
+    if (files.length === 0) {
+      throw new Error(`Computer Use sources in ${dir} contain no Swift file`);
+    }
+    return files.map((name) => join(dir, name));
+  };
+  return {
+    core: list("Sources/YukiComputerUseCore"),
+    app: list("app"),
+  };
+}
+
+export function swiftcArgs({ target, sdk, output, sources }) {
+  return [
+    "-O",
+    "-swift-version",
+    "5",
+    "-target",
+    `${target}-apple-macos${COMPUTER_USE_MIN_MACOS}`,
+    "-sdk",
+    sdk,
+    "-o",
+    output,
+    ...sources.core,
+    ...sources.app,
+  ];
+}
+
+function run(command, ...args) {
+  execFileSync(command, args, { cwd: root, stdio: "inherit" });
+}
+
+function captureOutput(command, args) {
+  return execFileSync(command, args, {
+    cwd: root,
+    encoding: "utf8",
+  }).trim();
+}
+
+/**
+ * Compile the helper twice and join the two thin binaries into one universal app bundle in
+ * `cacheDir`. Intermediate files stay there: a release checkout must stay clean.
+ */
+export function buildComputerUseHelper({
+  repoRoot = root,
+  cacheDir,
+  platform = process.platform,
+  exec = run,
+  capture = captureOutput,
+} = {}) {
+  if (platform !== "darwin") {
+    throw new Error("The Computer Use helper only compiles on a Mac");
+  }
+  if (!cacheDir) {
+    throw new Error("Missing cacheDir for the Computer Use helper build");
+  }
+  const sources = helperSources(repoRoot);
+  const sdk = capture("xcrun", ["--show-sdk-path"]);
+  const work = join(cacheDir, `build-${process.pid}`);
+  rmSync(work, { recursive: true, force: true });
+  mkdirSync(work, { recursive: true });
+  const thin = {};
+  for (const arch of ["arm64", "x64"]) {
+    thin[arch] = join(work, `${COMPUTER_USE_EXECUTABLE}-${arch}`);
+    exec(
+      "swiftc",
+      ...swiftcArgs({
+        target: arch,
+        sdk,
+        output: thin[arch],
+        sources,
+      }),
+    );
+  }
+  const app = join(work, COMPUTER_USE_BUNDLE_NAME);
+  const binary = computerUseBinary(app);
+  mkdirSync(dirname(binary), { recursive: true });
+  exec("lipo", "-create", thin.arm64, thin.x64, "-output", binary);
+  exec("lipo", binary, "-verify_arch", "arm64", "x86_64");
+  chmodSync(binary, 0o755);
+  writeFileSync(join(app, "Contents", "Info.plist"), computerUseInfoPlist());
+  return { app, binary };
+}
+
+/** What a packaged helper must be, checked without running it, so any platform can check. */
+export function assertComputerUseApp(app) {
+  const plist = join(app, "Contents", "Info.plist");
+  const binary = computerUseBinary(app);
+  if (!existsSync(plist)) {
+    throw new Error(`Packaged Computer Use helper is missing ${plist}`);
+  }
+  if (!existsSync(binary) || statSync(binary).size === 0) {
+    throw new Error(`Packaged Computer Use helper is missing ${binary}`);
+  }
+  const text = readFileSync(plist, "utf8");
+  for (const [key, value] of [
+    ["CFBundleIdentifier", COMPUTER_USE_BUNDLE_ID],
+    ["CFBundleExecutable", COMPUTER_USE_EXECUTABLE],
+  ]) {
+    const opening = text.indexOf(`<key>${key}</key>`);
+    const found =
+      opening !== -1 &&
+      text
+        .slice(opening, text.indexOf("</dict>", opening))
+        .includes(`<string>${value}</string>`);
+    if (!found) {
+      throw new Error(
+        `Packaged Computer Use helper at ${app} does not declare ${key} ${value}`,
+      );
+    }
+  }
+}
+
+/** One line at a time off a stream, as the helper protocol is framed. */
+export function jsonLineReader(stream) {
+  const waiting = [];
+  let buffer = "";
+  stream.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    for (
+      let end = buffer.indexOf("\n");
+      end !== -1;
+      end = buffer.indexOf("\n")
+    ) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      waiting.shift()?.(line);
+    }
+  });
+  return () => {
+    const index = buffer.indexOf("\n");
+    if (index !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      return Promise.resolve(line);
+    }
+    return new Promise((_resolve) => {
+      waiting.push(_resolve);
+    });
+  };
+}
+
+/** The answer, or a rejection. The timer is cleared either way, so the process can exit. */
+async function within(promise, ms, message) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Start the built helper the way the host does, authenticate, read its handshake and shut it
+ * down. On a build machine without the two permissions the handshake still answers, with both
+ * permissions reported false: that is what proves the app layer starts and speaks.
+ */
+export async function smokeComputerUseHelper(
+  app,
+  { platform = process.platform, timeoutMs = 20_000 } = {},
+) {
+  if (platform !== "darwin") {
+    throw new Error("The Computer Use helper only runs on a Mac");
+  }
+  const binary = computerUseBinary(app);
+  // macOS limits a socket path to 104 bytes, so the run directory stays short and flat.
+  const dir = mkdtempSync(join(tmpdir(), "yuki-cu-"));
+  const tokenFile = join(dir, "t");
+  const token = randomBytes(16).toString("hex");
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+  const helper = spawn(
+    binary,
+    [
+      "--socket",
+      join(dir, "s.sock"),
+      "--token-file",
+      tokenFile,
+      "--data-dir",
+      dir,
+      "--idle-seconds",
+      "60",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  helper.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exited = new Promise((_resolve) => {
+    helper.once("exit", _resolve);
+  });
+  const fail = (message) => {
+    helper.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(`${message}${stderr ? `\nhelper stderr:\n${stderr}` : ""}`);
+  };
+  try {
+    const socket = createConnection(join(dir, "s.sock"));
+    const connected = new Promise((_resolve, reject) => {
+      socket.once("connect", _resolve);
+      socket.once("error", reject);
+    });
+    try {
+      await connected;
+    } catch {
+      fail("The Computer Use helper did not listen on its socket");
+    }
+    const read = jsonLineReader(socket);
+    const ask = async (message) => {
+      socket.write(`${JSON.stringify(message)}\n`);
+      const line = await within(
+        read(),
+        timeoutMs,
+        `no answer to ${message.method ?? message.type}`,
+      );
+      const reply = JSON.parse(line);
+      if (reply.ok === false) {
+        throw new Error(
+          `${message.method}: ${reply.error?.code} ${reply.error?.message}`,
+        );
+      }
+      return reply;
+    };
+    const auth = await ask({ type: "auth", token });
+    if (auth.type !== "ready" || auth.protocol !== 1) {
+      fail(
+        `The Computer Use helper refused the token: ${JSON.stringify(auth)}`,
+      );
+    }
+    const answered = await ask({ id: "1", method: "handshake", params: {} });
+    const handshake = answered.result;
+    if (handshake.platform !== "darwin" || handshake.protocol !== 1) {
+      fail(`Unexpected handshake: ${JSON.stringify(handshake)}`);
+    }
+    await ask({ id: "2", method: "shutdown", params: {} });
+    socket.end();
+    const code = await within(
+      exited,
+      timeoutMs,
+      "The Computer Use helper did not exit on shutdown",
+    );
+    if (code !== 0) {
+      fail(`The Computer Use helper exited with ${code} on shutdown`);
+    }
+    rmSync(dir, { recursive: true, force: true });
+    return handshake;
+  } catch (error) {
+    helper.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  if (command === "--out" && rest[0]) {
+    const { app } = buildComputerUseHelper({
+      cacheDir: resolve(rest[0]),
+    });
+    console.log(app);
+    return;
+  }
+  if (command === "smoke" && rest[0] === "--app" && rest[1]) {
+    const handshake = await smokeComputerUseHelper(resolve(rest[1]));
+    console.log(JSON.stringify(handshake));
+    return;
+  }
+  throw new Error("Usage: --out <dir> | smoke --app <path>");
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  await main();
+}

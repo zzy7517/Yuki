@@ -62,6 +62,14 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           node --test scripts/mac-*.test.mjs scripts/release-publish.test.mjs
 
+      # The helper's core is tested anywhere; its app layer only compiles and starts on a Mac.
+      # Fail here, in a couple of minutes, rather than inside the longer packaging run.
+      - name: Test and start the Computer Use helper
+        run: |
+          swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
+          node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use"
+          node scripts/mac-computer-use.mjs smoke --app "$RUNNER_TEMP/yuki-computer-use/Yuki Computer Use.app"
+
       - name: Test universal packaging with a disposable key
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -143,6 +151,11 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: node --test scripts/mac-*.test.mjs scripts/release-publish.test.mjs
+      - name: Test and start the Computer Use helper
+        run: |
+          swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
+          node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use"
+          node scripts/mac-computer-use.mjs smoke --app "$RUNNER_TEMP/yuki-computer-use/Yuki Computer Use.app"
       - run: node scripts/mac-release.mjs --adhoc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

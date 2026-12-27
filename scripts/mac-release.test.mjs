@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { hostLayout } from "./mac-desktop-host.mjs";
+import { computerUseBinary } from "./mac-computer-use.mjs";
 import { releaseConfig } from "./mac-release-config.mjs";
 import {
   NODE_RUNTIME_ENTITLEMENTS,
@@ -153,6 +154,13 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
     mkdirSync(resolve(file, ".."), { recursive: true });
     writeFileSync(file, MACH_O_64_LE);
   }
+  // The Computer Use helper is a bundle of its own, nested under Resources.
+  const helperApp = layout.computerUse;
+  const helperBinary = computerUseBinary(helperApp);
+  mkdirSync(resolve(helperBinary, ".."), { recursive: true });
+  writeFileSync(helperBinary, MACH_O_64_LE);
+  mkdirSync(join(helperApp, "Contents"), { recursive: true });
+  writeFileSync(join(helperApp, "Contents", "Info.plist"), "<plist/>");
 
   const identity = "Developer ID Application: Example Corp (TEAM123456)";
   const calls = [];
@@ -206,6 +214,18 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
       "--options",
       "runtime",
       "--timestamp",
+      // No entitlement: the helper is hardened like every other binary, and holds its
+      // macOS permissions by identity rather than by entitlement.
+      "--sign",
+      identity,
+      helperBinary,
+    ],
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
       "--entitlements",
       plistPath,
       "--sign",
@@ -223,6 +243,17 @@ test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, a
       "--sign",
       identity,
       x64Node,
+    ],
+    // Sealed as a bundle of its own after its binary, before the app that carries it.
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      identity,
+      helperApp,
     ],
     [
       "codesign",
