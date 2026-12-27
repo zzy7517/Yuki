@@ -1,6 +1,6 @@
 import { isRecord } from "@yuki/json";
 import {
-  McpFailure,
+  McpError,
   CALL_MS,
   LIST_MS,
   helloOf,
@@ -19,13 +19,17 @@ import { FrameReader, encodeFrame } from "./frame";
 
 /** How much of a server's error stream is kept, to say why it stopped. */
 const TAIL = 2000;
+const ANSI_SEQUENCE = new RegExp(
+  String.raw`${String.fromCodePoint(27)}\[[0-9;]*[A-Za-z]`,
+  "gu",
+);
 
 /** The last lines of a server's error stream, without colour codes: at most three. */
 function lastLines(tail: string | undefined): string | undefined {
   if (tail === undefined) {
     return undefined;
   }
-  const plain = tail.replaceAll(/\u001b\[[0-9;]*[A-Za-z]/gu, "");
+  const plain = tail.replaceAll(ANSI_SEQUENCE, "");
   const lines = plain
     .split(/\r?\n/u)
     .map((line) => line.trim())
@@ -111,7 +115,7 @@ export class StdioBackend implements Backend {
     private readonly command: string,
   ) {
     child.stdout.on("data", (chunk: Buffer) => {
-      let messages: unknown[];
+      let messages: unknown[] = [];
       try {
         messages = this.#reader.push(chunk);
       } catch {
@@ -121,13 +125,15 @@ export class StdioBackend implements Backend {
           this.child.kill();
         }
         this.#fail(
-          new McpFailure("protocol", "the server's answer was not JSON"),
+          new McpError("protocol", "the server's answer was not JSON"),
         );
         return;
       }
       for (const message of messages) {
         if (!isRecord(message)) {
-          if (!this.#dead) this.child.kill();
+          if (!this.#dead) {
+            this.child.kill();
+          }
           this.#fail(protocolFailure());
           return;
         }
@@ -138,14 +144,14 @@ export class StdioBackend implements Backend {
       this.#tail = (this.#tail + chunk.toString("utf8")).slice(-TAIL);
     });
     // A server that went away refuses what is written to it; its going away is what is said.
-    child.stdin.on("error", () => undefined);
+    child.stdin.on("error", () => {});
     child.onExit((code, problem) => {
       const exited = code ?? undefined;
       const tail = lastLines(this.#tail);
       this.#fail(
         problem === "ENOENT"
-          ? new McpFailure("notfound", `${this.command} is not on the PATH`)
-          : new McpFailure(
+          ? new McpError("notfound", `${this.command} is not on the PATH`)
+          : new McpError(
               "exited",
               code === null
                 ? "the MCP server could not start"
@@ -167,9 +173,10 @@ export class StdioBackend implements Backend {
       await this.#request("initialize", initializeParams()),
     );
     this.#notify("notifications/initialized");
-    this.#tools = await listTools((params) =>
-      this.#request("tools/list", params),
-    );
+    this.#tools = await listTools(async (params) => {
+      const resolved = await this.#request("tools/list", params);
+      return resolved;
+    });
     return this.#tools;
   }
 
@@ -179,13 +186,14 @@ export class StdioBackend implements Backend {
   }
 
   async call(name: string, args: Record<string, unknown>): Promise<unknown> {
-    return this.#request("tools/call", { name, arguments: args });
+    const reply = await this.#request("tools/call", { name, arguments: args });
+    return reply;
   }
 
   stop(): void {
     this.#dead = true;
     this.child.kill();
-    this.#fail(new McpFailure("stopped", "the MCP server stopped"));
+    this.#fail(new McpError("stopped", "the MCP server stopped"));
   }
 
   #notify(method: string): void {
@@ -195,28 +203,29 @@ export class StdioBackend implements Backend {
     this.child.stdin.write(encodeFrame({ jsonrpc: "2.0", method }));
   }
 
-  #request(method: string, params: unknown): Promise<unknown> {
-    const run = this.#queue.then(() => this.#once(method, params));
-    this.#queue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  async #request(method: string, params: unknown): Promise<unknown> {
+    const previous = this.#queue;
+    const slot = Promise.withResolvers<void>();
+    this.#queue = slot.promise;
+    try {
+      await previous;
+      return await this.#once(method, params);
+    } finally {
+      slot.resolve();
+    }
   }
 
-  #once(method: string, params: unknown): Promise<unknown> {
+  async #once(method: string, params: unknown): Promise<unknown> {
     if (this.#dead) {
-      return Promise.reject(
-        new McpFailure("stopped", "the MCP server stopped"),
-      );
+      throw new McpError("stopped", "the MCP server stopped");
     }
     const id = this.#next++;
     const limit = method === "tools/list" ? LIST_MS : CALL_MS;
-    return new Promise((resolve, reject) => {
+    const reply = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#waiters.delete(id);
         reject(
-          new McpFailure(
+          new McpError(
             "timeout",
             `no answer to ${method} in ${limit / 1000}s`,
             {
@@ -226,7 +235,7 @@ export class StdioBackend implements Backend {
           ),
         );
       }, limit);
-      timer.unref?.();
+      timer.unref();
       this.#waiters.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
@@ -241,6 +250,7 @@ export class StdioBackend implements Backend {
         encodeFrame({ jsonrpc: "2.0", id, method, params }),
       );
     });
+    return reply;
   }
 
   #on(message: Rpc): void {
@@ -255,7 +265,7 @@ export class StdioBackend implements Backend {
     try {
       waiter.resolve(resultOf(message));
     } catch (error) {
-      waiter.reject(error instanceof McpFailure ? error : protocolFailure());
+      waiter.reject(error instanceof McpError ? error : protocolFailure());
     }
   }
 
@@ -268,7 +278,7 @@ export class StdioBackend implements Backend {
     }
     this.#waiters.clear();
     // It went away by itself: the pool is told, so the next call starts it again.
-    if (first && !(error instanceof McpFailure && error.why === "stopped")) {
+    if (first && !(error instanceof McpError && error.why === "stopped")) {
       this.#gone?.();
     }
   }

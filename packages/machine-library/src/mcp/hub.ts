@@ -409,7 +409,11 @@ export async function listenHub(options: {
     close: () =>
       new Promise((resolve, reject) => {
         server.close((error) => {
-          error ? reject(error) : resolve();
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
         });
       }),
   };

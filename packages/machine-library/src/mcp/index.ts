@@ -346,8 +346,8 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         deps.primary !== undefined &&
         deps.primary !== "" &&
         agent?.machineId !== undefined &&
-        agent?.machineId !== null &&
-        agent?.machineId !== "" &&
+        agent.machineId !== null &&
+        agent.machineId !== "" &&
         agent.machineId !== deps.primary
       ) {
         return [];
@@ -375,7 +375,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       checks.close();
       pool.stopAll();
       oauth.close();
-      for (const off of offs.reverse()) {
+      for (const off of offs.toReversed()) {
         off();
       }
       await hub.close();

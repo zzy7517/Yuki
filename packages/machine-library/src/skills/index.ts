@@ -88,12 +88,14 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       unordered: true,
     }),
     op(deps.wire, "skills", "save", (args) => library.save(args)),
-    op(deps.wire, "skills", "setAgents", (args) =>
-      library.placements.setAgents(args),
-    ),
-    op(deps.wire, "skills", "resolve", (args) =>
-      library.placements.resolve(args),
-    ),
+    op(deps.wire, "skills", "setAgents", async (args) => {
+      const resolved = await library.placements.setAgents(args);
+      return resolved;
+    }),
+    op(deps.wire, "skills", "resolve", async (args) => {
+      const resolved = await library.placements.resolve(args);
+      return resolved;
+    }),
     // Ask a repository, which takes as long as a network does.
     op(
       deps.wire,
@@ -202,14 +204,17 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
     ),
   ];
   return {
-    reconcileAll: () => library.placements.reconcileAll(),
+    reconcileAll: async () => {
+      await library.placements.reconcileAll();
+    },
     agentChanged: (agentId) => {
       library.placements.agentChanged(agentId);
     },
-    projectDeleted: (project: ProjectRecord) =>
-      library.placements.projectDeleted(project),
+    projectDeleted: async (project: ProjectRecord) => {
+      await library.placements.projectDeleted(project);
+    },
     stop(): void {
-      for (const off of offs.reverse()) {
+      for (const off of offs.toReversed()) {
         off();
       }
     },

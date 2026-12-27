@@ -42,7 +42,15 @@ const WITH_PASSWORD =
   "an address with a password in it is not kept: give one without, and let git's own credentials answer";
 
 /** What no address, ref or folder may hold: what git would read as the end of its own line. */
-const CONTROL = /[\u0000-\u001f\u007f]/u;
+function hasControl(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** A folder in a repository as the disk writes it: no backslash, NUL, empty part, `.`, or `..`. */
 function folderOf(path: string): string | null {
@@ -108,18 +116,18 @@ export function parseAddress(
       `${transport[1]!}:: is one of git's own transports, which run a command; a repository's address is wanted`,
     );
   }
-  if (CONTROL.test(address)) {
+  if (hasControl(address)) {
     throw refused("the address has a control character in it");
   }
   let url = address;
   let ref: string | null = null;
   let subPath: string | null = null;
   const page = /^(.+?)\/(?:tree|blob)\/([^/]+)(?:\/(.*))?$/u.exec(address);
-  if (page !== null) {
+  if (page?.[1] !== undefined && page[2] !== undefined) {
     // GitLab writes a page of a repository as `/<repo>/-/tree/<ref>/…`: the `/-` is its own
     // marker and not the repository's, so the fetch is not of `…/repo/-`.
-    url = page[1]!.replace(/\/-$/u, "");
-    ref = page[2]!;
+    url = page[1].replace(/\/-$/u, "");
+    ref = page[2];
     subPath = folderOf(page[3] ?? "");
   } else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(address)) {
     url = `${githubBase.replace(/\/+$/u, "")}/${address}`;
@@ -133,10 +141,10 @@ export function parseAddress(
   if (ref?.startsWith("-") === true) {
     throw refused("a ref does not start with `-`");
   }
-  if (ref !== null && CONTROL.test(ref)) {
+  if (ref !== null && hasControl(ref)) {
     throw refused("the ref has a control character in it");
   }
-  if (subPath !== null && CONTROL.test(subPath)) {
+  if (subPath !== null && hasControl(subPath)) {
     throw refused("the folder in the repository has a control character in it");
   }
   // The page of the file itself, or that path typed as the folder, is taken as the folder.

@@ -44,7 +44,7 @@ export class FrameReader {
     if (this.#buf.length === 0) {
       return undefined;
     }
-    if (this.#buf[0] === 0x7b) {
+    if (this.#buf[0] === "{".codePointAt(0)) {
       return this.#line();
     }
     return this.#headed();
@@ -52,7 +52,7 @@ export class FrameReader {
 
   #line(): unknown | undefined {
     const nl = this.#buf.indexOf(0x0a);
-    if (nl < 0) {
+    if (nl === -1) {
       return undefined;
     }
     const line = this.#buf.subarray(0, nl).toString("utf8").replace(/\r$/u, "");

@@ -13,7 +13,6 @@ import { Refusal } from "@yuki/host-core/wire";
 import type { NewSkill, SkillRow } from "./catalog";
 import { identityOf } from "./frontmatter";
 import { probeFolders, skillFile, withHome } from "./files";
-import { said } from "./place";
 import type { Library } from "./library";
 
 type RepositoryAccess = Pick<Library, "address" | "fetched">;
@@ -98,21 +97,25 @@ export async function probe(
     });
   }
   const address = library.address(shown);
-  return library.fetched(address, async (got) => {
-    const folders =
-      address.subPath === null
-        ? probeFolders(got.dir)
-        : skillFile(got.dir) === undefined
-          ? []
-          : [address.subPath];
-    if (folders.length === 0) {
-      throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
-    }
-    return {
-      from: { kind: "git", url: address.url, ref: address.ref },
-      candidates: candidates(library, got.root, folders),
-    };
-  });
+  const result = await library.fetched(
+    address,
+    (got): SkillLibraryResults["probe"] => {
+      const folders: string[] = [];
+      if (address.subPath === null) {
+        folders.push(...probeFolders(got.dir));
+      } else if (skillFile(got.dir) !== undefined) {
+        folders.push(address.subPath);
+      }
+      if (folders.length === 0) {
+        throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
+      }
+      return {
+        from: { kind: "git", url: address.url, ref: address.ref },
+        candidates: candidates(library, got.root, folders),
+      };
+    },
+  );
+  return result;
 }
 
 function safeKey(key: string): void {
@@ -179,7 +182,7 @@ export async function install(
       );
       skills.push(library.one(row.id));
     } catch (error) {
-      failed.push({ key, why: said(error) });
+      failed.push({ key, why: messageOf(error) });
     }
   };
   if (from.kind === "folder") {
@@ -270,7 +273,7 @@ export async function readFileOf(
   let directory = folder;
   for (const part of parts.slice(0, -1)) {
     directory = join(directory, part);
-    const parent = await lstat(directory).catch(() => undefined);
+    const parent = await lstat(directory).catch(() => {});
     if (parent?.isDirectory() !== true || parent.isSymbolicLink()) {
       throw new Refusal("notAFile", `${path} is not a file of the skill`, {
         path,
@@ -342,7 +345,7 @@ export async function updateAll(
         await library.bring(row.id, replaceEdited);
       }
     } catch (error) {
-      failed.push({ id: row.id, why: said(error) });
+      failed.push({ id: row.id, why: messageOf(error) });
     }
   });
   library.changed();

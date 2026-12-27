@@ -17,7 +17,7 @@ export type McpWhy =
   | "stopped";
 
 /** A server that could not be asked or did not answer as an MCP server does. */
-export class McpFailure extends Error {
+export class McpError extends Error {
   constructor(
     readonly why: McpWhy,
     message: string,
@@ -30,7 +30,7 @@ export class McpFailure extends Error {
     } = {},
   ) {
     super(message);
-    this.name = "McpFailure";
+    this.name = "McpError";
   }
 }
 
@@ -85,25 +85,26 @@ export function initializeParams(): Record<string, unknown> {
   };
 }
 
-export function protocolFailure(): McpFailure {
-  return new McpFailure(
-    "protocol",
-    "it answered, but not as an MCP server does",
-  );
+export function protocolFailure(): McpError {
+  return new McpError("protocol", "it answered, but not as an MCP server does");
 }
 
 export function resultOf(message: unknown): unknown {
-  if (!isRecord(message)) throw protocolFailure();
+  if (!isRecord(message)) {
+    throw protocolFailure();
+  }
   if (message.error !== undefined) {
     const error = message.error;
-    throw new McpFailure(
+    throw new McpError(
       "protocol",
       isRecord(error) && typeof error.message === "string"
         ? error.message
         : "the MCP server refused",
     );
   }
-  if (!("result" in message)) throw protocolFailure();
+  if (!("result" in message)) {
+    throw protocolFailure();
+  }
   return message.result;
 }
 
@@ -111,18 +112,17 @@ export async function listTools(
   ask: (params: { cursor?: string }) => Promise<unknown>,
 ): Promise<RemoteTool[]> {
   const tools: RemoteTool[] = [];
-  let cursor: string | undefined;
+  let cursor: string | undefined = undefined;
   // Five pages cap both transports, including a server looping over its cursor.
   for (let page = 0; page < 5; page++) {
     const result = await ask(cursor === undefined ? {} : { cursor });
     if (!isRecord(result) || !isList(result.tools)) {
-      throw new McpFailure(
-        "protocol",
-        "it did not answer with a list of tools",
-      );
+      throw new McpError("protocol", "it did not answer with a list of tools");
     }
     for (const tool of result.tools) {
-      if (!isRecord(tool) || typeof tool.name !== "string") continue;
+      if (!isRecord(tool) || typeof tool.name !== "string") {
+        continue;
+      }
       tools.push({
         name: tool.name,
         description:
@@ -130,7 +130,9 @@ export async function listTools(
         inputSchema: schemaOf(tool.inputSchema),
       });
     }
-    if (typeof result.nextCursor !== "string") break;
+    if (typeof result.nextCursor !== "string") {
+      break;
+    }
     cursor = result.nextCursor;
   }
   return tools;

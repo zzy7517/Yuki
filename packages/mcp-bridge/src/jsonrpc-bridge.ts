@@ -37,7 +37,7 @@ export function jsonRpcIdsOf(line: string): (number | string)[] {
     (typeof value.id === "number" || typeof value.id === "string")
       ? [value.id]
       : [];
-  return isList(parsed) ? parsed.flatMap(one) : one(parsed);
+  return isList(parsed) ? parsed.flatMap((value) => one(value)) : one(parsed);
 }
 
 /**
@@ -182,7 +182,7 @@ export async function forwardJsonRpcOverHttp(
         if (parsed !== null) {
           out.push(...parsed);
         } else {
-          out.push(payload.replace(/\r?\n/gu, ""));
+          out.push(payload.replaceAll(/\r?\n/gu, ""));
         }
       }
       if (out.length === 0) {

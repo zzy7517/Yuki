@@ -1,6 +1,6 @@
 import { isRecord, parseJson } from "@yuki/json";
 import {
-  McpFailure,
+  McpError,
   CALL_MS,
   LIST_MS,
   PROTOCOL,
@@ -17,26 +17,26 @@ import {
 import { type McpRow } from "./catalog";
 
 /** A fetch that did not reach the server: said by what went wrong on the way. */
-function networkFailure(error: unknown): McpFailure {
+function networkFailure(error: unknown): McpError {
   const code =
     isRecord(error) && isRecord(error.cause) ? error.cause.code : undefined;
   const text = error instanceof Error ? error.message : String(error);
   if (code === "ECONNREFUSED") {
-    return new McpFailure("refused", "nothing is listening at that address", {
+    return new McpError("refused", "nothing is listening at that address", {
       tail: text,
     });
   }
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
-    return new McpFailure("unreachable", "the address does not resolve", {
+    return new McpError("unreachable", "the address does not resolve", {
       tail: text,
     });
   }
   if (isRecord(error) && error.name === "TimeoutError") {
-    return new McpFailure("timeout", "the server did not answer in time", {
+    return new McpError("timeout", "the server did not answer in time", {
       tail: text,
     });
   }
-  return new McpFailure("unreachable", "the server could not be reached", {
+  return new McpError("unreachable", "the server could not be reached", {
     tail: text,
   });
 }
@@ -72,9 +72,13 @@ export class HttpBackend implements Backend {
       return this.#tools;
     }
     await this.#ensure();
-    this.#tools = await this.#retrying(() =>
-      listTools((params) => this.#rpc("tools/list", params)),
-    );
+    this.#tools = await this.#retrying(async () => {
+      const tools = await listTools(async (params) => {
+        const resolved = await this.#rpc("tools/list", params);
+        return resolved;
+      });
+      return tools;
+    });
     return this.#tools;
   }
 
@@ -85,9 +89,10 @@ export class HttpBackend implements Backend {
 
   async call(name: string, args: Record<string, unknown>): Promise<unknown> {
     await this.#ensure();
-    return this.#retrying(() =>
-      this.#rpc("tools/call", { name, arguments: args }),
-    );
+    return this.#retrying(async () => {
+      const resolved = await this.#rpc("tools/call", { name, arguments: args });
+      return resolved;
+    });
   }
 
   stop(): void {
@@ -108,7 +113,7 @@ export class HttpBackend implements Backend {
       return await ask();
     } catch (error) {
       if (
-        !(error instanceof McpFailure) ||
+        !(error instanceof McpError) ||
         error.extra.code !== 404 ||
         this.row().transport === "sse"
       ) {
@@ -121,31 +126,35 @@ export class HttpBackend implements Backend {
     }
   }
 
-  #ensure(): Promise<void> {
+  async #ensure(): Promise<void> {
     if (this.#initialized) {
-      return Promise.resolve();
+      return;
     }
     if (this.#starting !== undefined) {
       return this.#starting;
     }
-    this.#starting = this.#start().finally(() => {
+    this.#starting = this.#start();
+    try {
+      await this.#starting;
+    } finally {
       this.#starting = undefined;
-    });
-    return this.#starting;
+    }
   }
 
   async #start(): Promise<void> {
     const result = await this.#rpc("initialize", initializeParams());
-    if (isRecord(result) && typeof result.protocolVersion === "string")
+    if (isRecord(result) && typeof result.protocolVersion === "string") {
       this.#version = result.protocolVersion;
+    }
     this.#hello = helloOf(result);
     await this.#rpc("notifications/initialized", undefined, true);
     this.#initialized = true;
   }
 
   #assertRunning(): void {
-    if (this.#lifetime.signal.aborted)
-      throw new McpFailure("stopped", "the connection was closed");
+    if (this.#lifetime.signal.aborted) {
+      throw new McpError("stopped", "the connection was closed");
+    }
   }
 
   async #request(
@@ -163,7 +172,7 @@ export class HttpBackend implements Backend {
           ]);
     const result = await this.fetchImpl(url, { ...options, signal });
     if (signal.aborted) {
-      await result.body?.cancel().catch(() => undefined);
+      await result.body?.cancel().catch(() => {});
       this.#assertRunning();
       signal.throwIfAborted();
     }
@@ -173,58 +182,19 @@ export class HttpBackend implements Backend {
   async #rpc(method: string, params: unknown, note = false): Promise<unknown> {
     const row = this.row();
     if (row.url === null) {
-      throw new McpFailure("http", "the server has no URL");
+      throw new McpError("http", "the server has no URL");
     }
     if (row.transport === "sse") {
       return this.#sseRpc(row, method, params, note);
     }
     const id = note ? undefined : this.#next++;
-    let res: Response;
-    try {
-      res = await this.#request(
-        row.url,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json, text/event-stream",
-            "mcp-protocol-version": this.#version,
-            ...(await this.headers()),
-            ...(this.#session === undefined
-              ? {}
-              : { "mcp-session-id": this.#session }),
-          },
-          body: JSON.stringify(
-            note
-              ? { jsonrpc: "2.0", method }
-              : { jsonrpc: "2.0", id, method, params },
-          ),
-        },
-        LIST_MS,
-      );
-    } catch (error) {
-      this.#assertRunning();
-      throw networkFailure(error);
-    }
+    const res = await this.#post(row.url, method, params, id, "http");
     const session = res.headers.get("mcp-session-id");
     if (session !== null) {
       this.#session = session;
     }
-    if (res.status === 401) {
-      this.onUnauthorized();
-      throw new McpFailure("auth", "the server asked for a sign-in", {
-        code: 401,
-      });
-    }
-    if (note) {
-      return undefined;
-    }
-    if (!res.ok) {
-      throw new McpFailure("http", `the server answered ${res.status}`, {
-        code: res.status,
-      });
-    }
-    return resultOf(await messageOf(res));
+    this.#verifyPost(res, note);
+    return note ? undefined : resultOf(await messageOf(res));
   }
 
   /**
@@ -240,71 +210,97 @@ export class HttpBackend implements Backend {
     const link = await this.#sseOpen(row);
     this.#assertRunning();
     const id = this.#next++;
-    const waiting = note ? undefined : link.wait(id, method);
-    // The POST may hang, or fail, before the answer is awaited: a refusal with nobody on it
-    // would end the host.
-    void waiting?.catch(() => undefined);
-    let res: Response;
+    // Observe an early failure even when the POST is still waiting. Its status takes precedence.
+    const waiting = note ? undefined : observeReply(link.wait(id, method));
+    const res = await this.#post(
+      link.endpoint,
+      method,
+      params,
+      note ? undefined : id,
+      "sse",
+    );
+    this.#verifyPost(res, note);
+    const reply = await waiting;
+    if (reply !== undefined && "error" in reply) {
+      throw reply.error;
+    }
+    return reply === undefined ? undefined : resultOf(reply.message);
+  }
+
+  async #post(
+    url: string,
+    method: string,
+    params: unknown,
+    id: number | undefined,
+    transport: "http" | "sse",
+  ): Promise<Response> {
     try {
-      res = await this.#request(
-        link.endpoint,
+      const headers = await this.headers();
+      const message =
+        id === undefined
+          ? { jsonrpc: "2.0", method }
+          : { jsonrpc: "2.0", id, method, params };
+      return await this.#request(
+        url,
         {
           method: "POST",
-          headers: {
-            ...(await this.headers()),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(
-            note
-              ? { jsonrpc: "2.0", method }
-              : { jsonrpc: "2.0", id, method, params },
-          ),
-          // Given up when the answer's wait is, so no call that could be answered is cut short.
+          headers:
+            transport === "sse"
+              ? { ...headers, "content-type": "application/json" }
+              : {
+                  "content-type": "application/json",
+                  accept: "application/json, text/event-stream",
+                  "mcp-protocol-version": this.#version,
+                  ...headers,
+                  ...(this.#session === undefined
+                    ? {}
+                    : { "mcp-session-id": this.#session }),
+                },
+          body: JSON.stringify(message),
         },
-        CALL_MS,
+        transport === "sse" ? CALL_MS : LIST_MS,
       );
     } catch (error) {
       this.#assertRunning();
       throw networkFailure(error);
     }
+  }
+
+  #verifyPost(res: Response, note: boolean): void {
     if (res.status === 401) {
       this.onUnauthorized();
-      throw new McpFailure("auth", "the server asked for a sign-in", {
+      throw new McpError("auth", "the server asked for a sign-in", {
         code: 401,
       });
     }
-    if (note) {
-      return undefined;
-    }
-    if (!res.ok) {
-      throw new McpFailure("http", `the server answered ${res.status}`, {
+    if (!note && !res.ok) {
+      throw new McpError("http", `the server answered ${res.status}`, {
         code: res.status,
       });
     }
-    if (waiting === undefined) throw protocolFailure();
-    return resultOf(await waiting);
   }
 
-  #sseOpen(row: McpRow): Promise<SseLink> {
+  async #sseOpen(row: McpRow): Promise<SseLink> {
     if (this.#sse !== undefined) {
-      return Promise.resolve(this.#sse);
+      return this.#sse;
     }
     if (this.#sseOpening !== undefined) {
       return this.#sseOpening;
     }
-    const opening = this.#connectSse(row).finally(() => {
+    this.#sseOpening = this.#connectSse(row);
+    try {
+      return await this.#sseOpening;
+    } finally {
       this.#sseOpening = undefined;
-    });
-    this.#sseOpening = opening;
-    return opening;
+    }
   }
 
   async #connectSse(row: McpRow): Promise<SseLink> {
     if (row.url === null) {
-      throw new McpFailure("http", "the server has no URL");
+      throw new McpError("http", "the server has no URL");
     }
     const headers = await this.headers();
-    let opened: Response;
+    let opened: Response | undefined = undefined;
     try {
       opened = await this.#request(row.url, {
         method: "GET",
@@ -316,52 +312,44 @@ export class HttpBackend implements Backend {
     }
     if (opened.status === 401) {
       this.onUnauthorized();
-      throw new McpFailure("auth", "the server asked for a sign-in", {
+      throw new McpError("auth", "the server asked for a sign-in", {
         code: 401,
       });
     }
     if (!opened.ok || opened.body === null) {
-      throw new McpFailure("http", `the server answered ${opened.status}`, {
+      throw new McpError("http", `the server answered ${opened.status}`, {
         code: opened.status,
       });
     }
-    const reader = opened.body.getReader();
+    const reader: ReadableStreamDefaultReader<Uint8Array> =
+      opened.body.getReader();
     const decoder = new TextDecoder();
-    const waiters = new Map<
-      number,
-      { resolve: (value: Rpc) => void; reject: (error: Error) => void }
-    >();
-    let resolveEndpoint: ((url: string) => void) | undefined;
-    let rejectEndpoint: ((error: Error) => void) | undefined;
-    const endpointReady = new Promise<string>((resolve, reject) => {
-      resolveEndpoint = resolve;
-      rejectEndpoint = reject;
-    });
-    const timer = setTimeout(
-      () =>
-        fail(
-          new McpFailure("timeout", "the server did not say where to post", {
-            step: "connect",
-            waited: LIST_MS,
-          }),
-        ),
-      LIST_MS,
-    );
-    timer.unref?.();
+    const waiters = new Map<number, SseWaiter>();
+    const endpointReady = Promise.withResolvers<string>();
+    const timer = setTimeout(() => {
+      fail(
+        new McpError("timeout", "the server did not say where to post", {
+          step: "connect",
+          waited: LIST_MS,
+        }),
+      );
+    }, LIST_MS);
+    timer.unref();
     let buf = "";
-    let stopped = false;
-    const stop = (): void =>
-      fail(new McpFailure("stopped", "the connection was closed"));
+    const state = { stopped: false };
+    const stop = (): void => {
+      fail(new McpError("stopped", "the connection was closed"));
+    };
     const fail = (error: Error): void => {
-      if (stopped) {
+      if (state.stopped) {
         return;
       }
-      stopped = true;
+      state.stopped = true;
       clearTimeout(timer);
       this.#lifetime.signal.removeEventListener("abort", stop);
-      void reader.cancel().catch(() => undefined);
+      void cancelReader(reader);
       this.#sse = undefined;
-      rejectEndpoint?.(error);
+      endpointReady.reject(error);
       for (const waiter of waiters.values()) {
         waiter.reject(error);
       }
@@ -372,7 +360,7 @@ export class HttpBackend implements Backend {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) {
-            fail(new McpFailure("exited", "the server closed the connection"));
+            fail(new McpError("exited", "the server closed the connection"));
             return;
           }
           buf += decoder.decode(value, { stream: true });
@@ -381,64 +369,48 @@ export class HttpBackend implements Backend {
           for (const event of taken.events) {
             if (event.event === "endpoint") {
               clearTimeout(timer);
-              resolveEndpoint?.(
+              endpointReady.resolve(
                 new URL(event.data.trim(), row.url ?? undefined).toString(),
               );
               continue;
             }
-            if (!event.data.startsWith("{")) {
-              continue;
-            }
-            try {
-              const message = parseJson(event.data);
-              if (
-                !isRecord(message) ||
-                (typeof message.id !== "number" &&
-                  typeof message.id !== "string")
-              ) {
-                continue;
-              }
-              const waiter = waiters.get(Number(message.id));
-              if (waiter === undefined) {
-                continue;
-              }
-              waiters.delete(Number(message.id));
-              waiter.resolve(message);
-            } catch {
-              // A comment, or a line that is not the answer yet.
-            }
+            deliverReply(event, waiters);
           }
         }
       } catch (error) {
         fail(
-          stopped
-            ? new McpFailure("stopped", "the connection was closed")
+          state.stopped
+            ? new McpError("stopped", "the connection was closed")
             : networkFailure(error),
         );
       }
     };
     this.#lifetime.signal.addEventListener("abort", stop, { once: true });
-    if (this.#lifetime.signal.aborted) stop();
-    else void pump();
-    const endpoint = await endpointReady;
+    if (this.#lifetime.signal.aborted) {
+      stop();
+    } else {
+      void pump();
+    }
+    const endpoint = await endpointReady.promise;
     this.#assertRunning();
-    if (stopped)
-      throw new McpFailure("exited", "the server closed the connection");
+    if (state.stopped) {
+      throw new McpError("exited", "the server closed the connection");
+    }
     const link: SseLink = {
       endpoint,
-      wait: (id, method) =>
-        new Promise((resolve, reject) => {
+      wait: async (id, method) => {
+        const resolved = await new Promise<Rpc>((resolve, reject) => {
           const limit = setTimeout(() => {
             waiters.delete(id);
             reject(
-              new McpFailure(
+              new McpError(
                 "timeout",
                 `no answer to ${method} in ${CALL_MS / 1000}s`,
                 { step: method, waited: CALL_MS },
               ),
             );
           }, CALL_MS);
-          limit.unref?.();
+          limit.unref();
           waiters.set(id, {
             resolve: (value) => {
               clearTimeout(limit);
@@ -449,11 +421,62 @@ export class HttpBackend implements Backend {
               reject(error);
             },
           });
-        }),
+        });
+        return resolved;
+      },
       stop,
     };
     this.#sse = link;
     return link;
+  }
+}
+
+interface SseWaiter {
+  resolve: (value: Rpc) => void;
+  reject: (error: Error) => void;
+}
+
+async function observeReply(
+  waiting: Promise<Rpc>,
+): Promise<{ message: Rpc } | { error: unknown }> {
+  try {
+    return { message: await waiting };
+  } catch (error) {
+    return { error };
+  }
+}
+
+async function cancelReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // An already closed connection needs no further cleanup.
+  }
+}
+
+function deliverReply(event: SseEvent, waiters: Map<number, SseWaiter>): void {
+  if (!event.data.startsWith("{")) {
+    return;
+  }
+  try {
+    const message = parseJson(event.data);
+    if (
+      !isRecord(message) ||
+      (typeof message.id !== "number" && typeof message.id !== "string")
+    ) {
+      return;
+    }
+    const id = Number(message.id);
+    const waiter = waiters.get(id);
+    if (waiter === undefined) {
+      return;
+    }
+    waiters.delete(id);
+    waiter.resolve(message);
+  } catch {
+    // A comment, or a line that is not the answer yet.
   }
 }
 
@@ -482,12 +505,17 @@ function takeEvents(buf: string): { events: SseEvent[]; rest: string } {
 
 async function messageOf(res: Response): Promise<unknown> {
   try {
-    if (!res.headers.get("content-type")?.includes("text/event-stream"))
+    if (
+      res.headers.get("content-type")?.includes("text/event-stream") !== true
+    ) {
       return parseJson(await res.text());
-    const events = takeEvents((await res.text()) + "\n\n").events;
+    }
+    const events = takeEvents(`${await res.text()}\n\n`).events;
     // Notifications may precede the actual response.
     const last = events.findLast((event) => event.data.startsWith("{"));
-    if (last === undefined) throw protocolFailure();
+    if (last === undefined) {
+      throw protocolFailure();
+    }
     return parseJson(last.data);
   } catch {
     throw protocolFailure();

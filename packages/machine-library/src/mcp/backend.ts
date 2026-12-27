@@ -10,9 +10,10 @@ import type { OAuth } from "./oauth";
 
 import { StdioBackend, type Spawner } from "./backend-stdio";
 import { HttpBackend } from "./backend-http";
-import { McpFailure, type Backend } from "./backend-protocol";
+import { McpError, type Backend } from "./backend-protocol";
+
 export {
-  McpFailure,
+  McpError as McpFailure,
   type Backend,
   type McpWhy,
   type RemoteTool,
@@ -55,7 +56,9 @@ class HeldBackend {
     private readonly remove: () => void,
     private readonly options: { clock: Clock; idleMs: number },
   ) {
-    backend.onGone?.(() => this.#release());
+    backend.onGone?.(() => {
+      this.#release();
+    });
   }
 
   async use<T>(
@@ -75,21 +78,24 @@ class HeldBackend {
           throw error;
         }
       }
-      if (this.#stopped)
-        throw new McpFailure("stopped", "the MCP server stopped");
+      if (this.#stopped) {
+        throw new McpError("stopped", "the MCP server stopped");
+      }
       return await run(this.backend);
     } finally {
       this.#users--;
       if (!this.#stopped && this.#users === 0) {
-        this.#timer = this.options.clock.wait(this.options.idleMs, () =>
-          this.stop(),
-        );
+        this.#timer = this.options.clock.wait(this.options.idleMs, () => {
+          this.stop();
+        });
       }
     }
   }
 
   stop(): void {
-    if (this.#stopped) return;
+    if (this.#stopped) {
+      return;
+    }
     this.#release();
     this.backend.stop();
   }
@@ -125,7 +131,9 @@ export class BackendPool {
       const created: HeldBackend = new HeldBackend(
         this.#backend(row),
         () => {
-          if (this.#live.get(key) === created) this.#live.delete(key);
+          if (this.#live.get(key) === created) {
+            this.#live.delete(key);
+          }
         },
         this.options,
       );

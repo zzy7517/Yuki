@@ -425,9 +425,7 @@ export class OAuth {
     }
     // Not this sign-in's answer: nothing is said of it, and the listener waits on for the real one.
     if (came.searchParams.get("state") !== pending.state) {
-      return new Promise<boolean>(() => {
-        undefined;
-      });
+      return new Promise<boolean>(() => {});
     }
     return this.#complete(
       catalog,

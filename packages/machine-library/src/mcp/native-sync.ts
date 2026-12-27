@@ -69,7 +69,7 @@ function appliedRecord(row: SqlAppliedRow): AppliedMcpRecord {
     serverName: row.server_name,
     serverId: row.server_id,
     filePath: row.file_path,
-    updatedAt: Number(row.updated_at),
+    updatedAt: row.updated_at,
   };
 }
 
@@ -98,7 +98,7 @@ export class McpAppliedStore {
         readSqlAppliedRow,
         "SELECT runtime, server_name, server_id, file_path, updated_at FROM mcp_applied ORDER BY runtime, server_name",
       )
-      .map(appliedRecord);
+      .map((row) => appliedRecord(row));
   }
 
   forServer(serverId: string): AppliedMcpRecord[] {
@@ -108,7 +108,7 @@ export class McpAppliedStore {
         "SELECT runtime, server_name, server_id, file_path, updated_at FROM mcp_applied WHERE server_id = ? ORDER BY runtime, server_name",
         serverId,
       )
-      .map(appliedRecord);
+      .map((row) => appliedRecord(row));
   }
 
   ownership(runtime: string, serverName: string): AppliedMcpRecord | undefined {
@@ -287,6 +287,10 @@ function encodeLaunch(
     case "codex":
     case "grok":
       return { url: row.url, ...headers };
+    default: {
+      const exhaustive: never = format;
+      return exhaustive;
+    }
   }
 }
 
@@ -567,9 +571,7 @@ function stripTomlServer(
         header[0] === "mcp_servers" &&
         header[1] === serverName
       ) {
-        if (insertAt === undefined) {
-          insertAt = kept.length;
-        }
+        insertAt ??= kept.length;
         skipping = true;
         removed = true;
         continue;
@@ -614,9 +616,7 @@ function readTomlStrict(filePath: string):
   }
   let parseError: string | undefined;
   const doc = toml(raw, (msg) => {
-    if (parseError === undefined) {
-      parseError = msg;
-    }
+    parseError ??= msg;
   });
   if (parseError !== undefined) {
     throw new Error(`${filePath} cannot be parsed cleanly (${parseError})`);

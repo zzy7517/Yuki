@@ -461,7 +461,7 @@ async function bridgeStdioServerConfig(
     },
     {
       onClose: async () => {
-        for (const child of [...children]) {
+        for (const child of children) {
           terminateChild(child);
         }
       },

@@ -157,12 +157,13 @@ export interface NativeSkill {
   sharedRuntimes: string[];
 }
 
+const norm = (value: string): string => {
+  const resolved = resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+
 /** Whether `path` sits directly inside or under `root`. */
 function isWithin(path: string, root: string): boolean {
-  const norm = (value: string): string => {
-    const resolved = resolve(value);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
   const a = norm(path);
   const b = norm(root);
   return a === b || a.startsWith(`${b}${sep}`);

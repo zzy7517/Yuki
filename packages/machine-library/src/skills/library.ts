@@ -4,7 +4,6 @@ import {
   readFile,
   rename,
   rm,
-  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -15,10 +14,10 @@ import type {
   SkillUpdate,
   SkillView,
 } from "@yuki/client-contracts";
-import { messageOf } from "@yuki/host-core/store";
 import { type Args, Refusal } from "@yuki/host-core/wire";
 import { type NewSkill, type SkillRow } from "./catalog";
 import {
+  requireFolder,
   copyFolder,
   type SkillsInside,
   skillsInside,
@@ -36,11 +35,9 @@ import {
   repositoryName,
   saidByGit,
 } from "./git-source";
-import { PROJECT_DIRS, projectWhere, said, takeAway } from "./place";
-import { NATIVE_SKILL_PREFIX } from "./native-sync";
 
 import { SkillStorage, type SkillsDeps, salt } from "./storage";
-import { SkillPlacements } from "./placements";
+import { SkillPlacements, isNativeSkill } from "./placements";
 /** How long git has to fetch a repository, unless the host says otherwise. */
 const FETCH_MS = 120_000;
 
@@ -149,13 +146,13 @@ export class Library {
    */
   async fetched<T>(
     address: Address,
-    use: (got: Fetched) => Promise<T>,
+    use: (got: Fetched) => Promise<T> | T,
   ): Promise<T> {
     await mkdir(this.#fetches, { recursive: true });
     const root = join(this.#fetches, salt());
     await mkdir(root);
     try {
-      let commit: string;
+      let commit: string | undefined = undefined;
       try {
         commit = await checkout(
           this.storage.run,
@@ -173,7 +170,7 @@ export class Library {
           : join(root, ...address.subPath.split("/"));
       return await use({ root, dir, commit });
     } finally {
-      await rm(root, { recursive: true, force: true }).catch(() => undefined);
+      await rm(root, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -244,9 +241,7 @@ export class Library {
       await this.storage.landed(staging, row.id);
       return row;
     } catch (error) {
-      await rm(staging, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
   }
@@ -260,13 +255,14 @@ export class Library {
     dir: string,
     called: string,
     source: NewSkill["source"],
-    commit?: string | undefined,
+    commit?: string,
   ): Promise<SkillRow> {
     const file = skillFile(dir);
     if (file === undefined) {
       throw this.noSkillAt(dir, "its folder has no SKILL.md");
     }
-    return this.#importStaged({ dir, file, called, source, commit });
+    const row = await this.#importStaged({ dir, file, called, source, commit });
+    return row;
   }
 
   /**
@@ -315,9 +311,7 @@ export class Library {
       await this.storage.landed(staging, row.id);
       return row;
     } catch (error) {
-      await rm(staging, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
   }
@@ -351,21 +345,7 @@ export class Library {
   async addFolder(given: string): Promise<SkillRow> {
     const shown = given.trim();
     const path = resolve(withHome(shown, this.deps.home));
-    let isFolder: boolean;
-    try {
-      isFolder = (await stat(path)).isDirectory();
-    } catch (error) {
-      throw new Refusal("notAFolder", `${shown} is not a folder`, {
-        path: shown,
-        detail: said(error),
-      });
-    }
-    if (!isFolder) {
-      throw new Refusal("notAFolder", `${shown} is not a folder`, {
-        path: shown,
-        detail: "it is a file",
-      });
-    }
+    await requireFolder(path, shown);
     const file = skillFile(path);
     if (file === undefined) {
       throw this.noSkill(shown, skillsInside(path));
@@ -392,26 +372,28 @@ export class Library {
       given === "" || address.subPath === null
         ? raw.trim()
         : `${raw.trim()}/${address.subPath}`;
-    return this.fetched(address, async (got) => {
+    const imported = await this.fetched(address, async (got) => {
       const file = skillFile(got.dir);
       if (file === undefined) {
         throw this.noSkill(asked, skillsInside(got.dir));
       }
-      return this.#importStaged({
+      const row = await this.#importStaged({
         dir: got.dir,
         file,
         called: nameOf(address),
         source: { kind: "git", ...address },
         commit: got.commit,
       });
+      return row;
     });
+    return imported;
   }
 
   async remove(
     args: Args<SkillLibraryArgs["remove"]>,
   ): Promise<SkillLibraryResults["remove"]> {
     const id = args.string("id");
-    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+    if (isNativeSkill(id)) {
       throw new Refusal(
         "nativeOwned",
         "this skill lives in a runtime's own skills folder; Yuki does not delete original files",
@@ -453,7 +435,7 @@ export class Library {
     const file = skillFile(folder) ?? join(folder, "SKILL.md");
     const text = await textAt(file);
     if (text === undefined) {
-      if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+      if (isNativeSkill(id)) {
         throw new Refusal("missing", "SKILL.md is gone from this folder", {
           id,
         });
@@ -496,9 +478,8 @@ export class Library {
       }
       const file = join(folder, "SKILL.md");
       // A link there is not written through: what it points to is not the library's.
-      if (
-        (await lstat(file).catch(() => undefined))?.isSymbolicLink() === true
-      ) {
+      const info = await lstat(file).catch(() => {});
+      if (info?.isSymbolicLink() === true) {
         await unlink(file);
       }
       await writeFile(file, text);
@@ -523,21 +504,20 @@ export class Library {
    * the library's changes, and what was found stands on the row. Git's own failure is the row's
    * `failed`, not a refusal.
    */
-  look(id: string): Promise<void> {
-    return this.storage.serial(id, async () => {
+  async look(id: string): Promise<void> {
+    await this.storage.serial(id, async () => {
       const row = this.git(id);
       const address = this.addressOf(row);
-      let update: SkillUpdate;
+      let update: SkillUpdate = { state: "current", note: null };
       try {
         const head = await this.headOf(address);
         if (head === undefined) {
           update = { state: "gone", note: this.noRef(address).message };
-        } else if (head === row.commit) {
-          update = { state: "current", note: null };
-        } else {
-          update = await this.fetched(address, async (got) => {
-            if (skillFile(got.dir) === undefined)
+        } else if (head !== row.commit) {
+          update = await this.fetched(address, (got): SkillUpdate => {
+            if (skillFile(got.dir) === undefined) {
               return { state: "gone" as const, note: null };
+            }
             const hash = this.storage.hashes.of(got.dir);
             this.storage.hashes.forget(got.dir);
             // The head moved and the skill's files with it, or not. When they did not, the skill
@@ -580,8 +560,8 @@ export class Library {
    * last step fails the old one is put back. What was changed in the library goes to the backups
    * before the old folder is let go of; what was as it was fetched is not kept, as git has it.
    */
-  bring(id: string, replaceEdited: boolean): Promise<SkillView> {
-    return this.storage.serial(id, async () => {
+  async bring(id: string, replaceEdited: boolean): Promise<SkillView> {
+    const skill = await this.storage.serial(id, async () => {
       const row = this.git(id);
       const folder = this.storage.folderOf(id);
       const missing = !this.storage.here(folder);
@@ -601,7 +581,7 @@ export class Library {
       this.placements.allowRetry(id);
       // Whether the library's folder was replaced: a copy is written again only then.
       let replaced = false;
-      let after: SkillRow;
+      let after = row;
       if (head === row.commit) {
         // The repository is where the skill is: nothing to bring in.
         this.storage.catalog.setUpdate(id, { state: "current", note: null });
@@ -610,18 +590,21 @@ export class Library {
         after = await this.fetched(address, async (got) => {
           replaced = true;
           const file = skillFile(got.dir);
-          if (file === undefined)
+          if (file === undefined) {
             throw this.noSkillAt(
               `${address.url}${address.subPath === null ? "" : `/${address.subPath}`}`,
               `the repository has no folder with a SKILL.md there, at ${address.ref ?? "its head"}`,
             );
+          }
           const name = nameOf(address);
           const about = identityOf(await readFile(file, "utf8"), name);
-          if (about === undefined)
+          if (about === undefined) {
             throw this.nameUnusable(`the folder ${name}`);
+          }
           // Checked as a save checks it, and before anything moves.
-          if (about.name !== row.name)
+          if (about.name !== row.name) {
             this.storage.catalog.refuseTaken(about.name, id);
+          }
           await mkdir(this.storage.dir, { recursive: true });
           const incoming = join(this.storage.dir, `.incoming-${salt()}`);
           const outgoing = join(this.storage.dir, `.outgoing-${id}`);
@@ -629,23 +612,24 @@ export class Library {
             await copyFolder(got.dir, incoming);
             const hash = this.storage.hashes.of(incoming);
             this.storage.hashes.forget(incoming);
-            if (hash === undefined)
+            if (hash === undefined) {
               throw new Error("the fetched files could not be read");
-            if (!missing) await rename(folder, outgoing);
+            }
+            if (!missing) {
+              await rename(folder, outgoing);
+            }
             try {
               await rename(incoming, folder);
             } catch (error) {
-              if (!missing)
-                await rename(outgoing, folder).catch(() => undefined);
+              if (!missing) {
+                await rename(outgoing, folder).catch(() => {});
+              }
               throw error;
             }
             if (!missing) {
-              if (edited)
-                await this.storage.backups.move(
-                  outgoing,
-                  `library-${row.name}`,
-                );
-              else await rm(outgoing, { recursive: true, force: true });
+              await (edited
+                ? this.storage.backups.move(outgoing, `library-${row.name}`)
+                : rm(outgoing, { recursive: true, force: true }));
             }
             const updated = this.storage.catalog.updated(
               id,
@@ -660,7 +644,7 @@ export class Library {
             return updated;
           } finally {
             await rm(incoming, { recursive: true, force: true }).catch(
-              () => undefined,
+              () => {},
             );
           }
         });
@@ -669,6 +653,7 @@ export class Library {
       await this.placements.excludes(outcome.projects);
       return this.one(id);
     });
+    return skill;
   }
 
   async applyUpdate(
@@ -724,31 +709,11 @@ export class Library {
     const id = args.string("id");
     const skill = await this.storage.serial(id, async () => {
       const row = this.storage.catalog.require(id);
-      const folder = this.storage.folderOf(id);
-      const project = this.deps.projects?.get(projectId);
-      // Both folders, this host's own only. A project that is gone has none here to look in.
-      const failures: string[] = [];
-      if (project !== undefined) {
-        for (const directory of this.placements.localDirectoriesOf(project))
-          for (const { dir } of PROJECT_DIRS) {
-            const target = join(directory.path, dir, row.name);
-            try {
-              await takeAway(
-                id,
-                folder,
-                target,
-                this.storage.toBackups(`project-${row.name}`),
-              );
-            } catch (error) {
-              failures.push(`${target}: ${messageOf(error)}`);
-            }
-          }
-      }
-      this.storage.catalog.unkeep(
+      const failures = await this.placements.withdrawProjectSkill(
+        projectId,
         id,
-        PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),
+        row.name,
       );
-      this.storage.catalog.takeBack(projectId, id);
       this.placements.allowRetry(id);
       await this.placements.excludes([projectId]);
       if (failures.length > 0) {

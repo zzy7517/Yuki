@@ -1,4 +1,3 @@
-import { symlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type {
   ProjectSkillView,
@@ -8,10 +7,8 @@ import type {
   SkillRootsView,
   SkillView,
 } from "@yuki/client-contracts";
-import { gitEnv } from "@yuki/reposcan";
 import { effectiveDirectoriesOf } from "@yuki/host-core/directories";
 import type { AgentRecord, DirectoryRecord, ProjectRecord } from "../targets";
-import { messageOf } from "@yuki/host-core/store";
 import { type Args, Refusal } from "@yuki/host-core/wire";
 import { type SkillRow } from "./catalog";
 import {
@@ -25,7 +22,7 @@ import {
   skillRoots,
   standingAt,
   type Standing,
-  type Symlink,
+  said,
   takeAway,
   userWhere,
 } from "./place";
@@ -37,8 +34,7 @@ import {
   syncNativeSkill,
   type NativeSkill,
 } from "./native-sync";
-import { ASK_MS } from "@yuki/host-core/git";
-import { excludeFileOf, writeBlock } from "./project";
+import { updateProjectExclude } from "./project";
 
 import type { SkillStorage, SkillsDeps } from "./storage";
 /** What a view says of every placement wanted of a skill whose folder is gone from the library. */
@@ -62,11 +58,13 @@ interface Reconciled {
 const labelOf = (one: Placement, name: string): string =>
   one.scope === "user" ? `${one.runtime}-${name}` : `project-${name}`;
 
+export function isNativeSkill(id: string): boolean {
+  return id.startsWith(NATIVE_SKILL_PREFIX);
+}
+
 /** Reconcile wanted placements against disk and report what each runtime can currently see. */
 export class SkillPlacements {
   readonly #applied: SkillAppliedStore;
-  readonly #symlink: Symlink;
-  readonly #askMs: number;
   /** The skills being reconciled in the background, because a view found a placement gone. */
   readonly #healing = new Set<string>();
   /** Those that were left with a placement still gone after that: not asked for again until something is written. */
@@ -82,9 +80,6 @@ export class SkillPlacements {
   ) {
     const now = deps.now ?? Date.now;
     this.#applied = new SkillAppliedStore(deps.store, now);
-    this.#symlink = deps.symlink ?? symlink;
-    const timeouts = deps.timeouts ?? {};
-    this.#askMs = timeouts.askMs ?? ASK_MS;
   }
 
   allowRetry(id: string): void {
@@ -98,7 +93,7 @@ export class SkillPlacements {
   }
 
   /** The skills folders of the runtimes, as this host's home and environment give them now. */
-  roots() {
+  roots(): ReturnType<typeof skillRoots> {
     return skillRoots(this.deps.home, this.deps.env);
   }
 
@@ -207,7 +202,7 @@ export class SkillPlacements {
       }
       // Every local directory the project works in: a skill is placed where the work is done.
       for (const directory of localDirs) {
-        for (const { dir, runtime } of PROJECT_DIRS)
+        for (const { dir, runtime } of PROJECT_DIRS) {
           out.push({
             where: projectWhere(projectId, dir),
             scope: "project",
@@ -216,6 +211,7 @@ export class SkillPlacements {
             agents: [],
             project,
           });
+        }
       }
     }
     return out;
@@ -254,7 +250,9 @@ export class SkillPlacements {
   /** Forget what the last tries said of a skill's placements. */
   forgetWhy(id: string): void {
     for (const key of this.#lastWhy.keys()) {
-      if (key.startsWith(`${id}\u0000`)) this.#lastWhy.delete(key);
+      if (key.startsWith(`${id}\u0000`)) {
+        this.#lastWhy.delete(key);
+      }
     }
   }
 
@@ -284,14 +282,13 @@ export class SkillPlacements {
           .filter((root) => root.readsShared)
           .map((root) => root.runtime)
       : [];
-    const syncedRuntimes = placements
-      .filter(
-        (one) =>
-          one.scope === "user" &&
-          one.runtime !== null &&
-          (one.state === "linked" || one.state === "copied"),
-      )
-      .map((one) => one.runtime as string);
+    const syncedRuntimes = placements.flatMap((one) =>
+      one.scope === "user" &&
+      one.runtime !== null &&
+      (one.state === "linked" || one.state === "copied")
+        ? [one.runtime]
+        : [],
+    );
     return {
       id: row.id,
       name: row.name,
@@ -359,10 +356,11 @@ export class SkillPlacements {
 
     for (const rec of appliedRecs) {
       const standing = standingAt(one.id, one.realPath, rec.targetPath);
-      if (standing.state === "linked" || standing.state === "copied") {
-        if (!syncedRuntimes.includes(rec.runtime)) {
-          syncedRuntimes.push(rec.runtime);
-        }
+      if (
+        (standing.state === "linked" || standing.state === "copied") &&
+        !syncedRuntimes.includes(rec.runtime)
+      ) {
+        syncedRuntimes.push(rec.runtime);
       }
       placements.push(
         placementView(
@@ -433,14 +431,14 @@ export class SkillPlacements {
     const nativeViews = this.discoverNative().map((one) =>
       this.nativeView(one, agents),
     );
-    return [...catalogViews, ...nativeViews].sort((a, b) =>
+    return [...catalogViews, ...nativeViews].toSorted((a, b) =>
       a.name.localeCompare(b.name),
     );
   }
 
   /** One skill, by id (catalog UUID or `native:<hash>`). */
   one(id: string): SkillView {
-    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+    if (isNativeSkill(id)) {
       const found = this.discoverNative().find((item) => item.id === id);
       if (found === undefined) {
         throw new Refusal("notFound", `no skill is ${id}`, { id });
@@ -456,7 +454,7 @@ export class SkillPlacements {
 
   /** Resolve a readable on-disk folder for either a catalog skill or a native skill. */
   readableFolderOf(id: string): string {
-    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+    if (isNativeSkill(id)) {
       const found = this.discoverNative().find((item) => item.id === id);
       if (found === undefined) {
         throw new Refusal("notFound", `no skill is ${id}`, { id });
@@ -598,7 +596,7 @@ export class SkillPlacements {
           id,
           library: folder,
           target: one.directory,
-          symlink: this.#symlink,
+          symlink: this.storage.symlink,
           // A copy does not follow the library: it is written again when the library's files changed.
           rewrite,
           aside: this.storage.toBackups(labelOf(one, current.name)),
@@ -632,7 +630,7 @@ export class SkillPlacements {
     this.storage.catalog.unkeepExcept(
       id,
       wanted
-        .map(inTheWay)
+        .map((one) => inTheWay(one))
         .filter((where): where is string => where !== undefined),
     );
     return { projects, absent };
@@ -657,7 +655,7 @@ export class SkillPlacements {
       try {
         await takeAway(id, library, target, this.storage.toBackups(label));
       } catch (error) {
-        failures.push(`${target}: ${messageOf(error)}`);
+        failures.push(`${target}: ${said(error)}`);
       }
     };
     for (const root of this.roots()) {
@@ -667,11 +665,14 @@ export class SkillPlacements {
       await take(join(root.directory, name), `${root.runtime}-${name}`);
     }
     for (const project of this.projectsHere()) {
-      for (const directory of this.localDirectoriesOf(project))
+      for (const directory of this.localDirectoriesOf(project)) {
         for (const { dir } of PROJECT_DIRS) {
-          if (skip(projectWhere(project.id, dir))) continue;
+          if (skip(projectWhere(project.id, dir))) {
+            continue;
+          }
           await take(join(directory.path, dir, name), `project-${name}`);
         }
+      }
     }
     return failures;
   }
@@ -680,10 +681,10 @@ export class SkillPlacements {
    * Reconcile one skill on its own queue and tell the page: for what is not a client's write
    * (the start, an agent that changed, a view that found a placement gone). Never throws.
    */
-  settle(id: string): Promise<void> {
+  async settle(id: string): Promise<void> {
     this.#healing.add(id);
-    return this.storage
-      .serial(id, async () => {
+    try {
+      await this.storage.serial(id, async () => {
         const row = this.storage.catalog.get(id);
         if (row === undefined) {
           return;
@@ -695,33 +696,67 @@ export class SkillPlacements {
           this.#worn.delete(id);
         }
         await this.excludes(outcome.projects);
-      })
-      .then(
-        () => {
-          this.changed();
-        },
-        (error: unknown) => {
-          this.deps.warn(
-            `[skills] could not place the skill ${id}: ${messageOf(error)}`,
-          );
-        },
-      )
-      .finally(() => {
-        this.#healing.delete(id);
       });
+      this.changed();
+    } catch (error) {
+      this.deps.warn(
+        `[skills] could not place the skill ${id}: ${said(error)}`,
+      );
+    } finally {
+      this.#healing.delete(id);
+    }
   }
 
   async reconcileAll(): Promise<void> {
     await Promise.all(
-      this.storage.catalog.list().map((row) => this.settle(row.id)),
+      this.storage.catalog.list().map(async (row) => {
+        await this.settle(row.id);
+      }),
     );
   }
 
   /** Reconcile every skill ticked for an agent whose runtime, machine, or existence changed. */
   agentChanged(agentId: string): void {
     for (const row of this.storage.catalog.list()) {
-      if (row.agents.includes(agentId)) void this.settle(row.id);
+      if (row.agents.includes(agentId)) {
+        void this.settle(row.id);
+      }
     }
+  }
+
+  /** Remove one project assignment and report each unsuccessful placement cleanup. */
+  async withdrawProjectSkill(
+    projectId: string,
+    id: string,
+    name: string,
+  ): Promise<string[]> {
+    const folder = this.storage.folderOf(id);
+    const project = this.deps.projects?.get(projectId);
+    // Both folders, this host's own only. A project that is gone has none here to look in.
+    const failures: string[] = [];
+    if (project !== undefined) {
+      for (const directory of this.localDirectoriesOf(project)) {
+        for (const { dir } of PROJECT_DIRS) {
+          const target = join(directory.path, dir, name);
+          try {
+            await takeAway(
+              id,
+              folder,
+              target,
+              this.storage.toBackups(`project-${name}`),
+            );
+          } catch (error) {
+            failures.push(`${target}: ${said(error)}`);
+          }
+        }
+      }
+    }
+    this.storage.catalog.unkeep(
+      id,
+      PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),
+    );
+    this.storage.catalog.takeBack(projectId, id);
+    return failures;
   }
 
   /** Clean up placed skill links and git excludes for a project being soft-deleted. */
@@ -743,7 +778,7 @@ export class SkillPlacements {
                 folder,
                 join(directory.path, dir, row.name),
                 this.storage.toBackups(`project-${row.name}`),
-              ).catch(() => undefined);
+              ).catch(() => {});
             }
           }
         }
@@ -757,15 +792,13 @@ export class SkillPlacements {
     if (localDirs.length > 0) {
       for (const directory of localDirs) {
         try {
-          const file = await excludeFileOf(
+          await updateProjectExclude(
             this.storage.run,
-            gitEnv(this.deps.env),
+            this.deps.env,
             directory.path,
-            this.#askMs,
+            [],
+            this.deps.timeouts?.askMs,
           );
-          if (file !== undefined) {
-            await writeBlock(file, []);
-          }
         } catch {
           // Best-effort cleanup on soft-delete.
         }
@@ -779,9 +812,9 @@ export class SkillPlacements {
   /** Write the block in each project's `info/exclude` again. A failure here is a warning. */
   async excludes(projectIds: Iterable<string>): Promise<void> {
     for (const projectId of projectIds) {
-      await this.storage.serial(`exclude:${projectId}`, () =>
-        this.excludeOf(projectId),
-      );
+      await this.storage.serial(`exclude:${projectId}`, async () => {
+        await this.excludeOf(projectId);
+      });
     }
   }
 
@@ -812,18 +845,16 @@ export class SkillPlacements {
         }
       }
       try {
-        const file = await excludeFileOf(
+        await updateProjectExclude(
           this.storage.run,
-          gitEnv(this.deps.env),
+          this.deps.env,
           directory.path,
-          this.#askMs,
+          entries,
+          this.deps.timeouts?.askMs,
         );
-        if (file !== undefined) {
-          await writeBlock(file, entries);
-        }
       } catch (error) {
         this.deps.warn(
-          `[skills] could not keep the skills of ${directory.path} out of its git: ${messageOf(error)}`,
+          `[skills] could not keep the skills of ${directory.path} out of its git: ${said(error)}`,
         );
       }
     }
@@ -833,7 +864,7 @@ export class SkillPlacements {
     args: Args<SkillLibraryArgs["setAgents"]>,
   ): Promise<SkillLibraryResults["setAgents"]> {
     const id = args.string("id");
-    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+    if (isNativeSkill(id)) {
       const skill = await this.storage.serial(id, async () => {
         const native = this.discoverNative().find((item) => item.id === id);
         if (native === undefined) {
@@ -862,7 +893,7 @@ export class SkillPlacements {
           wantedRuntimes,
           roots: this.roots(),
           applied: this.#applied,
-          symlink: this.#symlink,
+          symlink: this.storage.symlink,
           toBackups: (label) => this.storage.toBackups(label),
           warn: (msg) => {
             this.deps.warn(msg);

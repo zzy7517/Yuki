@@ -18,7 +18,9 @@ const migrations = fileURLToPath(
 );
 const dispose: (() => void)[] = [];
 afterEach(() => {
-  for (const close of dispose.splice(0)) close();
+  for (const close of dispose.splice(0)) {
+    close();
+  }
   vi.useRealTimers();
 });
 
@@ -37,19 +39,21 @@ function fixture(
     agents: ["alpha"],
   });
   const row = catalog.require(entry.id);
-  const kill = vi.fn();
+  const kill = vi.fn<() => void>();
   const spawn = vi.fn((): McpChild => {
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const reader = new FrameReader();
     stdin.on("data", (chunk: Buffer) => {
       for (const req of reader.push(chunk)) {
-        if (!isRecord(req) || typeof req.id !== "number") continue;
+        if (!isRecord(req) || typeof req.id !== "number") {
+          continue;
+        }
         const result = req.method === "initialize" ? {} : { tools: [] };
         stdout.write(encodeFrame({ id: req.id, result }));
       }
     });
-    return { stdin, stdout, kill, onExit: () => undefined };
+    return { stdin, stdout, kill, onExit: () => {} };
   });
   const pool = new BackendPool({
     catalog,
@@ -72,11 +76,15 @@ describe("MCP backend lifetime", () => {
     "%s stops a process being initialized and releases its slot",
     async (operation) => {
       const { pool, row, spawn, kill } = fixture();
-      const first = pool.use(row, (backend) => backend.list());
-      if (operation === "drop") pool.drop(row);
-      else if (operation === "retain") pool.retain(new Set());
-      else pool.stopAll();
-      const next = pool.use(row, (backend) => backend.list());
+      const first = pool.use(row, async (backend) => backend.list());
+      if (operation === "drop") {
+        pool.drop(row);
+      } else if (operation === "retain") {
+        pool.retain(new Set());
+      } else {
+        pool.stopAll();
+      }
+      const next = pool.use(row, async (backend) => backend.list());
       await expect(first).rejects.toMatchObject({ why: "stopped" });
       await expect(next).resolves.toEqual([]);
       expect(spawn).toHaveBeenCalledTimes(2);
@@ -89,9 +97,9 @@ describe("MCP backend lifetime", () => {
     const opened = Promise.withResolvers<void>();
     const cancelled = vi.fn();
     const stream = new ReadableStream<Uint8Array>({ cancel: cancelled });
-    const { pool, catalog } = fixture(() => {
+    const { pool, catalog } = fixture(async () => {
       opened.resolve();
-      return Promise.resolve(new Response(stream));
+      return new Response(stream);
     });
     const added = catalog.add({
       name: "events",
@@ -100,24 +108,24 @@ describe("MCP backend lifetime", () => {
       agents: ["alpha"],
     });
     const row = catalog.require(added.id);
-    const pending = pool
-      .use(row, (backend) => backend.list())
-      .catch((error: unknown) => error);
+    const pending = expect(
+      pool.use(row, async (backend) => backend.list()),
+    ).rejects.toMatchObject({ why: "stopped" });
     await opened.promise;
     await Promise.resolve();
     pool.stopAll();
     await Promise.resolve();
     expect(cancelled).toHaveBeenCalledTimes(1);
-    expect(await pending).toMatchObject({ why: "stopped" });
+    await pending;
   });
 
   it("starts the idle timer only after all concurrent users finish", async () => {
     vi.useFakeTimers();
     const { pool, row, kill, spawn } = fixture();
     const release = Promise.withResolvers<void>();
-    const pending = pool.use(row, () => release.promise);
+    const pending = pool.use(row, async () => release.promise);
     try {
-      await pool.use(row, (backend) => backend.list());
+      await pool.use(row, async (backend) => backend.list());
       vi.advanceTimersByTime(201);
       expect(kill).not.toHaveBeenCalled();
       expect(spawn).toHaveBeenCalledTimes(1);

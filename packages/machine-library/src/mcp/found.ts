@@ -10,7 +10,7 @@
  * fail. A server whose definition cannot be understood is left out the same way.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import type { McpTransport } from "@yuki/client-contracts";
 import {
   nativeMcpFiles,
@@ -21,6 +21,23 @@ import {
 
 export { nativeMcpFiles as mcpFiles };
 export type { NativeMcpFile as McpFile, NativeMcpFormat, RuntimeEnv };
+
+export function nativeFingerprint(
+  home: string,
+  env: RuntimeEnv,
+  appliedKeys: readonly string[],
+): string {
+  const parts: string[] = [appliedKeys.join(",")];
+  for (const file of nativeMcpFiles(home, env)) {
+    try {
+      const st = statSync(file.path);
+      parts.push(`${file.path}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      parts.push(`${file.path}:-`);
+    }
+  }
+  return parts.join("|");
+}
 
 /* ---------------------------------------------------------------- JSON and TOML */
 
@@ -57,6 +74,26 @@ function table(value: Json): Record<string, string> | undefined {
   return out;
 }
 
+function skipComments(source: string, offset: number): number {
+  let look = offset;
+  for (;;) {
+    while (look < source.length && /\s/u.test(source.charAt(look))) {
+      look += 1;
+    }
+    if (source[look] === "/" && source[look + 1] === "/") {
+      while (look < source.length && source[look] !== "\n") {
+        look += 1;
+      }
+    } else if (source[look] === "/" && source[look + 1] === "*") {
+      const end = source.indexOf("*/", look + 2);
+      look = end === -1 ? source.length : end + 2;
+    } else {
+      break;
+    }
+  }
+  return look;
+}
+
 /**
  * A settings file as JSON. Several runtimes allow comments and trailing commas,
  * which are stripped outside of string literals before parsing.
@@ -89,22 +126,7 @@ export function loose(source: string): Json {
       const end = source.indexOf("*/", at + 2);
       at = end === -1 ? source.length : end + 1;
     } else if (char === ",") {
-      let look = at + 1;
-      for (;;) {
-        while (look < source.length && /\s/u.test(source[look]!)) {
-          look += 1;
-        }
-        if (source[look] === "/" && source[look + 1] === "/") {
-          while (look < source.length && source[look] !== "\n") {
-            look += 1;
-          }
-        } else if (source[look] === "/" && source[look + 1] === "*") {
-          const end = source.indexOf("*/", look + 2);
-          look = end === -1 ? source.length : end + 2;
-        } else {
-          break;
-        }
-      }
+      const look = skipComments(source, at + 1);
       const after = source[look];
       if (after !== "}" && after !== "]") {
         out += char;
@@ -128,13 +150,13 @@ export const tomlTable = (
 function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
   let holder = into;
   for (const part of parts.slice(0, -1)) {
-    const next = holder[part];
-    if (tomlTable(next) === undefined) {
+    const next = tomlTable(holder[part]);
+    if (next === undefined) {
       const made: Record<string, Toml> = {};
       holder[part] = made;
       holder = made;
     } else {
-      holder = next as Record<string, Toml>;
+      holder = next;
     }
   }
   holder[parts[parts.length - 1]!] = item;
@@ -222,7 +244,7 @@ export function toml(
             b: "\b",
             f: "\f",
           };
-          if (escape[0] === "u" || escape[0] === "U") {
+          if (escape.startsWith("u") || escape.startsWith("U")) {
             return String.fromCodePoint(parseInt(escape.slice(1), 16));
           }
           return simple[escape] ?? escape;
@@ -323,10 +345,8 @@ export function toml(
           list.push(fresh);
           current = fresh;
         } else {
-          if (tomlTable(into[last]) === undefined) {
-            into[last] = {};
-          }
-          current = into[last] as Record<string, Toml>;
+          current = tomlTable(into[last]) ?? {};
+          into[last] = current;
         }
         continue;
       }
@@ -622,10 +642,11 @@ export function serversInFile(file: NativeMcpFile): {
 
 /** A truncated TOML section may precede valid ones. Only complete sections are usable. */
 function readTomlServers(raw: string): { servers: Launch[]; unread: boolean } {
-  let open: string[] | undefined;
+  const incomplete: { header?: string[] | undefined } = {};
   const doc = toml(raw, (_message, _at, header) => {
-    open = header;
+    incomplete.header = header;
   });
+  const open = incomplete.header;
   const rows: [string, Toml][] = [];
   if (Array.isArray(doc.mcp_servers)) {
     const tables = doc.mcp_servers.filter(

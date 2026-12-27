@@ -65,10 +65,11 @@ const linesOf = (text: string): string[] =>
 
 /** The next lines that are blank or indented: what is nested under a key with no value of its own. */
 function skipNested(lines: string[], at: Place): void {
-  while (
-    at.line < lines.length &&
-    (lines[at.line]!.trim() === "" || /^[ \t]/u.test(lines[at.line]!))
-  ) {
+  while (at.line < lines.length) {
+    const line = lines[at.line];
+    if (line === undefined || (line.trim() !== "" && !/^[ \t]/u.test(line))) {
+      break;
+    }
     at.line += 1;
   }
 }
@@ -145,10 +146,11 @@ function quoted(value: string, quote: "'" | '"'): string | typeof NOT_READ {
     quote === "'"
       ? /^'((?:[^']|'')*)'[ \t]*(?:#.*)?$/u.exec(value)
       : /^"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?$/u.exec(value);
-  if (body === null) {
+  const text = body?.[1];
+  if (text === undefined) {
     return NOT_READ;
   }
-  return quote === "'" ? body[1]!.replaceAll("''", "'") : unescaped(body[1]!);
+  return quote === "'" ? text.replaceAll("''", "'") : unescaped(text);
 }
 
 /** The lines of a block scalar, each without the indentation it shares. */
@@ -168,10 +170,10 @@ function blockLines(lines: string[], at: Place): string[] | typeof NOT_READ {
     at.line += 1;
   }
   const first = body.find((line) => line !== "") ?? "";
-  const indent = /^[ \t]*/u.exec(first)![0].length;
+  const indent = /^[ \t]*/u.exec(first)?.[0].length ?? 0;
   const kept: string[] = [];
   for (const line of body) {
-    const lead = /^[ \t]*/u.exec(line)![0];
+    const lead = /^[ \t]*/u.exec(line)?.[0] ?? "";
     // The indentation of a block scalar is spaces; a tab there is one the reader cannot place.
     if (lead.startsWith("\t")) {
       return NOT_READ;

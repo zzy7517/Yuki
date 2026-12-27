@@ -1,16 +1,11 @@
 /** Combine catalog and native definitions without ever copying secret values into views. */
-import { statSync } from "node:fs";
 import type {
   McpNativeOrigin,
   McpRuntimeDiff,
   McpServerView,
   McpUnreadFile,
 } from "@yuki/client-contracts";
-import {
-  nativeMcpFiles,
-  primaryMcpFile,
-  type RuntimeEnv,
-} from "@yuki/runtimes";
+import { primaryMcpFile, type RuntimeEnv } from "@yuki/runtimes";
 import type { AgentRecord } from "../targets";
 import { Refusal } from "@yuki/host-core/wire";
 import {
@@ -26,6 +21,7 @@ import {
   type Found,
   type FoundOther,
   foundServers,
+  nativeFingerprint,
   mergeSameNameFound,
   sameDefinition,
   sameLaunch,
@@ -76,6 +72,9 @@ const toRuntimeDiff = (other: FoundOther): McpRuntimeDiff => ({
   headerNames: other.transport === "stdio" ? [] : Object.keys(other.headers),
 });
 
+const placeKey = (name: string, runtime: string): string =>
+  `${name}\u0000${runtime}`;
+
 /**
  * Match native discovered servers against a catalog row by name or equivalent launch,
  * partitioning into matching native origins vs differing same-name runtime definitions.
@@ -97,9 +96,6 @@ const matchNativeForRow = (
   const diffRuntimes: McpRuntimeDiff[] = [];
   const seenNative = new Set<string>();
   const seenDiff = new Set<string>();
-
-  const placeKey = (name: string, runtime: string): string =>
-    `${name}\u0000${runtime}`;
 
   const addNative = (origin: McpNativeOrigin): void => {
     if (seenNative.has(origin.runtime)) {
@@ -269,19 +265,6 @@ export class NativeCatalog {
       }
     | undefined;
 
-  #nativeFingerprint(appliedKeys: readonly string[]): string {
-    const parts: string[] = [appliedKeys.join(",")];
-    for (const file of nativeMcpFiles(this.deps.home, this.deps.env)) {
-      try {
-        const st = statSync(file.path);
-        parts.push(`${file.path}:${st.mtimeMs}:${st.size}`);
-      } catch {
-        parts.push(`${file.path}:-`);
-      }
-    }
-    return parts.join("|");
-  }
-
   /** Scan native configs excluding entries Yuki itself wrote (`mcp_applied`). */
   #scanNativeOwn(): { servers: Found[]; unread: McpUnreadFile[] } {
     const appliedList = this.#activeRecords(this.deps.applied.list());
@@ -290,7 +273,11 @@ export class NativeCatalog {
         (rec) => `${rec.runtime}\u0000${rec.serverName}\u0000${rec.filePath}`,
       ),
     );
-    const stamp = this.#nativeFingerprint([...appliedSet].sort());
+    const stamp = nativeFingerprint(
+      this.deps.home,
+      this.deps.env,
+      [...appliedSet].toSorted(),
+    );
     if (this.#scanCache !== undefined && this.#scanCache.stamp === stamp) {
       return this.#scanCache.result;
     }

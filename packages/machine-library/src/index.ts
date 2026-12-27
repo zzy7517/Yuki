@@ -118,7 +118,7 @@ export function machineLibrary(
     input,
     machineId,
   }: LibraryRequest): Promise<LibraryReply> {
-    if (target !== "skills" && target !== "mcp") {
+    if (!["skills", "mcp"].includes(target)) {
       throw new Error("Unknown library");
     }
     const { wire } = await ready();
@@ -145,7 +145,8 @@ export function machineLibrary(
     if (!pending && !existsSync(file)) {
       return [];
     }
-    return (await ready()).mcp.serversFor(`runtime:${runtime}`, runtime);
+    const { mcp } = await ready();
+    return mcp.serversFor(`runtime:${runtime}`, runtime);
   }
 
   // A daemon can still receive messages while its listener is being stopped.

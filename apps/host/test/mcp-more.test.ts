@@ -482,12 +482,9 @@ describe("the servers the runtimes have of their own", () => {
       },
     ]);
     await expect(call(wire, "remove", { id: added.id })).rejects.toThrow();
-    expect(mcp.list()).toMatchObject([
-      {
-        id: added.id,
-        syncErrors: { claude: expect.any(String) },
-      },
-    ]);
+    const retained = mcp.list();
+    expect(retained).toMatchObject([{ id: added.id }]);
+    expect(retained[0]?.syncErrors?.claude).toBeTypeOf("string");
     expect(readFileSync(userFile, "utf8")).toBe(user);
     delete env.CLAUDE_CONFIG_DIR;
     await call(wire, "remove", { id: added.id });

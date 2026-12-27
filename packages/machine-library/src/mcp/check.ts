@@ -99,7 +99,7 @@ function sentence(instructions: string | null | undefined): string | null {
   if (line === "") {
     return null;
   }
-  const end = line.match(/[.!?。！？](?=\s|$)/u)?.index;
+  const end = /[.!?。！？](?=\s|$)/u.exec(line)?.index;
   return clipWords(end === undefined ? line : line.slice(0, end + 1), SAID);
 }
 

@@ -671,15 +671,12 @@ describe("where a skill is placed", () => {
         expect(readFileSync(join(copy, "SKILL.md"), "utf8")).toContain(saved);
         expect(at(after, "user:claude")).toMatchObject({ state: "copied" });
         // What was there, the agent's writing included, went to the backups first.
-        expect(w.backups()).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backups = w.backups();
+        expect(backups).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backup = expectPresent(backups[0]);
         expect(
           readFileSync(
-            join(
-              w.dataDir,
-              "skill-backups",
-              expectPresent(w.backups()[0]),
-              "by-the-agent.md",
-            ),
+            join(w.dataDir, "skill-backups", backup, "by-the-agent.md"),
             "utf8",
           ),
         ).toBe("theirs\n");
@@ -705,16 +702,11 @@ describe("where a skill is placed", () => {
         await client.call("setAgents", { id: skill.id, agents: ["ada"] });
         await client.call("setAgents", { id: skill.id, agents: [] });
         expect(existsSync(join(w.root("claude"), "docx"))).toBe(false);
-        expect(w.backups()).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backups = w.backups();
+        expect(backups).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backup = expectPresent(backups[0]);
         expect(
-          existsSync(
-            join(
-              w.dataDir,
-              "skill-backups",
-              expectPresent(w.backups()[0]),
-              "SKILL.md",
-            ),
-          ),
+          existsSync(join(w.dataDir, "skill-backups", backup, "SKILL.md")),
         ).toBe(true);
       },
       { symlink: noLinks },
@@ -753,7 +745,9 @@ describe("where a skill is placed", () => {
       const result = await ensurePlaced({
         ...input,
         rewrite: true,
-        aside: () => Promise.reject(new Error("backup unavailable")),
+        aside: async () => {
+          throw new Error("backup unavailable");
+        },
       });
       expect
         .soft(result)
@@ -1122,10 +1116,9 @@ describe("what the library shows", () => {
           agents: ["ada"],
         },
       );
-      expect(at(placed, "user:claude")).toMatchObject({
-        state: "error",
-        detail: expect.stringMatching(/ENOTDIR|not a directory/u),
-      });
+      const placement = at(placed, "user:claude");
+      expect(placement?.state).toBe("error");
+      expect(placement?.detail).toMatch(/ENOTDIR|not a directory/u);
       await tick();
       await tick();
       expect(at(now(w, skill), "user:claude")).toMatchObject({

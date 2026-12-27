@@ -1,3 +1,5 @@
+import { messageOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import {
@@ -226,7 +228,11 @@ export async function move(from: string, to: string): Promise<void> {
     await rename(from, to);
     return;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EXDEV") {
+    if (
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "EXDEV"
+    ) {
       throw error;
     }
   }
@@ -359,11 +365,35 @@ export const withHome = (path: string, home: string): string => {
  */
 export async function textAt(path: string): Promise<string | undefined> {
   try {
-    if (!(await stat(path)).isFile()) {
+    const info = await stat(path);
+    if (!info.isFile()) {
       return undefined;
     }
     return await readFile(path, "utf8");
   } catch {
     return undefined;
+  }
+}
+
+/** Check the resolved path while keeping the original spelling in a refusal. */
+export async function requireFolder(
+  path: string,
+  shown: string,
+): Promise<void> {
+  let isFolder = false;
+  try {
+    const info = await stat(path);
+    isFolder = info.isDirectory();
+  } catch (error) {
+    throw new Refusal("notAFolder", `${shown} is not a folder`, {
+      path: shown,
+      detail: messageOf(error),
+    });
+  }
+  if (!isFolder) {
+    throw new Refusal("notAFolder", `${shown} is not a folder`, {
+      path: shown,
+      detail: "it is a file",
+    });
   }
 }

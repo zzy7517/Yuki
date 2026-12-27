@@ -19,6 +19,8 @@
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { gitEnv } from "@yuki/reposcan";
+import { ASK_MS } from "@yuki/host-core/git";
 import type { RunGit } from "./git-source";
 
 /** The lines the block is written between. */
@@ -75,7 +77,7 @@ export function patternOf(path: string): string {
     .replaceAll(/[\\*?[\]]/gu, String.raw`\$&`)
     .replace(/^[#!]/u, String.raw`\$&`)
     .replace(/\s+$/u, (tail) =>
-      [...tail].map((space) => `\\${space}`).join(""),
+      Array.from(tail, (space) => `\\${space}`).join(""),
     );
 }
 
@@ -137,4 +139,18 @@ export async function writeBlock(
   }
   await mkdir(dirname(file.path), { recursive: true });
   await writeFile(file.path, next);
+}
+
+/** A deleted project writes an empty block through the same Git lookup. */
+export async function updateProjectExclude(
+  run: RunGit,
+  env: NodeJS.ProcessEnv,
+  path: string,
+  entries: readonly string[],
+  limitMs = ASK_MS,
+): Promise<void> {
+  const file = await excludeFileOf(run, gitEnv(env), path, limitMs);
+  if (file !== undefined) {
+    await writeBlock(file, entries);
+  }
 }

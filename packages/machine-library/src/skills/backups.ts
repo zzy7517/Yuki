@@ -61,7 +61,8 @@ export class Backups {
    */
   async move(path: string, label: string): Promise<string> {
     const to = await this.folder(label);
-    if ((await lstat(path)).isDirectory()) {
+    const info = await lstat(path);
+    if (info.isDirectory()) {
       await move(path, to);
     } else {
       // The backup is a folder of its own here, made first: there is nothing to rename into yet.
@@ -103,7 +104,7 @@ export class Backups {
       const names = (await readdir(this.dir)).filter((name) =>
         NAMED.test(name),
       );
-      for (const name of names.sort().reverse().slice(KEPT)) {
+      for (const name of names.toSorted().toReversed().slice(KEPT)) {
         await rm(join(this.dir, name), { recursive: true, force: true });
       }
     } catch (error) {

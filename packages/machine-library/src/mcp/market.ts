@@ -386,11 +386,9 @@ function wordsOf(args: Argument[] | undefined): string[] | undefined {
       if (arg.value !== undefined) {
         out.push(arg.value);
       }
-    } else if (arg.type === "positional") {
+    } else if (arg.type === "positional" && arg.value !== undefined) {
       // One the user has to give (a folder) has no value: the form's arguments are theirs to finish.
-      if (arg.value !== undefined) {
-        out.push(arg.value);
-      }
+      out.push(arg.value);
     }
   }
   return out.every((word) => !word.includes("{")) ? out : undefined;
@@ -632,7 +630,9 @@ export class Market {
       url: server.url,
     };
     for (const row of catalog) {
-      if (sameLaunch(row, launch)) return row.name;
+      if (sameLaunch(row, launch)) {
+        return row.name;
+      }
     }
     return null;
   }

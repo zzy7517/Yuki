@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import type { McpRow } from "@yuki/machine-library/mcp/catalog";
@@ -24,9 +23,7 @@ import {
 } from "@yuki/machine-library/mcp/native-sync";
 import { Store } from "@yuki/host-core/store";
 
-const migrations = fileURLToPath(
-  new URL("../src/migrations/", import.meta.url),
-);
+const migrations = join(import.meta.dirname, "../src/migrations");
 
 const dirs: string[] = [];
 afterEach(() => {

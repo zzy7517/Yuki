@@ -74,7 +74,7 @@ function listed(value: unknown): Listed[] {
 function embedded(html: string): unknown {
   const at = html.indexOf(String.raw`initialSkills\":[`);
   const start = html.indexOf("[", at);
-  if (at < 0 || start < 0) {
+  if (at === -1 || start === -1) {
     return undefined;
   }
   let depth = 0;

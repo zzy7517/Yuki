@@ -8,7 +8,14 @@ import type {
   McpServerView,
   McpTransport,
 } from "@yuki/client-contracts";
-import { type Store, newId } from "@yuki/host-core/store";
+import {
+  type Store,
+  newId,
+  sqlText,
+  sqlNumber,
+  sqlNullableText,
+  rowOf,
+} from "@yuki/host-core/store";
 
 import { jsonRecord, jsonStrings } from "@yuki/host-core/json-columns";
 import { clipWords } from "@yuki/host-core/text";
@@ -75,25 +82,26 @@ export interface McpDraft {
   about?: string | null;
 }
 
-interface SqlRow {
-  id: string;
-  name: string;
-  enabled: number;
-  direct: number;
-  transport: string;
-  command: string | null;
-  args: string;
-  env: string;
-  url: string | null;
-  headers: string;
-  agents: string;
-  disabled_tools: string;
-  auth_required: number;
-  auth: string | null;
-  about: string | null;
-  created_at: number;
-  updated_at: number;
-}
+const readSqlRow = rowOf({
+  id: sqlText,
+  name: sqlText,
+  enabled: sqlNumber,
+  direct: sqlNumber,
+  transport: sqlText,
+  command: sqlNullableText,
+  args: sqlText,
+  env: sqlText,
+  url: sqlNullableText,
+  headers: sqlText,
+  agents: sqlText,
+  disabled_tools: sqlText,
+  auth_required: sqlNumber,
+  auth: sqlNullableText,
+  about: sqlNullableText,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+});
+type SqlRow = ReturnType<typeof readSqlRow>;
 
 function parseAuth(text: string | null): OAuthTokens | null {
   if (text === null || text === "") {
@@ -252,9 +260,9 @@ function checkUrl(url: string): void {
 
 function defined<T extends object>(draft: T): Partial<T> {
   const out: Partial<T> = {};
-  for (const [key, value] of Object.entries(draft)) {
-    if (value !== undefined) {
-      (out as Record<string, unknown>)[key] = value;
+  for (const key in draft) {
+    if (Object.hasOwn(draft, key) && draft[key] !== undefined) {
+      out[key] = draft[key];
     }
   }
   return out;
@@ -351,9 +359,11 @@ export class Catalog {
   }
 
   get(id: string): McpRow | undefined {
-    const row = this.store.get("SELECT * FROM mcp_server WHERE id = ?", id) as
-      | SqlRow
-      | undefined;
+    const row = this.store.readOne(
+      readSqlRow,
+      "SELECT * FROM mcp_server WHERE id = ?",
+      id,
+    );
     return row === undefined ? undefined : read(row);
   }
 
@@ -400,7 +410,10 @@ export class Catalog {
   /** Values that must not be repeated in an error a session can see. */
   secretsFor(agentId: string): string[] {
     const secrets: string[] = [];
-    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId))) {
+    for (const row of [
+      ...this.sharedFor(agentId),
+      ...this.directFor(agentId),
+    ]) {
       secrets.push(...secretsOf(row));
     }
     return secrets.filter((secret) => secret.length >= 8);
@@ -458,11 +471,9 @@ export class Catalog {
   }
 
   #rows(): McpRow[] {
-    return (
-      this.store.all(
-        "SELECT * FROM mcp_server ORDER BY created_at, name",
-      ) as unknown as SqlRow[]
-    ).map(read);
+    return this.store
+      .readAll(readSqlRow, "SELECT * FROM mcp_server ORDER BY created_at, name")
+      .map((row) => read(row));
   }
 
   #checked(
@@ -472,11 +483,12 @@ export class Catalog {
   ): Omit<McpRow, "id" | "createdAt" | "updatedAt" | "auth"> {
     const name = (draft.name ?? "").trim();
     checkName(name);
-    const taken = this.store.get(
+    const taken = this.store.readValue(
+      sqlText,
       "SELECT id FROM mcp_server WHERE name = ?",
       name,
-    ) as { id: string } | undefined;
-    if (taken !== undefined && taken.id !== id) {
+    );
+    if (taken !== undefined && taken !== id) {
       throw new Error(`a server named ${name} is already in the catalog`);
     }
     const transport = draft.transport ?? (creating ? undefined : "stdio");
