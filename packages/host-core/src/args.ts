@@ -7,10 +7,10 @@ import type { CallFrame } from "@yuki/client-wire-proto";
  */
 type ArgKey<A, V> = [keyof A] extends [never]
   ? string
-  : Extract<
-      { [K in keyof A]-?: NonNullable<A[K]> extends V ? K : never }[keyof A],
-      string
-    >;
+  : string &
+      keyof {
+        [K in keyof A as NonNullable<A[K]> extends V ? K : never]: true;
+      };
 
 /**
  * A call's arguments, read with the complaints a client can act on. The wire carries untrusted
@@ -64,7 +64,7 @@ export class Args<A = unknown> {
   }
 
   /** A string that is there and not blank. */
-  string<K extends string & ArgKey<A, string>>(key: K): string {
+  string(key: ArgKey<A, string>): string {
     const value = this.#string(key);
     if (value === undefined || value.trim() === "") {
       throw new Error(`${this.#call} needs ${key}`);
@@ -73,9 +73,7 @@ export class Args<A = unknown> {
   }
 
   /** A string if one was sent; `undefined` when the field is absent. */
-  optionalString<K extends string & ArgKey<A, string | undefined>>(
-    key: K,
-  ): string | undefined {
+  optionalString(key: ArgKey<A, string>): string | undefined {
     return this.#string(key);
   }
 
@@ -85,15 +83,11 @@ export class Args<A = unknown> {
   }
 
   /** A string, or `null` to clear it, or `undefined` for "leave it". */
-  nullableString<K extends string & ArgKey<A, string | null | undefined>>(
-    key: K,
-  ): string | null | undefined {
+  nullableString(key: ArgKey<A, string>): string | null | undefined {
     return this.#field(key) === null ? null : this.#string(key);
   }
 
-  optionalBoolean<K extends string & ArgKey<A, boolean | undefined>>(
-    key: K,
-  ): boolean | undefined {
+  optionalBoolean(key: ArgKey<A, boolean>): boolean | undefined {
     const value = this.#field(key);
     if (value === undefined) {
       return undefined;
@@ -105,7 +99,7 @@ export class Args<A = unknown> {
   }
 
   /** An integer that is there. */
-  integer<K extends string & ArgKey<A, number>>(key: K): number {
+  integer(key: ArgKey<A, number>): number {
     const value = this.#integer(key);
     if (value === undefined) {
       throw new TypeError(`${this.#call} needs ${key}`);
@@ -113,28 +107,22 @@ export class Args<A = unknown> {
     return value;
   }
 
-  optionalInteger<K extends string & ArgKey<A, number | undefined>>(
-    key: K,
-  ): number | undefined {
+  optionalInteger(key: ArgKey<A, number>): number | undefined {
     return this.#integer(key);
   }
 
   /** An integer, or `null` to clear it, or `undefined` for "leave it". */
-  nullableInteger<K extends string & ArgKey<A, number | null | undefined>>(
-    key: K,
-  ): number | null | undefined {
+  nullableInteger(key: ArgKey<A, number>): number | null | undefined {
     return this.#field(key) === null ? null : this.#integer(key);
   }
 
   /** A field as it came, for a handler that checks its shape itself. */
-  raw<K extends string & ArgKey<A, unknown>>(key: K): unknown {
+  raw(key: ArgKey<A, unknown>): unknown {
     return this.#field(key);
   }
 
   /** A list of strings; absent is empty. */
-  strings<K extends string & ArgKey<A, string[] | undefined>>(
-    key: K,
-  ): string[] {
+  strings(key: ArgKey<A, string[]>): string[] {
     const value = this.#field(key);
     if (value === undefined) {
       return [];

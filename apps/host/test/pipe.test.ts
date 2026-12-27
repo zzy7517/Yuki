@@ -8,7 +8,7 @@ import { clientHello, type ServerFrame } from "@yuki/client-wire-proto";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createConnection } from "../src/pipe/connection";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
-import { type publish, publishRaw, Refusal } from "@yuki/host-core/wire";
+import { Args, type publish, publishRaw, Refusal } from "@yuki/host-core/wire";
 
 type Wire = ReturnType<typeof createWire>;
 
@@ -120,6 +120,38 @@ describe("hello", () => {
 });
 
 describe("calls", () => {
+  it("limits readers to matching fields and still checks the bytes on the wire", () => {
+    interface Fields {
+      name?: string | null;
+      count: number;
+      tags: string[];
+    }
+    const args = new Args<Fields>({
+      op: "call",
+      target: "things",
+      action: "make",
+      args: { name: null, count: "2", tags: ["a"] },
+    });
+    expectTypeOf(args).toExtend<Args>();
+    expectTypeOf<Args<Fields>["nullableString"]>()
+      .parameter(0)
+      .toEqualTypeOf<"name">();
+    expectTypeOf<Args<Fields>["integer"]>()
+      .parameter(0)
+      .toEqualTypeOf<"count">();
+    expectTypeOf<Args<Fields>["strings"]>()
+      .parameter(0)
+      .toEqualTypeOf<"tags">();
+    expectTypeOf<Args<Fields>["raw"]>()
+      .parameter(0)
+      .toEqualTypeOf<keyof Fields>();
+    expect(args.nullableString("name")).toBeNull();
+    expect(args.strings("tags")).toEqual(["a"]);
+    expect(() => args.integer("count")).toThrow(
+      "things.make: count must be an integer",
+    );
+  });
+
   it("answers a call with what its handler returns, under the call's own id", async () => {
     const peer = host((wire) => {
       wire.handle("things", "make", () => ({ result: { made: true } }));
