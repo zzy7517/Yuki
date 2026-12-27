@@ -62,6 +62,7 @@ import { TaskGlyph } from "../tasks/status";
 import { TaskTriageBadges } from "../tasks/priority-badge";
 import { PluginActionSlot } from "../../plugins";
 import { Proposal, Question } from "./approvals";
+import { questionStripMaxHeight } from "./question-card";
 
 /** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */
 type InboxCall = { ids: string[] };
@@ -616,8 +617,16 @@ export function Pending(props: {
               />
             }
           >
-            <View style={{ padding: space[12], gap: space[8] }}>
-              <Question item={entry()} />
+            <View
+              style={{
+                padding: space[12],
+                gap: space[8],
+                flexShrink: 1,
+                minHeight: 0,
+                maxHeight: questionStripMaxHeight,
+              }}
+            >
+              <Question item={entry()} docked />
               <If
                 when={
                   rows().find((item) => item.messageId === entry().id)?.taskId
@@ -627,6 +636,7 @@ export function Pending(props: {
                   label={uiText("jumpToSource")}
                   tone="ghost"
                   size={control.touch}
+                  style={{ flexShrink: 0 }}
                   onPress={() => {
                     const taskId = rows().find(
                       (item) => item.messageId === entry().id,

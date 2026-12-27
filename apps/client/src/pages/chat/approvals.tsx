@@ -19,6 +19,7 @@ import {
   focusRing,
   grow,
   Label,
+  Markdown,
   row,
   SmoothScroll,
   textFaces,
@@ -36,6 +37,17 @@ const cardHeaderHeight = 32;
 
 /** The strip above the transcript naming a question waiting off screen. */
 export const pendingStripHeight = 32;
+
+/** Compact Markdown body for `ask_user` context (`why`), keeping headings balanced under the prompt. */
+function QuestionContext(props: { text: string }): JSX.Element {
+  return (
+    <Markdown
+      value={props.text}
+      dense
+      heading={{ variant: "small", space: space[8], after: space[4] }}
+    />
+  );
+}
 
 /** All durable question surfaces use the same connection and acknowledgement rules. */
 function createInboxAnswer(item: () => InteractionView): {
@@ -136,16 +148,22 @@ export function QuestionForm(props: {
             .join(" · ")}
         </Label>
       </If>
-      <Selectable style={{ gap: props.sheet ? space[12] : space[8] }}>
-        <Label>{props.item.prompt}</Label>
+      <View style={{ gap: props.sheet === true ? space[12] : space[8] }}>
+        <Selectable>
+          <Label
+            weight={
+              props.item.context !== undefined && props.item.context !== ""
+                ? weight.medium
+                : undefined
+            }
+          >
+            {props.item.prompt}
+          </Label>
+        </Selectable>
         <If when={props.item.context}>
-          {(text) => (
-            <Label variant="small" tone="muted">
-              {text()}
-            </Label>
-          )}
+          {(text) => <QuestionContext text={text()} />}
         </If>
-      </Selectable>
+      </View>
       <View
         style={
           props.sheet
@@ -510,6 +528,8 @@ export function Question(props: {
   onConversation?: () => void;
   onSource?: () => void;
   sheet?: boolean;
+  /** Docked directly in a page column: scrolls its body while keeping header and choices visible. */
+  docked?: boolean;
   keys?: boolean;
 }) {
   const host = useHost();
@@ -539,6 +559,7 @@ export function Question(props: {
             {(request) => (
               <AskCard
                 inline={props.sheet}
+                docked={props.docked}
                 keys={props.keys}
                 ask={request().ask}
                 conversationId={request().conversationId}
@@ -562,7 +583,13 @@ export function Question(props: {
         >
           <If
             when={props.sheet}
-            else={<QuestionCard item={props.item} keys={props.keys} />}
+            else={
+              <QuestionCard
+                item={props.item}
+                docked={props.docked}
+                keys={props.keys}
+              />
+            }
           >
             <QuestionForm {...props} />
           </If>
@@ -596,8 +623,11 @@ export function Question(props: {
   );
 }
 
-function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
-  const host = useHost();
+function QuestionCard(props: {
+  item: InteractionView;
+  docked?: boolean;
+  keys?: boolean;
+}): JSX.Element {
   const type = textFaces();
   const selected = signal<string[]>([]);
   const reply = signal("");
@@ -646,88 +676,96 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
         : [...items, option],
     );
   }
+  const hasContext = (): boolean =>
+    props.item.context !== undefined && props.item.context !== "";
   return (
     <QuestionFrame
       id={props.item.id}
       testID={`question-${props.item.id}`}
+      docked={props.docked}
+      bodyTestID={`question-body-${props.item.id}`}
+      actionsTestID={`question-actions-${props.item.id}`}
+      separateActions={hasContext()}
       agentId={props.item.agentId}
+      actions={
+        <>
+          <If when={freeform()}>
+            <Field
+              label={uiText("yourAnswer")}
+              value={reply()}
+              onChange={(text) => {
+                reply.set(text);
+              }}
+              onSubmit={() => {
+                if (reply().trim()) {
+                  void answer(
+                    { kind: "freeform", text: reply().trim() },
+                    "send",
+                  );
+                }
+              }}
+              style={{
+                width: answerWidth,
+                maxWidth: "100%",
+                height: control.md,
+                ...textStyle(type("small")),
+              }}
+            />
+          </If>
+          <Each of={props.item.options}>
+            {(option) => (
+              <Choice
+                label={option()}
+                selected={selected().includes(option())}
+                disabled={
+                  unavailable() || (busy() && busyKey() !== `opt:${option()}`)
+                }
+                busy={busyKey() === `opt:${option()}`}
+                onPress={() => {
+                  choose(option());
+                }}
+              />
+            )}
+          </Each>
+          <If when={props.item.multi || freeform()}>
+            <Choice
+              label={uiText("send")}
+              disabled={
+                unavailable() ||
+                (busy() && busyKey() !== "send") ||
+                (freeform() ? !reply().trim() : selected().length === 0)
+              }
+              busy={busyKey() === "send"}
+              onPress={send}
+            />
+          </If>
+          <Choice
+            label={uiText("giveUp")}
+            quiet
+            disabled={unavailable() || (busy() && busyKey() !== "none")}
+            busy={busyKey() === "none"}
+            onPress={() => {
+              void answer({ kind: "none" }, "none");
+            }}
+          />
+        </>
+      }
     >
-      <Selectable>
-        <Label
-          style={{ paddingVertical: space[8], paddingHorizontal: space[12] }}
-        >
-          {props.item.prompt}
-        </Label>
-        <If when={props.item.context}>
-          {(text) => (
-            <Label
-              variant="small"
-              tone="muted"
-              style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
-            >
-              {text()}
-            </Label>
-          )}
-        </If>
-      </Selectable>
       <View
         style={{
-          ...row,
-          flexWrap: "wrap",
-          gap: space[4],
+          paddingVertical: space[8],
           paddingHorizontal: space[12],
-          paddingBottom: space[12],
+          gap: space[8],
         }}
       >
-        <If when={freeform()}>
-          <Field
-            label={uiText("yourAnswer")}
-            value={reply()}
-            onChange={reply.set}
-            onSubmit={() => {
-              if (reply().trim())
-                void answer({ kind: "freeform", text: reply().trim() }, "send");
-            }}
-            style={{
-              width: answerWidth,
-              maxWidth: "100%",
-              height: control.md,
-              ...textStyle(type("small")),
-            }}
-          />
+        <Selectable>
+          <Label weight={hasContext() ? weight.medium : undefined}>
+            {props.item.prompt}
+          </Label>
+        </Selectable>
+        <If when={props.item.context}>
+          {(text) => <QuestionContext text={text()} />}
         </If>
-        <Each of={props.item.options}>
-          {(option) => (
-            <Choice
-              label={option()}
-              selected={selected().includes(option())}
-              disabled={
-                unavailable() || (busy() && busyKey() !== `opt:${option()}`)
-              }
-              busy={busyKey() === `opt:${option()}`}
-              onPress={() => choose(option())}
-            />
-          )}
-        </Each>
-        <If when={props.item.multi || freeform()}>
-          <Choice
-            label={uiText("send")}
-            disabled={
-              unavailable() ||
-              (busy() && busyKey() !== "send") ||
-              (freeform() ? !reply().trim() : !selected().length)
-            }
-            busy={busyKey() === "send"}
-            onPress={send}
-          />
-        </If>
-        <Choice
-          label={uiText("giveUp")}
-          quiet
-          disabled={unavailable() || (busy() && busyKey() !== "none")}
-          busy={busyKey() === "none"}
-          onPress={() => void answer({ kind: "none" }, "none")}
-        />
       </View>
     </QuestionFrame>
   );

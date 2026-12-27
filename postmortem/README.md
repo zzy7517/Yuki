@@ -114,3 +114,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 059  | 2026-12-27 | [首次滚动前内容增高误脱离贴底，以及视口扩大后上滑无法脱离贴底](059-stick-to-bottom-pre-scroll-and-viewport-expand.md) | PR #410 (V3/V20)  |
 | 060  | 2026-12-27 | [卡片折叠偏好与浏览器配置名在首次读取完成前写入覆盖旧记录](060-preferences-hydration-write-race.md)                   | PR #410 (V18/V19) |
 | 061  | 2026-12-27 | [Worker 向 Leader 请示与汇报的系统消息在聊天流中退化为居中裸摊纯文本](061-worker-leader-system-notice-raw-dump.md)    | Task #464         |
+| 062  | 2026-12-27 | [聊天页底部提问卡正文超长时撑满并溢出视口导致选项与输入框被裁切](062-question-strip-overflow-clipping.md)             | Task #466         |

@@ -1,11 +1,12 @@
 import type { JSX } from "nsh";
 import { reduceMotion, signal, View } from "nsh";
-import { colors, focusRing, Label, row } from "../../components";
+import { colors, focusRing, Label, row, SmoothScroll } from "../../components";
 import { canHover, touchSlop } from "../../ui/pointer";
 import { motion, curve } from "../../components/motion";
 import { shownWhile } from "../../ui/pending";
 import { Spinner } from "../../ui/spinner";
 import {
+  border,
   control,
   icon,
   opacity,
@@ -17,6 +18,9 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 
 export const answerWidth = 400;
+
+/** How much of a conversation or inbox column a docked question strip may take at most. */
+export const questionStripMaxHeight = "55%";
 
 /** Share in-flight answers across the transcript, task panel and inbox of this host. */
 const submissions = new WeakMap<ReturnType<typeof useHost>, Set<string>>();
@@ -79,13 +83,9 @@ export function Choice(props: {
       style={{
         ...row,
         justifyContent: "center",
-        ...(props.showHint
-          ? {
-              minHeight: control.md,
-              maxWidth: "100%",
-              paddingVertical: space[4],
-            }
-          : { height: control.md }),
+        minHeight: control.md,
+        maxWidth: "100%",
+        paddingVertical: space[4],
         paddingHorizontal: space[12],
         borderWidth: 1,
         borderColor: props.selected
@@ -105,7 +105,7 @@ export function Choice(props: {
         tone={tone()}
         style={{
           opacity: waiting() ? 0 : 1,
-          flexShrink: props.showHint ? 1 : 0,
+          flexShrink: 1,
         }}
       >
         {props.showHint && props.hint
@@ -151,17 +151,42 @@ export function QuestionFrame(props: {
   id: string;
   testID: string;
   inline?: boolean;
+  /** Docked directly in a page column: scrolls its body while keeping header and actions visible. */
+  docked?: boolean;
+  bodyTestID?: string;
+  actions: JSX.Element;
+  actionsTestID?: string;
+  /** Adds a hairline divider above `actions` when `docked` (e.g. when rich context precedes choices). */
+  separateActions?: boolean;
   agentId: string | null;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  if (props.inline) return <View testID={props.testID}>{props.children}</View>;
-  const name = () => host.agentDisplay(props.agentId)?.name ?? uiText("agent");
+  if (props.inline === true) {
+    return (
+      <View testID={props.testID}>
+        {props.children}
+        <View
+          testID={props.actionsTestID}
+          style={{ ...row, flexWrap: "wrap", gap: space[4] }}
+        >
+          {props.actions}
+        </View>
+      </View>
+    );
+  }
+  const name = (): string =>
+    host.agentDisplay(props.agentId)?.name ?? uiText("agent");
+  const scrollBody = (): boolean => props.docked === true;
+  const separate = (): boolean =>
+    scrollBody() && props.separateActions === true;
   return (
     <View
       testID={props.testID}
       style={{
+        flexShrink: 1,
+        minHeight: 0,
         borderWidth: 1,
         borderColor: c().strong,
         // A card on the page, as the composer's box under it is (DESIGN §7, §8); its corner
@@ -180,6 +205,7 @@ export function QuestionFrame(props: {
       <View
         style={{
           ...row,
+          flexShrink: 0,
           gap: space[8],
           paddingVertical: space[4],
           paddingHorizontal: space[12],
@@ -196,7 +222,31 @@ export function QuestionFrame(props: {
         </Label>
       </View>
 
-      {props.children}
+      <If when={scrollBody()} else={props.children}>
+        <SmoothScroll
+          testID={props.bodyTestID}
+          style={{ flexShrink: 1, minHeight: 0 }}
+        >
+          <View>{props.children}</View>
+        </SmoothScroll>
+      </If>
+
+      <View
+        testID={props.actionsTestID}
+        style={{
+          ...row,
+          flexShrink: 0,
+          flexWrap: "wrap",
+          gap: space[4],
+          paddingHorizontal: space[12],
+          paddingTop: separate() ? space[8] : 0,
+          paddingBottom: space[12],
+          borderTopWidth: separate() ? border.hair : 0,
+          borderColor: c().border,
+        }}
+      >
+        {props.actions}
+      </View>
     </View>
   );
 }

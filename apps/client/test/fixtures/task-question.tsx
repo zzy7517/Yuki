@@ -57,6 +57,34 @@ const task = {
   runs: [run],
 } as unknown as BoardTaskDetail;
 
+const longMarkdownContext = [
+  "Reviewed all 18 files under `app/front/src/pages/vipAdmin/ProductManage/` and mapped every pain point:",
+  "",
+  "### Current Root Causes",
+  "1. **Missing back action**: `SKURulePage/SKUForm` has no top close button; the only return control is buried below 15+ fields.",
+  "2. **State reset on exit**: `ProductManage/index.tsx` unmounts `<Product />` when toggling `isRulePage`, resetting `activeTabKey` and scroll position.",
+  "3. **Flat product cards**: Primary tabs render 10+ `productType` cards vertically without a secondary selector.",
+  "4. **Unstructured SKU tables**: `sku` rows lack grouping, search, and `Remark` columns while hardcoding `CNY` prices.",
+  "",
+  "---",
+  "",
+  "### Proposed Plan",
+  ...Array.from(
+    { length: 24 },
+    (_, i) =>
+      `- **Step ${i + 1}**: Preserve \`ProductManage\` filter, active tab, and scroll offset across drawer open/close transitions with zero backend schema changes.`,
+  ),
+  "",
+  "FINAL_CONTEXT_MARKER: confirm rollout scope before editing.",
+].join("\n");
+
+const longOptions = [
+  "Ship recommended master-detail layout with drawer editor and grouped SKUs",
+  "Use top secondary tab pills instead of a left sidebar",
+  "Keep standalone full-page SKU rule editor with top back bar and retained state",
+  "I have other adjustments (describe in reply)",
+];
+
 const question = (status: InteractionView["status"]): InteractionView => ({
   id: "q-task",
   sessionId: "s-task",
@@ -82,9 +110,35 @@ function Fixture() {
   const native = unsupported || UrlScheme.url() === "yuki://fixture/native";
   const readOnly = UrlScheme.url() === "yuki://fixture/readonly";
   const parked = UrlScheme.url() === "yuki://fixture/parked";
+  const longContext = UrlScheme.url() === "yuki://fixture/long-context";
+  const longFreeform = UrlScheme.url() === "yuki://fixture/long-freeform";
   const currentTask = parked ? { ...task, status: "later" } : task;
   const sent = signal("");
   const prompt = "Which branch should I cut?";
+  const durableQuestion = (
+    status: InteractionView["status"],
+  ): InteractionView => {
+    const base = parked
+      ? { ...question(status), taskId: task.id, sessionId: "" }
+      : question(status);
+    if (longContext) {
+      return {
+        ...base,
+        prompt: "Please confirm the vipAdmin ProductManage redesign plan.",
+        context: longMarkdownContext,
+        options: longOptions,
+      };
+    }
+    if (longFreeform) {
+      return {
+        ...base,
+        prompt: "Describe any adjustments before I start implementing.",
+        context: longMarkdownContext,
+        options: [],
+      };
+    }
+    return base;
+  };
   const entry = {
     ...question("pending"),
     id: "ask:reply",
@@ -124,6 +178,32 @@ function Fixture() {
       },
     },
   };
+  const timelineMessages = (status: InteractionView["status"]) => {
+    if (readOnly) {
+      return [
+        {
+          ...reply,
+          status: "done",
+          text: "Created the branch.",
+          data: { taskRunId: run.id, taskReport: true },
+        },
+      ];
+    }
+    if (longContext || longFreeform) {
+      return [
+        {
+          ...reply,
+          status: "done",
+          text: "Finished inspecting all 18 files.",
+          data: { taskRunId: run.id },
+        },
+      ];
+    }
+    if (native && status === "pending") {
+      return [reply];
+    }
+    return [];
+  };
   const seed = (status: InteractionView["status"]) =>
     host.state.update((state) => ({
       ...state,
@@ -146,11 +226,7 @@ function Fixture() {
               ? status === "pending"
                 ? [entry]
                 : []
-              : [
-                  parked
-                    ? { ...question(status), taskId: task.id, sessionId: "" }
-                    : question(status),
-                ],
+              : [durableQuestion(status)],
           },
         },
         tasks: {
@@ -173,18 +249,7 @@ function Fixture() {
               projectIds: ["p-primary"],
             },
             timeline: {
-              messages: readOnly
-                ? [
-                    {
-                      ...reply,
-                      status: "done",
-                      text: "Created the branch.",
-                      data: { taskRunId: run.id, taskReport: true },
-                    },
-                  ]
-                : native && status === "pending"
-                  ? [reply]
-                  : [],
+              messages: timelineMessages(status),
               hasMore: false,
               held: [],
             },
