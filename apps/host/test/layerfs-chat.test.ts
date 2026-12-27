@@ -1,3 +1,4 @@
+import { sqlText, sqlNumber, rowOf } from "@yuki/host-core/store";
 import type {
   AgentResults,
   LayerChatResult,
@@ -15,6 +16,8 @@ const mocked = vi.hoisted(() => ({
   installDetail: undefined as string | undefined,
   checks: undefined as LayerGuide["checks"] | undefined,
   installCalls: 0,
+  nextStatus: undefined as (() => Promise<LayerStatus>) | undefined,
+  installing: undefined as (() => Promise<void>) | undefined,
 }));
 
 vi.mock("@yuki/reposcan", async (original) => ({
@@ -25,17 +28,26 @@ vi.mock("@yuki/reposcan", async (original) => ({
       system: "macOS",
       installed: mocked.status === "available" || mocked.status === "enabled",
     },
-    installDir: root + "/.layerfs/tools/local",
-    buildDir: root + "/.layerfs/build",
+    installDir: `${root}/.layerfs/tools/local`,
+    buildDir: `${root}/.layerfs/build`,
   }),
-  manageLayer: async () => mocked.status,
+  manageLayer: async () => {
+    const check = mocked.nextStatus;
+    mocked.nextStatus = undefined;
+    return check ? check() : mocked.status;
+  },
   manageLayerDetailed: async (_root: string, action: string) => {
     if (action === "install") {
       mocked.installCalls++;
-      if (mocked.installStatus === "enabled") mocked.status = "enabled";
+      await mocked.installing?.();
+      if (mocked.installStatus === "enabled") {
+        mocked.status = "enabled";
+      }
       return {
         status: mocked.installStatus,
-        ...(mocked.installDetail ? { detail: mocked.installDetail } : {}),
+        ...(mocked.installDetail !== undefined && mocked.installDetail !== ""
+          ? { detail: mocked.installDetail }
+          : {}),
       };
     }
     return { status: mocked.status };
@@ -51,6 +63,8 @@ afterEach(async () => {
   mocked.installDetail = undefined;
   mocked.checks = undefined;
   mocked.installCalls = 0;
+  mocked.nextStatus = undefined;
+  mocked.installing = undefined;
   if (closeLab) {
     await closeLab();
     closeLab = undefined;
@@ -69,16 +83,18 @@ const request = (
   });
 
 const primaryId = () =>
-  world.host.store.value<string>(
+  world.host.store.readValue(
+    sqlText,
     "SELECT id FROM machine WHERE kind='primary'",
   ) ?? "";
 
 const taskCount = () =>
-  world.host.store.value<number>("SELECT COUNT(*) FROM task");
+  world.host.store.readValue(sqlNumber, "SELECT COUNT(*) FROM task");
 
 const systemNotices = (conversationId: string) =>
   world.host.store
-    .all<{ text: string; data: string }>(
+    .readAll(
+      rowOf({ text: sqlText, data: sqlText }),
       "SELECT text, data FROM message WHERE conversation_id = ? AND kind = 'system'",
       conversationId,
     )
@@ -164,7 +180,9 @@ it("opens a temporary chat without any project, deduplicates clicks, and auto-ve
   const created = [first, second].find((r) => r.kind === "chat" && r.created);
   const reused = [first, second].find((r) => r.kind === "chat" && !r.created);
   expect(created).toBeDefined();
-  if (created?.kind !== "chat") return;
+  if (created?.kind !== "chat") {
+    return;
+  }
   expect(reused).toEqual({
     kind: "chat",
     conversationId: created.conversationId,
@@ -187,6 +205,111 @@ it("opens a temporary chat without any project, deduplicates clicks, and auto-ve
   expect(await request(here)).toEqual({ kind: "changed" });
 });
 
+it("preserves the replacement install chat when an old status check finishes late", async () => {
+  const checking = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let calls = 0;
+  const runtime = runtimeOf("claude", (turn) => {
+    if (++calls === 1) {
+      mocked.nextStatus = async () => {
+        checking.resolve();
+        await resume.promise;
+        return "enabled";
+      };
+    } else {
+      mocked.status = "available";
+      mocked.installStatus = "verifyFailed";
+    }
+    turn.say("Inspect now");
+  });
+  world = await World.start({ runtimes: registryOf(runtime) });
+  await world.agent("Ada");
+  const here = primaryId();
+  try {
+    const first = await request(here);
+    if (first.kind !== "chat") {
+      throw new Error("Expected an install chat");
+    }
+    await checking.promise;
+    await world.call("conversations", "update", {
+      conversationId: first.conversationId,
+      archived: true,
+    });
+    const replacement = await request(here);
+    if (replacement.kind !== "chat") {
+      throw new Error("Expected a replacement");
+    }
+    await until(() => calls === 2, "second install reply");
+    resume.resolve();
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    mocked.status = "noPackage";
+    expect(await request(here)).toEqual({ ...replacement, created: false });
+    expect(systemNotices(first.conversationId)).toEqual([]);
+    await until(() => mocked.installCalls === 1, "replacement verification");
+    expect(
+      systemNotices(replacement.conversationId).some(
+        (row) => row.data.event === "layerfs_verify_failed",
+      ),
+    ).toBe(true);
+  } finally {
+    resume.resolve();
+  }
+});
+
+it("does not post a late mount verification notice to an archived chat", async () => {
+  const verifying = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  mocked.installing = async () => {
+    verifying.resolve();
+    await resume.promise;
+  };
+  world = await World.start({
+    runtimes: registryOf(
+      runtimeOf("claude", (turn) => {
+        mocked.status = "available";
+        turn.say("Inspect now");
+      }),
+    ),
+  });
+  await world.agent("Ada");
+  try {
+    const opened = await request(primaryId());
+    if (opened.kind !== "chat") {
+      throw new Error("Expected an install chat");
+    }
+    await verifying.promise;
+    await world.call("conversations", "update", {
+      conversationId: opened.conversationId,
+      archived: true,
+    });
+    resume.resolve();
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    expect(systemNotices(opened.conversationId)).toEqual([]);
+  } finally {
+    resume.resolve();
+  }
+});
+
+it("retries a failed install prompt instead of reusing an empty chat", async () => {
+  world = await World.start({
+    runtimes: registryOf(runtimeOf("claude", WAITING)),
+  });
+  await world.agent("Ada");
+  const send = vi
+    .spyOn(world.host.product.engine, "send")
+    .mockRejectedValueOnce(new Error("prompt refused"));
+  await expect(request(primaryId())).rejects.toThrow("prompt refused");
+  expect(await request(primaryId())).toMatchObject({
+    kind: "chat",
+    created: true,
+  });
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 it("posts concrete mount verification failure details into the install chat", async () => {
   mocked.installStatus = "verifyFailed";
   mocked.installDetail = "mount.fuse3: permission denied on /dev/fuse";
@@ -199,7 +322,9 @@ it("posts concrete mount verification failure details into the install chat", as
 
   const opened = await request(primaryId(), { locale: "en" });
   expect(opened.kind).toBe("chat");
-  if (opened.kind !== "chat") return;
+  if (opened.kind !== "chat") {
+    return;
+  }
 
   let failureNotice:
     | { text: string; data: Record<string, unknown> }
@@ -269,7 +394,7 @@ it("supports online SSH machines with an SSH agent and rejects agents on the wro
   } else {
     expect(result).toEqual({ kind: "changed" });
   }
-}, 30000);
+}, 30_000);
 
 it("waits quietly without posting notices when the agent replies before installation finishes", async () => {
   const runtime = runtimeOf("claude", WAITING);

@@ -1,3 +1,5 @@
+import { sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { it, expect, vi } from "vitest";
 import { join } from "node:path";
 import {
@@ -9,7 +11,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { layerArchive } from "../../../packages/reposcan/test/fixtures/layerfs-package";
-import { sendLayerPackage } from "../src/ssh/deploy";
+import { sendLayerPackage } from "../src/ssh/transfer";
 import { usual, yard } from "./sshyard";
 import { until } from "./world";
 
@@ -22,9 +24,12 @@ it.skipIf(process.platform === "win32")(
       const { host } = await lab.lab();
       const remote = { machineId: host.machineId };
       const local = {
-        machineId: world.host.store.value<string>(
-          "SELECT id FROM machine WHERE kind = 'primary'",
-        )!,
+        machineId: expectPresent(
+          world.host.store.readValue(
+            sqlText,
+            "SELECT id FROM machine WHERE kind = 'primary'",
+          ),
+        ),
       };
       expect(await world.call("layerfs", "status", remote)).toBe("offline");
       expect(await world.call("layerfs", "guide", remote)).toEqual({
@@ -83,7 +88,7 @@ it.skipIf(process.platform === "win32")(
       await until(
         () => lab.connection(host.id)?.program?.status === "running",
         "the SSH daemon",
-        30000,
+        30_000,
       );
       expect(
         world.host.ssh.requireProgram(host.machineId).hello.capabilities,
@@ -97,11 +102,11 @@ it.skipIf(process.platform === "win32")(
       expect(await world.call("layerfs", "guide", remote)).toMatchObject({
         status: await world.call("layerfs", "status", remote),
       });
-      const bytes = Buffer.alloc(333333, 0x7f);
+      const bytes = Buffer.alloc(333_333, 0x7f);
       const digest = createHash("sha256").update(bytes).digest("hex");
-      const name = digest + ".tar.gz";
+      const name = `${digest}.tar.gz`;
       writeFileSync(join(world.dataDir, name), bytes);
-      const link = world.host.ssh.linkOf(host.machineId)!;
+      const link = expectPresent(world.host.ssh.linkOf(host.machineId));
       await expect(
         sendLayerPackage(link, world.dataDir, "../bad"),
       ).rejects.toThrow();
@@ -128,7 +133,7 @@ it.skipIf(process.platform === "win32")(
       // Hold the remote preflight across a disconnect. No second request may
       // install on a replacement connection, even with an available archive.
       const program = world.host.ssh.requireProgram(host.machineId);
-      const target = program.hello.platform + "-" + program.hello.arch;
+      const target = `${program.hello.platform}-${program.hello.arch}`;
       vi.stubEnv("YUKI_LAYERFS_PACKAGES", world.dataDir);
       writeFileSync(
         join(world.dataDir, "packages.json"),
@@ -169,7 +174,7 @@ it.skipIf(process.platform === "win32")(
       await lab.close();
     }
   },
-  60000,
+  60_000,
 );
 
 // Requires a machine that passes the real platform, disk and FUSE checks.
@@ -185,9 +190,9 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_SSH !== "1")(
       const remote = { machineId: host.machineId };
       const bytes = layerArchive(world.dataDir);
       const sha256 = createHash("sha256").update(bytes).digest("hex");
-      const key = process.platform + "-" + process.arch;
+      const key = `${process.platform}-${process.arch}`;
       vi.stubEnv("YUKI_LAYERFS_PACKAGES", world.dataDir);
-      writeFileSync(join(world.dataDir, sha256 + ".tar.gz"), bytes);
+      writeFileSync(join(world.dataDir, `${sha256}.tar.gz`), bytes);
       writeFileSync(
         join(world.dataDir, "packages.json"),
         JSON.stringify({ [key]: { url: "", sha256 } }),
@@ -196,7 +201,7 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_SSH !== "1")(
       await until(
         () => world.host.ssh.online(host.machineId),
         "SSH daemon",
-        30000,
+        30_000,
       );
       expect(await world.call("layerfs", "guide", remote)).toMatchObject({
         status: "installable",
@@ -220,5 +225,5 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_SSH !== "1")(
       await lab.close();
     }
   },
-  60000,
+  60_000,
 );
