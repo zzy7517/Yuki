@@ -44,6 +44,9 @@ import { emptyStyle } from "./section";
 /** The draft timeout's minutes field. */
 const minutesWidth = 72;
 
+const actionLabel = (action: TaskDraftTimeout["action"]): string =>
+  uiText(action === "accept" ? "draftTimeoutAccept" : "draftTimeoutDiscard");
+
 export function TaskSettings(
   props: {
     scope?: ReturnType<typeof useSettingsOverview>["scope"];
@@ -86,12 +89,14 @@ export function TaskSettings(
     host
       .list<MachineView>("machines")
       .filter((machine) => machine.status !== "pending");
-  const selectedMachine = computed(() =>
-    props.scope && props.scope.editId() !== ""
-      ? props.scope.target()
-      : (machines().find((machine) => machine.kind === "primary") ??
-        machines()[0]),
-  );
+  const selectedMachine = computed(() => {
+    const { scope } = props;
+    if (scope && (scope.editId() ?? "") !== "") {
+      return scope.target();
+    }
+    const choices = machines();
+    return choices.find((machine) => machine.kind === "primary") ?? choices[0];
+  });
   const taskHostScope = props.scope
     ? { ...props.scope, target: selectedMachine }
     : undefined;
@@ -218,8 +223,6 @@ export function TaskSettings(
       await saveTimeout({ minutes: value });
     }
   }
-  const actionLabel = (action: TaskDraftTimeout["action"]): string =>
-    uiText(action === "accept" ? "draftTimeoutAccept" : "draftTimeoutDiscard");
   const minutesStyle = () => ({
     ...settingFieldStyle(minutesWidth, minutesInvalid()),
     // On a phone the field gives the unit its room at the row's end.

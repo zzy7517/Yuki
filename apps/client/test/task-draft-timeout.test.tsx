@@ -159,6 +159,8 @@ test("dispatch options support named agents and installed runtimes per host via 
   // 3. Switch host to Dev Linux: MacBook's options do not bleed, and only Dev Linux's Bob is offered.
   await app.press("role:tab[Dev Linux]");
   await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
+  expect(app.accessibility("role:tab[Dev Linux]")?.selected).toBe(true);
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(false);
   expect(
     app.texts().filter((text) => text === "Hidden until you add an option"),
   ).toHaveLength(4);
@@ -180,6 +182,8 @@ test("dispatch options support named agents and installed runtimes per host via 
   await app.waitUntil(() => !app.texts().includes("Ada"));
   await app.press("label:Remove option");
   await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
+  expect(app.accessibility("role:tab[Dev Linux]")?.selected).toBe(false);
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
 });
 
 test("removing the chosen task host never redirects dispatch or review to the local host", async () => {
