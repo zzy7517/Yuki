@@ -28,6 +28,7 @@
  */
 import type {
   MachinePlaceOp,
+  MachinePlaceResults,
   MachinePlaceReply,
   MachineResourcesView,
   MachineView,
@@ -74,6 +75,7 @@ import {
   type WorktreeMethod,
 } from "@yuki/remote-protocol";
 import { isRecord } from "@yuki/json";
+import { isPlaceRef, placeResult } from "../place-result";
 import { DEPS_INSTALL_TIMEOUT_MS } from "@yuki/reposcan";
 import {
   closeSync,
@@ -718,11 +720,7 @@ export class SshHosts {
       const made = await this.serve(machineId, { op: "mkdir", parent, name });
       if (made.ok) {
         const { value } = made;
-        if (
-          !isRecord(value) ||
-          typeof value.path !== "string" ||
-          typeof value.display !== "string"
-        ) {
+        if (!isPlaceRef(value)) {
           throw new SshRefused(UNREADABLE, false);
         }
         return { path: value.path, display: value.display };
@@ -854,11 +852,17 @@ export class SshHosts {
    * machine answers is the machine's own, as the contracts have it (`places.ts` adds what is the
    * host's).
    */
-  async place(machineId: string, operation: MachinePlaceOp): Promise<unknown> {
+  async place<Op extends MachinePlaceOp>(
+    machineId: string,
+    operation: Op,
+  ): Promise<MachinePlaceResults[Op["op"]]> {
     const record = this.requireMachine(machineId);
     const program = this.#joined(record);
     if (program !== null) {
-      return this.#place(program, operation);
+      return placeResult<Op["op"]>(
+        operation.op,
+        await this.#place(program, operation),
+      );
     }
     const result = await walkShellPlace(operation, {
       facts: () => this.facts(record),
@@ -868,7 +872,7 @@ export class SshHosts {
         throw this.#noProgram(record);
       },
     });
-    return result;
+    return placeResult<Op["op"]>(operation.op, result);
   }
 
   /** A machine's answer of its own (`ok: false` being its failure), turned into the refusal this machine's would throw. */
@@ -1767,7 +1771,7 @@ export class SshHosts {
     return this.place(machineId, {
       op: "resolve",
       path: raw,
-    }) as Promise<PlaceResolved>;
+    });
   }
 
   /** One level of a directory on the host, its home when none is named: `place` of a `list` op. */
@@ -1780,7 +1784,7 @@ export class SshHosts {
       op: "list",
       ...(raw === undefined ? {} : { path: raw }),
       files,
-    }) as Promise<PlaceListing>;
+    });
   }
 
   /**

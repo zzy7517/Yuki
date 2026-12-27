@@ -21,11 +21,45 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Places as MachinePlaces } from "@yuki/places";
 import { section, until } from "./client";
 import { CLAUDE, World, registryOf, refused } from "./world";
 
 describe("places", () => {
+  it("rejects mismatched results before using a machine path or its entries", async () => {
+    const world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const serve = vi.spyOn(MachinePlaces.prototype, "serve");
+    try {
+      const ref = { path: world.dataDir, display: "~" };
+      serve.mockResolvedValueOnce({ ok: true, value: ref });
+      await refused(
+        world.call("places", "resolve", { path: ref.path }),
+        "other",
+      );
+      serve.mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...ref,
+          parent: null,
+          crumbs: [],
+          drives: [],
+          truncated: false,
+          entries: [
+            { ...ref, name: "bad", git: "no", hidden: false, projectId: null },
+          ],
+        },
+      });
+      await refused(world.call("places", "list", { path: ref.path }), "other");
+      await expect(
+        world.call("places", "resolve", { path: ref.path }),
+      ).resolves.toMatchObject({ directory: true, exists: true });
+    } finally {
+      serve.mockRestore();
+      await world.stop();
+    }
+  });
+
   it("lists, searches and makes directories on this machine, and says which are projects", async () => {
     const world = await World.start({ runtimes: registryOf(CLAUDE) });
     try {

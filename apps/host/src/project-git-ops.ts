@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   DiscoveredCheckoutView,
-  PlaceCapabilities,
   ProjectView,
   RustAccelerationMode,
 } from "@yuki/client-contracts";
@@ -471,7 +470,7 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
 
         const scanRoots = new Set<string>();
         const caps = await machine
-          .place<Omit<PlaceCapabilities, "cloneParent">>({ op: "capabilities" })
+          .place({ op: "capabilities" })
           .catch(() => undefined);
         const home = caps?.home ?? rules.home;
         if (home) {

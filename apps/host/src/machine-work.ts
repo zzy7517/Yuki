@@ -36,7 +36,11 @@ import {
   type WorkspaceStatusReply,
   type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
-import type { MachinePlaceOp, NestedScan } from "@yuki/client-contracts";
+import type {
+  MachinePlaceOp,
+  MachinePlaceResults,
+  NestedScan,
+} from "@yuki/client-contracts";
 import type { PathRules } from "@yuki/places";
 
 import {
@@ -118,7 +122,9 @@ export interface Machine extends ArtifactWorkspace {
    * One of its place ops (`MachinePlaceOp`), answered there: this machine's own answer, or a
    * host's by its remote program (`places.ts`). What failed is thrown as `Places` throws it.
    */
-  place<T>(op: MachinePlaceOp): Promise<T>;
+  place<Op extends MachinePlaceOp>(
+    op: Op,
+  ): Promise<MachinePlaceResults[Op["op"]]>;
   /** Git run on the machine, as `@yuki/reposcan` asks a machine's own git. */
   git: AskGit;
   /** Take a path away with everything in it: what a rule that failed made, and nothing else. A path that is not there is nothing to say. */

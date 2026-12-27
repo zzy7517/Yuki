@@ -20,6 +20,8 @@
 
 [运行时错误](../../packages/remote-protocol/src/runtime-errors.ts)在独立入口配对编码和解码，转发帧的程序无需加载 OAR。主机只在必要字段有效时恢复对应的运行时错误。缺少会话 ID 等异常报文保留错误消息，避免误触发会话恢复。见[协议回放测试](../../apps/host/test/ssh-replay.test.ts)。
 
+[目录操作](../../apps/host/src/places.ts)按机器实际返回的操作区分路径、目录项、搜索结果、仓库和克隆进度。[结果校验](../../apps/host/src/place-result.ts)允许附加字段，拒绝缺少必要字段或类型不符的结果。无守护进程的 shell 目录回退也遵循同一约定，见[目录测试](../../apps/host/test/places.test.ts)和 [SSH 联测](../../apps/host/test/ssh.test.ts)。
+
 [守护进程入口](../../apps/remote/src/daemon/daemon.ts)组装[机器服务](../../apps/remote/src/daemon/daemon-services.ts)和[资源监控](../../apps/remote/src/daemon/daemon-monitor.ts)。[请求分派](../../apps/remote/src/daemon/daemon-rpc.ts)从实际方法名生成能力列表。[连接管理](../../apps/remote/src/daemon/daemon-listener.ts)拒绝未知方法，断开时释放这条连接的计划保护和目录扫描。[记录发送](../../apps/remote/src/daemon/session-delivery.ts)按客户端确认进度处理回放和控制答复。[RPC 适配器](../../apps/remote/src/daemon/rpc.ts)按方法检查参数和返回类型，具体处理器仍校验来自连接的数据。
 
 - [会话请求](../../apps/remote/src/daemon/session-rpc.ts)处理接回、控制、重复操作、缺口和成员查询。开启、接回和控制的响应仍须等对应记录发送后才能写出。

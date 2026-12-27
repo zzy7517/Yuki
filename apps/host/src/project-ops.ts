@@ -1,9 +1,4 @@
-import {
-  type PlaceListing,
-  type PlaceRef,
-  type PlaceResolved,
-  type ProjectView,
-} from "@yuki/client-contracts";
+import { type PlaceListing, type ProjectView } from "@yuki/client-contracts";
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
 import { type HostSchedules } from "./schedules";
 import { PlaceError } from "@yuki/places";
@@ -107,7 +102,7 @@ async function freshProject(
   if (!folderNameOk(name, rules)) {
     throw new Refusal("name_invalid", NAME_INVALID, { name });
   }
-  const parent = await machine.place<PlaceResolved>({
+  const parent = await machine.place({
     op: "resolve",
     path: input.parent,
   });
@@ -126,7 +121,7 @@ async function freshProject(
   if (known !== undefined) {
     return { record: known, existed: true };
   }
-  const there = await machine.place<PlaceResolved>({
+  const there = await machine.place({
     op: "resolve",
     path: target,
   });
@@ -140,7 +135,7 @@ async function freshProject(
     let entries: PlaceListing["entries"];
     try {
       entries = (
-        await machine.place<PlaceListing>({
+        await machine.place({
           op: "list",
           path: target,
           files: true,
@@ -163,7 +158,7 @@ async function freshProject(
     }
   } else {
     try {
-      await machine.place<PlaceRef>({
+      await machine.place({
         op: "mkdir",
         parent: parent.path,
         name,
