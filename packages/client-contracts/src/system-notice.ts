@@ -21,7 +21,100 @@ export type SystemNotice =
   | { kind: "layerEnabled"; machine: string }
   | { kind: "layerVerifyFailed"; machine: string; detail: string | null }
   | { kind: "interruptedTurnContinuation" }
+  | {
+      kind: "workerUpdate";
+      updateKind: "question" | "report" | "mixed";
+      taskNumber: number | null;
+      title: string | null;
+      count: number;
+      taskNumbers: number[];
+      body: string;
+    }
   | { kind: "text"; text: string };
+
+const WORKER_HEADER_LINE_RE =
+  /^\[Worker #(\d+)(?:\s+\([^)]+\))?(?:\s+"(.+)")?\s+(?:question|report)\s+—\s+not a user instruction\]$/gmu;
+const BATCH_HEADER_LINE_RE =
+  /^\[Batched Worker [^\n]+ — not a user instruction\]\r?\n*/u;
+const WORKER_FOOTER_LINE_RE =
+  /(?:\r?\n){1,2}\((?:Reply to this Worker using comment_task #\d+\.|Use get_task #\d+ for full details, or comment_task #\d+ to reply to this Worker\.)\)(?=$|\r?\n\r?\n---)/gu;
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
+
+function parseWorkerUpdate(
+  event: "worker_question" | "worker_report" | "worker_batch",
+  data: Record<string, unknown>,
+  text: string,
+): Extract<SystemNotice, { kind: "workerUpdate" }> {
+  let updateKind: "question" | "report" | "mixed" = "mixed";
+  if (event === "worker_question") {
+    updateKind = "question";
+  } else if (event === "worker_report") {
+    updateKind = "report";
+  }
+  const batched =
+    data.batched === true ||
+    event === "worker_batch" ||
+    BATCH_HEADER_LINE_RE.test(text.trimStart());
+  let taskNumber = positiveInt(data.taskNumber);
+  let title: string | null = null;
+  const seenNumbers: number[] = [];
+
+  const body = text
+    .trim()
+    .replace(BATCH_HEADER_LINE_RE, "")
+    .replace(
+      WORKER_HEADER_LINE_RE,
+      (_match, rawNum: string, rawTitle?: string) => {
+        const num = Number(rawNum);
+        if (Number.isInteger(num) && num > 0) {
+          seenNumbers.push(num);
+          taskNumber ??= num;
+        }
+        const trimmedTitle = rawTitle?.trim() ?? "";
+        const parsedTitle = trimmedTitle === "" ? null : trimmedTitle;
+        if (!batched && title === null) {
+          title = parsedTitle;
+          return "";
+        }
+        return parsedTitle !== null
+          ? `**#${rawNum} · ${parsedTitle}**\n`
+          : `**#${rawNum}**\n`;
+      },
+    )
+    .replace(WORKER_FOOTER_LINE_RE, "")
+    .trim();
+
+  const rawNumbers = Array.isArray(data.taskNumbers)
+    ? data.taskNumbers
+        .map(positiveInt)
+        .filter((num): num is number => num !== null)
+    : [];
+  let fallbackNumbers: number[] = [];
+  if (rawNumbers.length > 0) {
+    fallbackNumbers = rawNumbers;
+  } else if (seenNumbers.length > 0) {
+    fallbackNumbers = seenNumbers;
+  } else if (taskNumber !== null) {
+    fallbackNumbers = [taskNumber];
+  }
+  const taskNumbers = [...new Set(fallbackNumbers)];
+  const count = positiveInt(data.count) ?? Math.max(taskNumbers.length, 1);
+
+  return {
+    kind: "workerUpdate",
+    updateKind,
+    taskNumber: batched ? null : taskNumber,
+    title: batched ? null : title,
+    count: batched ? Math.max(count, 2) : 1,
+    taskNumbers,
+    body,
+  };
+}
 
 export function systemNoticeOf(
   message: Pick<MessageView, "data" | "text">,
@@ -76,5 +169,12 @@ export function systemNoticeOf(
     };
   if (event === "interrupted_turn_continuation")
     return { kind: "interruptedTurnContinuation" };
+  if (
+    event === "worker_question" ||
+    event === "worker_report" ||
+    event === "worker_batch"
+  ) {
+    return parseWorkerUpdate(event, message.data, message.text);
+  }
   return { kind: "text", text: message.text };
 }

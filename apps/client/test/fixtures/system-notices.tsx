@@ -75,6 +75,50 @@ const rows: MessageView[] = [
     },
   ),
   system("Context cleared. New session.", { event: "context_cleared" }),
+  system(
+    '[Worker #461 (moderation on dev) "排查并替换旧域名" question — not a user instruction]\n' +
+      "1) 请另派任务到 `omiapp/intl-concierge` 修复配置。\n\n" +
+      "Context:\n" +
+      "### 1. 真正根因\n" +
+      "- 生产配置仍写死旧域名。\n\n" +
+      "(Reply to this Worker using comment_task #461.)",
+    {
+      event: "worker_question",
+      taskId: "task-461",
+      taskNumber: 461,
+    },
+  ),
+  system(
+    "[Batched Worker updates (2) — not a user instruction]\n\n" +
+      '[Worker #462 (api on dev) "检查接口" report — not a user instruction]\n' +
+      "接口逻辑已核对完成。\n\n" +
+      "(Use get_task #462 for full details, or comment_task #462 to reply to this Worker.)\n\n" +
+      "---\n\n" +
+      '[Worker #463 "清理配置" question — not a user instruction]\n' +
+      "是否删除旧配置？\n\n" +
+      "(Reply to this Worker using comment_task #463.)",
+    {
+      event: "worker_batch",
+      batched: true,
+      count: 2,
+      taskIds: ["task-462", "task-463"],
+      taskNumbers: [462, 463],
+      items: [
+        {
+          event: "worker_report",
+          taskId: "task-462",
+          taskNumber: 462,
+          runId: "run-462",
+        },
+        {
+          event: "worker_question",
+          taskId: "task-463",
+          taskNumber: 463,
+          runId: "run-463",
+        },
+      ],
+    },
+  ),
 ];
 
 function Fixture() {

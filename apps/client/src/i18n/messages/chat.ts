@@ -719,6 +719,22 @@ export const chatMessages = {
     "Continued interrupted turn automatically",
     "已自动续跑被中断的回合",
   ],
+  systemWorkerQuestion: ["Task #{{number}} question", "任务 #{{number}} 请示"],
+  systemWorkerQuestionGeneric: ["Worker question", "任务请示"],
+  systemWorkerReport: ["Task #{{number}} report", "任务 #{{number}} 汇报"],
+  systemWorkerReportGeneric: ["Worker report", "任务汇报"],
+  systemWorkerQuestionsBatched: [
+    "{{count}} task questions",
+    "{{count}} 条任务请示",
+  ],
+  systemWorkerReportsBatched: [
+    "{{count}} task reports",
+    "{{count}} 条任务汇报",
+  ],
+  systemWorkerUpdatesBatched: [
+    "{{count}} task updates",
+    "{{count}} 条任务更新",
+  ],
   captainDispatchedTo: ["assigned to {{name}}", "指派给 {{name}}"],
   composerStopReply: ["Stop reply", "停止回复"],
   composerStopReplyShortcut: ["Stop reply (Esc)", "停止回复 (Esc)"],
