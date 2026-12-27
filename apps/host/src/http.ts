@@ -153,9 +153,17 @@ const INLINE_ARTIFACT_IMAGE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /** A name a browser can save as: ASCII where it can, the whole of it when it cannot. */
+function decodedPath(url: URL): string | null {
+  try {
+    return decodeURIComponent(url.pathname.replace(/^\/+/u, ""));
+  } catch {
+    return null;
+  }
+}
+
 function disposition(name: string): string {
   const ascii = name
-    .replaceAll(/[^\x20-\x7e]/gu, "_")
+    .replaceAll(/[^\u0020-\u007E]/gu, "_")
     .replaceAll(/["\\]/gu, "_");
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
@@ -230,10 +238,32 @@ export function createSite(options: {
       : answer(plain, type, request, { immutable });
   }
 
-  return async (request) => {
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return undefined;
+  async function staticAsset(
+    directory: string,
+    request: Request,
+    url: URL,
+  ): Promise<Response | undefined> {
+    const relative = decodedPath(url);
+    if (relative === null) {
+      return new Response("not found", { status: 404 });
     }
+    const target = under(directory, relative === "" ? "index.html" : relative);
+    if (target === undefined) {
+      return new Response("forbidden", { status: 403 });
+    }
+    const found = await serve(target, request, NAMED_BY_CONTENT.test(relative));
+    // The page is served at every path of the app: what is not a file is a route of it. It is the
+    // page, asked about every time, whatever the route is named.
+    if (found !== undefined) {
+      return found;
+    }
+    if (relative === "" || extname(relative) !== "") {
+      return new Response("not found", { status: 404 });
+    }
+    return serve(resolve(directory, "index.html"), request, false);
+  }
+
+  async function read(request: Request): Promise<Response | undefined> {
     const url = new URL(request.url);
     // Always answered, token or not (see `access.ts`): a process manager asks this.
     if (url.pathname === "/up") {
@@ -470,29 +500,14 @@ export function createSite(options: {
             headers: { "cache-control": "no-store" },
           });
     }
-    if (root === undefined) {
-      return undefined;
-    }
+    return root === undefined ? undefined : staticAsset(root, request, url);
+  }
 
-    let relative: string;
-    try {
-      relative = decodeURIComponent(url.pathname.replace(/^\/+/u, ""));
-    } catch {
-      return new Response("not found", { status: 404 });
-    }
-    const target = under(root, relative === "" ? "index.html" : relative);
-    if (target === undefined) {
-      return new Response("forbidden", { status: 403 });
-    }
-    const found = await serve(target, request, NAMED_BY_CONTENT.test(relative));
-    // The page is served at every path of the app: what is not a file is a route of it. It is the
-    // page, asked about every time, whatever the route is named.
-    if (found !== undefined) {
-      return found;
-    }
-    if (relative === "" || extname(relative) !== "") {
-      return new Response("not found", { status: 404 });
-    }
-    return serve(resolve(root, "index.html"), request, false);
+  return async (request) => {
+    const response =
+      request.method === "GET" || request.method === "HEAD"
+        ? await read(request)
+        : undefined;
+    return response;
   };
 }

@@ -187,8 +187,8 @@ export function createConnection(
     const requestId = frame.requestId;
     try {
       const outcome = await deps.wire.dispatch(frame, {
-        reply: (frame) => {
-          send(frame);
+        reply: (incomingFrame) => {
+          send(incomingFrame);
         },
         socketId: socket.id,
       });

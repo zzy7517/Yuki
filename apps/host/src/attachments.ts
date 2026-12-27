@@ -680,7 +680,12 @@ export class Attachments {
     machineId: string | null | undefined,
   ): Promise<{ path: string } | { why: string } | undefined> {
     const send = this.#send;
-    if (send === undefined || machineId == null || machineId === "") {
+    if (
+      send === undefined ||
+      machineId === undefined ||
+      machineId === null ||
+      machineId === ""
+    ) {
       return undefined;
     }
     let bytes: Buffer;
@@ -723,7 +728,8 @@ export class Attachments {
     const dir = join(this.#dir, ownerDir(owner));
     await rm(this.pathOf(owner, id, name), { force: true });
     try {
-      if ((await readdir(dir)).length > 0) {
+      const entries = await readdir(dir);
+      if (entries.length > 0) {
         return;
       }
     } catch {
@@ -798,7 +804,8 @@ export class Attachments {
         }
       }
       try {
-        if ((await readdir(dir)).length === 0) {
+        const entries = await readdir(dir);
+        if (entries.length === 0) {
           await rm(dir, { recursive: true, force: true });
         }
       } catch {

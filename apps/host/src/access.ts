@@ -177,6 +177,46 @@ export function createAccess(options: AccessOptions): Access {
     }
   }
 
+  function tokenResponse(
+    request: Request,
+    url: URL,
+    credentials: NonNullable<typeof gate>,
+  ): Response | undefined {
+    // `/?token=…`: trade the token for the cookie and leave a URL without it behind. A socket
+    // cannot follow a redirect, so this is for pages.
+    const offered = url.searchParams.get("token");
+    if (offered !== null && url.pathname !== "/ws") {
+      if (!matches(offered, credentials.token)) {
+        return refuse(401, "unauthorized");
+      }
+      url.searchParams.delete("token");
+      const secure = askedFor(request).origin.startsWith("https:");
+      return new Response(null, {
+        status: 303,
+        headers: {
+          // One leading slash: `//host` would be a redirect to another site.
+          location: `/${url.pathname.replace(/^\/+/u, "")}${url.search}`,
+          "set-cookie": `${secure ? SECURE_COOKIE : COOKIE}=${credentials.cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${secure ? "; Secure" : ""}`,
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    const bearer = request.headers
+      .get("authorization")
+      ?.replace(/^Bearer\s+/iu, "");
+    const accepted =
+      matches(bearer, credentials.token) ||
+      matches(cookieOf(request, COOKIE), credentials.cookieDigest) ||
+      matches(cookieOf(request, SECURE_COOKIE), credentials.cookieDigest);
+    return accepted
+      ? undefined
+      : refuse(
+          401,
+          "unauthorized: open /?token=<token> once, or send Authorization: Bearer <token>",
+        );
+  }
+
   return {
     tokenFile,
     token,
@@ -186,54 +226,14 @@ export function createAccess(options: AccessOptions): Access {
     },
     authorize(request) {
       const url = new URL(request.url);
-      if (url.pathname === "/up") {
-        return undefined;
-      }
-      // The browser fetches the install manifest without the session cookie.
-      if (url.pathname === "/manifest.webmanifest") {
-        return undefined;
-      }
+      const manifest = url.pathname === "/manifest.webmanifest";
       if (url.pathname === "/ws" && !originAllowed(request)) {
         return refuse(403, "origin not allowed");
       }
-      if (gate === undefined) {
-        return undefined;
-      }
-
-      // `/?token=…`: trade the token for the cookie and leave a URL without it behind. A socket
-      // cannot follow a redirect, so this is for pages.
-      const offered = url.searchParams.get("token");
-      if (offered !== null && url.pathname !== "/ws") {
-        if (!matches(offered, gate.token)) {
-          return refuse(401, "unauthorized");
-        }
-        url.searchParams.delete("token");
-        const secure = askedFor(request).origin.startsWith("https:");
-        return new Response(null, {
-          status: 303,
-          headers: {
-            // One leading slash: `//host` would be a redirect to another site.
-            location: `/${url.pathname.replace(/^\/+/u, "")}${url.search}`,
-            "set-cookie": `${secure ? SECURE_COOKIE : COOKIE}=${gate.cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${secure ? "; Secure" : ""}`,
-            "cache-control": "no-store",
-          },
-        });
-      }
-
-      const bearer = request.headers
-        .get("authorization")
-        ?.replace(/^Bearer\s+/iu, "");
-      if (
-        matches(bearer, gate.token) ||
-        matches(cookieOf(request, COOKIE), gate.cookieDigest) ||
-        matches(cookieOf(request, SECURE_COOKIE), gate.cookieDigest)
-      ) {
-        return undefined;
-      }
-      return refuse(
-        401,
-        "unauthorized: open /?token=<token> once, or send Authorization: Bearer <token>",
-      );
+      // Both the health probe and the install manifest are requested without a cookie.
+      return gate === undefined || url.pathname === "/up" || manifest
+        ? undefined
+        : tokenResponse(request, url, gate);
     },
   };
 }

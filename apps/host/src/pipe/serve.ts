@@ -23,6 +23,14 @@ import {
 /** One frame a client sends is at most this; a bigger one closes the socket. */
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
 interface ServeOptions {
   port: number;
   /** The interface to listen on. Defaults to loopback: the pipe runs commands and reads files. */
@@ -250,11 +258,7 @@ export function servePipe(
             socket.close(1001);
           }
           sockets.close();
-          await new Promise<void>((done) => {
-            server.close(() => {
-              done();
-            });
-          });
+          await closeServer(server);
         },
       });
     });

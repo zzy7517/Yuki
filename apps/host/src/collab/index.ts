@@ -86,9 +86,15 @@ export class AgentCollaboration {
 
   /** Start the turn that answers a request just made. Nothing is waited for, and nothing of it is left to reject unhandled. */
   ask(request: AgentRequest): void {
-    void this.#run(request.id).catch((error: unknown) => {
-      this.deps.warn(`[collab] request ${request.id}: ${messageOf(error)}`);
-    });
+    void this.#answer(request.id);
+  }
+
+  async #answer(id: string): Promise<void> {
+    try {
+      await this.#run(id);
+    } catch (error) {
+      this.deps.warn(`[collab] request ${id}: ${messageOf(error)}`);
+    }
   }
 
   /**

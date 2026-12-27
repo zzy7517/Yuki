@@ -132,8 +132,8 @@ export function collaborationTools(
     const matches = deps.agents
       .list()
       .filter((one) => one.name.toLowerCase() === lower);
-    if (matches.length === 1) {
-      return matches[0]!;
+    if (matches.length === 1 && matches[0] !== undefined) {
+      return matches[0];
     }
     if (matches.length > 1) {
       throw new Refusal(
@@ -168,8 +168,8 @@ export function collaborationTools(
         ? one.checkouts.some((c) => c.directory.path === trimmed)
         : one.primary?.path === trimmed,
     );
-    if (byPath.length === 1) {
-      return byPath[0]!;
+    if (byPath.length === 1 && byPath[0] !== undefined) {
+      return byPath[0];
     }
     const atIndex = trimmed.lastIndexOf("@");
     if (atIndex > 0 && atIndex < trimmed.length - 1) {
@@ -190,8 +190,8 @@ export function collaborationTools(
             ? one.checkouts.some((c) => matchesHost(c.machineId))
             : matchesHost(one.machineId)),
       );
-      if (byNameAndHost.length === 1) {
-        return byNameAndHost[0]!;
+      if (byNameAndHost.length === 1 && byNameAndHost[0] !== undefined) {
+        return byNameAndHost[0];
       }
       if (byNameAndHost.length > 1) {
         throw new Refusal(
@@ -207,8 +207,8 @@ export function collaborationTools(
     const matches = codeProjects.filter(
       (one) => one.name.toLowerCase() === lower,
     );
-    if (matches.length === 1) {
-      return matches[0]!;
+    if (matches.length === 1 && matches[0] !== undefined) {
+      return matches[0];
     }
     if (matches.length > 1) {
       throw new Refusal(

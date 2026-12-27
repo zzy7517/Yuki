@@ -108,7 +108,7 @@ export function registerBrowserOps(
 ): () => void {
   const offs: Array<() => void> = [];
   const unregister = (): void => {
-    for (const off of offs.splice(0).reverse()) {
+    for (const off of offs.splice(0).toReversed()) {
       off();
     }
   };

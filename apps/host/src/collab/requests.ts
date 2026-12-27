@@ -9,9 +9,8 @@
  * remembers having begun.
  */
 import { type Row, type Store, newId } from "@yuki/host-core/store";
-import { clip } from "@yuki/host-core/text";
 
-export { clip };
+export { clip } from "@yuki/host-core/text";
 
 export type AgentRequestKind = "consult" | "delegate";
 export type AgentRequestStatus =
