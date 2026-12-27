@@ -8,3 +8,6 @@ out/
 *.tsbuildinfo
 *.log
 .DS_Store
+# Swift package manager output of native/computer-use; a release checkout must stay clean.
+.build/
+.swiftpm/
