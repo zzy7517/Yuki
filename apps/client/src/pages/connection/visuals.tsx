@@ -1,8 +1,15 @@
+import {
+  fill,
+  Label,
+  Modal,
+  SmoothScroll,
+  media,
+  space,
+  weight,
+} from "../../ui";
 import { Image, type JSX, View } from "nsh";
 import photo from "../../../assets/onboard.jpg";
-import { fill, Label, Modal, SmoothScroll } from "../../components";
-import { media } from "../../components/theme";
-import { space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 
 /** Room for the pairing actions side by side. */
@@ -11,7 +18,7 @@ const formWidth = 480;
 export function ConnectionFormDialog(props: {
   title: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <Modal
       title={props.title}
@@ -34,7 +41,7 @@ export function ConnectionFormDialog(props: {
 const heroHeight = 296;
 const headlineWidth = 320;
 
-export function ConnectionIntro() {
+export function ConnectionIntro(): JSX.Element {
   return (
     <View style={{ gap: space[12] }}>
       <Label variant="subtitle">{uiText("connectToOneHostReachEvery")}</Label>
@@ -45,7 +52,7 @@ export function ConnectionIntro() {
   );
 }
 
-export function ConnectionMessage(props: { error: string }) {
+export function ConnectionMessage(props: { error: string }): JSX.Element {
   return (
     <If when={props.error}>
       <View style={{ paddingVertical: space[4] }}>
@@ -55,7 +62,7 @@ export function ConnectionMessage(props: { error: string }) {
   );
 }
 
-export function PhoneHero() {
+export function PhoneHero(): JSX.Element {
   return (
     <View
       style={{

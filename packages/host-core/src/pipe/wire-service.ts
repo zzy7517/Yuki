@@ -8,27 +8,26 @@
  * Before `attachSink` is called (the port is not open yet), pushes go nowhere: the honest
  * behaviour for a host that has not started serving.
  */
-import type {
-  EventFrame,
-  OpDescriptor,
-  ServerFrame,
-  StateSnapshot,
+import {
+  type EventFrame,
+  type OpDescriptor,
+  type ServerFrame,
+  type StateSnapshot,
+  TARGET_MISSING,
 } from "@yuki/client-wire-proto";
-import type {
-  DispatchOutcome,
-  OpContext,
-  OpHandler,
-  OpMeta,
-  StateProjector,
-  TargetRegistry,
+import {
+  type DispatchOutcome,
+  type OpContext,
+  type OpHandler,
+  type OpMeta,
+  type StateProjector,
+  type TargetRegistry,
+  createTargetRegistry,
 } from "./registry";
-import type { EventRing } from "./ring";
-import type { StateSender } from "./state-sender";
-import { TARGET_MISSING } from "@yuki/client-wire-proto";
+import { type EventRing, createEventRing, matchesFilter } from "./ring";
+import { type StateSender, createStateSender } from "./state-sender";
+
 import { BACKGROUND_INTERVAL_MS, FramePacer } from "./pacer";
-import { createTargetRegistry } from "./registry";
-import { createEventRing, matchesFilter } from "./ring";
-import { createStateSender } from "./state-sender";
 
 /**
  * Where a decided frame goes. `socketId` means "this one client"; `target` alone means "whoever
@@ -58,8 +57,10 @@ export interface WireOptions {
 }
 
 export interface Wire {
-  readonly registry: TargetRegistry;
-  readonly state: StateSender;
+  /** Which published streams still have consumers. */
+  watcherCount: StateSender["watcherCount"];
+  /** Replace the advertised operation catalog after a dynamic registration settles. */
+  publishOperations: () => void;
   /** Register one action a target can be asked to perform. */
   handle: (
     target: string,
@@ -91,14 +92,21 @@ export interface Wire {
   ) => boolean;
   /** Subscribe to socket disconnect notifications (e.g. cleanup of reverse nodes / viewers). */
   onSocketDrop: (handler: (socketId: number) => void) => () => void;
-  descriptors: () => OpDescriptor[];
-  snapshot: (target: string) => StateSnapshot | undefined;
   subscribe: (
     socketId: number,
     target: string,
     filter?: string,
     compact?: boolean,
   ) => void;
+}
+
+/** Only the transport and its lifecycle owner can inspect subscriptions or dispatch raw frames. */
+export interface WireTransport extends Wire {
+  eagerTargets: TargetRegistry["eagerTargets"];
+  watches: StateSender["watches"];
+  filterOf: StateSender["filterOf"];
+  descriptors: () => OpDescriptor[];
+  snapshot: (target: string) => StateSnapshot | undefined;
   unsubscribe: (socketId: number, target: string) => void;
   dispatch: (
     call: Parameters<TargetRegistry["dispatch"]>[0],
@@ -117,7 +125,7 @@ export interface Wire {
   dispose: () => void;
 }
 
-export function createWire(options: WireOptions = {}): Wire {
+export function createWire(options: WireOptions = {}): WireTransport {
   const warn = options.warn ?? (() => undefined);
   const registry = createTargetRegistry();
   const state = createStateSender({
@@ -132,7 +140,9 @@ export function createWire(options: WireOptions = {}): Wire {
   const rings = new Map<string, EventRing>();
   const ringFor = (target: string): EventRing => {
     const existing = rings.get(target);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const created = createEventRing();
     rings.set(target, created);
     return created;
@@ -146,7 +156,9 @@ export function createWire(options: WireOptions = {}): Wire {
   const pacerFor = (socketId: number, target: string): FramePacer => {
     const key = pacerKey(socketId, target);
     const existing = pacers.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const pacer = new FramePacer({
       minIntervalMs: () => floorFor(),
       ...(options.now === undefined ? {} : { now: options.now }),
@@ -159,7 +171,9 @@ export function createWire(options: WireOptions = {}): Wire {
         : { targetBytesPerSecond: options.targetBytesPerSecond }),
       next: () => {
         const owed = state.pending(socketId, target);
-        if (owed === undefined) return undefined;
+        if (owed === undefined) {
+          return undefined;
+        }
         return {
           frame: owed.frame,
           bytes: JSON.stringify(owed.frame).length,
@@ -173,7 +187,9 @@ export function createWire(options: WireOptions = {}): Wire {
   };
   const forgetPacers = (socketId: number): void => {
     for (const [key, pacer] of pacers) {
-      if (!key.startsWith(`${socketId}\u0000`)) continue;
+      if (!key.startsWith(`${socketId}\u0000`)) {
+        continue;
+      }
       pacer.dispose();
       pacers.delete(key);
     }
@@ -194,9 +210,14 @@ export function createWire(options: WireOptions = {}): Wire {
   const lastAt = new Map<string, number>();
   /** Registered disconnect observers fired whenever `dropSocket` cleans up a client socket. */
   const dropListeners = new Set<(socketId: number) => void>();
-  const wire: Wire = {
-    registry,
-    state,
+  const wire: WireTransport = {
+    watcherCount: state.watcherCount,
+    watches: state.watches,
+    filterOf: state.filterOf,
+    eagerTargets: registry.eagerTargets,
+    publishOperations: () => {
+      sink?.({ frame: { type: "ops", ops: registry.descriptors() } });
+    },
     attachSink: (next) => {
       sink = next;
     },
@@ -207,12 +228,15 @@ export function createWire(options: WireOptions = {}): Wire {
       return () => {
         off();
         // Taken away while someone was watching: they are told, not left with the last state.
-        if (registry.hasState(target)) return;
+        if (registry.hasState(target)) {
+          return;
+        }
         rings.delete(target);
         lastAt.delete(target);
         state.resetTarget(target);
-        for (const watcher of state.watchersOf(target))
+        for (const watcher of state.watchersOf(target)) {
           missing(watcher.socketId, target);
+        }
       };
     },
     // A push does not send: it marks. The frame that goes out is the newest state at the
@@ -237,15 +261,23 @@ export function createWire(options: WireOptions = {}): Wire {
       // The ring keeps the event whether or not anyone is listening — an event is a fact that
       // happened — unless the sender opted out: a high-volume event whose catch-up another
       // path already answers must not pin megabytes per target.
-      if (retain) ringFor(target).push(frame);
+      if (retain) {
+        ringFor(target).push(frame);
+      }
       for (const watcher of state.watchersOf(target)) {
-        if (!matchesFilter(name, watcher.filter)) continue;
+        if (!matchesFilter(name, watcher.filter)) {
+          continue;
+        }
         sink?.({ frame, target, socketId: watcher.socketId });
       }
     },
     eventTo: (socketId, target, name, data) => {
-      if (!state.watches(socketId, target)) return false;
-      if (!matchesFilter(name, state.filterOf(socketId, target))) return false;
+      if (!state.watches(socketId, target)) {
+        return false;
+      }
+      if (!matchesFilter(name, state.filterOf(socketId, target))) {
+        return false;
+      }
       const at = Math.max(Date.now(), (lastAt.get(target) ?? 0) + 1);
       lastAt.set(target, at);
       const frame: EventFrame = { type: "event", target, name, data, at };
@@ -281,9 +313,12 @@ export function createWire(options: WireOptions = {}): Wire {
         return;
       }
       // Then the ring: what this target did before the client arrived.
-      if (!replay) return;
-      for (const frame of ringFor(target).tail(filter))
+      if (!replay) {
+        return;
+      }
+      for (const frame of ringFor(target).tail(filter)) {
         sink?.({ frame, socketId, target });
+      }
     },
     unsubscribe: (socketId, target) => {
       state.unsubscribe(socketId, target);
@@ -311,7 +346,9 @@ export function createWire(options: WireOptions = {}): Wire {
       }
     },
     dispose: () => {
-      for (const pacer of pacers.values()) pacer.dispose();
+      for (const pacer of pacers.values()) {
+        pacer.dispose();
+      }
       pacers.clear();
       dropListeners.clear();
     },

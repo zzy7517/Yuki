@@ -10,12 +10,12 @@
  * `push`. Pacing (how often a frame may go out) is the pacer's business, a layer above this.
  */
 
-import type {
-  ServerFrame,
-  StatePatch,
-  StateSnapshot,
+import {
+  type ServerFrame,
+  type StatePatch,
+  type StateSnapshot,
+  stateDiff,
 } from "@yuki/client-wire-proto";
-import { stateDiff } from "@yuki/client-wire-proto";
 
 /** What one subscriber holds, as far as this sender knows. */
 interface Baseline {
@@ -115,7 +115,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     | { addressed: AddressedFrame; nextRevisions: Record<string, string> }
     | undefined => {
     const diff = stateDiff(held.revisions, snapshot);
-    if (diff === undefined) return undefined;
+    if (diff === undefined) {
+      return undefined;
+    }
     if (diff === "full") {
       return {
         addressed: {
@@ -142,7 +144,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     held: Baseline,
   ): AddressedFrame | undefined => {
     const computed = diffFor(socketId, target, version, snapshot, held);
-    if (computed === undefined) return undefined;
+    if (computed === undefined) {
+      return undefined;
+    }
     held.revisions = computed.nextRevisions;
     return computed.addressed;
   };
@@ -161,10 +165,11 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       held.set(target, baseline);
       const snapshot = options.snapshot(target, compact);
       if (snapshot === undefined) {
-        if (watching === undefined && options.warnOnMissingState !== false)
+        if (watching === undefined && options.warnOnMissingState !== false) {
           options.warn?.(
             `[pipe] subscribe to a target with no state: ${target}`,
           );
+        }
         return [];
       }
       const addressed = frameFor(socketId, target, 1, snapshot, baseline);
@@ -174,7 +179,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     unsubscribe(socketId, target): void {
       const held = subscriptions.get(socketId);
       held?.delete(target);
-      if (held?.size === 0) subscriptions.delete(socketId);
+      if (held?.size === 0) {
+        subscriptions.delete(socketId);
+      }
     },
 
     watches(socketId, target): boolean {
@@ -217,7 +224,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
 
     pending(socketId, target): PendingFrame | undefined {
       const baseline = subscriptions.get(socketId)?.get(target);
-      if (baseline === undefined) return undefined;
+      if (baseline === undefined) {
+        return undefined;
+      }
       const { compact } = baseline;
       const snapshots = batch?.target === target ? batch.snapshots : undefined;
       const snapshot =
@@ -225,9 +234,13 @@ export function createStateSender(options: StateSenderOptions): StateSender {
           ? snapshots.get(compact)
           : options.snapshot(target, compact);
       snapshots?.set(compact, snapshot);
-      if (snapshot === undefined) return undefined;
+      if (snapshot === undefined) {
+        return undefined;
+      }
       const computed = diffFor(socketId, target, 1, snapshot, baseline);
-      if (computed === undefined) return undefined;
+      if (computed === undefined) {
+        return undefined;
+      }
       return {
         ...computed.addressed,
         commit: () => {
@@ -253,7 +266,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       const out: { socketId: number; filter?: string | undefined }[] = [];
       for (const [socketId, targets] of subscriptions) {
         const baseline = targets.get(target);
-        if (baseline === undefined) continue;
+        if (baseline === undefined) {
+          continue;
+        }
         out.push({
           socketId,
           ...(baseline.filter === undefined ? {} : { filter: baseline.filter }),
@@ -268,8 +283,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
 
     watcherCount(target): number {
       let count = 0;
-      for (const targets of subscriptions.values())
+      for (const targets of subscriptions.values()) {
         if (targets.has(target)) count += 1;
+      }
       return count;
     },
   };

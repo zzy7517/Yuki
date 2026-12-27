@@ -2,9 +2,9 @@
  * A task's timeline entries, read through the one module that knows their shapes
  * (`src/tasks.ts`): what a writer writes, a reader has to read, and who a comment is for.
  */
-import type { AttachmentView, CommentDelivery } from "../src/index";
-import { describe, expect, it } from "vitest";
 import {
+  type AttachmentView,
+  type CommentDelivery,
   askedDelivery,
   commentEntry,
   commentForExecutor,
@@ -26,6 +26,7 @@ import {
   titleEntry,
   workerMessageData,
 } from "../src/index";
+import { describe, expect, it } from "vitest";
 
 describe("a status entry", () => {
   it("reads back what the host wrote, reason and all", () => {
@@ -123,8 +124,9 @@ describe("a comment entry", () => {
     expect(answerable("steer", ["grace"])).toBe(false);
     expect(answerable("steer", ["grace", "ada"])).toBe(true);
     // A note is handed to nobody, the executor included.
-    for (const delivery of ["steer", "queue", "restart", "record"] as const)
+    for (const delivery of ["steer", "queue", "restart", "record"] as const) {
       expect(answerable(delivery, [])).toBe(delivery !== "record");
+    }
     expect(answerable("record", ["ada"])).toBe(false);
   });
 });
@@ -133,7 +135,7 @@ describe("askedDelivery", () => {
   it("is a steer when a call does not say, and refuses a word it does not know", () => {
     expect(askedDelivery(undefined)).toBe("steer");
     expect(askedDelivery("queue")).toBe("queue");
-    expect(() => askedDelivery("later")).toThrow(/delivery is/);
+    expect(() => askedDelivery("later")).toThrow(/delivery is/u);
   });
 });
 

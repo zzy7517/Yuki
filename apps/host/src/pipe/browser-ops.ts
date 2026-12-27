@@ -29,8 +29,8 @@ import {
 } from "@yuki/client-contracts";
 import type { TaskBrowsers } from "../tasks/browser";
 import type { Owner } from "../tasks/task-workspace";
-import { browserOp, Refusal, type Args } from "../wire";
-import type { Wire } from "./wire-service";
+import { op, Refusal, type Args } from "@yuki/host-core/wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 
 function unwrap<T>(parsed: BrowserParseResult<T>): T {
   if (!parsed.ok) {
@@ -107,12 +107,14 @@ export function registerBrowserOps(
   browsers: TaskBrowsers,
 ): () => void {
   const offs: Array<() => void> = [];
-  const unregister = () => {
-    for (const off of offs.splice(0).reverse()) off();
+  const unregister = (): void => {
+    for (const off of offs.splice(0).reverse()) {
+      off();
+    }
   };
   try {
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserNodes",
@@ -128,7 +130,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserList",
@@ -143,7 +145,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserOpen",
@@ -190,7 +192,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserClose",
@@ -207,7 +209,7 @@ export function registerBrowserOps(
       ),
       // Ordered (not `unordered: true`) so `subscribe` always completes before `browserAttach`
       // emits frame seq=1 on the same connection.
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserAttach",
@@ -241,7 +243,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserDetach",
@@ -258,7 +260,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserFrameAck",
@@ -276,7 +278,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserNavigate",
@@ -293,7 +295,7 @@ export function registerBrowserOps(
         { unordered: true },
       ),
       // Ordered so `mouseUp` never overtakes `mouseDown`+takeover and `Enter` never overtakes `paste`.
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserInput",
@@ -310,7 +312,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserConsole",
@@ -322,15 +324,16 @@ export function registerBrowserOps(
             { kind: "console", level: "error", limit: 20 },
             { actor: "human" },
           );
-          if (result.kind !== "console")
+          if (result.kind !== "console") {
             throw new Refusal("runtime_error", "Invalid browser console reply");
+          }
           return { entries: result.entries };
         },
         { unordered: true },
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "taskWorkspace",
         "browserControl",
@@ -348,7 +351,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "browserHost",
         "register",
@@ -372,7 +375,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "browserHost",
         "unregister",
@@ -385,7 +388,7 @@ export function registerBrowserOps(
       ),
     );
     offs.push(
-      browserOp(
+      op(
         wire,
         "browserHost",
         "reply",

@@ -3,7 +3,7 @@ import { summarizeArgs } from "../src/tool-shape";
 
 describe("工具调用的一句话摘要", () => {
   it("优先引用命令、路径这类人真正在看的参数", () => {
-    expect(summarizeArgs({ command: "bun test", timeout: 30000 })).toBe(
+    expect(summarizeArgs({ command: "bun test", timeout: 30_000 })).toBe(
       "bun test",
     );
     expect(summarizeArgs({ path: "src/app.ts", offset: 10 })).toBe(

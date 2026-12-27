@@ -1,6 +1,7 @@
-import type { AgentMessage, ViewMessageRow } from "../src/index";
-import { describe, expect, it } from "vitest";
+import { expectPresent } from "../../../test/expect-present";
 import {
+  type AgentMessage,
+  type ViewMessageRow,
   formatTaskResultText,
   logBlocks,
   parseTaskResultText,
@@ -9,6 +10,7 @@ import {
   savedTools,
   splitReply,
 } from "../src/index";
+import { describe, expect, it } from "vitest";
 
 describe("source chat task results", () => {
   it("keeps the stored text used to deduplicate reports, including empty summaries", () => {
@@ -151,7 +153,7 @@ describe("the run in flight", () => {
       user("first"),
       assistant(2, [{ type: "text", text: "last answer" }]),
     ];
-    const runFrom = last.at(-1)!.seq;
+    const runFrom = expectPresent(last.at(-1)).seq;
     expect(runBlocks(last, undefined, runFrom)).toEqual([]);
     // Without the place from the row, this is the bug: the last answer reads as this run's.
     expect(runBlocks(last, undefined)).toMatchObject([{ text: "last answer" }]);

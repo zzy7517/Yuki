@@ -12,7 +12,7 @@
  * - Screencast frames stay far below `REMOTE_MAX_FRAME_BYTES` (4 MiB) and use a strict single-frame
  *   ack window (`BROWSER_STREAM_ACK_WINDOW = 1`) so browser frames never stall `session.record`.
  */
-import type { AttachmentView } from "./product";
+import type { AttachmentView } from "./attachments";
 import { base64EncodedLength } from "./runtime-inventory";
 
 /** Default persistent named profile shared across workspaces unless overridden. */
@@ -708,7 +708,7 @@ export type BrowserCommandResult =
 
 /**
  * Authoritative list of browser protocol error codes shared across `@yuki/client-contracts` and
- * `@yuki/remote/protocol` (`protocol.test.ts` asserts exact parity with `ErrorCode`).
+ * `@yuki/remote-protocol` (`protocol.test.ts` asserts exact parity with `ErrorCode`).
  */
 export const BROWSER_ERROR_CODES = [
   "unknown_browser",
@@ -730,7 +730,7 @@ export interface BrowserProtocolError {
 }
 
 /**
- * Shared RPC parameter and reply shapes used by both SSH remote daemon (`apps/remote/src/protocol.ts`)
+ * Shared RPC parameter and reply shapes used by both SSH remote daemon (`packages/remote-protocol/src/index.ts`)
  * and reverse-registered desktop client nodes (`browserHost`), avoiding dual vocabulary drift.
  */
 export interface BrowserNodeProbeParams {
@@ -853,7 +853,7 @@ export interface BrowserHostCommandEvent {
  * Arguments for the `browserHost` wire target (desktop client Scenario B reverse node).
  *
  * Every variant of `reply` declares `?: never` for mutually exclusive keys so `keyof` keeps
- * all fields accessible to `apps/host/src/wire.ts`'s `Args<A>` reader at compile time.
+ * all fields accessible to `packages/host-core/src/args.ts`'s `Args<A>` reader at compile time.
  */
 export interface BrowserHostArgs {
   register: {

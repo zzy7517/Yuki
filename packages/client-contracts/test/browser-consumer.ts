@@ -1,13 +1,17 @@
-import type {
-  AgentMessage,
-  HelloFrame,
-  OperationCall,
-  ServerFrame,
-  SessionViewSubagent,
+import {
+  type AgentMessage,
+  type HelloFrame,
+  type OperationCall,
+  type ServerFrame,
+  type SessionViewSubagent,
+  OPERATION_ACTIONS,
 } from "@yuki/client-contracts";
-import type { CallFrame } from "@yuki/client-wire-proto";
-import { OPERATION_ACTIONS } from "@yuki/client-contracts";
-import { encodeFrame, stateDiff } from "@yuki/client-wire-proto";
+import {
+  type CallFrame,
+  PROTOCOL_VERSION,
+  encodeFrame,
+  stateDiff,
+} from "@yuki/client-wire-proto";
 
 const create: OperationCall<"tasks"> = {
   op: "call",
@@ -19,6 +23,7 @@ const transport: CallFrame = create;
 JSON.stringify(transport);
 const hello: HelloFrame = {
   type: "hello",
+  protocolVersion: PROTOCOL_VERSION,
   ops: [],
   mounted: [
     {
@@ -67,17 +72,8 @@ const message: AgentMessage = {
 };
 void [bad, runtime, message];
 
-const provider: import("@yuki/client-contracts").ProviderCall = {
-  op: "call",
-  target: "providers",
-  action: "save",
-  args: {
-    revision: "r1",
-    provider: {
-      id: "local",
-      baseUrl: "http://localhost",
-      models: [{ id: "model" }],
-    },
-  },
-};
-JSON.stringify(provider);
+// Removed operations cannot be sent by a same-protocol client.
+type Target = import("@yuki/client-contracts").OperationTarget;
+export const noProviderTarget: Extract<"providers", Target> extends never
+  ? true
+  : false = true;

@@ -51,7 +51,9 @@ function scene(idFor: (n: number) => string): Scene {
           });
           return reply;
         };
-        if (held === undefined) return opened();
+        if (held === undefined) {
+          return opened();
+        }
         const gate = held;
         held = undefined;
         return gate.promise.then(opened);
@@ -60,7 +62,9 @@ function scene(idFor: (n: number) => string): Scene {
         const target = realTabs
           .filter((t) => t.id === params.browserId && !t.closed)
           .at(-1);
-        if (target !== undefined) target.closed = true;
+        if (target !== undefined) {
+          target.closed = true;
+        }
         return { closed: target !== undefined };
       },
     },

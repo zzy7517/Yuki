@@ -1,5 +1,23 @@
-import type { Layout } from "./src/components";
-import type { HostAddress } from "./src/services/host";
+import {
+  type Layout,
+  Button,
+  Fonts,
+  grow,
+  Label,
+  Palette,
+  row,
+  SafeArea,
+  Screen,
+  icon,
+  space,
+} from "./src/ui";
+import { palette, Revealed } from "./src/components";
+import {
+  type HostAddress,
+  createHost,
+  defaultAddress,
+  Host,
+} from "./src/services/host";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import {
   appInfo,
@@ -14,24 +32,14 @@ import {
   UrlScheme,
   View,
   windowSize,
+  type JSX,
 } from "nsh";
 import { Scrollbar } from "nsh/base";
 import { createAppearancePreferences } from "./src/app/appearance-preferences";
 import { UpgradeOverlay } from "./src/app/upgrade-overlay";
 import { Workspace } from "./src/app/workspace";
 import { showsWorkspace } from "./src/app/workspace-gate";
-import {
-  Button,
-  Fonts,
-  grow,
-  Label,
-  palette,
-  Palette,
-  Revealed,
-  row,
-  SafeArea,
-  Screen,
-} from "./src/components";
+
 import {
   createElementPicker,
   ElementPickerOverlay,
@@ -51,7 +59,7 @@ import { DialogOverlay } from "./src/ui/dialog";
 import { NotificationHost } from "./src/components/notifications";
 import { settled } from "./src/ui/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
-import { icon, space } from "./src/components/tokens";
+
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";
 import { hasWorkspaceDrafts } from "./src/pages/chat/workspace-state";
 import { hasArtifactDrafts } from "./src/services/artifacts";
@@ -81,7 +89,7 @@ import {
   BrowserHostBridge,
   createBrowserHostBridge,
 } from "./src/services/browser-host-bridge";
-import { createHost, defaultAddress, Host } from "./src/services/host";
+
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import {
   createRelayProfileFromOffer,
@@ -101,7 +109,7 @@ const connectKey = "yuki.host";
 /** How long after the host said hello the app looks for an update once: past its own start. */
 const updateLookMs = 60_000;
 
-function App() {
+function App(): JSX.Element {
   const host = createHost();
   resumeComposerOutbox(host);
   host.mac.setGuard(
@@ -145,9 +153,9 @@ function App() {
   const userConnecting = signal(false);
   const startingLocal = signal(false);
   const resolvingOffer = signal(false);
-  const localStartFailure = signal<LocalHostFailure | undefined>(undefined);
+  const localStartFailure = signal<LocalHostFailure | undefined>();
   const offerError = signal("");
-  const loadingWorkspace = () =>
+  const loadingWorkspace = (): boolean =>
     shouldShowLoadingSkeleton({
       userConnecting: userConnecting(),
       startingLocal: startingLocal(),
@@ -162,18 +170,18 @@ function App() {
   let localBootGeneration = 0;
   let offerGeneration = 0;
 
-  function bootLocalHost() {
+  function bootLocalHost(): void {
     const revision = ++localBootGeneration;
     host.start(null);
     localStartFailure.set(undefined);
     startingLocal.set(true);
-    void (async () => {
+    void (async (): Promise<void> => {
       let storedLocal: HostAddress | undefined;
       try {
         const raw = await readStored(connectKey).catch(() => null);
-        if (raw) {
+        if (raw !== null && raw !== "") {
           const parsed = JSON.parse(raw) as HostAddress;
-          if (parsed.local) {
+          if (parsed.local === true) {
             storedLocal = parsed;
             host.watchUpgrade(parsed);
           }
@@ -183,12 +191,16 @@ function App() {
       }
       try {
         const resumed = await startLocalHost();
-        if (revision !== localBootGeneration) return;
+        if (revision !== localBootGeneration) {
+          return;
+        }
         if (!host.address()) {
           host.start({ ...resumed, local: true });
         }
       } catch (cause) {
-        if (revision !== localBootGeneration) return;
+        if (revision !== localBootGeneration) {
+          return;
+        }
         if (storedLocal && host.upgrade()?.state === "running") {
           host.start(storedLocal);
         } else {
@@ -196,7 +208,9 @@ function App() {
           localStartFailure.set(localHostFailure(cause));
         }
       } finally {
-        if (revision === localBootGeneration) startingLocal.set(false);
+        if (revision === localBootGeneration) {
+          startingLocal.set(false);
+        }
       }
     })();
   }
@@ -245,30 +259,37 @@ function App() {
   } else if (mode === "mobile-pair") {
     void readStored(connectKey)
       .then((stored) => {
-        if (!stored || host.address() || offerGeneration > 0) return;
+        if (
+          stored === null ||
+          stored === "" ||
+          host.address() ||
+          offerGeneration > 0
+        ) {
+          return;
+        }
         const address = JSON.parse(stored) as HostAddress;
-        if (!address.local) {
+        if (address.local !== true) {
           host.start(address);
         }
       })
       .catch(() => {});
   }
-  function connect(address: HostAddress) {
+  function connect(address: HostAddress): void {
     userConnecting.set(true);
     connectInApp(address);
   }
 
-  function connectInApp(address: HostAddress) {
+  function connectInApp(address: HostAddress): void {
     offerError.set("");
     localStartFailure.set(undefined);
     host.start(address);
   }
 
-  if (platform.os !== "web")
+  if (platform.os !== "web") {
     cleanup(
       UrlScheme.on("open", ({ url }) => {
         const template = templateLinkId(url);
-        if (template) {
+        if (template !== undefined && template !== "") {
           requestedTemplate.set(template);
           return;
         }
@@ -277,14 +298,19 @@ function App() {
         void applyPairingOffer(offer);
       }),
     );
+  }
   // One look for an update, a minute after the host said hello, each run of the app: when there
   // is one, the way to Settings carries a mark. Nothing is installed on its own.
   let looked = false;
   effect(() => {
-    if (looked || !host.can("upgrade.check")) return;
+    if (looked || !host.can("upgrade.check")) {
+      return;
+    }
     looked = true;
     const timer = setTimeout(() => void checkForUpdates(host), updateLookMs);
-    return () => clearTimeout(timer);
+    return (): void => {
+      clearTimeout(timer);
+    };
   });
   effect(() => {
     const current = host.address();
@@ -296,16 +322,20 @@ function App() {
         secureContext: (globalThis as { isSecureContext?: boolean })
           .isSecureContext,
       })
-    )
+    ) {
       void Storage.setItem(connectKey, JSON.stringify(current)).catch(() => {});
+    }
   });
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
   useStartupWindowBoundsGuard(win);
-  const translucent = () => layout() !== "phone" && desktopTranslucent();
+  const translucent = (): boolean =>
+    layout() !== "phone" && desktopTranslucent();
   useWindowBackdrop(win, translucent);
-  effect(() => Scrollbar.setTheme(scrollbarTheme(c())));
+  effect(() => {
+    Scrollbar.setTheme(scrollbarTheme(c()));
+  });
   return (
     <LanguageSettings.Provider value={language}>
       <ElementPicking.Provider value={elementPicker}>

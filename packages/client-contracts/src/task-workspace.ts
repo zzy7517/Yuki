@@ -142,9 +142,13 @@ export function formatComparisonSnapshot(
 export function parseComparisonSnapshot(
   snapshot: string | null | undefined,
 ): ComparisonSnapshotParts | null {
-  if (!snapshot) return null;
+  if (snapshot === undefined || snapshot === null || snapshot === "") {
+    return null;
+  }
   const segments = snapshot.split(":");
-  if (segments.length !== 4) return null;
+  if (segments.length !== 4) {
+    return null;
+  }
   const [target, oid, base, head] = segments;
   if (
     !target ||
@@ -202,10 +206,18 @@ export const WORKSPACE_IMAGE_BYTES = 2 * 1024 * 1024;
 type RasterMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
 export function workspaceImageMime(path: string): RasterMime | undefined {
-  if (/\.png$/i.test(path)) return "image/png";
-  if (/\.jpe?g$/i.test(path)) return "image/jpeg";
-  if (/\.webp$/i.test(path)) return "image/webp";
-  if (/\.gif$/i.test(path)) return "image/gif";
+  if (/\.png$/iu.test(path)) {
+    return "image/png";
+  }
+  if (/\.jpe?g$/iu.test(path)) {
+    return "image/jpeg";
+  }
+  if (/\.webp$/iu.test(path)) {
+    return "image/webp";
+  }
+  if (/\.gif$/iu.test(path)) {
+    return "image/gif";
+  }
   return undefined;
 }
 
@@ -243,9 +255,10 @@ export function workspaceImageSource(
     !data.length ||
     data.length % 4 !== 0 ||
     data.length > base64EncodedLength(WORKSPACE_IMAGE_BYTES) ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
-  )
+    !/^[A-Za-z0-9+/]+={0,2}$/u.test(data)
+  ) {
     return;
+  }
   const signatures = {
     "image/png": "iVBORw0KGgo",
     "image/jpeg": "/9j/",
@@ -257,8 +270,9 @@ export function workspaceImageSource(
     (data.length / 4) * 3 -
       (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0) >
       WORKSPACE_IMAGE_BYTES
-  )
+  ) {
     return;
+  }
   return `data:${mime};base64,${data}`;
 }
 

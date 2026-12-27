@@ -21,16 +21,24 @@
 // `wake` is for the moments a client knows the network may be back (the app returned to the
 // foreground, the system reported it online): retry now, or check the connection that looks open.
 
-import type {
-  CallFrame,
-  ClientFrame,
-  ErrorProblem,
-  StatePatch,
-  StateSnapshot,
+import { incoming } from "./frames";
+import { WireError } from "./wire-error";
+import {
+  type CallFrame,
+  type ClientFrame,
+  type StatePatch,
+  type StateSnapshot,
+  clientHello,
+  PROTOCOL_VERSION,
+  TARGET_MISSING,
 } from "@yuki/client-wire-proto";
-import type { HelloFrame, ServerFrame } from "./index";
-import type { MountedPlugin } from "./types";
-import { SERVER_FRAME_TYPES, TARGET_MISSING } from "@yuki/client-wire-proto";
+import type {
+  HelloFrame,
+  ServerFrame,
+  MountedPlugin,
+} from "@yuki/client-contracts";
+
+export { WireError };
 
 /** What the client holds for one target. */
 interface TargetState {
@@ -49,7 +57,7 @@ interface TargetState {
  * `connecting`: the first attempt. `open`: the host said hello. `reconnecting`: the connection
  * dropped (or the first attempt failed) and another one is coming.
  */
-type WireStatus = "connecting" | "open" | "reconnecting";
+type WireStatus = "connecting" | "open" | "reconnecting" | "incompatible";
 
 export interface WireState {
   status: WireStatus;
@@ -92,31 +100,9 @@ export interface WireEvent {
   data: unknown;
 }
 
-type WireErrorCode =
-  /** The host answered with an error; the message is its own. */
-  | "server"
-  /** There was no connection to ask on, or it dropped before the reply. */
-  | "disconnected"
-  /** No reply in time. */
-  | "timeout";
-
-export class WireError extends Error {
-  readonly code: WireErrorCode;
-  /** For a failure the host explains with a code (see `ErrorProblem`): what to translate. */
-  readonly problem: ErrorProblem | undefined;
-  constructor(code: WireErrorCode, message: string, problem?: ErrorProblem) {
-    super(message);
-    this.code = code;
-    this.problem = problem;
-  }
-}
-
 /** What a socket tells the wire. */
 export interface WireSocketEvents {
-  /**
-   * The handshake completed. A socket that cannot tell (the phone's) never calls it, and counts as
-   * open once the host says hello.
-   */
+  /** Transport authentication completed. The client can now negotiate its protocol. */
   open: () => void;
   message: (text: string) => void;
   /** The socket is gone, whether it ever opened or not. Once. */
@@ -131,6 +117,8 @@ export interface WireSocket {
 
 /** What the owner of a wire is told about its connection, beyond the store. */
 interface WireObserver {
+  /** There is no compatible business connection until the user upgrades or retries. */
+  incompatible?: () => void;
   /** The host said hello: a connection is up. */
   hello?: () => void;
   /** A socket closed without a hello: the attempt failed (refused, or not let in). */
@@ -181,13 +169,21 @@ export function fromWebSocket(
   socket: WebSocketLike,
   events: WireSocketEvents,
 ): WireSocket {
-  socket.addEventListener("open", () => events.open());
-  socket.addEventListener("message", (event) => {
-    if (typeof event.data === "string") events.message(event.data);
+  socket.addEventListener("open", () => {
+    events.open();
   });
-  socket.addEventListener("close", () => events.close());
+  socket.addEventListener("message", (event) => {
+    if (typeof event.data === "string") {
+      events.message(event.data);
+    }
+  });
+  socket.addEventListener("close", () => {
+    events.close();
+  });
   // A close always follows; closing again makes sure it does.
-  socket.addEventListener("error", () => socket.close());
+  socket.addEventListener("error", () => {
+    socket.close();
+  });
   return socket;
 }
 
@@ -208,10 +204,14 @@ export function wakeOnPageEvents(
     document: PageEventSource & { visibilityState: string };
   },
 ): () => void {
-  const visible = () => {
-    if (page.document.visibilityState === "visible") wire.wake();
+  const visible = (): void => {
+    if (page.document.visibilityState === "visible") {
+      wire.wake();
+    }
   };
-  const online = () => wire.wake();
+  const online = (): void => {
+    wire.wake();
+  };
   page.document.addEventListener("visibilitychange", visible);
   page.window.addEventListener("online", online);
   return () => {
@@ -244,8 +244,9 @@ function applyState(
     frame.patch === undefined ||
     previous === undefined ||
     previous.version <= 0
-  )
+  ) {
     return undefined;
+  }
   const sections: Record<string, unknown> = {};
   for (const name of Object.keys(frame.patch.revisions)) {
     sections[name] =
@@ -260,14 +261,8 @@ function applyState(
   };
 }
 
-function isServerFrame(value: unknown): value is ServerFrame {
-  if (typeof value !== "object" || value === null) return false;
-  const type = (value as { type?: unknown }).type;
-  return (SERVER_FRAME_TYPES as readonly unknown[]).includes(type);
-}
-
 interface Pending {
-  resolve: (value: never) => void;
+  resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -280,8 +275,8 @@ export class Wire<Store extends WireStore = WireStore> {
   private readonly retryDelayMs: (retry: number) => number;
   private readonly observer: WireObserver;
   private socket: WireSocket | undefined;
-  /** Whether frames can be sent: the socket opened, or (one that cannot tell) said hello. */
-  private live = false;
+  /** Only one negotiation per authenticated socket. */
+  private offered = false;
   /** Whether the current socket got its hello. */
   private greeted = false;
   private retries = 0;
@@ -329,42 +324,48 @@ export class Wire<Store extends WireStore = WireStore> {
 
   /** Open the connection; it keeps itself open from here on, until `close`. */
   connect(): void {
-    if (this.closed || this.socket !== undefined) return;
+    if (this.closed || this.socket !== undefined) {
+      return;
+    }
     this.greeted = false;
-    let socket: WireSocket | undefined;
-    let openedEarly = false;
-    let closedEarly = false;
-    const earlyMessages: string[] = [];
-    socket = this.openSocket({
-      open: () => {
-        if (socket === undefined) {
-          openedEarly = true;
-          return;
-        }
-        if (this.socket === socket) this.opened();
-      },
-      message: (text) => {
-        if (socket === undefined) {
-          earlyMessages.push(text);
-          return;
-        }
-        if (this.socket === socket) this.receive(text);
-      },
-      close: () => {
-        if (socket === undefined) {
-          closedEarly = true;
-          return;
-        }
-        if (this.socket === socket) this.lost();
-      },
+    // Native transports can report open, messages and close inside the factory.
+    // Preserve their exact order without referencing a socket that has not been returned.
+    const events: Array<(socket: WireSocket) => void> = [];
+    const binding: { socket?: WireSocket } = {};
+    const dispatch = (event: (socket: WireSocket) => void): void => {
+      if (binding.socket) {
+        event(binding.socket);
+      } else {
+        events.push(event);
+      }
+    };
+    const socket = this.openSocket({
+      open: () =>
+        dispatch((active) => {
+          if (this.socket === active) {
+            this.opened();
+          }
+        }),
+      message: (text) =>
+        dispatch((active) => {
+          if (this.socket === active) {
+            this.receive(text);
+          }
+        }),
+      close: () =>
+        dispatch((active) => {
+          if (this.socket === active) {
+            this.lost();
+          }
+        }),
     });
+    binding.socket = socket;
     this.socket = socket;
     this.expect(socket);
-    if (openedEarly && this.socket === socket) this.opened();
-    for (const text of earlyMessages) {
-      if (this.socket === socket) this.receive(text);
+    for (const event of events) {
+      event(socket);
     }
-    if (closedEarly && this.socket === socket) this.lost();
+    events.length = 0;
   }
 
   /** Cancel a queued retry without losing subscriptions or closing a live socket. */
@@ -379,7 +380,9 @@ export class Wire<Store extends WireStore = WireStore> {
 
   /** Try again now instead of waiting out the pause. */
   retryNow(): void {
-    if (this.closed || this.socket !== undefined) return;
+    if (this.closed || this.socket !== undefined) {
+      return;
+    }
     this.pauseRetries();
     this.retries = 0;
     this.connect();
@@ -392,12 +395,16 @@ export class Wire<Store extends WireStore = WireStore> {
    * already in progress. Repeated notifications never buy an unresponsive socket more time.
    */
   wake(timeoutMs?: number): void {
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
     if (this.socket === undefined) {
       this.retryNow();
       return;
     }
-    if (this.greeted) this.beat();
+    if (this.greeted) {
+      this.beat();
+    }
     if (
       timeoutMs !== undefined &&
       this.deadline !== undefined &&
@@ -414,7 +421,8 @@ export class Wire<Store extends WireStore = WireStore> {
     this.stopHeartbeat();
     const socket = this.socket;
     this.socket = undefined;
-    this.live = false;
+    this.offered = false;
+    this.greeted = false;
     this.rejectPending("connection closed");
     socket?.close();
   }
@@ -430,15 +438,16 @@ export class Wire<Store extends WireStore = WireStore> {
    * the connection dropped under rejects too: a retry would be a second try at something that
    * may have happened.
    */
-  call<T = unknown>(
+  async call(
     target: string,
     action: string,
     args?: unknown,
     options: { timeoutMs?: number } = {},
-  ): Promise<T> {
+  ): Promise<unknown> {
     const socket = this.socket;
-    if (socket === undefined || !this.live)
-      return Promise.reject(new WireError("disconnected", "not connected"));
+    if (socket === undefined || !this.greeted) {
+      throw new WireError("disconnected", "not connected");
+    }
     this.requests += 1;
     const requestId = `c${this.requests}`;
     const frame: CallFrame = {
@@ -449,7 +458,7 @@ export class Wire<Store extends WireStore = WireStore> {
       ...(args === undefined ? {} : { args }),
     };
     const timeoutMs = options.timeoutMs ?? this.callTimeoutMs;
-    return new Promise<T>((resolve, reject) => {
+    const result = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         reject(new WireError("timeout", `${target}.${action} timed out`));
@@ -468,6 +477,7 @@ export class Wire<Store extends WireStore = WireStore> {
         );
       }
     });
+    return result;
   }
 
   /**
@@ -477,7 +487,9 @@ export class Wire<Store extends WireStore = WireStore> {
    * returned function releases this user, once.
    */
   subscribe(target: string): () => void {
-    if (this.closed) return () => undefined;
+    if (this.closed) {
+      return () => {};
+    }
     const count = this.users.get(target) ?? 0;
     this.users.set(target, count + 1);
     if (count === 0) {
@@ -485,7 +497,9 @@ export class Wire<Store extends WireStore = WireStore> {
     }
     let released = false;
     return () => {
-      if (released) return;
+      if (released) {
+        return;
+      }
       released = true;
       const left = (this.users.get(target) ?? 1) - 1;
       if (left > 0) {
@@ -497,7 +511,9 @@ export class Wire<Store extends WireStore = WireStore> {
       if (this.eager.has(target)) {
         this.store.setState((state) => {
           const held = state.targets[target];
-          if (held === undefined) return {};
+          if (held === undefined) {
+            return {};
+          }
           return {
             targets: { ...state.targets, [target]: { ...held, version: 0 } },
           };
@@ -519,7 +535,9 @@ export class Wire<Store extends WireStore = WireStore> {
     this.listeners.set(target, listening);
     return () => {
       listening.delete(listener);
-      if (listening.size === 0) this.listeners.delete(target);
+      if (listening.size === 0) {
+        this.listeners.delete(target);
+      }
     };
   }
 
@@ -532,15 +550,35 @@ export class Wire<Store extends WireStore = WireStore> {
   }
 
   private send(frame: ClientFrame): void {
-    if (this.live) this.socket?.send(JSON.stringify(frame));
+    if (this.greeted) {
+      this.socket?.send(JSON.stringify(frame));
+    }
   }
 
-  /** A fresh socket holds no subscriptions: ask again for everything somebody still reads. */
   private opened(): void {
-    this.live = true;
-    for (const target of this.users.keys()) {
-      this.requestState(target);
+    const socket = this.socket;
+    if (this.offered || !socket) {
+      return;
     }
+    this.offered = true;
+    try {
+      socket.send(clientHello());
+    } catch {
+      if (this.socket === socket) {
+        this.lost();
+      }
+      socket.close();
+    }
+  }
+
+  private incompatible(): void {
+    this.close();
+    this.store.setState({
+      ...initialWireState(),
+      status: "incompatible",
+      error: "protocol_mismatch",
+    });
+    this.observer.incompatible?.();
   }
 
   private receive(text: string): void {
@@ -550,27 +588,37 @@ export class Wire<Store extends WireStore = WireStore> {
       clearTimeout(this.deadline);
       this.deadline = undefined;
     }
-    let frame: unknown;
-    try {
-      frame = JSON.parse(text);
-    } catch {
+    const frame = incoming(text);
+    if (!frame) {
       return;
     }
-    if (!isServerFrame(frame)) return;
-    switch (frame.type) {
-      case "hello":
-        clearTimeout(this.deadline);
-        this.deadline = undefined;
-        this.hello(frame);
+    if (
+      frame === "invalid-hello" ||
+      (frame.type === "error" && frame.code === "protocol_mismatch")
+    ) {
+      this.incompatible();
+      return;
+    }
+    if (frame.type === "hello") {
+      if (
+        !this.offered ||
+        frame.protocolVersion !== PROTOCOL_VERSION ||
+        this.greeted
+      ) {
+        this.incompatible();
         return;
+      }
+      clearTimeout(this.deadline);
+      this.deadline = undefined;
+      this.hello(frame);
+      return;
+    }
+    if (!this.greeted) {
+      return;
+    }
+    switch (frame.type) {
       case "ops":
-        if (
-          this.greeted &&
-          Array.isArray(frame.ops) &&
-          frame.ops.every((op) => typeof op?.name === "string")
-        ) {
-          this.store.setState({ ops: frame.ops.map((op) => op.name) });
-        }
+        this.store.setState({ ops: frame.ops.map((op) => op.name) });
         return;
       case "state":
         this.state(frame);
@@ -582,15 +630,24 @@ export class Wire<Store extends WireStore = WireStore> {
           }));
           return;
         }
-        for (const listener of [...(this.listeners.get(frame.target) ?? [])])
+        const listeners = this.listeners.get(frame.target);
+        if (!listeners) {
+          return;
+        }
+        // Take a snapshot. A callback may subscribe or dispose another listener.
+        const snapshot = [...listeners];
+        for (const listener of snapshot) {
           listener({ name: frame.name, data: frame.data });
+        }
         return;
       case "reply":
         this.reply(frame);
         return;
       case "error":
         this.store.setState({ error: frame.message });
-      // A pong says nothing beyond its arrival, which is all it is for.
+        return;
+      case "pong":
+        return;
     }
   }
 
@@ -603,7 +660,9 @@ export class Wire<Store extends WireStore = WireStore> {
     // What somebody still reads stays on screen until its new snapshot lands.
     for (const target of this.users.keys()) {
       const previous = held[target];
-      if (previous !== undefined) targets[target] = previous;
+      if (previous !== undefined) {
+        targets[target] = previous;
+      }
     }
     for (const [target, snapshot] of Object.entries(frame.state)) {
       targets[target] = {
@@ -612,6 +671,7 @@ export class Wire<Store extends WireStore = WireStore> {
         version: 0,
       };
     }
+    const previousUsers = [...this.users.keys()];
     this.store.setState({
       status: "open",
       ops: frame.ops.map((op) => op.name),
@@ -620,7 +680,15 @@ export class Wire<Store extends WireStore = WireStore> {
       missing: {},
       error: undefined,
     });
-    if (!this.live) this.opened();
+    // Listeners may add or release subscriptions synchronously as the store opens.
+    if (this.closed || !this.socket) {
+      return;
+    }
+    for (const target of previousUsers) {
+      if (this.users.has(target)) {
+        this.requestState(target);
+      }
+    }
     this.heartbeat = frame.heartbeat === true;
     this.scheduleBeat();
     this.observer.hello?.();
@@ -628,13 +696,19 @@ export class Wire<Store extends WireStore = WireStore> {
 
   private state(frame: Extract<ServerFrame, { type: "state" }>): void {
     // A frame that was in flight when the last user left has nowhere to go.
-    if (!this.users.has(frame.target)) return;
+    if (!this.users.has(frame.target)) {
+      return;
+    }
     const next = applyState(this.store.getState().targets[frame.target], frame);
-    if (next === undefined) return;
+    if (next === undefined) {
+      return;
+    }
     this.store.setState((state) => {
       const targets = { ...state.targets, [frame.target]: next };
       // Keep `missing` as it was unless this target was in it, so what reads it is not redrawn.
-      if (!(frame.target in state.missing)) return { targets };
+      if (!(frame.target in state.missing)) {
+        return { targets };
+      }
       const { [frame.target]: _found, ...missing } = state.missing;
       return { targets, missing };
     });
@@ -642,11 +716,16 @@ export class Wire<Store extends WireStore = WireStore> {
 
   private reply(frame: Extract<ServerFrame, { type: "reply" }>): void {
     const waiter = this.pending.get(frame.requestId);
-    if (waiter === undefined) return;
+    if (waiter === undefined) {
+      return;
+    }
     this.pending.delete(frame.requestId);
     clearTimeout(waiter.timer);
-    if (frame.ok) waiter.resolve(frame.result as never);
-    else waiter.reject(new WireError("server", frame.error, frame.problem));
+    if (frame.ok) {
+      waiter.resolve(frame.result);
+    } else {
+      waiter.reject(new WireError("server", frame.error, frame.problem));
+    }
   }
 
   private rejectPending(message: string): void {
@@ -660,7 +739,9 @@ export class Wire<Store extends WireStore = WireStore> {
   private scheduleBeat(): void {
     clearTimeout(this.beatTimer);
     this.beatTimer = undefined;
-    if (!this.heartbeat) return;
+    if (!this.heartbeat) {
+      return;
+    }
     this.beatTimer = setTimeout(() => {
       this.beatTimer = undefined;
       this.beat();
@@ -670,9 +751,13 @@ export class Wire<Store extends WireStore = WireStore> {
   /** Ping, and count the connection as dropped if nothing arrives in time. */
   private beat(): void {
     const socket = this.socket;
-    if (socket === undefined || !this.heartbeat) return;
+    if (socket === undefined || !this.heartbeat) {
+      return;
+    }
     this.scheduleBeat();
-    if (this.deadline !== undefined) return;
+    if (this.deadline !== undefined) {
+      return;
+    }
     this.expect(socket);
     try {
       const frame: ClientFrame = { op: "ping" };
@@ -691,7 +776,9 @@ export class Wire<Store extends WireStore = WireStore> {
     this.deadlineAt = Date.now() + timeoutMs;
     this.deadline = setTimeout(() => {
       this.deadline = undefined;
-      if (this.socket !== socket) return;
+      if (this.socket !== socket) {
+        return;
+      }
       // Stop listening to it first: a socket whose peer is gone may take long to report its close.
       this.lost();
       socket.close();
@@ -710,17 +797,22 @@ export class Wire<Store extends WireStore = WireStore> {
     const greeted = this.greeted;
     this.stopHeartbeat();
     this.socket = undefined;
-    this.live = false;
+    this.offered = false;
     this.greeted = false;
     this.rejectPending("connection closed");
     this.store.setState({ status: "reconnecting" });
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
     const delay = this.retryDelayMs(this.retries++);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.connect();
     }, delay);
-    if (greeted) this.observer.dropped?.();
-    else this.observer.attemptFailed?.();
+    if (greeted) {
+      this.observer.dropped?.();
+    } else {
+      this.observer.attemptFailed?.();
+    }
   }
 }

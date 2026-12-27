@@ -4,7 +4,7 @@
  * of it. This is the gate every deletion in this task stands on.
  *
  * Code this models:
- *   apps/host/src/pipe/registry.ts        — `hello.ops` is one name per registered action; a
+ *   packages/host-core/src/pipe/registry.ts        — `hello.ops` is one name per registered action; a
  *                                           target with no action and no state is absent.
  *   apps/host/src/product.ts and its      — the `op(wire, target, action, …)` calls: the registry.
  *     siblings (tasks/, channels/, …)

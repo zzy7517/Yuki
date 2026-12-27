@@ -141,34 +141,47 @@ export function systemNoticeOf(
     detail?: unknown;
   };
   if (event === "steward") {
-    if (typeof to === "string" && typeof from === "string")
+    if (typeof to === "string" && typeof from === "string") {
       return { kind: "stewardChanged", to, from };
-    if (typeof to === "string") return { kind: "stewardSet", to };
-    if (typeof from === "string")
+    }
+    if (typeof to === "string") {
+      return { kind: "stewardSet", to };
+    }
+    if (typeof from === "string") {
       return reason === "left"
         ? { kind: "stewardLeft", from }
         : { kind: "stewardCleared", from };
+    }
   }
-  if (event === "wake_budget" && typeof budget === "number")
+  if (event === "wake_budget" && typeof budget === "number") {
     return { kind: "wakeBudget", budget };
-  if (event === "context_cleared") return { kind: "contextCleared" };
-  if (event === "captain_created") return { kind: "createdByCaptain" };
-  if (event === "routine_report" && typeof routineName === "string")
+  }
+  if (event === "context_cleared") {
+    return { kind: "contextCleared" };
+  }
+  if (event === "captain_created") {
+    return { kind: "createdByCaptain" };
+  }
+  if (event === "routine_report" && typeof routineName === "string") {
     return {
       kind: "routineReport",
       name: routineName,
       title: typeof title === "string" && title !== "" ? title : null,
     };
-  if (event === "layerfs_enabled" && typeof machine === "string")
+  }
+  if (event === "layerfs_enabled" && typeof machine === "string") {
     return { kind: "layerEnabled", machine };
-  if (event === "layerfs_verify_failed" && typeof machine === "string")
+  }
+  if (event === "layerfs_verify_failed" && typeof machine === "string") {
     return {
       kind: "layerVerifyFailed",
       machine,
       detail: typeof detail === "string" && detail !== "" ? detail : null,
     };
-  if (event === "interrupted_turn_continuation")
+  }
+  if (event === "interrupted_turn_continuation") {
     return { kind: "interruptedTurnContinuation" };
+  }
   if (
     event === "worker_question" ||
     event === "worker_report" ||

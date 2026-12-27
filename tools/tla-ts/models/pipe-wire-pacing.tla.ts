@@ -1,4 +1,4 @@
-// The host's pipe, wire half — REAL code: apps/host/src/pipe/wire-service.ts, registry.ts,
+// The host's pipe, wire half — REAL code: packages/host-core/src/pipe/wire-service.ts, registry.ts,
 // state-sender.ts, pacer.ts, ring.ts, connection.ts and packages/client-wire-proto/src/index.ts.
 //
 // What is modeled here rather than checked:
@@ -10,8 +10,9 @@
 //     events, takes the state away and puts it back. An owner that puts state back pushes it.
 //
 // One client socket (id 1) and one target ("t") are enough for every rule below.
+import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
 import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
-import { createWire } from "../../../apps/host/src/pipe/wire-service.ts";
+import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 type EventName = "tool:start" | "turn:end";
 type Focus = "pacing" | "state" | "drop" | "direct" | "taken";
@@ -91,10 +92,11 @@ wire.attachSink((addressed) => {
     return;
   }
   for (const [id, connection] of sockets) {
-    if (addressed.target === undefined)
+    if (addressed.target === undefined) {
       connection.send(addressed.frame as never);
-    else if (wire.state.subscriptions(id).includes(addressed.target))
+    } else if (wire.watches(id, addressed.target)) {
       connection.send(addressed.frame as never);
+    }
   }
 });
 
@@ -120,7 +122,9 @@ const socket = {
       };
       lastRevision = Number(revisions.revisions.v);
       if (frame.snapshot !== undefined) {
-        if (holdsBaseline) snapshotsWhileHolding += 1;
+        if (holdsBaseline) {
+          snapshotsWhileHolding += 1;
+        }
         snapshots += 1;
       }
       holdsBaseline = true;
@@ -128,7 +132,9 @@ const socket = {
     if (frame.type === "event" && frame.name !== "target:missing") {
       tag = `event:${String(frame.name)}`;
       gotEvents += 1;
-    } else if (frame.name === "target:missing") toldItWasTakenAway = true;
+    } else if (frame.name === "target:missing") {
+      toldItWasTakenAway = true;
+    }
     outbox.push(tag);
   },
 };
@@ -137,16 +143,19 @@ const connection = createConnection(socket as never, {
   wire: { ...wire, descriptors: () => [] },
   mounted: () => [],
 });
+void connection.handle(clientHello());
 
-const subscribed = (): boolean => wire.state.watches(1, "t");
-const filterOf = (): string => wire.state.filterOf(1, "t") ?? "";
+const subscribed = (): boolean => wire.watches(1, "t");
+const filterOf = (): string => wire.filterOf(1, "t") ?? "";
 const admits = (name: EventName): boolean => {
   const filter = filterOf();
   return filter.length === 0 || name.includes(filter);
 };
 
 const clientFrame = (raw: string): void => {
-  if (steps >= 4 || closed) return;
+  if (steps >= 4 || closed) {
+    return;
+  }
   steps += 1;
   if (raw.includes('"subscribe"')) {
     const asksTools = raw.includes('"tool"');
@@ -160,50 +169,67 @@ const clientFrame = (raw: string): void => {
   void connection.handle(raw);
 };
 
-export const clientSubscribes = () =>
+export const clientSubscribes = () => {
   clientFrame('{"op":"subscribe","target":"t"}');
+};
 
 export const clientSubscribesToTools = () => {
-  if (!inFocus("direct")) return;
+  if (!inFocus("direct")) {
+    return;
+  }
   clientFrame('{"op":"subscribe","target":"t","filter":"tool"}');
 };
 
 export const clientUnsubscribes = () => {
-  if (!inFocus("drop")) return;
+  if (!inFocus("drop")) {
+    return;
+  }
   clientFrame('{"op":"unsubscribe","target":"t"}');
 };
 
 export const hostMovesState = () => {
-  if (!inFocus("state") || steps >= 4 || version >= 3) return;
+  if (!inFocus("state") || steps >= 4 || version >= 3) {
+    return;
+  }
   steps += 1;
   version += 1;
   wire.push("t");
 };
 
 export const hostMovesStateNow = () => {
-  if (!inFocus("pacing") || steps >= 4 || version >= 3) return;
+  if (!inFocus("pacing") || steps >= 4 || version >= 3) {
+    return;
+  }
   steps += 1;
   version += 1;
   wire.pushNow("t");
 };
 
 export const hostEmits = (name: EventName) => {
-  if (!inFocus("direct") || steps >= 4) return;
+  if (!inFocus("direct") || steps >= 4) {
+    return;
+  }
   steps += 1;
-  if (subscribed() && admits(name)) owedEvents += 1;
+  if (subscribed() && admits(name)) {
+    owedEvents += 1;
+  }
   wire.event("t", name, null);
 };
 
 /** The new direct send: one event to one subscriber, if it watches the target and its filter admits it. */
 export const hostSendsTo = (name: EventName) => {
-  if (!inFocus("direct") || steps >= 4) return;
+  if (!inFocus("direct") || steps >= 4) {
+    return;
+  }
   steps += 1;
   lastEventToAdmitted = subscribed() && admits(name);
   lastEventTo = wire.eventTo(1, "t", name, null);
 };
 
 export const hostTakesStateAway = () => {
-  if (!inFocus("taken") || steps >= 4 || !stateIsRegistered) return;
+  if (!inFocus("taken") || steps >= 4 || !stateIsRegistered) {
+    return;
+  }
   steps += 1;
   stateIsRegistered = false;
   holdsBaseline = false;
@@ -213,7 +239,9 @@ export const hostTakesStateAway = () => {
 };
 
 export const hostPutsStateBack = () => {
-  if (!inFocus("taken") || steps >= 4 || stateIsRegistered) return;
+  if (!inFocus("taken") || steps >= 4 || stateIsRegistered) {
+    return;
+  }
   steps += 1;
   stateIsRegistered = true;
   registerState();
@@ -222,20 +250,26 @@ export const hostPutsStateBack = () => {
 
 /** @fair */
 export const clockAdvances = () => {
-  if (clock >= 400) return;
+  if (clock >= 400) {
+    return;
+  }
   clock += 100;
 };
 
 /** @fair */
 export const timerFires = () => {
-  if (timers.length === 0) return;
+  if (timers.length === 0) {
+    return;
+  }
   const [head, ...rest] = timers;
   timers = rest;
   head?.run();
 };
 
 export const socketCloses = () => {
-  if (!inFocus("drop") || closed) return;
+  if (!inFocus("drop") || closed) {
+    return;
+  }
   closed = true;
   framesAtClose = outbox.length;
   connection.close();

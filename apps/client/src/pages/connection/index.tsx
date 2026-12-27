@@ -1,19 +1,20 @@
-import type { Layout } from "../../components";
-import type { HostAddress } from "../../services/host";
-import type { ConnectionFailure } from "./diagnostics";
+import { type Layout, colors, grow } from "../../ui";
+
+import { type HostAddress, useHost } from "../../services/host";
+import { type ConnectionFailure, diagnose } from "./diagnostics";
 import { parsePairingOffer } from "@yuki/relay-contract";
-import { cleanup, effect, signal, type Signal, View } from "nsh";
-import { colors, grow } from "../../components";
+import { cleanup, effect, signal, type Signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
-import { useHost } from "../../services/host";
+
 import {
   createRelayProfileFromOffer,
   ExpiredPairingError,
   selectDialCredential,
 } from "../../services/relay-transport";
 import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
-import { diagnose } from "./diagnostics";
+
 import type { LocalHostFailure, ConnectionMode } from "./mode";
 import { PhonePairingForm, TabletPairingDialog } from "./phone-form";
 import { Scanner } from "./scanner";
@@ -21,6 +22,7 @@ import { WorkspaceSkeleton } from "./workspace-skeleton";
 export { WorkspaceSkeleton } from "./workspace-skeleton";
 
 const failureText = {
+  protocol: ["connectIncompatible", "connectUpdateBoth"],
   address: ["connectCannotReach", "connectCheckAddress"],
   "not-yuki": ["connectWrongHost", "connectCheckPort"],
   local: ["connectStartFailed", "connectLocalRetryHint"],
@@ -130,11 +132,11 @@ export function Connection(props: {
   offerError?: string;
   onRetryLocal: () => void;
   onConnect: (address: HostAddress) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const localOnlyDesktop = () => props.mode === "desktop-local";
-  const mobilePair = () => props.mode === "mobile-pair";
+  const localOnlyDesktop = (): boolean => props.mode === "desktop-local";
+  const mobilePair = (): boolean => props.mode === "mobile-pair";
   const {
     pairingLink,
     pasteOpen,
@@ -153,33 +155,41 @@ export function Connection(props: {
   const attempt = signal<HostAddress | undefined>(
     lost ? (host.address() ?? undefined) : undefined,
   );
-  const phone = () => props.layout === "phone" && !localOnlyDesktop();
-  const activeProblem = () =>
+  const phone = (): boolean => props.layout === "phone" && !localOnlyDesktop();
+  const activeProblem = (): ConnectionFailure | undefined =>
     problem() ?? (localOnlyDesktop() ? props.localFailure?.kind : undefined);
-  const activeError = () =>
+  const activeError = (): string =>
     formError() ||
-    (localOnlyDesktop() ? props.localFailure?.detail : props.offerError) ||
+    ((localOnlyDesktop() ? props.localFailure?.detail : props.offerError) ??
+      "") ||
     "";
-  const remoteFailure = () =>
-    ["token", "address", "not-yuki"].includes(activeProblem() ?? "");
-  const remoteReason = () =>
-    activeProblem() === "token"
-      ? uiText("connectTokenWrongSentence")
-      : activeProblem() === "not-yuki"
-        ? uiText("connectAddressNotYuki")
-        : uiText("connectNetworkFailed");
-  const scanNotice = () =>
+  const remoteFailure = (): boolean =>
+    ["token", "address", "not-yuki", "protocol"].includes(
+      activeProblem() ?? "",
+    );
+  const remoteReason = (): string =>
+    activeProblem() === "protocol"
+      ? uiText("connectUpdateBoth")
+      : activeProblem() === "token"
+        ? uiText("connectTokenWrongSentence")
+        : activeProblem() === "not-yuki"
+          ? uiText("connectAddressNotYuki")
+          : uiText("connectNetworkFailed");
+  const scanNotice = (): string =>
     scanFailure() === "invalid"
       ? uiText("connectInvalidCode")
       : uiText("connectScannerUnavailableLink");
   const connecting = (): boolean =>
     preparing() || (host.address() !== null && host.failures() === 0);
-  const busy = () => connecting() || props.resuming;
-  const message = () => {
+  const busy = (): boolean => connecting() || props.resuming;
+  const message = (): string[] => {
     const next = activeProblem();
-    if (next === "token" && props.mode === "web")
+    if (next === "token" && props.mode === "web") {
       return [uiText("connectWebUnauthorized"), uiText("connectWebAuthorize")];
-    if (next) return failureText[next].map((key) => uiText(key));
+    }
+    if (next) {
+      return failureText[next].map((key) => uiText(key));
+    }
     return [
       PRODUCT,
       uiText(localOnlyDesktop() ? "connectStartingLocalHost" : "connecting"),
@@ -196,6 +206,12 @@ export function Connection(props: {
   effect(() => {
     const next = host.address();
     if (host.failures() < 1 || !next || host.hasConnected()) {
+      return;
+    }
+    if (host.status() === "incompatible") {
+      generation++;
+      attempt.set(next);
+      problem.set("protocol");
       return;
     }
     // A pending token can still finish an interrupted pairing after the invite expired.
@@ -217,21 +233,28 @@ export function Connection(props: {
         revision !== generation ||
         host.address() !== next ||
         host.hasConnected()
-      )
+      ) {
         return;
+      }
       attempt.set(next);
       const initialReason = reason === "lost" ? "address" : reason;
       problem.set(initialReason);
-      if (initialReason === "token") host.start(null);
+      if (initialReason === "token") {
+        host.start(null);
+      }
     });
   });
 
   effect(() => {
     const address = attempt();
-    if (problem() !== "lost" || !address) return;
+    if (problem() !== "lost" || !address) {
+      return;
+    }
     let waiting = false;
     const timer = setInterval(() => {
-      if (waiting) return;
+      if (waiting) {
+        return;
+      }
       waiting = true;
       void diagnose(address)
         .then((reason) => {
@@ -253,10 +276,12 @@ export function Connection(props: {
           waiting = false;
         });
     }, 5000);
-    cleanup(() => clearInterval(timer));
+    cleanup(() => {
+      clearInterval(timer);
+    });
   });
 
-  function begin(address: HostAddress) {
+  function begin(address: HostAddress): void {
     generation++;
     diagnosedFor = undefined;
     formError.set("");
@@ -266,12 +291,14 @@ export function Connection(props: {
     props.onConnect(address);
   }
 
-  function submitPairingLink() {
-    if (busy() || !pairingLink().trim()) return;
+  function submitPairingLink(): void {
+    if (busy() || !pairingLink().trim()) {
+      return;
+    }
     void pair(pairingLink(), false);
   }
 
-  function retryConnection() {
+  function retryConnection(): void {
     if (localOnlyDesktop()) {
       generation++;
       diagnosedFor = undefined;
@@ -281,10 +308,12 @@ export function Connection(props: {
       return;
     }
     const address = attempt() ?? host.address();
-    if (address) begin(address);
+    if (address) {
+      begin(address);
+    }
   }
 
-  function scanAnotherHost() {
+  function scanAnotherHost(): void {
     generation++;
     diagnosedFor = undefined;
     host.start(null);
@@ -295,7 +324,7 @@ export function Connection(props: {
     pasteOpen.set(false);
   }
 
-  const scanLabel = () => uiText("connectScanComputerCode");
+  const scanLabel = (): string => uiText("connectScanComputerCode");
 
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
@@ -356,7 +385,9 @@ export function Connection(props: {
                   error={activeError()}
                   onScan={scan}
                   onRetry={retryConnection}
-                  onTogglePaste={() => pasteOpen.set(true)}
+                  onTogglePaste={() => {
+                    pasteOpen.set(true);
+                  }}
                   onPairingLink={editPairingLink}
                   onSubmitLink={submitPairingLink}
                 />
@@ -377,10 +408,14 @@ export function Connection(props: {
                   error={activeError()}
                   onScan={scan}
                   onRetry={retryConnection}
-                  onTogglePaste={() => pasteOpen.set(true)}
+                  onTogglePaste={() => {
+                    pasteOpen.set(true);
+                  }}
                   onPairingLink={editPairingLink}
                   onSubmitLink={submitPairingLink}
-                  onDismissScan={() => scanFailure.set(undefined)}
+                  onDismissScan={() => {
+                    scanFailure.set(undefined);
+                  }}
                 />
               </View>
             </If>
@@ -390,7 +425,9 @@ export function Connection(props: {
       <If when={scanned()}>
         <Scanner
           onCode={code}
-          onClose={() => scanned.set(false)}
+          onClose={() => {
+            scanned.set(false);
+          }}
           onUnavailable={() => {
             scanned.set(false);
             scanFailure.set("unavailable");
@@ -401,7 +438,7 @@ export function Connection(props: {
     </View>
   );
 
-  function scan() {
+  function scan(): void {
     formError.set("");
     scanFailure.set(undefined);
     scanned.set(true);

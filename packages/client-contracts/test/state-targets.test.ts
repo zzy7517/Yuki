@@ -7,6 +7,7 @@
  * template literals (`tasks.${id}`, `sessions.${sessionId}.nativeChild.${newId()}`), and
  * factory-returned section objects are all verified structurally.
  */
+import { expectPresent } from "../../../test/expect-present";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
@@ -48,7 +49,9 @@ function resolveTargetPattern(
   expr: ts.Expression,
   locals: ReadonlyMap<string, ts.Expression>,
 ): string | undefined {
-  if (ts.isStringLiteralLike(expr)) return expr.text;
+  if (ts.isStringLiteralLike(expr)) {
+    return expr.text;
+  }
   if (ts.isTemplateExpression(expr)) {
     let pattern = expr.head.text;
     for (const span of expr.templateSpans) {
@@ -58,14 +61,16 @@ function resolveTargetPattern(
   }
   if (ts.isIdentifier(expr)) {
     const init = locals.get(expr.text);
-    if (init) return resolveTargetPattern(init, locals);
+    if (init) {
+      return resolveTargetPattern(init, locals);
+    }
   }
   if (
     ts.isCallExpression(expr) &&
     ts.isIdentifier(expr.expression) &&
     locals.has(expr.expression.text)
   ) {
-    const fn = locals.get(expr.expression.text)!;
+    const fn = expectPresent(locals.get(expr.expression.text));
     if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) {
       return resolveTargetPattern(fn.body, locals);
     }
@@ -90,10 +95,12 @@ function extractObjectKeys(node: ts.ObjectLiteralExpression): string[] {
         ? inner.expression
         : inner;
       if (ts.isConditionalExpression(unwrapped)) {
-        if (ts.isObjectLiteralExpression(unwrapped.whenTrue))
+        if (ts.isObjectLiteralExpression(unwrapped.whenTrue)) {
           keys.push(...extractObjectKeys(unwrapped.whenTrue));
-        if (ts.isObjectLiteralExpression(unwrapped.whenFalse))
+        }
+        if (ts.isObjectLiteralExpression(unwrapped.whenFalse)) {
           keys.push(...extractObjectKeys(unwrapped.whenFalse));
+        }
       } else if (ts.isObjectLiteralExpression(unwrapped)) {
         keys.push(...extractObjectKeys(unwrapped));
       }
@@ -103,13 +110,17 @@ function extractObjectKeys(node: ts.ObjectLiteralExpression): string[] {
 }
 
 function extractSectionsFromArg(arg: ts.Expression): string[] {
-  if (ts.isObjectLiteralExpression(arg)) return extractObjectKeys(arg);
+  if (ts.isObjectLiteralExpression(arg)) {
+    return extractObjectKeys(arg);
+  }
   if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
-    if (ts.isObjectLiteralExpression(arg.body))
+    if (ts.isObjectLiteralExpression(arg.body)) {
       return extractObjectKeys(arg.body);
+    }
     if (ts.isParenthesizedExpression(arg.body)) {
-      if (ts.isObjectLiteralExpression(arg.body.expression))
+      if (ts.isObjectLiteralExpression(arg.body.expression)) {
         return extractObjectKeys(arg.body.expression);
+      }
     }
     if (ts.isBlock(arg.body)) {
       const keys: string[] = [];
@@ -131,7 +142,9 @@ function extractSectionsFromArg(arg: ts.Expression): string[] {
 }
 
 function extractStateOfSections(configArg: ts.Expression): string[] {
-  if (!ts.isObjectLiteralExpression(configArg)) return [];
+  if (!ts.isObjectLiteralExpression(configArg)) {
+    return [];
+  }
   const keys: string[] = [];
   for (const prop of configArg.properties) {
     if (
@@ -193,8 +206,13 @@ function scanHostAst(): {
           node.expression.text === "publish" &&
           node.arguments.length >= 3
         ) {
-          const target = resolveTargetPattern(node.arguments[1]!, locals);
-          const sections = extractSectionsFromArg(node.arguments[2]!);
+          const target = resolveTargetPattern(
+            expectPresent(node.arguments[1]),
+            locals,
+          );
+          const sections = extractSectionsFromArg(
+            expectPresent(node.arguments[2]),
+          );
           states.push({
             file,
             target: target ?? "<unresolved>",
@@ -206,10 +224,15 @@ function scanHostAst(): {
           ts.isPropertyAccessExpression(node.expression) &&
           node.expression.name.text === "stateOf" &&
           node.arguments.length >= 2 &&
-          ts.isObjectLiteralExpression(node.arguments[1]!)
+          ts.isObjectLiteralExpression(expectPresent(node.arguments[1]))
         ) {
-          const target = resolveTargetPattern(node.arguments[0]!, locals);
-          const sections = extractStateOfSections(node.arguments[1]!);
+          const target = resolveTargetPattern(
+            expectPresent(node.arguments[0]),
+            locals,
+          );
+          const sections = extractStateOfSections(
+            expectPresent(node.arguments[1]),
+          );
           states.push({
             file,
             target: target ?? "<unresolved>",
@@ -222,9 +245,22 @@ function scanHostAst(): {
           node.expression.text === "op" &&
           node.arguments.length >= 3
         ) {
-          const target = resolveTargetPattern(node.arguments[1]!, locals);
-          const action = resolveTargetPattern(node.arguments[2]!, locals);
-          if (target && action) ops.push(`${target}.${action}`);
+          const target = resolveTargetPattern(
+            expectPresent(node.arguments[1]),
+            locals,
+          );
+          const action = resolveTargetPattern(
+            expectPresent(node.arguments[2]),
+            locals,
+          );
+          if (
+            target !== undefined &&
+            target !== "" &&
+            action !== undefined &&
+            action !== ""
+          ) {
+            ops.push(`${target}.${action}`);
+          }
         }
       }
       ts.forEachChild(node, visit);

@@ -41,15 +41,15 @@ import {
 } from "@yuki/relay-contract";
 import type { Connection } from "../pipe/connection";
 import type { PipeServer } from "../pipe/serve";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Settings } from "../settings";
 import { isLoopback } from "../access";
-import { op, publish, Refusal } from "../wire";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
 import {
   loadOrCreateHostRelayIdentity,
   type HostRelayIdentity,
 } from "./keypair";
-import { PairedDevices, type PairedDeviceRecord } from "./devices";
+import type { PairedDevices, PairedDeviceRecord } from "./devices";
 
 export interface RelayConfig {
   /** Phone-reachable URL advertised in status and pairing offers. */
@@ -88,8 +88,8 @@ const SETTING_RELAY_URL = "relay.url";
 const SETTING_RELAY_JOIN_SECRET = "relay.joinSecret";
 const SETTING_RELAY_MODE = "relay.mode";
 const DEFAULT_LOCAL_RELAY_PORT = 8799;
-const LOCAL_RELAY_CONNECT_TIMEOUT_MS = 5_000;
-const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+const LOCAL_RELAY_CONNECT_TIMEOUT_MS = 5000;
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/u;
 
 const VIRTUAL_IFACE_PREFIXES = [
   "lo",
@@ -113,7 +113,9 @@ const VIRTUAL_IFACE_PREFIXES = [
 
 function isPrivate172(ip: string): boolean {
   const parts = ip.split(".");
-  if (parts.length !== 4 || parts[0] !== "172") return false;
+  if (parts.length !== 4 || parts[0] !== "172") {
+    return false;
+  }
   const second = Number(parts[1]);
   return Number.isInteger(second) && second >= 16 && second <= 31;
 }
@@ -124,10 +126,15 @@ function scoreLanInterface(ifaceName: string, address: string): number {
   if (!VIRTUAL_IFACE_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
     score += 100;
   }
-  if (address.startsWith("192.168.")) score += 30;
-  else if (address.startsWith("10.")) score += 20;
-  else if (isPrivate172(address)) score += 10;
-  else score += 5;
+  if (address.startsWith("192.168.")) {
+    score += 30;
+  } else if (address.startsWith("10.")) {
+    score += 20;
+  } else if (isPrivate172(address)) {
+    score += 10;
+  } else {
+    score += 5;
+  }
   if (
     lower === "en0" ||
     lower === "wlan0" ||
@@ -150,8 +157,12 @@ export function pickLanIpv4(
   let best: { address: string; score: number } | undefined;
   for (const [name, entries] of Object.entries(interfaces)) {
     for (const entry of entries ?? []) {
-      if (entry.family !== "IPv4" || entry.internal) continue;
-      if (entry.address.startsWith("169.254.")) continue;
+      if (entry.family !== "IPv4" || entry.internal) {
+        continue;
+      }
+      if (entry.address.startsWith("169.254.")) {
+        continue;
+      }
       const score = scoreLanInterface(name, entry.address);
       if (best === undefined || score > best.score) {
         best = { address: entry.address, score };
@@ -171,12 +182,14 @@ function isAddrInUse(error: unknown): boolean {
 }
 
 function normalizeRelayWsUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, "");
+  const trimmed = raw.trim().replace(/\/+$/u, "");
   const withScheme = trimmed.includes("://") ? trimmed : `ws://${trimmed}`;
   const url = new URL(withScheme);
-  if (url.protocol === "http:") url.protocol = "ws:";
-  else if (url.protocol === "https:") url.protocol = "wss:";
-  else if (url.protocol !== "ws:" && url.protocol !== "wss:") {
+  if (url.protocol === "http:") {
+    url.protocol = "ws:";
+  } else if (url.protocol === "https:") {
+    url.protocol = "wss:";
+  } else if (url.protocol !== "ws:" && url.protocol !== "wss:") {
     throw new Refusal(
       "bad_relay_url",
       "Relay URL must use ws://, wss://, http://, or https://",
@@ -207,7 +220,7 @@ export function lanDirectOrigins(
     }
     return urls;
   }
-  const clean = trimmed.replace(/^\[|\]$/g, "");
+  const clean = trimmed.replaceAll(/^\[|\]$/gu, "");
   const formatted = clean.includes(":") ? `[${clean}]` : clean;
   return [`http://${formatted}:${port}`];
 }
@@ -304,7 +317,8 @@ export class RelayBridge {
     this.#hostPort = options.hostPort;
     this.#hostHostname = options.hostHostname ?? "127.0.0.1";
     this.#allowDirectOrigins = options.allowDirectOrigins === true;
-    this.#pickLanIp = options.pickLanIp ?? (() => pickLanIpv4());
+    this.#pickLanIp =
+      options.pickLanIp ?? ((): string | undefined => pickLanIpv4());
     this.#localRelayPort = options.localRelayPort ?? DEFAULT_LOCAL_RELAY_PORT;
     this.#warn = options.warn;
 
@@ -373,7 +387,9 @@ export class RelayBridge {
   deviceViews(): RelayDeviceView[] {
     const connectedIds = new Set<string>();
     for (const leg of this.#activeLegs.values()) {
-      if (leg.deviceId !== undefined) connectedIds.add(leg.deviceId);
+      if (leg.deviceId !== undefined) {
+        connectedIds.add(leg.deviceId);
+      }
     }
     return this.#devices.list().map((dev: PairedDeviceRecord) => ({
       id: dev.id,
@@ -459,7 +475,7 @@ export class RelayBridge {
       return this.status();
     }
     if (this.#localRelayStarting !== null) {
-      return await this.#localRelayStarting;
+      return this.#localRelayStarting;
     }
     const work = this.#startLocalInner().finally(() => {
       if (this.#localRelayStarting === work) {
@@ -467,7 +483,7 @@ export class RelayBridge {
       }
     });
     this.#localRelayStarting = work;
-    return await work;
+    return work;
   }
 
   async #startLocalInner(): Promise<RelayStatusSnapshot> {
@@ -547,7 +563,7 @@ export class RelayBridge {
     dbPath: string,
     joinSecret: string,
   ): Promise<RelayServer> {
-    const startOn = (port: number) =>
+    const startOn = (port: number): Promise<RelayServer> =>
       startRelayServer({
         port,
         hostname: "0.0.0.0",
@@ -559,20 +575,22 @@ export class RelayBridge {
       return await startOn(this.#localRelayPort);
     } catch (error) {
       if (this.#localRelayPort !== 0 && isAddrInUse(error)) {
-        return await startOn(0);
+        return startOn(0);
       }
       throw error;
     }
   }
 
   #waitForConnected(opGen: number, timeoutMs: number): Promise<void> {
-    if (this.#status === "connected") return Promise.resolve();
+    if (this.#status === "connected") {
+      return Promise.resolve();
+    }
     return new Promise((resolve, reject) => {
-      const done = () => {
+      const done = (): void => {
         clearTimeout(timer);
         this.#connectedWaiters.delete(onConnected);
       };
-      const onConnected = () => {
+      const onConnected = (): void => {
         done();
         if (this.#stopped || opGen !== this.#localOpGeneration) {
           reject(new Error("Built-in local relay start was cancelled."));
@@ -594,7 +612,9 @@ export class RelayBridge {
       return this.#config?.url ?? "";
     }
     const lanIp = this.#pickLanIp();
-    if (lanIp === undefined) return this.#config.url;
+    if (lanIp === undefined) {
+      return this.#config.url;
+    }
     const nextUrl = `ws://${lanIp}:${this.#localRelay.port}`;
     if (nextUrl !== this.#config.url) {
       this.#config = { ...this.#config, url: nextUrl };
@@ -606,7 +626,9 @@ export class RelayBridge {
   #stopLocalRelay(): Promise<void> {
     const running = this.#localRelay;
     this.#localRelay = null;
-    if (running === null) return this.#localRelayStopping;
+    if (running === null) {
+      return this.#localRelayStopping;
+    }
     const stopWork = this.#localRelayStopping
       .then(() =>
         running.stop().catch((error: unknown) => {
@@ -653,7 +675,9 @@ export class RelayBridge {
     if (reply.type !== "invite-created" || !reply.ok) {
       throw new Refusal(
         "relay_invite_failed",
-        reply.type === "invite-created" && reply.error
+        reply.type === "invite-created" &&
+          reply.error !== undefined &&
+          reply.error !== ""
           ? reply.error
           : "Relay refused to create pairing invite",
       );
@@ -760,12 +784,7 @@ export class RelayBridge {
           args.nullableString("joinSecret"),
         ),
       ),
-      op(
-        this.#wire,
-        "relay",
-        "startLocal",
-        async () => await this.startLocal(),
-      ),
+      op(this.#wire, "relay", "startLocal", async () => this.startLocal()),
       op(
         this.#wire,
         "relay",
@@ -776,9 +795,7 @@ export class RelayBridge {
             modeArg === "auto" || modeArg === "relay-only"
               ? modeArg
               : undefined;
-          return await this.createPairingCode(
-            mode === undefined ? {} : { mode },
-          );
+          return this.createPairingCode(mode === undefined ? {} : { mode });
         },
         { unordered: true },
       ),
@@ -786,12 +803,14 @@ export class RelayBridge {
         this.#wire,
         "relay",
         "revokeDevice",
-        async (args) => await this.revokeDevice(args.string("deviceId")),
+        async (args) => this.revokeDevice(args.string("deviceId")),
         { unordered: true },
       ),
     ];
-    this.#unregisterWire = () => {
-      for (const off of offs) off();
+    this.#unregisterWire = (): void => {
+      for (const off of offs) {
+        off();
+      }
     };
   }
 
@@ -802,7 +821,9 @@ export class RelayBridge {
   // ----------------------------------------------------------------- Control plane
 
   #connectControl(): void {
-    if (this.#stopped || this.#config === null) return;
+    if (this.#stopped || this.#config === null) {
+      return;
+    }
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
     this.#status =
@@ -815,7 +836,9 @@ export class RelayBridge {
     this.#controlWs = ws;
 
     ws.once("open", () => {
-      if (this.#controlWs !== ws) return;
+      if (this.#controlWs !== ws) {
+        return;
+      }
       this.#lastControlHeardAt = Date.now();
       this.#sendControl(ws, {
         type: "host-hello",
@@ -834,7 +857,9 @@ export class RelayBridge {
     });
 
     ws.on("message", (raw) => {
-      if (this.#controlWs !== ws) return;
+      if (this.#controlWs !== ws) {
+        return;
+      }
       this.#lastControlHeardAt = Date.now();
       let msg: RelayToHostControl;
       try {
@@ -853,12 +878,16 @@ export class RelayBridge {
     });
 
     ws.on("close", (code, reasonBuf) => {
-      if (this.#controlWs !== ws) return;
+      if (this.#controlWs !== ws) {
+        return;
+      }
       this.#onControlClosed(code, reasonBuf.toString("utf8"));
     });
 
     ws.on("error", (error) => {
-      if (this.#controlWs !== ws) return;
+      if (this.#controlWs !== ws) {
+        return;
+      }
       this.#error = error.message;
       // close event always follows
     });
@@ -902,11 +931,15 @@ export class RelayBridge {
         this.#startLiveness(ws);
         clearTimeout(this.#stableTimer);
         this.#stableTimer = setTimeout(() => {
-          if (this.#status === "connected") this.#reconnectAttempts = 0;
+          if (this.#status === "connected") {
+            this.#reconnectAttempts = 0;
+          }
         }, 60_000);
         this.#stableTimer.unref();
         this.#push();
-        for (const notify of [...this.#connectedWaiters]) notify();
+        for (const notify of [...this.#connectedWaiters]) {
+          notify();
+        }
         return;
       }
 
@@ -957,7 +990,9 @@ export class RelayBridge {
   #startLiveness(ws: WebSocket): void {
     clearInterval(this.#livenessTimer);
     this.#livenessTimer = setInterval(() => {
-      if (this.#controlWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.#controlWs !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
       if (Date.now() - this.#lastControlHeardAt > this.#silentTimeoutMs) {
         ws.close(RelayCloseCode.PeerGone, "relay_silent");
         return;
@@ -993,7 +1028,9 @@ export class RelayBridge {
     }
     this.#reconnectAttempts += 1;
     this.#status = "reconnecting";
-    if (reason !== "") this.#error = `${code}: ${reason}`;
+    if (reason !== "") {
+      this.#error = `${code}: ${reason}`;
+    }
     this.#push();
 
     // Pacing: exponential backoff capped at 5 min + random spread to avoid thundering herd.
@@ -1005,11 +1042,11 @@ export class RelayBridge {
           : 3_000;
     const base = Math.min(
       5 * 60_000,
-      1_000 * 2 ** Math.min(this.#reconnectAttempts - 1, 9),
+      1000 * 2 ** Math.min(this.#reconnectAttempts - 1, 9),
     );
     const delay =
       this.#reconnectAttempts === 1
-        ? Math.floor(Math.random() * Math.min(spreadMax, 1_500))
+        ? Math.floor(Math.random() * Math.min(spreadMax, 1500))
         : Math.min(5 * 60_000, Math.floor(base + Math.random() * spreadMax));
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
@@ -1075,7 +1112,9 @@ export class RelayBridge {
   ): Promise<void> {
     const config = this.#config;
     const generation = this.#generation;
-    if (config === null || this.#stopped) return;
+    if (config === null || this.#stopped) {
+      return;
+    }
 
     const hostEph = await generateX25519KeyPair();
     const hostEphSer = await exportKeyPair(hostEph);
@@ -1127,7 +1166,9 @@ export class RelayBridge {
       socket: dataWs,
       connection: undefined,
       close: (code = RelayCloseCode.PeerGone, reason = "closed") => {
-        if (legClosed) return;
+        if (legClosed) {
+          return;
+        }
         legClosed = true;
         clearTimeout(authTimer);
         authTimer = undefined;
@@ -1164,7 +1205,9 @@ export class RelayBridge {
     ): Promise<void> => {
       sendChain = sendChain
         .then(async () => {
-          if (legClosed || dataWs.readyState !== WebSocket.OPEN) return;
+          if (legClosed || dataWs.readyState !== WebSocket.OPEN) {
+            return;
+          }
           const sealed = await session.encrypt(payloadType, payload);
           if (!legClosed && dataWs.readyState === WebSocket.OPEN) {
             dataWs.send(sealed, { binary: true });
@@ -1194,7 +1237,9 @@ export class RelayBridge {
           : Buffer.from(raw);
       recvChain = recvChain
         .then(async () => {
-          if (legClosed) return;
+          if (legClosed) {
+            return;
+          }
           let decrypted;
           try {
             decrypted = await session.decrypt(buf);
@@ -1220,13 +1265,17 @@ export class RelayBridge {
             }
 
             if (control.type === "e2ee-auth") {
-              if (leg.connection !== undefined) return;
+              if (leg.connection !== undefined) {
+                return;
+              }
               const authed = await this.#verifyE2eeAuth(
                 control,
                 session.transcriptHashB64,
                 open.connId,
               );
-              if (legClosed || this.#stopped) return;
+              if (legClosed || this.#stopped) {
+                return;
+              }
               if (!authed.ok) {
                 leg.close(RelayCloseCode.BadCredential, authed.reason);
                 return;
@@ -1238,7 +1287,9 @@ export class RelayBridge {
                 this.#identity.ed25519PrivateKey,
                 `yuki-host-auth-v1\n${session.transcriptHashB64}\n${authed.deviceId}`,
               );
-              if (legClosed || this.#stopped) return;
+              if (legClosed || this.#stopped) {
+                return;
+              }
               const reply: E2eeAuthenticated = {
                 type: "e2ee-authenticated",
                 v: E2EE_VERSION,
@@ -1257,15 +1308,25 @@ export class RelayBridge {
                 E2eePayloadType.AuthJson,
                 JSON.stringify(reply),
               );
-              if (legClosed || this.#stopped) return;
+              if (legClosed || this.#stopped) {
+                return;
+              }
               const currentDev = this.#devices.get(authed.deviceId);
               if (currentDev === undefined || currentDev.revokedAt !== null) {
                 leg.close(RelayCloseCode.BadCredential, "device_revoked");
                 return;
               }
 
-              // Attach directly to Host's Wire — emits Wire `hello` immediately!
+              // The authenticated peer now negotiates the client protocol over WireText.
               leg.connection = this.#pipe.attach({
+                disconnect: () => {
+                  // Flush the encrypted rejection before closing this leg.
+                  const finish = async (): Promise<void> => {
+                    await sendChain;
+                    leg.close(RelayCloseCode.PeerGone, "protocol_mismatch");
+                  };
+                  void finish();
+                },
                 send: (frame) => {
                   void sendEncrypted(
                     E2eePayloadType.WireText,
@@ -1400,7 +1461,9 @@ export class RelayBridge {
       const pubKey = await importEd25519PublicKey(auth.devicePubKeyB64).catch(
         () => undefined,
       );
-      if (pubKey === undefined) return { ok: false, reason: "bad_device_key" };
+      if (pubKey === undefined) {
+        return { ok: false, reason: "bad_device_key" };
+      }
       const msg = buildDeviceAuthMessage(
         expectedTranscriptHashB64,
         auth.deviceId,
@@ -1473,7 +1536,9 @@ export class RelayBridge {
     const pubKey = await importEd25519PublicKey(dev.pubKeyB64).catch(
       () => undefined,
     );
-    if (pubKey === undefined) return { ok: false, reason: "bad_stored_key" };
+    if (pubKey === undefined) {
+      return { ok: false, reason: "bad_stored_key" };
+    }
     const msg = buildDeviceAuthMessage(
       expectedTranscriptHashB64,
       auth.deviceId,
@@ -1489,7 +1554,9 @@ export class RelayBridge {
   #sweepExpiredNonces(): void {
     const now = Date.now();
     for (const [key, entry] of this.#pairNonces) {
-      if (entry.expiresAt <= now) this.#pairNonces.delete(key);
+      if (entry.expiresAt <= now) {
+        this.#pairNonces.delete(key);
+      }
     }
   }
 }

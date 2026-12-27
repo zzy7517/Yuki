@@ -198,11 +198,15 @@ export function usedRatioFromCounts(
   used: number | undefined,
   limit: number | undefined,
 ): number | undefined {
-  if (used === undefined || limit === undefined) return undefined;
+  if (used === undefined || limit === undefined) {
+    return undefined;
+  }
   if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) {
     return undefined;
   }
-  if (used < 0) return undefined;
+  if (used < 0) {
+    return undefined;
+  }
   return Math.min(1, used / limit);
 }
 
@@ -213,7 +217,9 @@ export function usedRatioFromCounts(
 export function usedRatioFromRemaining(
   remaining: number | undefined,
 ): number | undefined {
-  if (remaining === undefined) return undefined;
+  if (remaining === undefined) {
+    return undefined;
+  }
   if (!Number.isFinite(remaining) || remaining < 0 || remaining > 1) {
     return undefined;
   }
@@ -228,7 +234,9 @@ export function subscriptionIsStale(
   reading: SubscriptionReading,
   now: number,
 ): boolean {
-  if (reading.status === "idle") return false;
+  if (reading.status === "idle") {
+    return false;
+  }
   const at = reading.sampledAt ?? reading.readAt;
   return at !== undefined && now - at > SUBSCRIPTION_STANDS_MS;
 }

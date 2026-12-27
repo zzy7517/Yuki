@@ -45,14 +45,20 @@ function parseArgs(argv: readonly string[]) {
     const eq = arg.indexOf("=");
     const key = eq < 0 ? arg : arg.slice(0, eq);
     const val = eq < 0 ? argv[i + 1] : arg.slice(eq + 1);
-    if (eq < 0) i += 1;
+    if (eq < 0) {
+      i += 1;
+    }
     if (val === undefined || val === "") {
       throw new Error(`${key} requires a value`);
     }
     if (key === "--port") {
-      if (!/^\d+$/.test(val)) throw new Error(`invalid --port: ${val}`);
+      if (!/^\d+$/u.test(val)) {
+        throw new Error(`invalid --port: ${val}`);
+      }
       const port = Number(val);
-      if (port > 65535) throw new Error(`invalid --port: ${val}`);
+      if (port > 65_535) {
+        throw new Error(`invalid --port: ${val}`);
+      }
       out.port = port;
     } else if (key === "--host") {
       out.hostname = val;
@@ -94,7 +100,9 @@ async function main(): Promise<void> {
     hostname: args.hostname,
     dbPath: join(args.dataDir, "relay.sqlite"),
     ...(args.joinSecret === undefined ? {} : { joinSecret: args.joinSecret }),
-    warn: (msg) => console.error(msg),
+    warn: (msg) => {
+      console.error(msg);
+    },
   });
 
   console.log(
@@ -110,7 +118,9 @@ async function main(): Promise<void> {
 
   let stopping = false;
   const stop = (): void => {
-    if (stopping) return;
+    if (stopping) {
+      return;
+    }
     stopping = true;
     void relay.stop().finally(() => process.exit(0));
   };

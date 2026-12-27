@@ -56,7 +56,7 @@ button { position: fixed; top: max(12px, env(safe-area-inset-top)); left: 6px;
 <div class="instructions"><strong>${title}</strong>
 <small>${hint}</small></div>
 <button type="button">${close}</button>
-<script>${source.replace(/<\/script/gi, "<\\/script")}</script>
+<script>${source.replaceAll(/<\/script/giu, String.raw`<\/script`)}</script>
 <script>
 const video = document.querySelector('video');
 const canvas = document.createElement('canvas');

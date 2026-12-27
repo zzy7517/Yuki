@@ -24,31 +24,41 @@ let verdict = "";
 let stopping = false;
 
 export const finishTask = () => {
-  if (!executor || reported) return;
+  if (!executor || reported) {
+    return;
+  }
   reported = true;
   round += 1;
   queued = true;
 };
 // Reporting does not stop a process. It can still hold the checkout until exit.
 export const executorExit = () => {
-  if (!reported) return;
+  if (!reported) {
+    return;
+  }
   executor = false;
   reported = false;
 };
 export const takeWorkspace = () => {
-  if (!workspaceBusy(executor || reviewer, guarded, cleanup)) cleanup = true;
+  if (!workspaceBusy(executor || reviewer, guarded, cleanup)) {
+    cleanup = true;
+  }
 };
 export const releaseWorkspace = () => {
   cleanup = false;
 };
 export const startReview = () => {
-  if (!queued || workspaceBusy(executor || reviewer, guarded, cleanup)) return;
+  if (!queued || workspaceBusy(executor || reviewer, guarded, cleanup)) {
+    return;
+  }
   queued = false;
   reviewer = true;
   guarded = true;
 };
 export const write = () => {
-  if (reviewer) dirty = true;
+  if (reviewer) {
+    dirty = true;
+  }
 };
 export const call = (
   tool:
@@ -64,18 +74,27 @@ export const call = (
     | "update_task",
   clean: boolean,
 ) => {
-  if (!reviewer || stopping || verdict !== "" || tool !== BUG_REVIEW_TOOL)
+  if (!reviewer || stopping || verdict !== "" || tool !== BUG_REVIEW_TOOL) {
     return;
-  if (tool !== "submit_bug_review") escaped = true;
+  }
+  if (tool !== "submit_bug_review") {
+    escaped = true;
+  }
   verdict = clean ? "clean" : "needs_fix";
 };
 export const drain = (failure: boolean) => {
-  if (!reviewer) return;
+  if (!reviewer) {
+    return;
+  }
   reviewer = false;
-  if (failure) verdict = "";
+  if (failure) {
+    verdict = "";
+  }
 };
 export const steer = () => {
-  if (closing || terminal || (executor && !reported)) return;
+  if (closing || terminal || (executor && !reported)) {
+    return;
+  }
   steering = true;
   stopping = true;
   repair = false;
@@ -83,10 +102,14 @@ export const steer = () => {
   round = 0;
 };
 export const verify = () => {
-  if (reviewer || !guarded) return;
+  if (reviewer || !guarded) {
+    return;
+  }
   guarded = false;
   dirty = false;
-  if (closing) closed = true;
+  if (closing) {
+    closed = true;
+  }
   if (!stopping) {
     const phase = reviewPhase(round, 2, verdict, verdict === "");
     repair = phase === "waiting_fix";
@@ -98,15 +121,18 @@ export const startExecutor = () => {
   if (
     (!steering && !repair) ||
     workspaceBusy(executor || reviewer, guarded, cleanup)
-  )
+  ) {
     return;
+  }
   executor = true;
   steering = false;
   stopping = false;
   repair = false;
 };
 export const timeout = () => {
-  if (stopping || (!queued && !reviewer)) return;
+  if (stopping || (!queued && !reviewer)) {
+    return;
+  }
   stopping = true;
   terminal = true;
   queued = false;
@@ -119,7 +145,9 @@ export const cancel = () => {
   executor = false;
   repair = false;
   steering = false;
-  if (!guarded) closed = true;
+  if (!guarded) {
+    closed = true;
+  }
 };
 export const MutualExclusionOnWorktree = () =>
   !(executor && reviewer) && !(cleanup && (executor || reviewer || guarded));

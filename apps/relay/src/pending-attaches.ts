@@ -26,7 +26,9 @@ export function createPendingAttaches(
 
   function take(connId: string): PendingAttach | undefined {
     const entry = waiting.get(connId);
-    if (!entry) return;
+    if (!entry) {
+      return;
+    }
     waiting.delete(connId);
     clearTimeout(entry.timer);
     return entry.pending;
@@ -42,7 +44,7 @@ export function createPendingAttaches(
       }, deadlineMs);
       timer.unref();
       waiting.set(connId, { pending, timer });
-      const cancel = () => {
+      const cancel = (): void => {
         take(connId);
       };
       clientSocket.once("close", cancel);
@@ -55,15 +57,18 @@ export function createPendingAttaches(
     countForHost(relayHostId: string): number {
       let count = 0;
       for (const { pending } of waiting.values()) {
-        if (pending.relayHostId === relayHostId) count++;
+        if (pending.relayHostId === relayHostId) {
+          count++;
+        }
       }
       return count;
     },
     closeAll(reason: "draining" | "shutdown"): void {
       for (const connId of waiting.keys()) {
         const pending = take(connId);
-        if (pending)
+        if (pending) {
           closeWith(pending.clientSocket, RelayCloseCode.Draining, reason);
+        }
       }
     },
   };

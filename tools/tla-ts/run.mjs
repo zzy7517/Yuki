@@ -32,6 +32,7 @@
  * 1 a check did not run, did not finish, or (with `--expect-clean`) still shows its finding; 2 nothing
  * was run. A violated invariant is otherwise reported, not counted as a failure.
  */
+import { stripTypeScriptTypes } from "node:module";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -71,7 +72,7 @@ const PACKAGES = [
     url: "https://registry.npmjs.org/@typescript/typescript6/-/typescript6-6.0.2.tgz",
     sha512:
       "mbCddXd+jm7hfx7w2YU64/Av4/NqqeG3GoRZgxPcgoTxYjhrcfJRw9ULch71SS4G+Q3bOXFhRvPqjguN0Hyp5w==",
-    bytes: 4_154,
+    bytes: 4154,
     dir: "@typescript/typescript6",
   },
   {
@@ -99,7 +100,7 @@ function utf8ByteLength(text: string, _encoding: "utf8"): number {
 
 /**
  * The copies in `.scratch/`, and what makes each differ from its original (`from`, relative to the
- * repository root unless it starts with `mirror/`). Every `find` must be in the original at least
+ * repository root). Every `find` must be in the original at least
  * once, and is replaced wherever it is.
  */
 const COPIES = [
@@ -136,7 +137,10 @@ const COPIES = [
         to: "native/native-children.ts",
         edits: [
           { find: 'from "../redact";', replace: 'from "./redact.ts";' },
-          { find: 'from "../text";', replace: 'from "./text.ts";' },
+          {
+            find: 'from "@yuki/host-core/text";',
+            replace: 'from "./text.ts";',
+          },
           {
             find: 'from "./native-child-steps";',
             replace: 'from "./native-child-steps.ts";',
@@ -147,18 +151,28 @@ const COPIES = [
     ],
   },
   {
-    why: "packages/host-core/src/wire.ts imports node:crypto, and the checker cannot load a module that imports a Node builtin",
+    why: "The wire entry point imports node:crypto. Load the same argument readers directly, erasing conditional types the checker cannot parse.",
     files: [
       {
         from: "apps/host/src/plugins/manager.ts",
         to: "plugins/manager.ts",
-        edits: [{ find: 'from "../wire";', replace: 'from "./wire.ts";' }],
+        edits: [
+          {
+            find: 'import { Args, Refusal } from "@yuki/host-core/wire";',
+            replace: 'import { Args, Refusal } from "./args.ts";',
+          },
+        ],
       },
       {
-        // The two classes the manager uses from wire.ts, copied verbatim; checked against it.
-        from: "mirror/plugins-wire.ts",
-        to: "plugins/wire.ts",
-        verbatimOf: "packages/host-core/src/wire.ts",
+        from: "packages/host-core/src/args.ts",
+        to: "plugins/args.ts",
+        edits: [{ find: 'from "@yuki/json";', replace: 'from "./json.ts";' }],
+        stripTypes: true,
+      },
+      {
+        from: "packages/json/src/index.ts",
+        to: "plugins/json.ts",
+        stripTypes: true,
       },
     ],
   },
@@ -176,7 +190,8 @@ const MODELS = [
   },
   {
     name: "pipe-connection",
-    checks: "one connection over the real createWire (apps/host/src/pipe)",
+    checks:
+      "one connection over the real createWire (packages/host-core/src/pipe)",
     baseline: "pass, 1200 states",
   },
   {
@@ -292,88 +307,88 @@ const REPLAYS = [
   {
     name: "v1-pipe-filter",
     finding: "V1",
-    reproduces: /emit threw: TypeError/,
+    reproduces: /emit threw: TypeError/u,
   },
   {
     name: "v2-native-children-budget",
     finding: "V2",
-    reproduces: /OVER BUDGET by/,
+    reproduces: /OVER BUDGET by/u,
   },
   {
     name: "v4-stuck-agent-control",
     finding: "V4",
     reproduces:
-      /\(4\) after the node rejected the takeover\s+list\(\) -> \[tab-1: control=agent label=Worker/,
+      /\(4\) after the node rejected the takeover\s+list\(\) -> \[tab-1: control=agent label=Worker/u,
   },
   {
     name: "v5-tab-cap-race",
     finding: "V5",
-    reproduces: /\(3\) after both settled\s+list\(\) -> 2 tab\(s\)/,
+    reproduces: /\(3\) after both settled\s+list\(\) -> 2 tab\(s\)/u,
   },
   {
     name: "v6-duplicate-tab-id",
     finding: "V6",
     reproduces:
-      /\(2\) after the second open was refused\s+host table: [^\n]*\n\s+daemon really has open:\s+\["tab-1\(https:\/\/a\.test\)","tab-1\(https:\/\/b\.test\)"\]/,
+      /\(2\) after the second open was refused\s+host table: [^\n]*\n\s+daemon really has open:\s+\["tab-1\(https:\/\/a\.test\)","tab-1\(https:\/\/b\.test\)"\]/u,
   },
   {
     name: "v7-context-release",
     finding: "V7",
     reproduces:
-      /disposeBrowserContext = \["ctx_1"\]\n\s+sibling A: registered = true isDisposed = false/,
+      /disposeBrowserContext = \["ctx_1"\]\n\s+sibling A: registered = true isDisposed = false/u,
   },
   {
     name: "v8-navigate-dead-tab",
     finding: "V8",
-    reproduces: /after tab\.dispose\(\): navigate\(\) resolved/,
+    reproduces: /after tab\.dispose\(\): navigate\(\) resolved/u,
   },
   {
     name: "v9-stale-sweep",
     finding: "V9",
     reproduces:
-      /B now: viewerCount=1[^\n]*\n\s*sweepIdleTabs\(\) returned: \["A","B"\]/,
+      /B now: viewerCount=1[^\n]*\n\s*sweepIdleTabs\(\) returned: \["A","B"\]/u,
   },
   {
     name: "v10-untracked-live-tab",
     finding: "V10",
     reproduces:
-      /4 closeAll finished: hasTab\(t2\) = false \| hasLiveTabs\(\) = false/,
+      /4 closeAll finished: hasTab\(t2\) = false \| hasLiveTabs\(\) = false/u,
   },
   {
     name: "v11-grandchild-popup",
     finding: "V11",
     reproduces:
-      /any command mentioning grandchild_1: false\n\s+closeTarget calls so far: \[\]/,
+      /any command mentioning grandchild_1: false\n\s+closeTarget calls so far: \[\]/u,
   },
   {
     name: "v12-early-waiter",
     finding: "V12",
     reproduces:
-      /after the stale loadEventFired: navigate\(\) resolved after 0ms/,
+      /after the stale loadEventFired: navigate\(\) resolved after 0ms/u,
   },
   {
     name: "v13-stale-select-popup",
     finding: "V13",
     reproduces:
-      /=== emulation: answer ===[\s\S]*?popups emitted after navigation # 1 = 1/,
+      /=== emulation: answer ===[\s\S]*?popups emitted after navigation # 1 = 1/u,
   },
   {
     name: "v14-ssh-rename",
     finding: "V14",
     reproduces:
-      /2\. after rename \+ onChange\s+host table: \[\]\n\s+daemon still has open:\s+\["tab-1","tab-2"\]/,
+      /2\. after rename \+ onChange\s+host table: \[\]\n\s+daemon still has open:\s+\["tab-1","tab-2"\]/u,
   },
   {
     name: "v15-label-shadow",
     finding: "V15",
     reproduces:
-      /=== B\.[^\n]*\n[\s\S]*?open\(\{ node: "MacBook-Pro-96" \}\) -> resolved "tab desk-tab-1 on node desktop-1/,
+      /=== B\.[^\n]*\n[\s\S]*?open\(\{ node: "MacBook-Pro-96" \}\) -> resolved "tab desk-tab-1 on node desktop-1/u,
   },
   {
     name: "v16-state-revision-key",
     finding: "V16",
     reproduces:
-      /\(2\) tick T1 again \(same millisecond\): title -> "Title 2"\n\s+wire -> socket 1: \[[^\]\n]*\]\n\s+socket 1 holds:\s+section\.title=Title 1 /,
+      /\(2\) tick T1 again \(same millisecond\): title -> "Title 2"\n\s+wire -> socket 1: \[[^\]\n]*\]\n\s+socket 1 holds:\s+section\.title=Title 1 /u,
   },
   // V17 was found by grep: the host-side sweep has no caller. This run only shows what the method does.
   { name: "v17-idle-sweep", finding: "V17", reproduces: null },
@@ -393,10 +408,11 @@ for (const entry of REPLAYS) {
   entry.file = ["", "host-browser/", "browser-engine/"]
     .map((area) => `${area}${entry.name}.mts`)
     .find((file) => existsSync(join(replayDir, file)));
-  if (entry.file === undefined)
+  if (entry.file === undefined) {
     throw new Error(
       `no script for the replay ${entry.name}: fix REPLAYS in run.mjs`,
     );
+  }
 }
 
 const argv = process.argv.slice(2);
@@ -422,22 +438,26 @@ function nodeToUse() {
         .slice(1)
         .split(".")[0],
     );
-  if (major(process.execPath) >= MIN_NODE_MAJOR) return process.execPath;
+  if (major(process.execPath) >= MIN_NODE_MAJOR) {
+    return process.execPath;
+  }
   const candidates = [process.env.YUKI_TLA_TS_NODE].filter(Boolean);
   const store = join(root, "node_modules", ".pnpm");
-  if (existsSync(store))
+  if (existsSync(store)) {
     for (const entry of readdirSync(store))
       if (entry.startsWith("node@runtime+"))
         candidates.push(
           join(store, entry, "node_modules", "node", "bin", "node"),
         );
+  }
   const found = candidates.find(
     (file) => existsSync(file) && major(file) >= MIN_NODE_MAJOR,
   );
-  if (found === undefined)
+  if (found === undefined) {
     throw new Error(
       `the checker needs Node ${MIN_NODE_MAJOR} or newer and this is ${process.version}: run it with the repository's Node, or name one in YUKI_TLA_TS_NODE`,
     );
+  }
   return found;
 }
 
@@ -457,10 +477,13 @@ async function download(url, to) {
   const part = `${to}.part`;
   console.log(`  fetching ${url}`);
   const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok)
+  if (!response.ok) {
     throw new Error(`${url}: ${response.status} ${response.statusText}`);
+  }
   const chunks = [];
-  for await (const chunk of response.body) chunks.push(chunk);
+  for await (const chunk of response.body) {
+    chunks.push(chunk);
+  }
   writeFileSync(part, Buffer.concat(chunks));
   renameSync(part, to);
 }
@@ -476,7 +499,9 @@ const stampOf = (pkg) =>
 /** Whether `pkg` is installed as pinned, and was verified to be when it was fetched. */
 function installed(pkg) {
   const manifest = join(cache, "node_modules", pkg.dir, "package.json");
-  if (!existsSync(manifest) || !existsSync(stampOf(pkg))) return false;
+  if (!existsSync(manifest) || !existsSync(stampOf(pkg))) {
+    return false;
+  }
   const { version } = JSON.parse(readFileSync(manifest, "utf8"));
   return (
     version === pkg.version && readFileSync(stampOf(pkg), "utf8") === pkg.sha512
@@ -488,24 +513,29 @@ async function install(pkg) {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
   const archive = archiveOf(pkg);
-  if (existsSync(archive)) rmSync(archive, { force: true });
+  if (existsSync(archive)) {
+    rmSync(archive, { force: true });
+  }
   await download(pkg.url, archive);
   const sum = sha512(archive);
-  if (sum !== pkg.sha512)
+  if (sum !== pkg.sha512) {
     throw new Error(`${basename(archive)} is ${sum}, not the pinned one`);
+  }
   const size = statSync(archive).size;
-  if (size !== pkg.bytes)
+  if (size !== pkg.bytes) {
     throw new Error(
       `${basename(archive)} is ${size} bytes, not the pinned ${pkg.bytes}`,
     );
+  }
   console.log(`  unpacking ${basename(archive)}`);
   const tar = spawnSync(
     "tar",
     ["xzf", archive, "-C", dest, "--strip-components=1"],
     { stdio: "inherit" },
   );
-  if (tar.error !== undefined || tar.status !== 0)
+  if (tar.error !== undefined || tar.status !== 0) {
     throw new Error(`tar could not unpack ${basename(archive)}`);
+  }
   rmSync(archive);
   mkdirSync(join(cache, "verified"), { recursive: true });
   writeFileSync(stampOf(pkg), pkg.sha512);
@@ -513,48 +543,32 @@ async function install(pkg) {
 
 /** The checker's entry point, installed as pinned first. */
 async function cli() {
-  for (const pkg of PACKAGES) if (!installed(pkg)) await install(pkg);
+  for (const pkg of PACKAGES) {
+    if (!installed(pkg)) await install(pkg);
+  }
   return join(cache, "node_modules", "tla", "dist", "cli.js");
 }
 
 /** `text` with every `edit` applied; stops when an edit no longer describes the original. */
 function edited(text, edits, file) {
   for (const { find, replace } of edits) {
-    if (!text.includes(find))
+    if (!text.includes(find)) {
       throw new Error(
         `${file}: "${find}" is no longer in it, so its copy for the checker cannot be made as COPIES in run.mjs describes: update COPIES`,
       );
+    }
     text = text.replaceAll(find, replace);
   }
   return text;
-}
-
-/** The marked blocks of the plugin mirror must still be the original's own text. */
-function checkVerbatim(copy, original) {
-  const blocks = [
-    ...readFileSync(copy, "utf8").matchAll(
-      /\/\/ tla-ts:verbatim (\S+)\n([\s\S]*?)\n\/\/ tla-ts:verbatim-end \1/g,
-    ),
-  ];
-  if (blocks.length === 0)
-    throw new Error(`${relative(root, copy)} marks no verbatim block`);
-  const real = readFileSync(original, "utf8");
-  for (const [, name, block] of blocks)
-    if (!real.includes(block))
-      throw new Error(
-        `${name} in ${relative(root, copy)} is no longer in ${relative(root, original)} as it is there: copy it over again`,
-      );
 }
 
 /** Rebuild `.scratch/` from the current source. */
 function rebuildScratch() {
   rmSync(scratch, { recursive: true, force: true });
   const made = [];
-  for (const group of COPIES)
+  for (const group of COPIES) {
     for (const copy of group.files) {
-      const from = copy.from.startsWith("mirror/")
-        ? join(here, copy.from)
-        : join(root, copy.from);
+      const from = join(root, copy.from);
       const to = join(scratch, copy.to);
       mkdirSync(resolve(to, ".."), { recursive: true });
       let text = readFileSync(from, "utf8");
@@ -565,11 +579,13 @@ function rebuildScratch() {
             `${copy.from} still has what its copy for the checker replaces: update COPIES in run.mjs`,
           );
       }
-      if (copy.verbatimOf !== undefined)
-        checkVerbatim(from, join(root, copy.verbatimOf));
+      if (copy.stripTypes === true) {
+        text = stripTypeScriptTypes(text);
+      }
       writeFileSync(to, text);
       made.push(copy.to);
     }
+  }
   return made;
 }
 
@@ -580,13 +596,15 @@ function checkRegistry() {
   );
   for (const entry of MODELS) {
     const file = `${entry.name}.tla.ts`;
-    if (!files.delete(file))
+    if (!files.delete(file)) {
       throw new Error(`models/${file} is not there: fix MODELS in run.mjs`);
+    }
   }
-  for (const left of files)
+  for (const left of files) {
     throw new Error(
       `models/${left} is not in MODELS in run.mjs: give it its entry`,
     );
+  }
   // `recursive: true` lists paths relative to the directory it was given.
   const scripts = readdirSync(replayDir, { recursive: true })
     .filter((file) => file.endsWith(".mts"))
@@ -598,40 +616,46 @@ function checkRegistry() {
     if (
       !names.delete(name) ||
       REPLAYS.find((e) => e.name === name)?.file !== script
-    )
+    ) {
       throw new Error(
         `replay/${script} does not match its entry in REPLAYS in run.mjs: give it its finding, its marker and its path`,
       );
+    }
   }
-  for (const left of names)
+  for (const left of names) {
     throw new Error(`replay/${left}.mts is not there: fix REPLAYS in run.mjs`);
+  }
 }
 
 const model = (name) => {
   const found = MODELS.find((entry) => entry.name === name);
-  if (found === undefined)
+  if (found === undefined) {
     throw new Error(
       `no model named ${name}: ${MODELS.map((one) => one.name).join(", ")}`,
     );
+  }
   return found;
 };
 
 const replay = (name) => {
   const found = REPLAYS.find((entry) => entry.name === name);
-  if (found === undefined)
+  if (found === undefined) {
     throw new Error(
       `no replay named ${name}: ${REPLAYS.map((one) => one.name).join(", ")}`,
     );
+  }
   return found;
 };
 
 /** From the checker's first error to the end of the trace it prints for it. */
 function excerpt(out) {
   const lines = out.split("\n");
-  const at = lines.findIndex((line) => /^(Error|Tla\w*Error)/.test(line));
-  if (at === -1) return lines.slice(-12);
+  const at = lines.findIndex((line) => /^(Error|Tla\w*Error)/u.test(line));
+  if (at === -1) {
+    return lines.slice(-12);
+  }
   const end = lines.findIndex(
-    (line, index) => index > at && /^\d+ states generated/.test(line),
+    (line, index) => index > at && /^\d+ states generated/u.test(line),
   );
   return lines.slice(at, end === -1 ? at + 90 : end + 1);
 }
@@ -666,15 +690,15 @@ function checkModel(entry, checker) {
     },
   );
   const out = `${run.stdout ?? ""}${run.stderr ?? ""}`;
-  const violated = /Error: Invariant (\S+) is violated/.exec(out);
-  const states = /(\d+) states generated, (\d+) distinct states found/.exec(
+  const violated = /Error: Invariant (\S+) is violated/u.exec(out);
+  const states = /(\d+) states generated, (\d+) distinct states found/u.exec(
     out,
   );
   // An unfinished search is not a pass, whatever its last line says.
   const clean =
     run.signal === null &&
     run.status === 0 &&
-    /Model checking completed\. No error has been found\./.test(out);
+    /Model checking completed\. No error has been found\./u.test(out);
   return {
     ...entry,
     verdict:
@@ -704,8 +728,9 @@ function checkReplay(entry) {
     "dist",
     "cli.mjs",
   );
-  if (!existsSync(tsx))
+  if (!existsSync(tsx)) {
     throw new Error(`${relative(root, tsx)} is not there: pnpm install first`);
+  }
   const started = Date.now();
   const run = spawnSync(node, [tsx, join(replayDir, entry.file)], {
     cwd: root,
@@ -757,26 +782,31 @@ const pad = (text, width) => String(text).padEnd(width);
 
 function list() {
   console.log(`models in ${relative(root, modelsDir)}`);
-  for (const entry of MODELS)
+  for (const entry of MODELS) {
     console.log(
       `  ${pad(entry.name, 32)}${entry.finding === undefined ? "      " : `${entry.finding}: `}${entry.checks}\n${" ".repeat(34)}at the baseline: ${entry.baseline}`,
     );
+  }
   console.log(`\nreplays in ${relative(root, replayDir)}`);
-  for (const entry of REPLAYS)
+  for (const entry of REPLAYS) {
     console.log(
       `  ${pad(entry.name, 28)}${entry.finding}: ${entry.file}${entry.reproduces === null ? " (a reference run)" : ""}`,
     );
+  }
 }
 
 /** The checks to run: all of them, or the ones named — and never none. */
 function selected(isModels, names) {
   const table = isModels ? MODELS : REPLAYS;
   const lookup = isModels ? model : replay;
-  if (flag("--all")) return table;
-  if (names.length === 0)
+  if (flag("--all")) {
+    return table;
+  }
+  if (names.length === 0) {
     throw new Error(
       `name the ${isModels ? "model" : "replay"} to run, or pass --all`,
     );
+  }
   return names.map(lookup);
 }
 
@@ -789,10 +819,11 @@ async function main() {
     list();
     return 0;
   }
-  if (!isModels && !isReplay)
+  if (!isModels && !isReplay) {
     throw new Error(
       "usage: node tools/tla-ts/run.mjs <models|replay|list> [name...|--all] [--verbose] [--expect-clean] [--max-seconds <n>]",
     );
+  }
   checkRegistry();
   const chosen = selected(isModels, names);
 
@@ -817,9 +848,13 @@ async function main() {
   // What a check printed: a passing model's only with --verbose, everything else's in full —
   // the checker's error and trace, or all of a replay, which is the evidence itself.
   for (const result of results) {
-    if (result.verdict === "pass" && !verbose) continue;
+    if (result.verdict === "pass" && !verbose) {
+      continue;
+    }
     const text = isModels ? excerpt(result.out).join("\n") : result.out;
-    if (text.trim() !== "") console.log(indent(text));
+    if (text.trim() !== "") {
+      console.log(indent(text));
+    }
   }
 
   const broken = results.filter((result) =>
@@ -830,18 +865,21 @@ async function main() {
   console.log(
     `\n${results.length - broken.length}/${results.length} ${kind} ran to the end`,
   );
-  if (left.length > 0)
+  if (left.length > 0) {
     console.log(
       `still showing their finding: ${left.map((result) => `${result.name} (${result.finding})`).join(", ")}`,
     );
-  if (broken.length > 0)
+  }
+  if (broken.length > 0) {
     console.log(
       `did not finish: ${broken.map((result) => `${result.name} (${verdictOf(result).line})`).join(", ")}`,
     );
-  if (left.length > 0 && !expectClean)
+  }
+  if (left.length > 0 && !expectClean) {
     console.log(
       "(a finding left is not a failure here; pass --expect-clean to make it one)",
     );
+  }
   return broken.length > 0 || (expectClean && left.length > 0) ? 1 : 0;
 }
 

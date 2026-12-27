@@ -108,7 +108,9 @@ export type ArtifactAnchor = {
 };
 /** Coordinates are fractions of the element box. Only retain fields safe to quote in a review. */
 export function parseArtifactAnchor(raw: unknown): ArtifactAnchor | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
   const { selector, tag, excerpt, x, y, width, height } = raw as Record<
     string,
     unknown
@@ -119,22 +121,26 @@ export function parseArtifactAnchor(raw: unknown): ArtifactAnchor | undefined {
     typeof selector !== "string" ||
     !selector.trim() ||
     selector.length > 1024 ||
-    /[<\x60]/.test(selector) ||
+    /[<\x60]/u.test(selector) ||
     typeof tag !== "string" ||
-    !/^[a-z][a-z0-9-]{0,63}$/.test(tag) ||
+    !/^[a-z][a-z0-9-]{0,63}$/u.test(tag) ||
     typeof excerpt !== "string" ||
     excerpt.length > 512 ||
-    /[\u0000-\u001f\u007f-\u009f\u200b\u2028-\u202e\u2066-\u2069\ufeff]/.test(
+    /[\u0000-\u001f\u007f-\u009f\u200b\u2028-\u202e\u2066-\u2069\ufeff]/u.test(
       selector + excerpt,
     ) ||
     !unit(x) ||
     !unit(y)
-  )
+  ) {
     return undefined;
+  }
   const anchor = { selector, tag, excerpt, x, y };
-  if (width === undefined && height === undefined) return anchor;
-  if (!unit(width) || !unit(height) || width === 0 || height === 0)
+  if (width === undefined && height === undefined) {
+    return anchor;
+  }
+  if (!unit(width) || !unit(height) || width === 0 || height === 0) {
     return undefined;
+  }
   return { ...anchor, width, height };
 }
 
@@ -500,19 +506,39 @@ export function defaultArtifactContentType(
   filename?: string,
 ): string {
   const lower = (filename ?? "").toLowerCase();
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".avif")) return "image/avif";
-  if (lower.endsWith(".svg")) return "image/svg+xml";
-  if (lower.endsWith(".html") || lower.endsWith(".htm"))
+  if (lower.endsWith(".png")) {
+    return "image/png";
+  }
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+    return "image/jpeg";
+  }
+  if (lower.endsWith(".webp")) {
+    return "image/webp";
+  }
+  if (lower.endsWith(".gif")) {
+    return "image/gif";
+  }
+  if (lower.endsWith(".avif")) {
+    return "image/avif";
+  }
+  if (lower.endsWith(".svg")) {
+    return "image/svg+xml";
+  }
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
     return "text/html; charset=utf-8";
-  if (lower.endsWith(".md") || lower.endsWith(".markdown"))
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
     return "text/markdown; charset=utf-8";
-  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
-  if (lower.endsWith(".csv")) return "text/csv; charset=utf-8";
-  if (lower.endsWith(".pdf")) return "application/pdf";
+  }
+  if (lower.endsWith(".json")) {
+    return "application/json; charset=utf-8";
+  }
+  if (lower.endsWith(".csv")) {
+    return "text/csv; charset=utf-8";
+  }
+  if (lower.endsWith(".pdf")) {
+    return "application/pdf";
+  }
   switch (kind) {
     case "markdown":
       return "text/markdown; charset=utf-8";
@@ -534,18 +560,23 @@ export function messageArtifactsOf(
   data: Record<string, unknown> | null | undefined,
 ): MessageArtifactRef[] {
   const raw = data?.artifacts;
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
   const out: MessageArtifactRef[] = [];
   for (const item of raw) {
-    if (typeof item !== "object" || item === null) continue;
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
     const rec = item as Record<string, unknown>;
     if (
       typeof rec.artifactId !== "string" ||
       typeof rec.title !== "string" ||
       !isArtifactKind(rec.kind) ||
       typeof rec.version !== "number"
-    )
+    ) {
       continue;
+    }
     out.push({
       artifactId: rec.artifactId,
       title: rec.title,
@@ -564,13 +595,18 @@ export function messageArtifactCitationsOf(
   data: Record<string, unknown> | null | undefined,
 ): MessageArtifactCitation[] {
   const raw = data?.artifactRefs;
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
   const out: MessageArtifactCitation[] = [];
   for (const item of raw) {
-    if (typeof item !== "object" || item === null) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.artifactId !== "string" || rec.artifactId.trim() === "")
+    if (typeof item !== "object" || item === null) {
       continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.artifactId !== "string" || rec.artifactId.trim() === "") {
+      continue;
+    }
     out.push({
       artifactId: rec.artifactId.trim(),
       ...(typeof rec.title === "string" ? { title: rec.title } : {}),
@@ -582,7 +618,7 @@ export function messageArtifactCitationsOf(
   return out;
 }
 
-const MAX_DIFF_LINES = 8_000;
+const MAX_DIFF_LINES = 8000;
 
 /**
  * Build a `WorkspaceDiffView` comparing two artifact version texts using `structuredPatch`.
@@ -626,7 +662,9 @@ export function buildArtifactDiffView(input: {
   for (const hunk of patch.hunks) {
     const lines: WorkspaceDiffLine[] = [];
     for (const raw of hunk.lines) {
-      if (raw.startsWith("\\")) continue;
+      if (raw.startsWith("\\")) {
+        continue;
+      }
       if (totalLines >= MAX_DIFF_LINES) {
         truncated = true;
         break;
@@ -654,7 +692,9 @@ export function buildArtifactDiffView(input: {
         lines,
       });
     }
-    if (truncated) break;
+    if (truncated) {
+      break;
+    }
   }
   return {
     path: input.toName,

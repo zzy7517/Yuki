@@ -83,8 +83,9 @@ const session = {
     method: string,
     params?: { quality?: number },
   ): Promise<Record<string, never>> => {
-    if (method === "Page.startScreencast" && !attached.a && !attached.b)
+    if (method === "Page.startScreencast" && !attached.a && !attached.b) {
       startsWithoutViewers += 1;
+    }
     commands.push(`${method}:${params?.quality ?? "-"}`);
     return Promise.resolve({});
   },
@@ -113,17 +114,23 @@ const onFrame = (viewer: Viewer, frame: Frame): void => {
 };
 
 export const attach = (viewer: Viewer) => {
-  if (steps >= 5 || attached[viewer] || disposed) return;
+  if (steps >= 5 || attached[viewer] || disposed) {
+    return;
+  }
   steps += 1;
   attached[viewer] = true;
   gotWhenLeft[viewer] = got[viewer].length;
   void controller.attachViewer(viewer, {
-    onFrame: (frame: Frame): void => onFrame(viewer, frame),
+    onFrame: (frame: Frame): void => {
+      onFrame(viewer, frame);
+    },
   } as never);
 };
 
 export const detach = (viewer: Viewer) => {
-  if (!attached[viewer]) return;
+  if (!attached[viewer]) {
+    return;
+  }
   attached[viewer] = false;
   gotWhenLeft[viewer] = got[viewer].length;
   unacked[viewer] = 0;
@@ -132,7 +139,9 @@ export const detach = (viewer: Viewer) => {
 
 /** The browser delivers a screencast frame: within the budget, or over it. */
 export const browserSendsFrame = (size: "small" | "big") => {
-  if (steps >= 5) return;
+  if (steps >= 5) {
+    return;
+  }
   steps += 1;
   frameNo += 1;
   frameListener?.({
@@ -144,7 +153,9 @@ export const browserSendsFrame = (size: "small" | "big") => {
 
 /** The viewer acknowledges the frame it holds. */
 export const viewerAcks = (viewer: Viewer) => {
-  if (unacked[viewer] !== 1) return;
+  if (unacked[viewer] !== 1) {
+    return;
+  }
   unacked[viewer] = 0;
   controller.ackFrame(viewer, lastFrame[viewer]);
 };
@@ -155,19 +166,25 @@ export const viewerAcksAnOldFrame = (viewer: Viewer) => {
 };
 
 export const pageNavigates = () => {
-  if (steps >= 5) return;
+  if (steps >= 5) {
+    return;
+  }
   steps += 1;
   controller.onNavigation();
 };
 
 export const userScrolls = () => {
-  if (steps >= 5) return;
+  if (steps >= 5) {
+    return;
+  }
   steps += 1;
   controller.notifyMotionActivity();
 };
 
 export const controllerIsDisposed = () => {
-  if (disposed) return;
+  if (disposed) {
+    return;
+  }
   disposed = true;
   gotWhenLeft = { a: got.a.length, b: got.b.length };
   controller.dispose();

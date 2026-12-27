@@ -4,6 +4,7 @@ export type ConnectionFailure =
   | "token"
   | "address"
   | "not-yuki"
+  | "protocol"
   | "local"
   | "offline"
   | "checksum"
@@ -17,13 +18,15 @@ export async function diagnose(
     try {
       const relayUp = new URL(
         "/up",
-        address.relay.url.replace(/^ws/i, "http"),
+        address.relay.url.replace(/^ws/iu, "http"),
       ).toString();
       const up = await fetch(relayUp, {
         signal: timeout,
         redirect: "error",
       });
-      if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
+      if (!up.ok || (await up.text()).trim() !== "ok") {
+        return "not-yuki";
+      }
       return "lost";
     } catch {
       return "address";
@@ -34,11 +37,14 @@ export async function diagnose(
       signal: timeout,
       redirect: "error",
     });
-    if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
+    if (!up.ok || (await up.text()).trim() !== "ok") {
+      return "not-yuki";
+    }
     const reply = await fetch(`${address.origin}/ws`, {
-      headers: address.token
-        ? { Authorization: `Bearer ${address.token}` }
-        : {},
+      headers:
+        address.token !== undefined && address.token !== ""
+          ? { Authorization: `Bearer ${address.token}` }
+          : {},
       signal: timeout,
       redirect: "error",
     });

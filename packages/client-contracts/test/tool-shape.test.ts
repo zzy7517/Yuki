@@ -31,7 +31,9 @@ describe("what a tool call was", () => {
       }),
     );
     expect(shape.kind).toBe("patch");
-    if (shape.kind !== "patch") return;
+    if (shape.kind !== "patch") {
+      return;
+    }
     expect(shape.files[0]?.path).toBe("/a/b.ts");
     expect(shape.files[0]?.patch).toContain("-const b = 2;");
     expect(shape.files[0]?.patch).toContain("+const b = 3;");

@@ -1,6 +1,3 @@
-import type { HostAddress } from "../../services/host";
-import type { ConnectionFailure } from "./diagnostics";
-import { View } from "nsh";
 import {
   Button,
   Fonts,
@@ -11,8 +8,14 @@ import {
   row,
   Selectable,
   SmoothScroll,
-} from "../../components";
-import { control, space } from "../../components/tokens";
+  control,
+  space,
+  Disclosure,
+} from "../../ui";
+import type { HostAddress } from "../../services/host";
+import type { ConnectionFailure } from "./diagnostics";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 import {
@@ -21,11 +24,10 @@ import {
 } from "../../services/host-storage-key";
 import { clock24 } from "../../services/time-format";
 import { hostSentence } from "../../services/problem-text";
-import { Disclosure } from "../../ui/disclosure";
 
 const detailMaxHeight = 240;
 
-function Mono(props: { children?: string }) {
+function Mono(props: { children?: string }): JSX.Element {
   const fonts = Fonts();
   return (
     <Selectable>
@@ -40,9 +42,9 @@ function Mono(props: { children?: string }) {
   );
 }
 
-function lastSeen(address?: HostAddress, lastOnline?: number | null) {
+function lastSeen(address?: HostAddress, lastOnline?: number | null): string {
   const host = hostDisplayHost(address);
-  return lastOnline
+  return lastOnline !== undefined && lastOnline !== null && Boolean(lastOnline)
     ? host +
         uiText("lastOnline", {
           toLocaleTimeString: clock24(lastOnline),
@@ -65,22 +67,28 @@ export function ConnectionDialog(
     tablet: boolean;
     lastOnline: number | null;
   },
-) {
-  const lost = () => props.tablet && props.problem === "lost";
-  const launchError = () =>
+): JSX.Element {
+  const lost = (): boolean => props.tablet && props.problem === "lost";
+  const launchError = (): string =>
     props.problem === "local" ||
     props.problem === "offline" ||
     props.problem === "checksum"
       ? props.error
       : "";
-  const reason = () => {
-    if (lost()) return uiText("agentsKeepRunningOnTheHost");
-    if (props.problem !== "local" || !props.error) return props.message[1];
-    if (/\b(?:ERR_)?MODULE_NOT_FOUND\b/.test(props.error))
+  const reason = (): string | undefined => {
+    if (lost()) {
+      return uiText("agentsKeepRunningOnTheHost");
+    }
+    if (props.problem !== "local" || !props.error) {
+      return props.message[1];
+    }
+    if (/\b(?:ERR_)?MODULE_NOT_FOUND\b/u.test(props.error)) {
       return uiText("localHostMissingModule");
+    }
     return hostSentence(props.error);
   };
-  const detail = () => (launchError() !== reason() ? launchError() : "");
+  const detail = (): string =>
+    launchError() !== reason() ? launchError() : "";
   return (
     <Modal
       title={lost() ? uiText("lostTheConnectionToTheHost") : props.message[0]}
@@ -158,7 +166,7 @@ export function ConnectionDialog(
 
 export function LostPhoneConnection(
   props: RetryProps & { lastOnline: number | null },
-) {
+): JSX.Element {
   return (
     <View style={{ ...grow, width: "100%" }}>
       <View

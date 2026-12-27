@@ -1,8 +1,9 @@
 // Replays V1 (subscribe with a non-string filter) of docs/tla-ts-findings.md.
 // Replays, on the real pipe code under plain Node, the two traces TLA-ts found.
 // In-memory only: no socket, no database, no files.
+import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
 import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
-import { createWire } from "../../../apps/host/src/pipe/wire-service.ts";
+import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 const wire = createWire({ warn: () => undefined, warnOnMissingState: false });
 const sockets = new Map<
@@ -23,10 +24,12 @@ const outbox = (id: number): string[] => {
   return list;
 };
 wire.attachSink((addressed) => {
-  if (addressed.socketId !== undefined)
+  if (addressed.socketId !== undefined) {
     return void sockets.get(addressed.socketId)?.send(addressed.frame as never);
-  for (const connection of sockets.values())
+  }
+  for (const connection of sockets.values()) {
     connection.send(addressed.frame as never);
+  }
 });
 wire.stateOf("t", { project: () => ({ sections: {}, revisions: {} }) });
 const connect = (id: number) =>
@@ -43,6 +46,8 @@ for (const filterText of ["null", "[]", "5", "{}", "true", '"tool"']) {
   const got2 = outbox(2);
   const one = connect(1);
   const two = connect(2);
+  await one.handle(clientHello());
+  await two.handle(clientHello());
   got1.length = 0;
   got2.length = 0;
   await two.handle('{"op":"subscribe","target":"t"}');

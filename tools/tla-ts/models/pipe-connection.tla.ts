@@ -7,8 +7,9 @@
 //     makes the interleavings of "a call is still running" with "the next frame arrives" explorable.
 //
 // The rules under test are the five in connection.ts's header comment.
+import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
 import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
-import { createWire } from "../../../apps/host/src/pipe/wire-service.ts";
+import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 type Kind = "a" | "b" | "u" | "p" | "x" | "f";
 
@@ -42,15 +43,17 @@ wire.attachSink((addressed) => {
     sockets.get(addressed.socketId)?.send(addressed.frame as { type: string });
     return;
   }
-  for (const connection of sockets.values())
+  for (const connection of sockets.values()) {
     connection.send(addressed.frame as { type: string });
+  }
 });
 
 const orderedHandler = (call: {
   requestId?: string;
 }): Promise<{ result: string }> => {
-  if (call.requestId === undefined)
+  if (call.requestId === undefined) {
     return Promise.resolve({ result: "fire-and-forget" });
+  }
   active += 1;
   started.push(call.requestId);
   return new Promise<{ result: string }>((resolve, reject) => {
@@ -74,7 +77,9 @@ wire.handle("t", "quiet", orderedHandler);
 const socket = {
   id: 1,
   send: (frame: { type: string; requestId?: string; ok?: boolean }): void => {
-    if (frame.type === "hello") helloCount += 1;
+    if (frame.type === "hello") {
+      helloCount += 1;
+    }
     outbox.push(
       `${frame.type}:${frame.requestId ?? "-"}:${frame.ok === undefined ? "-" : frame.ok ? "y" : "n"}`,
     );
@@ -89,6 +94,7 @@ const connection = createConnection(socket as never, {
   wire: { ...wire, descriptors: () => [] },
   mounted: () => [],
 });
+void connection.handle(clientHello());
 
 const frames: Record<Kind, string> = {
   a: '{"op":"call","target":"t","action":"slow","requestId":"r1"}',
@@ -110,38 +116,60 @@ let sent: Record<Kind, boolean> = {
 };
 
 export const clientSends = (kind: Kind) => {
-  if (framesSent >= 3 || closed || sent[kind]) return;
+  if (framesSent >= 3 || closed || sent[kind]) {
+    return;
+  }
   sent[kind] = true;
   framesSent += 1;
-  if (kind === "a") arrivals.push("r1");
-  if (kind === "b") arrivals.push("r2");
+  if (kind === "a") {
+    arrivals.push("r1");
+  }
+  if (kind === "b") {
+    arrivals.push("r2");
+  }
   void connection.handle(frames[kind]);
 };
 
 export const orderedCallAnswers = (ok: boolean) => {
-  if (resolveOrdered === null || rejectOrdered === null) return;
-  if (!closed) settled.push(started[started.length - 1] ?? "");
+  if (resolveOrdered === null || rejectOrdered === null) {
+    return;
+  }
+  if (!closed) {
+    settled.push(started[started.length - 1] ?? "");
+  }
   const resolve = resolveOrdered;
   const reject = rejectOrdered;
   resolveOrdered = null;
   rejectOrdered = null;
-  if (ok) resolve({ result: "done" });
-  else reject(new Error("boom"));
+  if (ok) {
+    resolve({ result: "done" });
+  } else {
+    reject(new Error("boom"));
+  }
 };
 
 export const unorderedCallAnswers = (ok: boolean) => {
-  if (resolveUnordered === null || rejectUnordered === null) return;
-  if (!closed) settled.push("r3");
+  if (resolveUnordered === null || rejectUnordered === null) {
+    return;
+  }
+  if (!closed) {
+    settled.push("r3");
+  }
   const resolve = resolveUnordered;
   const reject = rejectUnordered;
   resolveUnordered = null;
   rejectUnordered = null;
-  if (ok) resolve({ result: "done" });
-  else reject(new Error("boom"));
+  if (ok) {
+    resolve({ result: "done" });
+  } else {
+    reject(new Error("boom"));
+  }
 };
 
 export const socketCloses = () => {
-  if (closed) return;
+  if (closed) {
+    return;
+  }
   closed = true;
   sentAtClose = outbox.length;
   connection.close();

@@ -1,9 +1,14 @@
 /**
  * The shared wire across reconnects: what is subscribed again, what is kept on screen meanwhile,
- * what is rejected, and how long it waits. Both kinds of socket: one that reports its handshake
- * (the page's and the TUI's WebSocket) and one that does not (the phone's).
+ * what is rejected, and how long it waits. Transport authentication and protocol
+ * negotiation are separate steps on web, desktop and mobile.
  */
-import type { ClientFrame } from "@yuki/client-wire-proto";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  PROTOCOL_VERSION,
+  decodeClientFrame,
+  type ClientFrame,
+} from "@yuki/client-wire-proto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   initialWireState,
@@ -13,7 +18,7 @@ import {
   type WireOptions,
   type WireSocketEvents,
   type WireState,
-} from "../src/wire";
+} from "../src/index";
 
 class Socket {
   readonly sent: ClientFrame[] = [];
@@ -23,7 +28,7 @@ class Socket {
     this.events = events;
   }
   send(text: string): void {
-    this.sent.push(JSON.parse(text) as ClientFrame);
+    this.sent.push(decodeClientFrame(text));
   }
   close(): void {
     this.closed = true;
@@ -43,6 +48,7 @@ const hello = (
   extra: { heartbeat?: true } = {},
 ) => ({
   type: "hello",
+  protocolVersion: PROTOCOL_VERSION,
   ops: [{ name: "a.go", target: "a", action: "go" }],
   mounted: [],
   state,
@@ -85,13 +91,19 @@ function setup(
       return socket;
     },
     observer: {
-      hello: () => seen.push("hello"),
-      attemptFailed: () => seen.push("failed"),
-      dropped: () => seen.push("dropped"),
+      hello: () => {
+        seen.push("hello");
+      },
+      attemptFailed: () => {
+        seen.push("failed");
+      },
+      dropped: () => {
+        seen.push("dropped");
+      },
     },
   });
   wire.connect();
-  const last = () => sockets.at(-1)!;
+  const last = () => expectPresent(sockets.at(-1));
   return { wire, sockets, seen, last, state: () => state };
 }
 
@@ -114,6 +126,7 @@ it("shares a task subscription and requests its compact state again on reconnect
   wire.subscribe("conversations.c");
   leave();
   const expected = [
+    { op: "hello", protocolVersion: PROTOCOL_VERSION },
     { op: "subscribe", target: "tasks.t", compact: true },
     { op: "subscribe", target: "conversations.c" },
   ];
@@ -121,6 +134,8 @@ it("shares a task subscription and requests its compact state again on reconnect
   last().events.close();
   vi.advanceTimersByTime(100);
   last().events.open();
+  expect(last().subscribed()).toEqual([]);
+  last().receive(hello());
   expect(last().sent).toEqual(expected);
   wire.close();
 });
@@ -172,7 +187,7 @@ describe("a dropped connection", () => {
     vi.advanceTimersByTime(100);
     expect(sockets).toHaveLength(2);
     last().events.open();
-    expect(last().subscribed()).toEqual(["kept"]);
+    expect(last().subscribed()).toEqual([]);
 
     last().receive(hello());
     expect(state().status).toBe("open");
@@ -184,7 +199,7 @@ describe("a dropped connection", () => {
       snapshot: snapshot("new", "2"),
     });
     expect(state().targets.kept?.sections.s).toBe("new");
-    // Subscribed once on the new socket, not again at hello.
+    // Subscribed once after both version checks.
     expect(last().subscribed()).toEqual(["kept"]);
   });
 
@@ -238,7 +253,7 @@ describe("a dropped connection", () => {
     wire.retryNow();
     expect(sockets).toHaveLength(2);
     // The pending pause was cancelled: no third socket when it would have run out.
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(1000);
     expect(sockets).toHaveLength(2);
   });
 
@@ -262,21 +277,22 @@ describe("a dropped connection", () => {
   });
 });
 
-describe("a socket that does not report its handshake", () => {
-  it("sends nothing before hello, then subscribes again to what has users", async () => {
+describe("a socket that opens after a subscription", () => {
+  it("queues subscriptions until the version handshake completes", async () => {
     const { wire, last } = setup();
     wire.subscribe("t");
     await expect(wire.call("a", "go")).rejects.toMatchObject({
       code: "disconnected",
     });
     expect(last().sent).toEqual([]);
-
+    last().events.open();
     last().receive(hello());
     expect(last().subscribed()).toEqual(["t"]);
 
     last().events.close();
     vi.advanceTimersByTime(100);
     expect(last().sent).toEqual([]);
+    last().events.open();
     last().receive(hello());
     expect(last().subscribed()).toEqual(["t"]);
   });
@@ -326,7 +342,7 @@ const pings = (socket: Socket) =>
 
 describe("the heartbeat", () => {
   function greeted() {
-    const world = setup({ heartbeatMs: 1_000, heartbeatTimeoutMs: 500 });
+    const world = setup({ heartbeatMs: 1000, heartbeatTimeoutMs: 500 });
     world.last().events.open();
     world.last().receive(hello({}, { heartbeat: true }));
     return world;
@@ -334,10 +350,10 @@ describe("the heartbeat", () => {
 
   it("pings a host that answers pings, and an answer keeps the connection", () => {
     const { sockets, last, state } = greeted();
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(1000);
     expect(pings(last())).toBe(1);
     last().receive({ type: "pong" });
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(1000);
     expect(pings(last())).toBe(2);
     // Any frame is an answer, not only a pong.
     vi.advanceTimersByTime(400);
@@ -352,7 +368,7 @@ describe("the heartbeat", () => {
     const { wire, sockets, last, state, seen } = greeted();
     const socket = last();
     const waiting = wire.call("a", "go").catch((error: unknown) => error);
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(1000);
     expect(pings(socket)).toBe(1);
     vi.advanceTimersByTime(499);
     expect(state().status).toBe("open");
@@ -371,7 +387,7 @@ describe("the heartbeat", () => {
 
   it("never pings a host whose hello does not offer it, so its silence is no drop", () => {
     const { sockets, last, state } = setup({
-      heartbeatMs: 1_000,
+      heartbeatMs: 1000,
       heartbeatTimeoutMs: 500,
     });
     last().events.open();
@@ -396,6 +412,7 @@ describe("an attempt that never hears hello", () => {
     expect(seen).toEqual(["failed"]);
     vi.advanceTimersByTime(100);
     expect(sockets).toHaveLength(2);
+    last().events.open();
     last().receive(hello());
     vi.advanceTimersByTime(60_000);
     expect(state().status).toBe("open");
@@ -406,6 +423,7 @@ describe("waking", () => {
   it("resumes a paused retry with the same subscriptions, without replaying calls", async () => {
     const { wire, last, sockets } = setup({ retryDelayMs: () => 700 });
     const release = wire.subscribe("t");
+    last().events.open();
     last().receive(hello());
     const call = wire.call("a", "go");
     last().events.close();
@@ -414,8 +432,9 @@ describe("waking", () => {
     vi.advanceTimersByTime(60_000);
     expect(sockets).toHaveLength(1);
     wire.wake();
+    last().events.open();
     last().receive(hello());
-    expect(last().sent).toEqual([{ op: "subscribe", target: "t" }]);
+    expect(last().subscribed()).toEqual(["t"]);
     last().events.close();
     vi.advanceTimersByTime(699);
     expect(sockets).toHaveLength(2);
@@ -428,6 +447,7 @@ describe("waking", () => {
   it("shortens an outstanding ping but repeated wakeups cannot extend it", () => {
     const { wire, last, state } = setup();
     const socket = last();
+    socket.events.open();
     socket.receive(hello({}, { heartbeat: true }));
     vi.advanceTimersByTime(15_000);
     wire.wake(5000);
@@ -442,6 +462,7 @@ describe("waking", () => {
 
   it("a host frame clears the short wake deadline without shortening normal heartbeats", () => {
     const { wire, last, state } = setup();
+    last().events.open();
     last().receive(hello({}, { heartbeat: true }));
     wire.wake(5000);
     last().receive({ type: "pong" });
@@ -469,7 +490,9 @@ describe("waking", () => {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const before = sockets.length;
       last().events.close();
-      while (sockets.length === before) vi.advanceTimersByTime(50);
+      while (sockets.length === before) {
+        vi.advanceTimersByTime(50);
+      }
     }
     last().events.close();
     const before = sockets.length;
@@ -506,14 +529,18 @@ describe("waking", () => {
     const document = { ...source, visibilityState: "hidden" };
     let woken = 0;
     const stop = wakeOnPageEvents(
-      { wake: () => (woken += 1) },
+      {
+        wake: () => {
+          woken += 1;
+        },
+      },
       { window: source, document },
     );
-    listeners.get("visibilitychange")!();
+    expectPresent(listeners.get("visibilitychange"))();
     expect(woken).toBe(0);
     document.visibilityState = "visible";
-    listeners.get("visibilitychange")!();
-    listeners.get("online")!();
+    expectPresent(listeners.get("visibilitychange"))();
+    expectPresent(listeners.get("online"))();
     expect(woken).toBe(2);
     stop();
     expect(listeners.size).toBe(0);
@@ -542,8 +569,12 @@ describe("TLA-ts regressions (V-21, V-22, V-23)", () => {
       initialRetryMs: 100,
       maxRetryMs: 400,
       observer: {
-        attemptFailed: () => seen.push("failed"),
-        hello: () => seen.push("hello"),
+        attemptFailed: () => {
+          seen.push("failed");
+        },
+        hello: () => {
+          seen.push("hello");
+        },
       },
       open: (events) => {
         attempt += 1;
@@ -556,14 +587,16 @@ describe("TLA-ts regressions (V-21, V-22, V-23)", () => {
       },
     });
 
-    expect(() => wire.connect()).not.toThrow();
+    expect(() => {
+      wire.connect();
+    }).not.toThrow();
     expect(state.status).toBe("reconnecting");
     expect(seen).toEqual(["failed"]);
 
     vi.advanceTimersByTime(100);
     expect(sockets).toHaveLength(2);
-    sockets[1]!.events.open();
-    sockets[1]!.receive(hello());
+    expectPresent(sockets[1]).events.open();
+    expectPresent(sockets[1]).receive(hello());
     expect(state.status).toBe("open");
     expect(seen).toEqual(["failed", "hello"]);
     wire.close();
@@ -637,5 +670,79 @@ describe("TLA-ts regressions (V-21, V-22, V-23)", () => {
       revisions: { a: "1", b: "2" },
       version: 1,
     });
+  });
+});
+
+describe("protocol negotiation", () => {
+  it("keeps calls, events and subscriptions behind hello", async () => {
+    const { last, wire, state } = setup();
+    const event = vi.fn();
+    wire.subscribe("private");
+    wire.onEvent("private", event);
+    last().events.open();
+    last().receive({ type: "event", name: "changed", target: "private" });
+    expect(event).not.toHaveBeenCalled();
+    expect(last().sent).toEqual([
+      { op: "hello", protocolVersion: expect.any(Number) },
+    ]);
+    await expect(wire.call("a", "go")).rejects.toMatchObject({
+      code: "disconnected",
+    });
+    expect(state().ops).toEqual([]);
+    wire.close();
+  });
+
+  it.each([undefined, -1, "1"])(
+    "rejects unsupported version %j and stops retrying",
+    (protocolVersion) => {
+      const { last, wire, state, sockets } = setup();
+      last().events.open();
+      last().receive({
+        ...hello({ private: snapshot("secret") }),
+        protocolVersion,
+      });
+      expect(state()).toMatchObject({
+        status: "incompatible",
+        targets: {},
+        ops: [],
+      });
+      expect(last().closed).toBe(true);
+      last().receive(hello());
+      last().events.close();
+      wire.wake();
+      vi.advanceTimersByTime(60_000);
+      expect(sockets).toHaveLength(1);
+      expect(wire.can("a.go")).toBe(false);
+    },
+  );
+});
+
+describe("checking the host envelope before publishing state", () => {
+  it.each([
+    { state: null },
+    { state: { eager: { sections: {}, revisions: { field: 1 } } } },
+    { ops: [{ name: "a.go", target: "other", action: "go" }] },
+    { mounted: [{ name: "plugin", source: "unknown" }] },
+  ])(
+    "rejects a malformed hello %j without opening calls or crashing",
+    async (fields) => {
+      const { wire, state, last } = setup();
+      last().events.open();
+      last().receive({ ...hello(), ...fields });
+      expect(state().status).not.toBe("open");
+      expect(wire.can("a.go")).toBe(false);
+      await expect(wire.call("a", "go")).rejects.toMatchObject({
+        code: "disconnected",
+      });
+      wire.close();
+    },
+  );
+  it("ignores malformed operation replacements without changing the current capabilities", () => {
+    const { wire, state, last } = setup();
+    last().events.open();
+    last().receive(hello());
+    last().receive({ type: "ops", ops: [{ name: "p.unregistered" }] });
+    expect(state().ops).toEqual(["a.go"]);
+    wire.close();
   });
 });

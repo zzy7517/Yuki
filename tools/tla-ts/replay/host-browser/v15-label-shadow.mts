@@ -9,7 +9,7 @@ import {
   type SshBrowserHostsPort,
   type SshBrowserProgram,
 } from "../../../../apps/host/src/ssh/browsers.ts";
-import { PROTOCOL } from "../../../../apps/remote/src/protocol.ts";
+import { PROTOCOL } from "../../../../packages/remote-protocol/src/index.ts";
 import {
   flush,
   makeHarness,
@@ -55,7 +55,9 @@ class Hosts implements SshBrowserHostsPort {
       own: {},
     } as never,
     async request(method: string, params: AnyRecord): Promise<unknown> {
-      if (method !== "browser.open") return {};
+      if (method !== "browser.open") {
+        return {};
+      }
       return {
         browserId: "mac-tab-1",
         mode: "managed",
@@ -155,8 +157,9 @@ async function run(
       frame.type === "event" &&
       frame.name === "command" &&
       addressed.socketId === 42
-    )
+    ) {
       commandId = frame.data.commandId;
+    }
   });
   const open = async (node: string): Promise<string> => {
     commandId = undefined;
@@ -193,7 +196,9 @@ async function run(
     return text;
   };
   await open(MAC);
-  if (options.sshOnline) await open("ssh:mach-mac");
+  if (options.sshOnline) {
+    await open("ssh:mach-mac");
+  }
   offSsh();
   await h.browsers.dispose();
   h.wire.dispose();

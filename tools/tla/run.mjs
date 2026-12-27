@@ -74,10 +74,13 @@ async function download(url, to) {
   const tmp = `${to}.part`;
   console.log(`  fetching ${url}`);
   const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok)
+  if (!response.ok) {
     throw new Error(`${url}: ${response.status} ${response.statusText}`);
+  }
   const chunks = [];
-  for await (const chunk of response.body) chunks.push(chunk);
+  for await (const chunk of response.body) {
+    chunks.push(chunk);
+  }
   const bytes = Buffer.concat(chunks);
   writeFileSync(tmp, bytes);
   renameSync(tmp, to);
@@ -87,7 +90,9 @@ async function ensureTla() {
   const jar = join(cache, TLA.file);
   if (existsSync(jar)) {
     const sum = digest(jar);
-    if (sum === TLA.sha256) return jar;
+    if (sum === TLA.sha256) {
+      return jar;
+    }
     console.log(
       `  ${TLA.file} is not the pinned one (${sum}); fetching it again`,
     );
@@ -95,13 +100,15 @@ async function ensureTla() {
   }
   await download(TLA.url, jar);
   const sum = digest(jar);
-  if (sum !== TLA.sha256)
+  if (sum !== TLA.sha256) {
     throw new Error(`${TLA.file} is ${sum}, not the pinned ${TLA.sha256}`);
+  }
   const size = statSync(jar).size;
-  if (size !== TLA.bytes)
+  if (size !== TLA.bytes) {
     throw new Error(
       `${TLA.file} is ${size} bytes, not the pinned ${TLA.bytes}`,
     );
+  }
   return jar;
 }
 
@@ -109,24 +116,33 @@ async function ensureJava() {
   const java = join(cache, JDK.dir, "bin", "java");
   try {
     accessSync(java, constants.X_OK);
-    if (spawnSync(java, ["-version"], { stdio: "ignore" }).status === 0)
+    if (spawnSync(java, ["-version"], { stdio: "ignore" }).status === 0) {
       return java;
+    }
   } catch {
     // Not there yet: fetched below.
   }
   const archive = join(cache, JDK.archive);
-  if (existsSync(archive) && digest(archive) !== JDK.sha256)
+  if (existsSync(archive) && digest(archive) !== JDK.sha256) {
     rmSync(archive, { force: true });
-  if (!existsSync(archive)) await download(JDK.url, archive);
+  }
+  if (!existsSync(archive)) {
+    await download(JDK.url, archive);
+  }
   const sum = digest(archive);
-  if (sum !== JDK.sha256)
+  if (sum !== JDK.sha256) {
     throw new Error(`${JDK.archive} is ${sum}, not the pinned ${JDK.sha256}`);
+  }
   console.log(`  unpacking ${JDK.archive}`);
   const tar = spawnSync("tar", ["xzf", archive, "-C", cache], {
     stdio: "inherit",
   });
-  if (tar.status !== 0) throw new Error(`tar could not unpack ${archive}`);
-  if (!existsSync(java)) throw new Error(`unpacked, but no ${java}`);
+  if (tar.status !== 0) {
+    throw new Error(`tar could not unpack ${archive}`);
+  }
+  if (!existsSync(java)) {
+    throw new Error(`unpacked, but no ${java}`);
+  }
   return java;
 }
 
@@ -149,9 +165,13 @@ function configNames(cfg, keyword) {
   const names = [];
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith(keyword)) continue;
+    if (!trimmed.startsWith(keyword)) {
+      continue;
+    }
     const rest = trimmed.slice(keyword.length).trim();
-    if (rest !== "") names.push(rest);
+    if (rest !== "") {
+      names.push(rest);
+    }
   }
   return names;
 }
@@ -163,7 +183,7 @@ function configNames(cfg, keyword) {
 function coverage(stdout) {
   const found = new Map();
   const pattern =
-    /^<([A-Za-z_][A-Za-z0-9_]*)\s+line[^>]*>:\s*(\d+):(\d+)\s*$/gm;
+    /^<([A-Za-z_][A-Za-z0-9_]*)\s+line[^>]*>:\s*(\d+):(\d+)\s*$/gmu;
   for (const match of stdout.matchAll(pattern)) {
     const [, name, states, transitions] = match;
     found.set(name, {
@@ -203,15 +223,16 @@ async function check(java, jar, name) {
   // TLC drops a trace artifact beside the spec when it finds a counter-example. It is not a
   // source, and `.gitignore` here covers it, but a clean checkout should stay clean anyway.
   for (const leftover of readdirSync(here)) {
-    if (leftover.includes("_TTrace_"))
+    if (leftover.includes("_TTrace_")) {
       rmSync(join(here, leftover), { force: true });
+    }
   }
   const failed =
     run.status !== 0 ||
-    /^(Error|Fatal error)/m.test(out) ||
-    /is violated/m.test(out) ||
-    /Deadlock reached/m.test(out);
-  const states = /(\d+) states generated, (\d+) distinct states found/.exec(
+    /^(Error|Fatal error)/mu.test(out) ||
+    /is violated/mu.test(out) ||
+    /Deadlock reached/mu.test(out);
+  const states = /(\d+) states generated, (\d+) distinct states found/u.exec(
     out,
   );
   const invariants = configNames(cfg, "INVARIANT");
@@ -244,7 +265,9 @@ async function main() {
   );
 
   const names = models().filter((name) => only === undefined || name === only);
-  if (names.length === 0) throw new Error(`no model named ${only}`);
+  if (names.length === 0) {
+    throw new Error(`no model named ${only}`);
+  }
   const results = [];
   for (const name of names) {
     process.stdout.write(`checking ${name}… `);
@@ -257,7 +280,7 @@ async function main() {
     );
     if (result.failed || verbose) {
       const lines = result.out.split("\n");
-      const at = lines.findIndex((line) => /^(Error|Fatal error)/.test(line));
+      const at = lines.findIndex((line) => /^(Error|Fatal error)/u.test(line));
       const from =
         at === -1 ? Math.max(0, lines.length - 12) : Math.max(0, at - 3);
       console.log(
@@ -267,8 +290,9 @@ async function main() {
           .join("\n"),
       );
     }
-    if (result.still.length > 0)
+    if (result.still.length > 0) {
       console.log(`    never fired: ${result.still.join(", ")}`);
+    }
   }
 
   const bad = results.filter((result) => result.failed);
@@ -285,7 +309,9 @@ async function main() {
   );
   if (never.length > 0) {
     console.log(`actions no reachable behaviour uses (${never.length}):`);
-    for (const one of never) console.log(`  ${one}`);
+    for (const one of never) {
+      console.log(`  ${one}`);
+    }
   }
   return 0;
 }

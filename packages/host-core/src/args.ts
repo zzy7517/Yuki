@@ -1,17 +1,26 @@
-/*
- * For the TLA-ts model of the plugin manager (models/plugins.tla.ts) only.
- *
- * packages/host-core/src/wire.ts imports `node:crypto`, and the checker cannot load a module that imports a
- * Node builtin. The plugin manager uses two things from it, `Args` and `Refusal`. They are copied here
- * verbatim, between the `tla-ts:verbatim` markers, and run.mjs refuses to run when a marked block no
- * longer appears in the original as it does here. When the original changes, copy it over again.
- *
- * The checker erases types, so the type-only import and `ArgKey` (a conditional type its TypeScript
- * front end cannot parse) are left out: this file is not type-checked anywhere.
- */
-import type { CallFrame } from "../../../../packages/client-wire-proto/src/index.ts";
+import { isRecord, isStringArray } from "@yuki/json";
+import type { CallFrame } from "@yuki/client-wire-proto";
 
-// tla-ts:verbatim Args
+/**
+ * A field of `A` that can be read as `V`. An operation whose args the catalog does not write down
+ * (`unknown`, which is most of them) takes any field: the handler is the only check there is.
+ */
+type ArgKey<A, V> = [keyof A] extends [never]
+  ? string
+  : Extract<
+      { [K in keyof A]-?: NonNullable<A[K]> extends V ? K : never }[keyof A],
+      string
+    >;
+
+/**
+ * A call's arguments, read with the complaints a client can act on. The wire carries untrusted
+ * JSON, so nothing is assumed: a missing or mistyped field is an error naming the call and the
+ * field.
+ *
+ * `A` is what the catalog (`@yuki/client-contracts`) says this call's args are: with one, a field
+ * it does not name, or one read as the wrong type, does not compile. Without one, every field
+ * name is allowed and each is checked at runtime, as it comes.
+ */
 export class Args<A = unknown> {
   readonly #values: Record<string, unknown>;
   readonly #call: string;
@@ -19,9 +28,10 @@ export class Args<A = unknown> {
   constructor(call: CallFrame) {
     this.#call = `${call.target}.${call.action}`;
     const raw = call.args ?? {};
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    if (!isRecord(raw)) {
       throw new Error(`${this.#call} takes an object`);
-    this.#values = raw as Record<string, unknown>;
+    }
+    this.#values = raw;
   }
 
   /** A field as it came: the key checks are for the reader, the value is still the wire's. */
@@ -32,26 +42,33 @@ export class Args<A = unknown> {
   /** A string field, or `undefined` when it is absent; anything else is refused. */
   #string(key: string): string | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "string")
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "string") {
       throw new TypeError(`${this.#call}: ${key} must be a string`);
+    }
     return value;
   }
 
   /** An integer field, or `undefined` when it is absent; anything else is refused. */
   #integer(key: string): number | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "number" || !Number.isInteger(value))
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "number" || !Number.isInteger(value)) {
       throw new TypeError(`${this.#call}: ${key} must be an integer`);
+    }
     return value;
   }
 
   /** A string that is there and not blank. */
   string<K extends string & ArgKey<A, string>>(key: K): string {
     const value = this.#string(key);
-    if (value === undefined || value.trim() === "")
+    if (value === undefined || value.trim() === "") {
       throw new Error(`${this.#call} needs ${key}`);
+    }
     return value;
   }
 
@@ -78,16 +95,21 @@ export class Args<A = unknown> {
     key: K,
   ): boolean | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "boolean")
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "boolean") {
       throw new TypeError(`${this.#call}: ${key} must be true or false`);
+    }
     return value;
   }
 
   /** An integer that is there. */
   integer<K extends string & ArgKey<A, number>>(key: K): number {
     const value = this.#integer(key);
-    if (value === undefined) throw new TypeError(`${this.#call} needs ${key}`);
+    if (value === undefined) {
+      throw new TypeError(`${this.#call} needs ${key}`);
+    }
     return value;
   }
 
@@ -114,18 +136,17 @@ export class Args<A = unknown> {
     key: K,
   ): string[] {
     const value = this.#field(key);
-    if (value === undefined) return [];
-    if (
-      !Array.isArray(value) ||
-      !value.every((item) => typeof item === "string")
-    )
+    if (value === undefined) {
+      return [];
+    }
+    if (!isStringArray(value)) {
       throw new TypeError(`${this.#call}: ${key} must be a list of strings`);
-    return value as string[];
+    }
+    return value;
   }
 }
-// tla-ts:verbatim-end Args
 
-// tla-ts:verbatim Refusal
+/** An error with a stable code, for a client that translates it (see `ErrorProblem`). */
 export class Refusal extends Error {
   readonly problem: { code: string; params?: Record<string, string | number> };
   constructor(
@@ -137,4 +158,3 @@ export class Refusal extends Error {
     this.problem = { code, ...(params === undefined ? {} : { params }) };
   }
 }
-// tla-ts:verbatim-end Refusal

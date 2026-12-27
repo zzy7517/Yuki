@@ -1,3 +1,5 @@
+import { expectPresent } from "../../../test/expect-present";
+import { clientHello } from "@yuki/client-wire-proto";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,8 +38,8 @@ import {
   KEYPAIR_FILENAME,
   loadOrCreateHostRelayIdentity,
 } from "../src/relay/keypair";
-import { Store } from "../src/store";
-import { Refusal } from "../src/wire";
+import { Store } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 
 const cleanupDirs: string[] = [];
 const activeHosts: Host[] = [];
@@ -46,9 +48,15 @@ const activeSockets: WebSocket[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const ws of activeSockets.splice(0)) ws.terminate();
-  for (const host of activeHosts.splice(0)) await host.stop();
-  for (const relay of activeRelays.splice(0)) await relay.stop();
+  for (const ws of activeSockets.splice(0)) {
+    ws.terminate();
+  }
+  for (const host of activeHosts.splice(0)) {
+    await host.stop();
+  }
+  for (const relay of activeRelays.splice(0)) {
+    await relay.stop();
+  }
   for (const dir of cleanupDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -62,12 +70,16 @@ function tempDir(prefix: string): string {
 
 async function waitUntil(
   check: () => boolean,
-  timeoutMs = 5_000,
+  timeoutMs = 5000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise((r) => setTimeout(r, 25));
+    if (check()) {
+      return;
+    }
+    await new Promise((r) => {
+      setTimeout(r, 25);
+    });
   }
   throw new Error("timed out waiting for condition");
 }
@@ -134,7 +146,9 @@ async function dialRelayedHost(options: {
 
   const nextFrame = (): Promise<{ data: Buffer; isBinary: boolean }> => {
     const queued = incoming.shift();
-    if (queued !== undefined) return Promise.resolve(queued);
+    if (queued !== undefined) {
+      return Promise.resolve(queued);
+    }
     if (closedInfo !== undefined) {
       return Promise.reject(
         new Error(`closed ${closedInfo.code}: ${closedInfo.reason}`),
@@ -154,7 +168,9 @@ async function dialRelayedHost(options: {
   };
 
   await new Promise<void>((resolve, reject) => {
-    ws.once("open", () => resolve());
+    ws.once("open", () => {
+      resolve();
+    });
     ws.once("error", reject);
   });
 
@@ -201,7 +217,7 @@ async function dialRelayedHost(options: {
       deviceName: "Test Phone",
       devicePubKeyB64: devSer.publicKeyB64,
       signatureB64: await signEd25519(options.deviceKeyPair.privateKey, msg),
-      resumeTokenHash: await sha256B64Url(options.resumeToken!),
+      resumeTokenHash: await sha256B64Url(expectPresent(options.resumeToken)),
       installReqId: randomTokenB64Url(12),
     };
   } else {
@@ -240,6 +256,9 @@ async function dialRelayedHost(options: {
     ),
   ).toBe(true);
 
+  ws.send(await cipher.encrypt(E2eePayloadType.WireText, clientHello()), {
+    binary: true,
+  });
   const wireHelloRaw = await nextFrame();
   const wireHelloDec = await cipher.decrypt(wireHelloRaw.data);
   const wireHello = JSON.parse(cipher.decodeText(wireHelloDec)) as Record<
@@ -273,7 +292,9 @@ async function dialRelayedHost(options: {
       }
     },
     waitClose() {
-      if (closedInfo !== undefined) return Promise.resolve(closedInfo);
+      if (closedInfo !== undefined) {
+        return Promise.resolve(closedInfo);
+      }
       return new Promise((resolve) => {
         closeWaiter = resolve;
       });
@@ -290,7 +311,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     const file = join(dir, KEYPAIR_FILENAME);
     writeFileSync(file, "{corrupt-json", { mode: 0o600 });
     await expect(loadOrCreateHostRelayIdentity(dir)).rejects.toThrow(
-      /refusing to regenerate/i,
+      /refusing to regenerate/iu,
     );
     expect(readFileSync(file, "utf8")).toBe("{corrupt-json");
   });
@@ -320,7 +341,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     await waitUntil(() => host.relay?.status().status === "connected");
     expect(relay.hosts()).toBe(1);
 
-    const pairing = await host.relay!.createPairingCode({ mode: "relay-only" });
+    const pairing = await expectPresent(host.relay).createPairingCode({
+      mode: "relay-only",
+    });
     const parsedOffer = parsePairingOffer(pairing.uri);
     expect(parsedOffer).toBeDefined();
     expect(parsedOffer?.mode).toBe("relay-only");
@@ -338,10 +361,10 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     const resumeToken = randomTokenB64Url(32);
 
     const pairedClient = await dialRelayedHost({
-      offer: parsedOffer!,
+      offer: expectPresent(parsedOffer),
       deviceId,
       deviceKeyPair,
-      credential: parsedOffer!.relay.inviteToken,
+      credential: expectPresent(parsedOffer).relay.inviteToken,
       mode: "pair",
       resumeToken,
     });
@@ -358,7 +381,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     await waitUntil(() => relay.activeSplices() === 0);
 
     const client = await dialRelayedHost({
-      offer: parsedOffer!,
+      offer: expectPresent(parsedOffer),
       deviceId,
       deviceKeyPair,
       credential: resumeToken,
@@ -427,7 +450,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     expect(c1.done).toBe(false);
 
     const chunks = [Buffer.from(c1.data, "base64")];
-    let offset = chunks[0]!.byteLength;
+    let offset = expectPresent(chunks[0]).byteLength;
     while (offset < c1.size) {
       const next = await client.call("attachments", "readChunk", {
         attachmentId: uploadId,
@@ -439,7 +462,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       const buf = Buffer.from(part.data, "base64");
       chunks.push(buf);
       offset += buf.byteLength;
-      if (part.done) break;
+      if (part.done) {
+        break;
+      }
     }
     expect(Buffer.concat(chunks).equals(rawPayload)).toBe(true);
 
@@ -480,17 +505,21 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
 
     // 5. Revoke device: disconnects live data leg immediately and blocks reconnect with 4401
     const closedPromise = client.waitClose();
-    const revokeRes = await host.relay!.revokeDevice(deviceId);
+    const revokeRes = await expectPresent(host.relay).revokeDevice(deviceId);
     expect(revokeRes.revoked).toBe(true);
     const closed = await closedPromise;
     expect(closed.code).toBe(RelayCloseCode.BadCredential);
 
     // Reconnect attempt with revoked token fails
     const deniedWs = new WebSocket(
-      `${parsedOffer!.relay.url}/v1/connect/${parsedOffer!.relayHostId}`,
+      `${expectPresent(parsedOffer).relay.url}/v1/connect/${expectPresent(parsedOffer).relayHostId}`,
     );
     activeSockets.push(deniedWs);
-    await new Promise<void>((r) => deniedWs.once("open", () => r()));
+    await new Promise<void>((r) => {
+      deniedWs.once("open", () => {
+        r();
+      });
+    });
     deniedWs.send(
       JSON.stringify({
         type: "relay-auth",
@@ -505,9 +534,11 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         },
       }),
     );
-    const deniedClose = await new Promise<number>((resolve) =>
-      deniedWs.once("close", (code) => resolve(code)),
-    );
+    const deniedClose = await new Promise<number>((resolve) => {
+      deniedWs.once("close", (code) => {
+        resolve(code);
+      });
+    });
     expect(deniedClose).toBe(RelayCloseCode.BadCredential);
   });
 
@@ -652,8 +683,10 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     activeHosts.push(host);
     await waitUntil(() => host.relay?.status().status === "connected");
 
-    const pairing = await host.relay!.createPairingCode({ mode: "relay-only" });
-    const offer = parsePairingOffer(pairing.uri)!;
+    const pairing = await expectPresent(host.relay).createPairingCode({
+      mode: "relay-only",
+    });
+    const offer = expectPresent(parsePairingOffer(pairing.uri));
 
     // 1. Invalid deviceId (contains newline) is rejected before pairing consumes pairNonce.
     const badKey = await generateEd25519KeyPair();
@@ -666,8 +699,8 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         mode: "pair",
         resumeToken: randomTokenB64Url(32),
       }),
-    ).rejects.toThrow(/closed (4401|4408)/);
-    expect(host.relay!.deviceViews()).toHaveLength(0);
+    ).rejects.toThrow(/closed (4401|4408)/u);
+    expect(expectPresent(host.relay).deviceViews()).toHaveLength(0);
 
     // 2. Valid pairing succeeds and consumes pairNonce.
     const dev1Id = randomTokenB64Url(12);
@@ -680,8 +713,12 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       mode: "pair",
       resumeToken: randomTokenB64Url(32),
     });
-    expect(host.relay!.status().activeClients).toBe(1);
-    expect(host.relay!.deviceViews().map((d) => d.id)).toEqual([dev1Id]);
+    expect(expectPresent(host.relay).status().activeClients).toBe(1);
+    expect(
+      expectPresent(host.relay)
+        .deviceViews()
+        .map((d) => d.id),
+    ).toEqual([dev1Id]);
 
     // 3. Reusing the same pairNonce for a second device is rejected and does not register it.
     const dev2Key = await generateEd25519KeyPair();
@@ -694,22 +731,26 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         mode: "pair",
         resumeToken: randomTokenB64Url(32),
       }),
-    ).rejects.toThrow(/closed (4401|4408)/);
-    expect(host.relay!.deviceViews().map((d) => d.id)).toEqual([dev1Id]);
+    ).rejects.toThrow(/closed (4401|4408)/u);
+    expect(
+      expectPresent(host.relay)
+        .deviceViews()
+        .map((d) => d.id),
+    ).toEqual([dev1Id]);
 
     // 4. configure(relay2.wsUrl) with joinSecret omitted preserves existing joinSecret and closes active legs.
     const legClosed = client1.waitClose();
-    host.relay!.configure(relay2.wsUrl);
+    expectPresent(host.relay).configure(relay2.wsUrl);
     await legClosed;
-    expect(host.relay!.status().activeClients).toBe(0);
+    expect(expectPresent(host.relay).status().activeClients).toBe(0);
     await waitUntil(() => host.relay?.status().status === "connected");
     expect(relay2.hosts()).toBe(1);
 
     // 4b. configure(null) also closes active data legs on the new relay.
-    const pairing2 = await host.relay!.createPairingCode({
+    const pairing2 = await expectPresent(host.relay).createPairingCode({
       mode: "relay-only",
     });
-    const offer2 = parsePairingOffer(pairing2.uri)!;
+    const offer2 = expectPresent(parsePairingOffer(pairing2.uri));
     const client2 = await dialRelayedHost({
       offer: offer2,
       deviceId: randomTokenB64Url(12),
@@ -718,17 +759,17 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       mode: "pair",
       resumeToken: randomTokenB64Url(32),
     });
-    expect(host.relay!.status().activeClients).toBe(1);
+    expect(expectPresent(host.relay).status().activeClients).toBe(1);
     const leg2Closed = client2.waitClose();
-    host.relay!.configure(null);
+    expectPresent(host.relay).configure(null);
     await leg2Closed;
-    expect(host.relay!.status().activeClients).toBe(0);
-    expect(host.relay!.status().status).toBe("disabled");
+    expect(expectPresent(host.relay).status().activeClients).toBe(0);
+    expect(expectPresent(host.relay).status().status).toBe("disabled");
 
     // 5. Reconnect with secret, then explicit empty string clears joinSecret so relay2 rejects reconnect.
-    host.relay!.configure(relay2.wsUrl, "keep-my-secret");
+    expectPresent(host.relay).configure(relay2.wsUrl, "keep-my-secret");
     await waitUntil(() => host.relay?.status().status === "connected");
-    host.relay!.configure(relay2.wsUrl, "");
+    expectPresent(host.relay).configure(relay2.wsUrl, "");
     await waitUntil(
       () =>
         host.relay?.status().status === "reconnecting" &&
@@ -793,9 +834,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       });
     });
 
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
     const addr = server.address();
     const port = typeof addr === "object" && addr !== null ? addr.port : 0;
     const fakeUrl = `ws://127.0.0.1:${port}`;
@@ -808,7 +849,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         timer: false,
         taskRuns: false,
         relay: { url: fakeUrl, joinSecret: "do-not-leak" },
-        warn: (m) => warnings.push(m),
+        warn: (m) => {
+          warnings.push(m);
+        },
         isRepository: async () => false,
       });
       activeHosts.push(host);
@@ -819,27 +862,33 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       );
 
       // Unsigned relay-moved must NOT alter configured URL or relayEpoch.
-      expect(host.relay!.status().url).toBe(fakeUrl);
-      expect(host.relay!.status().relayEpoch).toBe(1);
+      expect(expectPresent(host.relay).status().url).toBe(fakeUrl);
+      expect(expectPresent(host.relay).status().relayEpoch).toBe(1);
       expect(controlConnections).toBe(1);
 
       // Pending control request is rejected immediately when configure(null) disconnects control.
       const startedAt = Date.now();
-      const pendingPair = host.relay!.createPairingCode({ mode: "relay-only" });
-      await new Promise((r) => setTimeout(r, 30));
-      host.relay!.configure(null);
-      await expect(pendingPair).rejects.toThrow(/relay control disconnected/i);
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      const pendingPair = expectPresent(host.relay).createPairingCode({
+        mode: "relay-only",
+      });
+      await new Promise((r) => {
+        setTimeout(r, 30);
+      });
+      expectPresent(host.relay).configure(null);
+      await expect(pendingPair).rejects.toThrow(/relay control disconnected/iu);
+      expect(Date.now() - startedAt).toBeLessThan(2000);
 
       // Exponential backoff must not reset when #connectedSince === 0 (never reached hello-ack).
       mode = "reject-immediately";
       connectTimestamps.length = 0;
       const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
       try {
-        host.relay!.configure(fakeUrl);
+        expectPresent(host.relay).configure(fakeUrl);
         // Attempt 1 fails immediately -> retry 1 delay is 0ms -> Attempt 2 fails -> retry 2 delay is 2000ms.
-        await waitUntil(() => connectTimestamps.length >= 2, 2_000);
-        await new Promise((r) => setTimeout(r, 800));
+        await waitUntil(() => connectTimestamps.length >= 2, 2000);
+        await new Promise((r) => {
+          setTimeout(r, 800);
+        });
         // If #connectedSince === 0 falsely reset backoff, Attempt 3 would already have fired at 0ms.
         expect(connectTimestamps.length).toBe(2);
       } finally {
@@ -847,7 +896,11 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       }
     } finally {
       wss.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     }
   });
 
@@ -873,8 +926,10 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     activeHosts.push(host);
     await waitUntil(() => host.relay?.status().status === "connected");
 
-    const pairing = await host.relay!.createPairingCode({ mode: "relay-only" });
-    const offer = parsePairingOffer(pairing.uri)!;
+    const pairing = await expectPresent(host.relay).createPairingCode({
+      mode: "relay-only",
+    });
+    const offer = expectPresent(parsePairingOffer(pairing.uri));
 
     const dev1Id = randomTokenB64Url(12);
     const dev2Id = randomTokenB64Url(12);
@@ -908,9 +963,11 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     const rejected = [res1, res2].filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect(host.relay!.deviceViews()).toHaveLength(1);
+    expect(expectPresent(host.relay).deviceViews()).toHaveLength(1);
 
-    const winnerId = host.relay!.deviceViews()[0]!.id;
+    const winnerId = expectPresent(
+      expectPresent(host.relay).deviceViews()[0],
+    ).id;
     const loserToken = winnerId === dev1Id ? token2 : token1;
     // The rejected pairing attempt must NOT leave an orphan credential committed on Relay!
     expect(
@@ -1021,9 +1078,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       });
     });
 
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
     const port = (server.address() as { port: number }).port;
     const fakeUrl = `ws://127.0.0.1:${port}`;
     let host: Host | undefined;
@@ -1040,10 +1097,10 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       activeHosts.push(host);
       await waitUntil(() => host?.relay?.status().status === "connected");
 
-      const pairing = await host.relay!.createPairingCode({
+      const pairing = await expectPresent(host.relay).createPairingCode({
         mode: "relay-only",
       });
-      const offer = parsePairingOffer(pairing.uri)!;
+      const offer = expectPresent(parsePairingOffer(pairing.uri));
 
       const clientEph = await generateX25519KeyPair();
       const e2eeHello: E2eeHello = {
@@ -1051,7 +1108,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
         clientNonceB64: randomTokenB64Url(32),
       };
-      controlWs!.send(
+      expectPresent(controlWs).send(
         JSON.stringify({
           type: "conn-open",
           connId: "conn-v14-1",
@@ -1076,7 +1133,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       });
       const nextBin = (): Promise<Buffer> => {
         const q = incoming.shift();
-        if (q !== undefined) return Promise.resolve(q);
+        if (q !== undefined) {
+          return Promise.resolve(q);
+        }
         return new Promise((r) => {
           waiter = r;
         });
@@ -1182,9 +1241,15 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       await waitUntil(() => host?.relay?.status().activeClients === 0);
     } finally {
       host?.relay?.configure(null);
-      for (const client of wss.clients) client.terminate();
+      for (const client of wss.clients) {
+        client.terminate();
+      }
       wss.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     }
   });
 
@@ -1279,9 +1344,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       });
     });
 
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
     const port = (server.address() as { port: number }).port;
     const fakeUrl = `ws://127.0.0.1:${port}`;
     let host: Host | undefined;
@@ -1299,10 +1364,10 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       await waitUntil(() => host?.relay?.status().status === "connected");
       expect(host.clients()).toBe(0);
 
-      const pairing = await host.relay!.createPairingCode({
+      const pairing = await expectPresent(host.relay).createPairingCode({
         mode: "relay-only",
       });
-      const offer = parsePairingOffer(pairing.uri)!;
+      const offer = expectPresent(parsePairingOffer(pairing.uri));
 
       const clientEph = await generateX25519KeyPair();
       const e2eeHello: E2eeHello = {
@@ -1310,7 +1375,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
         clientNonceB64: randomTokenB64Url(32),
       };
-      controlWs!.send(
+      expectPresent(controlWs).send(
         JSON.stringify({
           type: "conn-open",
           connId: "conn-v30-1",
@@ -1358,19 +1423,30 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
 
       // Wait until host sent credential-install, then close data leg BEFORE resolving install!
       await waitUntil(() => releaseInstall !== undefined);
-      hostDataWs!.close(RelayCloseCode.PeerGone, "closed_before_attach");
+      expectPresent(hostDataWs).close(
+        RelayCloseCode.PeerGone,
+        "closed_before_attach",
+      );
       await waitUntil(() => host?.relay?.status().activeClients === 0);
 
       // Now resolve credential-install: host must NOT attach a leaked PipeServer client!
-      releaseInstall!();
-      await new Promise((r) => setTimeout(r, 80));
+      expectPresent(releaseInstall)();
+      await new Promise((r) => {
+        setTimeout(r, 80);
+      });
       expect(host.clients()).toBe(0);
-      expect(host.relay!.status().activeClients).toBe(0);
+      expect(expectPresent(host.relay).status().activeClients).toBe(0);
     } finally {
       host?.relay?.configure(null);
-      for (const client of wss.clients) client.terminate();
+      for (const client of wss.clients) {
+        client.terminate();
+      }
       wss.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     }
   });
 });

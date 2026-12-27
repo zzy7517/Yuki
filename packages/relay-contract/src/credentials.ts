@@ -93,13 +93,17 @@ export function promoteAcceptedPending(
   expiresAt: number,
   now = Date.now(),
 ): ResumeBundle {
-  if (bundle.pending === undefined) return bundle;
+  if (bundle.pending === undefined) {
+    return bundle;
+  }
   return commitRotation(bundle, bundle.pending.reqId, expiresAt, now);
 }
 
 /** When dialing with `pending` is rejected (4401), clear stale pending so `current` can proceed. */
 export function discardRejectedPending(bundle: ResumeBundle): ResumeBundle {
-  if (bundle.pending === undefined) return bundle;
+  if (bundle.pending === undefined) {
+    return bundle;
+  }
   return {
     ...(bundle.current === undefined ? {} : { current: bundle.current }),
     ...(bundle.grace === undefined ? {} : { grace: bundle.grace }),
@@ -112,7 +116,11 @@ export function needsRotation(
   now = Date.now(),
   rotateBeforeExpiryMs = RELAY_LIMITS.resumeTtlMs / 2,
 ): boolean {
-  if (bundle.pending !== undefined) return true;
-  if (bundle.current === undefined) return false;
+  if (bundle.pending !== undefined) {
+    return true;
+  }
+  if (bundle.current === undefined) {
+    return false;
+  }
   return bundle.current.expiresAt - now <= rotateBeforeExpiryMs;
 }

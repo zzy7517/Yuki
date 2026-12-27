@@ -35,8 +35,9 @@ describe("kinds", () => {
       "openai-codex",
       "openai-compatible",
       "openai-responses",
-    ] as const)
+    ] as const) {
       expect(keyMissing({ kind, hasApiKey: false }), kind).toBe(false);
+    }
     expect(modelSource("openai-codex")?.auth).toBe("sign-in");
     expect(modelSource("deepseek")?.auth).not.toBe("sign-in");
   });

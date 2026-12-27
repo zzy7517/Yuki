@@ -1,5 +1,6 @@
 import type { ChatAsk } from "./ask";
-import type { TaskDraftData, TaskNextAction } from "./tasks";
+import type { TaskDraftData } from "./task-requests";
+import type { TaskNextAction } from "./tasks";
 
 /**
  * The eager inbox combines task questions, native chat questions and current deliveries.

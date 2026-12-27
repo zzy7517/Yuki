@@ -4,7 +4,7 @@
 // snapshot. Real code: TaskBrowsers.executeCommand / control / #applyControl / #mergeNodeState and
 // the real createSshBrowserNode adapter. Fake: the daemon's answers (held, then released), and
 // socket 1, which is subscribed to the tab's wire target (what a client would receive).
-import { Refusal } from "../../../../apps/host/src/wire.ts";
+import { Refusal } from "../../../../packages/host-core/src/wire.ts";
 import { browserEventTarget } from "../../../../packages/client-contracts/src/index.ts";
 import {
   actionResult,
@@ -65,7 +65,9 @@ async function scene(limits?: AnyRecord): Promise<Scene> {
             ? gate.promise
             : actionResult(makeState(String(params.browserId), page));
         }
-        if (kind === "control") return controlGate.promise;
+        if (kind === "control") {
+          return controlGate.promise;
+        }
         return READ_ONLY.has(kind)
           ? { kind: "evaluate", value: 1 }
           : actionResult(makeState(String(params.browserId), page));
@@ -93,10 +95,11 @@ async function show(s: Scene, step: string): Promise<void> {
     )
     .join(" | ");
   console.log(`${step.padEnd(46)} list() -> [${text}]`);
-  if (s.h.trace.length > 0)
+  if (s.h.trace.length > 0) {
     console.log(
       `${"   wire -> socket 1:".padEnd(46)} ${JSON.stringify(s.h.trace.splice(0))}`,
     );
+  }
 }
 
 async function surveySequence(

@@ -1,10 +1,9 @@
 /**
  * Client-side Yuki Relay transport (E2EE v1 + crash-safe credential rotation) returning a standard
- * `WireSocket` so `@yuki/client-contracts/wire` and the rest of the app work identically over LAN
+ * `WireSocket` so `@yuki/client-transport` and the rest of the app work identically over LAN
  * direct connections and relayed connections.
  */
-import type { AttachmentReadChunkResult } from "@yuki/client-contracts";
-import type { WireSocket, WireSocketEvents } from "@yuki/client-contracts/wire";
+import type { WireSocket, WireSocketEvents } from "@yuki/client-transport";
 import {
   beginRotation,
   buildDeviceAuthMessage,
@@ -42,9 +41,8 @@ import {
   type RelayRouteMode,
   type ResumeBundle,
 } from "@yuki/relay-contract";
-import type { WebSocketConnection } from "websocket";
+import { type WebSocketConnection, connect } from "websocket";
 import { platform } from "nsh";
-import { connect } from "websocket";
 
 export interface RelayPairingSeed {
   readonly pairNonce: string;
@@ -197,7 +195,9 @@ export function selectDialCredential(profile: RelayHostProfile): {
               candidate.token === rejectedCurrent
             ),
         ) ?? candidates[0]);
-  if (next === undefined) return null;
+  if (next === undefined) {
+    return null;
+  }
   return {
     credential: next.token,
     mode: "device",
@@ -230,7 +230,7 @@ export function openRelaySocket(
   let rotating = false;
   let pendingResumeExpiresAt: number | undefined;
 
-  const updateProfile = (next: RelayHostProfile) => {
+  const updateProfile = (next: RelayHostProfile): void => {
     profile = next;
     options?.onProfileChange?.(next);
   };
@@ -239,18 +239,26 @@ export function openRelaySocket(
     payloadType: E2eePayloadTypeValue,
     plaintext: string,
     fatalOnError: boolean,
-  ) => {
-    if (closed || cipher === undefined || !sendRawBinary) return;
+  ): void => {
+    if (closed || cipher === undefined || !sendRawBinary) {
+      return;
+    }
     const activeCipher = cipher;
     const activeSend = sendRawBinary;
     sendQueue = sendQueue
       .then(async () => {
-        if (closed) return;
+        if (closed) {
+          return;
+        }
         const sealed = await activeCipher.encrypt(payloadType, plaintext);
-        if (!closed) await activeSend(sealed);
+        if (!closed) {
+          await activeSend(sealed);
+        }
       })
       .catch(() => {
-        if (fatalOnError) end(RelayCloseCode.PeerGone, "send_failed");
+        if (fatalOnError) {
+          end(RelayCloseCode.PeerGone, "send_failed");
+        }
       });
   };
 
@@ -278,7 +286,9 @@ export function openRelaySocket(
         });
       }
       const resumeTokenHash = await sha256B64Url(pending.token);
-      if (closed || !authenticated) return;
+      if (closed || !authenticated) {
+        return;
+      }
       const req: E2eeRotateCredentialRequest = {
         type: "e2ee-rotate-credential",
         reqId: pending.reqId,
@@ -290,15 +300,17 @@ export function openRelaySocket(
     }
   };
 
-  const end = (code: number | null = null, reason = "") => {
-    if (closed) return;
+  const end = (code: number | null = null, reason = ""): void => {
+    if (closed) {
+      return;
+    }
     closed = true;
     closeRaw?.();
     options?.onCloseCode?.(code, reason);
     events.close();
   };
 
-  void (async () => {
+  void (async (): Promise<void> => {
     const dial = selectDialCredential(profile);
     if (dial === null) {
       end(RelayCloseCode.BadCredential, "no_valid_credential");
@@ -315,7 +327,7 @@ export function openRelaySocket(
       clientEphemeralPubB64: clientEphSer.publicKeyB64,
       clientNonceB64: randomTokenB64Url(32),
     };
-    const wsUrl = `${profile.url.replace(/\/+$/, "")}/v1/connect/${encodeURIComponent(profile.relayHostId)}`;
+    const wsUrl = `${profile.url.replace(/\/+$/u, "")}/v1/connect/${encodeURIComponent(profile.relayHostId)}`;
 
     const handleHelloAndAuth = async (
       relayHello: RelayClientHelloFrame,
@@ -407,7 +419,9 @@ export function openRelaySocket(
     };
 
     const handleEncryptedFrame = async (bytes: Uint8Array): Promise<void> => {
-      if (closed || cipher === undefined) return;
+      if (closed || cipher === undefined) {
+        return;
+      }
       const decrypted = await cipher.decrypt(bytes);
       if (isClosed()) {
         return;
@@ -539,7 +553,7 @@ export function openRelaySocket(
 
     if (platform.os !== "web") {
       let nativeWs: WebSocketConnection | undefined;
-      closeRaw = () => {
+      closeRaw = (): void => {
         void nativeWs?.close().catch(() => {});
       };
       try {
@@ -559,9 +573,11 @@ export function openRelaySocket(
       }
       const ws = nativeWs;
       let writes: Promise<void> = Promise.resolve();
-      sendRawBinary = (bytes: Uint8Array) => {
+      sendRawBinary = (bytes: Uint8Array): Promise<void> => {
         writes = writes.then(async () => {
-          if (!closed) await ws.write(bytes);
+          if (!closed) {
+            await ws.write(bytes);
+          }
         });
         return writes;
       };
@@ -578,7 +594,9 @@ export function openRelaySocket(
 
         while (!isClosed()) {
           const frame = await ws.read();
-          if (closed || frame === null) break;
+          if (closed || frame === null) {
+            break;
+          }
           if (frame instanceof Uint8Array) {
             await handleEncryptedFrame(frame);
           }
@@ -594,12 +612,12 @@ export function openRelaySocket(
     // Browser WebSocket path: cannot send custom headers, so sends first-frame `relay-auth`.
     const browserWs = new WebSocket(wsUrl);
     browserWs.binaryType = "arraybuffer";
-    closeRaw = () => {
+    closeRaw = (): void => {
       try {
         browserWs.close();
       } catch {}
     };
-    sendRawBinary = async (bytes: Uint8Array) => {
+    sendRawBinary = async (bytes: Uint8Array): Promise<void> => {
       if (!closed && browserWs.readyState === WebSocket.OPEN) {
         browserWs.send(bytes);
       }
@@ -608,7 +626,9 @@ export function openRelaySocket(
     let gotHello = false;
     let recvChain: Promise<void> = Promise.resolve();
     browserWs.addEventListener("open", () => {
-      if (closed) return;
+      if (closed) {
+        return;
+      }
       const auth: RelayClientAuthFrame = {
         type: "relay-auth",
         v: RELAY_PROTOCOL_VERSION,
@@ -622,7 +642,9 @@ export function openRelaySocket(
       const data = (rawEvent as { data?: unknown }).data;
       recvChain = recvChain
         .then(async () => {
-          if (closed) return;
+          if (closed) {
+            return;
+          }
           if (!gotHello && typeof data === "string") {
             gotHello = true;
             const relayHello = JSON.parse(data) as RelayClientHelloFrame;
@@ -633,7 +655,9 @@ export function openRelaySocket(
             await handleEncryptedFrame(new Uint8Array(data));
           }
         })
-        .catch(() => end(RelayCloseCode.PeerGone, "frame_error"));
+        .catch(() => {
+          end(RelayCloseCode.PeerGone, "frame_error");
+        });
     });
     browserWs.addEventListener("close", (rawEvent: unknown) => {
       const code =
@@ -646,7 +670,9 @@ export function openRelaySocket(
     browserWs.addEventListener("error", () => {
       browserWs.close();
     });
-  })().catch(() => end(RelayCloseCode.PeerGone, "relay_error"));
+  })().catch(() => {
+    end(RelayCloseCode.PeerGone, "relay_error");
+  });
 
   return {
     send(text: string) {
@@ -659,83 +685,4 @@ export function openRelaySocket(
       end(1000, "client_closed");
     },
   };
-}
-
-function createAbortError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  if (reason instanceof Error) return reason;
-  const err = new Error(
-    typeof reason === "string" && reason !== "" ? reason : "Aborted",
-  );
-  err.name = "AbortError";
-  return err;
-}
-
-/**
- * Fetch a full attachment over the encrypted Wire channel via chunked `attachments.readChunk`
- * calls (384 KiB per chunk), avoiding direct HTTP requests when connected through a Relay.
- */
-export async function readAttachmentOverWire(
-  readChunk: (args: {
-    attachmentId: string;
-    offset?: number;
-    length?: number;
-  }) => Promise<AttachmentReadChunkResult>,
-  attachmentId: string,
-  onProgress?: (fraction: number) => void,
-  signal?: AbortSignal,
-): Promise<{ contentType: string; name: string; bytes: Uint8Array }> {
-  const chunks: Uint8Array[] = [];
-  let offset = 0;
-  let totalSize = 0;
-  let contentType = "application/octet-stream";
-  let name = "file";
-
-  const awaitWithAbort = <T>(work: Promise<T>): Promise<T> => {
-    if (signal === undefined) return work;
-    if (signal.aborted) return Promise.reject(createAbortError(signal));
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = () => reject(createAbortError(signal));
-      signal.addEventListener("abort", onAbort, { once: true });
-      work.then(
-        (value) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        (error: unknown) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(error);
-        },
-      );
-    });
-  };
-
-  for (;;) {
-    if (signal?.aborted) throw createAbortError(signal);
-    const part = await awaitWithAbort(readChunk({ attachmentId, offset }));
-    if (signal?.aborted) throw createAbortError(signal);
-    contentType = part.contentType;
-    name = part.name;
-    totalSize = part.size;
-    if (part.data.length > 0) {
-      const binary = atob(part.data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      chunks.push(bytes);
-      offset += bytes.byteLength;
-    }
-    if (totalSize > 0) {
-      onProgress?.(Math.min(1, offset / totalSize));
-    }
-    if (part.done || part.data.length === 0) break;
-  }
-  const combined = new Uint8Array(offset);
-  let pos = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, pos);
-    pos += chunk.byteLength;
-  }
-  return { contentType, name, bytes: combined };
 }

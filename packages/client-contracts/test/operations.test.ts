@@ -13,7 +13,7 @@ import { hostRegistrationSources } from "./host-registration-sources";
 
 /** `op(wire, "<target>", "<action>"`, with whatever the wire is called there. */
 const registration =
-  /(?<![.\w])op\(\s*[\w.#]+\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/g;
+  /(?<![.\w])op\(\s*[\w.#]+\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/gu;
 
 /** Everything the host registers, as `target.action`. */
 function registered(): string[] {
@@ -130,7 +130,7 @@ it("keeps task temporary session ops bound to taskId without client paths", () =
 
 it("keeps fixed chats distinct from agent bindings and requires explicit pairing confirmation", () => {
   type Channels = import("../src/operations").ChannelArgs;
-  type Agents = import("../src/operations").AgentArgs;
+  type Agents = import("../src/agent-requests").AgentArgs;
   const clear: Agents["setDefault"] = { agentId: null };
   const direct: Channels["add"] = {
     agentId: "agent",

@@ -1,4 +1,9 @@
 export const connectionMessages = {
+  connectIncompatible: ["Incompatible protocol versions", "通信协议版本不一致"],
+  connectUpdateBoth: [
+    "Update Yuki and the host, then retry.",
+    "请更新 Yuki 和主机后重试。",
+  ],
   connectCannotReach: ["Can't reach this address", "无法连接此地址"],
   connectCheckAddress: [
     "Check the address, that the host is running, and that this computer can reach it.",

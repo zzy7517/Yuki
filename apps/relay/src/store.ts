@@ -123,7 +123,9 @@ export class RelayStore {
         "SELECT relay_host_id, host_x25519_pub, host_ed25519_pub, relay_epoch, registered_at, last_seen_at FROM hosts WHERE relay_host_id = ?",
       )
       .get(relayHostId) as HostRow | undefined;
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return {
       relayHostId: row.relay_host_id,
       hostX25519PubB64: row.host_x25519_pub,
@@ -305,7 +307,9 @@ export class RelayStore {
   }
 
   revokeDevice(relayHostId: string, deviceId: string): boolean {
-    if (this.getHost(relayHostId) === undefined) return false;
+    if (this.getHost(relayHostId) === undefined) {
+      return false;
+    }
     const now = this.#now();
     const res = this.#db
       .prepare(
