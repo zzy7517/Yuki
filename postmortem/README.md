@@ -146,4 +146,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 092  | 2026-12-27 | [MCP 按块读取时误拒绝长度合规的消息](092-mcp-crlf-boundary.md)                                                        | 本地排查          |
 | 093  | 2026-12-27 | [历史日志补扫漏读保存的会话范围](093-memory-log-conversation-scope.md)                                                | 本地排查          |
 | 094  | 2026-12-27 | [第二个守护进程启动时删除了在用日志](094-daemon-startup-ownership.md)                                                 | 本地排查          |
+| 095  | 2026-12-27 | [守护进程发布会话失败后遗留运行时进程](095-daemon-session-publication.md)                                             | 本地排查          |
 | 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |
