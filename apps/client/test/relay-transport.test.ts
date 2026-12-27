@@ -634,6 +634,51 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
   });
 });
 
+test("createUpgradeWatch rejects malformed details before reporting a completed restart", async () => {
+  const offer = await makeValidOffer({ mode: "relay-only", directOrigins: [] });
+  const address = await createRelayProfileFromOffer(offer, "Upgrade details");
+  const status = {
+    id: "watched",
+    state: "done",
+    phase: "verifying",
+    from: "1111111",
+    to: "2222222",
+    startedAt: 1000,
+    log: ["installed"],
+  };
+  for (const invalid of [
+    { log: [null] },
+    { busy: [{ kind: "task", name: "one", number: "1" }] },
+    { busy: [null] },
+    { finishedAt: false },
+    { error: { message: "failed" } },
+  ]) {
+    let finished = 0;
+    const reply = Promise.resolve({ status: { ...status, ...invalid } });
+    const watch = createUpgradeWatch(
+      () => {
+        finished += 1;
+      },
+      async () => {
+        const response = await reply;
+        return response;
+      },
+    );
+    try {
+      watch.start(address);
+      watch.follow(status.id);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(watch.status()).toBe(undefined);
+      expect(watch.outcome()).toBe(undefined);
+      expect(finished).toBe(0);
+    } finally {
+      watch.start(null);
+    }
+  }
+});
+
 test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and diagnose distinguishes ok/not-yuki/unreachable", async () => {
   const offer = await makeValidOffer({ mode: "relay-only", directOrigins: [] });
   const built = await createRelayProfileFromOffer(offer, "Wire Upgrade Test");

@@ -3,6 +3,13 @@ import {
   UPGRADE_STATES,
   type UpgradeStatusView,
 } from "@yuki/client-contracts";
+import {
+  isRecord,
+  isList,
+  isStringArray,
+  isOneOf,
+  parseJson,
+} from "@yuki/json";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { hostStorageKey, type HostAddress } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
@@ -68,23 +75,32 @@ const idleInterval = 20_000;
 // Host away for five minutes is not normal: the update screen says so then. The upgrade is only
 // given up on (and the app goes back to reconnecting as usual) well after that.
 const restartWindow = 30 * 60_000;
-const phases: readonly string[] = UPGRADE_PHASES;
-const states: readonly string[] = UPGRADE_STATES;
 
-function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-  const state = value as Partial<UpgradeStatusView>;
+function isBusyItem(item: unknown): boolean {
   return (
+    isRecord(item) &&
+    isOneOf(item.kind, ["task", "reply"]) &&
+    typeof item.name === "string" &&
+    (item.number === undefined || typeof item.number === "number")
+  );
+}
+
+function isUpgradeStatus(state: unknown): state is UpgradeStatusView {
+  return (
+    isRecord(state) &&
     typeof state.id === "string" &&
     typeof state.from === "string" &&
     (state.to === undefined || typeof state.to === "string") &&
     typeof state.startedAt === "number" &&
-    states.includes(state.state ?? "") &&
-    phases.includes(state.phase ?? "") &&
-    (state.failedPhase === undefined || phases.includes(state.failedPhase)) &&
-    Array.isArray(state.log)
+    (state.finishedAt === undefined || typeof state.finishedAt === "number") &&
+    (state.error === undefined || typeof state.error === "string") &&
+    isOneOf(state.state, UPGRADE_STATES) &&
+    isOneOf(state.phase, UPGRADE_PHASES) &&
+    (state.failedPhase === undefined ||
+      isOneOf(state.failedPhase, UPGRADE_PHASES)) &&
+    (state.busy === undefined ||
+      (isList(state.busy) && state.busy.every(isBusyItem))) &&
+    isStringArray(state.log)
   );
 }
 
@@ -160,6 +176,23 @@ export type WireUpgradeStatusReader = (
   signal: AbortSignal,
 ) => Promise<{ status: unknown } | "unavailable" | "unknown">;
 
+async function storeHint(key: string, hint?: UpgradeHint): Promise<void> {
+  try {
+    await (hint
+      ? Storage.setItem(key, JSON.stringify(hint))
+      : Storage.removeItem(key));
+  } catch {
+    // A failed restart hint must not interrupt a live upgrade.
+  }
+}
+
+function forget(probe: Probe): void {
+  if (probe.key !== undefined && probe.key !== "") {
+    void storeHint(probe.key);
+  }
+  probe.savedAt = 0;
+}
+
 export function createUpgradeWatch(
   onFinished: () => void,
   readOverWire?: WireUpgradeStatusReader,
@@ -194,13 +227,6 @@ export function createUpgradeWatch(
     }
   }
 
-  function forget(probe: Probe): void {
-    if (probe.key !== undefined && probe.key !== "") {
-      void Storage.removeItem(probe.key).catch(() => {});
-    }
-    probe.savedAt = 0;
-  }
-
   async function restore(probe: Probe): Promise<void> {
     if (probe.key === undefined || probe.key === "") {
       return;
@@ -215,10 +241,12 @@ export function createUpgradeWatch(
       ) {
         return;
       }
-      const hint = JSON.parse(saved) as UpgradeHint;
+      const hint = parseJson(saved);
       if (
+        !isRecord(hint) ||
         !isUpgradeStatus(hint.status) ||
         hint.status.state !== "running" ||
+        typeof hint.seenAt !== "number" ||
         !Number.isFinite(hint.seenAt) ||
         hint.seenAt > Date.now() ||
         Date.now() - hint.seenAt >= restartWindow
@@ -257,7 +285,7 @@ export function createUpgradeWatch(
       seenAt: probe.seenAt,
     };
     probe.savedAt = probe.seenAt;
-    void Storage.setItem(probe.key, JSON.stringify(hint)).catch(() => {});
+    void storeHint(probe.key, hint);
   }
 
   async function read(probe: Probe): Promise<void> {
@@ -397,7 +425,7 @@ export function createUpgradeWatch(
     },
     outcome,
     /** The user has seen how the followed upgrade ended. */
-    acknowledge: () => {
+    acknowledge(): void {
       outcome.set(undefined);
     },
   };

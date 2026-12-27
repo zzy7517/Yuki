@@ -45,7 +45,9 @@ function installer(): MacInstaller | undefined {
     commit: macCommit,
     version,
     check: () => checkForUpdate(),
-    download: (signal) => downloadUpdate(null, { signal }),
+    download: async (abortSignal) => {
+      await downloadUpdate(null, { signal: abortSignal });
+    },
     install: installAndRestart,
   };
 }
@@ -123,7 +125,7 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     message.set(text);
   }
 
-  function checked(view: UpgradeCheckView | undefined): void {
+  function checked(view?: UpgradeCheckView): void {
     if (!waiting) {
       return;
     }
@@ -149,7 +151,7 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     busy.set(true);
     const active = (): boolean =>
       current === job && connection.origin() === origin;
-    let transition: { id: string; commit: string } | undefined;
+    let transition: { id: string; commit: string } | null = null;
     const hostReady = (): boolean => {
       const status = connection.status();
       if (!active() || status?.state === "running") {
@@ -228,10 +230,10 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
         if (!active()) {
           return;
         }
-        const answer = new Promise<UpgradeCheckView | undefined>((resolve) => {
+        const answer = new Promise<UpgradeCheckView | void>((resolve) => {
           waiting = { id, resolve };
           timer = setTimeout(() => {
-            resolve(undefined);
+            resolve();
           }, verificationWindow);
         });
         connection.follow(id);
@@ -291,6 +293,7 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     }
   }
 
+  const hasActiveJob = (): boolean => current !== undefined;
   let restored = false;
   async function restore(): Promise<void> {
     if (!runtime || restored) {
@@ -323,11 +326,11 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     } catch {
       // An unreadable receipt or a failed check proves nothing.
     }
-    if (current) {
+    if (hasActiveJob()) {
       return;
     }
     await Storage.removeItem(receiptKey).catch(() => {});
-    if (!current) {
+    if (!hasActiveJob()) {
       message.set(result);
     }
   }
