@@ -41,18 +41,18 @@ export function sortQuestion(question: string): {
   detail: string;
 } {
   const key = /^Enter passphrase for key '(.+)': ?$/u.exec(question);
-  if (key !== null) {
-    return { kind: "passphrase", detail: key[1]! };
+  if (key?.[1] !== undefined) {
+    return { kind: "passphrase", detail: key[1] };
   }
   const password = /^(\S+)'s password: ?$/u.exec(question);
-  if (password !== null) {
-    return { kind: "password", detail: password[1]! };
+  if (password?.[1] !== undefined) {
+    return { kind: "password", detail: password[1] };
   }
   const server = /^\(([^()\s]+)\) (.*?)\s*$/u.exec(question);
-  if (server !== null) {
-    return /password/iu.test(server[2]!)
-      ? { kind: "password", detail: server[1]! }
-      : { kind: "verification", detail: server[2]! };
+  if (server?.[1] !== undefined && server[2] !== undefined) {
+    return /password/iu.test(server[2])
+      ? { kind: "password", detail: server[1] }
+      : { kind: "verification", detail: server[2] };
   }
   // Anything else a server asked, as it put it.
   return { kind: "verification", detail: question.trim() };
@@ -179,7 +179,7 @@ export class Askpass {
       });
     }).catch(() => undefined);
     // Not listening (the path too long for a socket, or the directory gone): nothing is asked.
-    if (server.listening === false) {
+    if (!server.listening) {
       return undefined;
     }
     channel.server = server;

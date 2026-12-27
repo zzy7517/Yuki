@@ -32,21 +32,26 @@ const MIGRATIONS = loadMigrations(
   join(import.meta.dirname, "..", "src", "migrations"),
 );
 
+const shellReply = (body: string) => async () => ({
+  code: 0,
+  stdout: `banner\n${FENCE}\n${body}`,
+  stderr: "",
+});
+
 describe("SSH shell place replies", () => {
   const rules = new PathRules("posix", "/home/dev");
 
   it("checks a Git marker before treating a parent as the root without Git", async () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
-    const probe = (script: string): Promise<SshRun> =>
-      Promise.resolve({
-        stdout: execFileSync("/bin/sh", ["-c", script], {
-          encoding: "utf8",
-          timeout: 2_000,
-          env: { HOME: dir, PATH: dir },
-        }),
-        code: 0,
-        stderr: "",
-      });
+    const probe = async (script: string): Promise<SshRun> => ({
+      stdout: execFileSync("/bin/sh", ["-c", script], {
+        encoding: "utf8",
+        timeout: 2000,
+        env: { HOME: dir, PATH: dir },
+      }),
+      code: 0,
+      stderr: "",
+    });
     try {
       symlinkSync(
         execFileSync("sh", ["-c", "command -v dirname"], {
@@ -63,8 +68,9 @@ describe("SSH shell place replies", () => {
           repository: false,
         },
       );
-      for (const name of ["refs", "objects"])
+      for (const name of ["refs", "objects"]) {
         mkdirSync(join(dir, ".git", name));
+      }
       writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
       await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
         {
@@ -117,28 +123,19 @@ describe("SSH shell place replies", () => {
   });
 
   it("distinguishes explicit absence, an empty directory, and a folder outside Git", async () => {
-    const reply = (body: string) => async () => ({
-      code: 0,
-      stdout: `banner\n${FENCE}\n${body}`,
-      stderr: "",
-    });
     await expect(
-      resolveShellPlace(rules, "~/missing", reply("n\n")),
+      resolveShellPlace(rules, "~/missing", shellReply("n\n")),
     ).resolves.toMatchObject({ exists: false });
     await expect(
-      listShellPlace(rules, "~", true, reply("")),
+      listShellPlace(rules, "~", true, shellReply("")),
     ).resolves.toMatchObject({ entries: [], truncated: false });
     await expect(
-      probeShellRepository(rules, "~", reply("root=/home/dev\nrepo=no\n")),
+      probeShellRepository(rules, "~", shellReply("root=/home/dev\nrepo=no\n")),
     ).resolves.toMatchObject({ repository: false });
   });
 
   it("returns only requested entry kinds using the shared place listing rules", async () => {
-    const command = async () => ({
-      code: 0,
-      stderr: "",
-      stdout: `${FENCE}\nf readme\nd two\ndg project\nmore\n`,
-    });
+    const command = shellReply("f readme\nd two\ndg project\nmore\n");
     const listing = await listShellPlace(rules, "~", false, command);
     expect(listing.entries.map(({ name, git }) => [name, git])).toEqual([
       ["project", true],
@@ -472,7 +469,7 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
   });
 
   it("deduplicates RemoteRuntimes inventory/info probes, preserves last brand on failed fresh probe, and rejects post-dispose writes", async () => {
-    let clock = 1000;
+    const clock = 1000;
     const runtimes = new RemoteRuntimes("machine-1", {
       warn: () => undefined,
       now: () => clock,

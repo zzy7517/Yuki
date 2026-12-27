@@ -45,14 +45,16 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         number: 20,
         base: "missing-base",
       };
+      const failed = ssh.worktree(host.machineId, "worktree.create", input);
       await expect
-        .soft(ssh.worktree(host.machineId, "worktree.create", input))
-        .rejects.toMatchObject({
-          problem: {
-            code: "worktree_failed",
-            params: { detail: expect.stringContaining("missing-base") },
-          },
-        });
+        .soft(failed)
+        .rejects.toMatchObject({ problem: { code: "worktree_failed" } });
+      await expect
+        .soft(failed)
+        .rejects.toHaveProperty(
+          "problem.params.detail",
+          expect.stringContaining("missing-base"),
+        );
       const request = program.request.bind(program);
       const intercept = vi
         .spyOn(program, "request")
@@ -360,10 +362,8 @@ esac
         expectPresent(sent.replies[0]).id,
         "done",
       );
-      const cwd = expectPresent(
-        expectPresent(world.core(await world.session(conversation.id, far.id)))
-          .cwd,
-      );
+      const sessionId = await world.session(conversation.id, far.id);
+      const cwd = expectPresent(world.core(sessionId)?.cwd);
       expect(dirname(cwd)).toBe(join(lab.home, ".yuki-remote", "projects"));
       expect(realpathSync(join(cwd, "repo"))).toBe(realpathSync(web.path));
       expect(realpathSync(join(cwd, "api"))).toBe(realpathSync(api.path));
@@ -396,7 +396,8 @@ esac
           task.id,
         ),
       ).toBe(at(expectPresent(web.primaryDirectoryId)));
-      expect(existsSync(at(expectPresent(web.primaryDirectoryId)))).toBe(true);
+      const webDirectory = at(expectPresent(web.primaryDirectoryId));
+      expect(existsSync(webDirectory)).toBe(true);
       expect(existsSync(at(api.id))).toBe(true);
       expect(
         world.host.store.all(
@@ -502,9 +503,8 @@ esac
           encoding: "utf8",
         }),
       ).toBe("");
-      expect((await lab.details(host.id)).log).not.toMatch(
-        /could not be made/u,
-      );
+      const details = await lab.details(host.id);
+      expect(details.log).not.toMatch(/could not be made/u);
       // What a worktree starts at and the repository has not: the run fails in a sentence that
       // says so and reads, and git's words are in the SSH host's Details.
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -518,17 +518,15 @@ esac
           },
         ],
       });
-      const run = await runIs(world, expectPresent(made.tasks[0]).id, "failed");
+      const failedTask = expectPresent(made.tasks[0]);
+      const run = await runIs(world, failedTask.id, "failed");
       expect(run.error).toBe(
         "The worktree could not be made: what it starts at, no-such-branch, is not in the repository. Git's own words are in the SSH host's Details.",
       );
       expect(reads(expectPresent(run.error))).toBe(true);
       const chat = expectPresent(
-        expectPresent(
-          world.host.product.tasks.board.detail(
-            expectPresent(made.tasks[0]).id,
-          ),
-        ).executionConversationId,
+        world.host.product.tasks.board.detail(failedTask.id)
+          ?.executionConversationId,
       );
       await world.follow(`conversations.${chat}`);
       expect(

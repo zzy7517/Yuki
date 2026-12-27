@@ -24,9 +24,9 @@ export class McpBridge {
   readonly #fetch: typeof fetch;
   readonly #idempotency: McpIdempotency | undefined;
   readonly #inFlight = new Map<string, Promise<readonly string[]>>();
-  #warn: (message: string) => void;
+  readonly #warn: (message: string) => void;
   /** How lines go out: over the machine's client of the moment. */
-  #out: ((method: string, params: Record<string, unknown>) => void) | null =
+  out: ((method: string, params: Record<string, unknown>) => void) | null =
     null;
 
   constructor(
@@ -39,21 +39,14 @@ export class McpBridge {
     this.#idempotency = idempotency;
   }
 
-  /** The client the bridge's lines travel on from now on; null when the machine is not connected. */
-  set out(out:
-    | ((method: string, params: Record<string, unknown>) => void)
-    | null) {
-    this.#out = out;
-  }
-
   /** The entry is the host's served tools (an http entry): it stays here and only its name crosses. */
   served(
     server: McpServer,
   ): { url: string; headers: Readonly<Record<string, string>> } | null {
-    if (!("type" in server) || server.type !== "http") {
+    if (!("type" in server)) {
       return null;
     }
-    return { url: server.url, headers: { ...(server.headers ?? {}) } };
+    return { url: server.url, headers: { ...server.headers } };
   }
 
   /** A bridge the host is about to ask the machine for: answered from now on when the CLI there writes. */
@@ -70,7 +63,7 @@ export class McpBridge {
     reason = "the host stopped serving these tools",
   ): void {
     if (this.#served.delete(bridgeId)) {
-      this.#out?.("mcp.close", { bridgeId, reason });
+      this.out?.("mcp.close", { bridgeId, reason });
     }
   }
 
@@ -115,7 +108,7 @@ export class McpBridge {
       }
       const running = this.#inFlight.get(callKey);
       if (running !== undefined) {
-        let lines: readonly string[];
+        let lines: readonly string[] = [];
         try {
           lines = await running;
         } catch (error) {
@@ -201,7 +194,7 @@ export class McpBridge {
   }
 
   #toRemote(bridgeId: string, data: string): void {
-    this.#out?.("mcp.write", { bridgeId, data });
+    this.out?.("mcp.write", { bridgeId, data });
   }
 
   /** A failure the CLI's client must hear as a JSON-RPC error for every request id, never as silence. */
@@ -220,12 +213,14 @@ export class McpBridge {
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value) ?? "undefined";
+    return value === undefined ? "undefined" : JSON.stringify(value);
   }
   if (isList(value)) {
     return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
   }
-  if (!isRecord(value)) throw new TypeError("Expected a JSON object");
+  if (!isRecord(value)) {
+    throw new TypeError("Expected a JSON object");
+  }
   const keys = Object.keys(value).toSorted();
   const parts: string[] = [];
   for (const key of keys) {

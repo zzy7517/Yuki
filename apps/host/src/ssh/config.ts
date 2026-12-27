@@ -202,11 +202,11 @@ function appendHosts(target: SshConfigHost[], entries: SshConfigHost[]): void {
 function parseConfigDirective(
   line: string,
 ): { key: string; rawValue: string } | null {
-  const match = line.match(/^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/u);
-  if (!match) {
+  const match = /^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/u.exec(line);
+  if (match?.[1] === undefined || match[2] === undefined) {
     return null;
   }
-  return { key: match[1]!.toLowerCase(), rawValue: match[2]!.trim() };
+  return { key: match[1].toLowerCase(), rawValue: match[2].trim() };
 }
 
 function parseScalarConfigValue(input: string): string {
@@ -365,11 +365,11 @@ function parseIncludeDirective(line: string): string[] | null {
   if (!trimmed || trimmed.startsWith("#")) {
     return null;
   }
-  const match = trimmed.match(/^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/u);
-  if (!match || match[1]!.toLowerCase() !== "include") {
+  const directive = parseConfigDirective(trimmed);
+  if (directive?.key !== "include") {
     return null;
   }
-  const args = splitQuotedArguments(match[2]!);
+  const args = splitQuotedArguments(directive.rawValue);
   return args.length > 0 ? args : null;
 }
 

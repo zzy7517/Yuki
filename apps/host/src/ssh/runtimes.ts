@@ -319,26 +319,35 @@ export class RemoteRuntimes {
     this.#replay.disconnect();
     this.#program = program;
     for (const id of program.hello.runtimes) {
-      if (!this.#thin.has(id)) this.#thin.set(id, new ThinRuntime(this, id));
+      if (!this.#thin.has(id)) {
+        this.#thin.set(id, new ThinRuntime(this, id));
+      }
     }
     this.#bridge.out = (method, params): void => {
       program.notify(method, params);
     };
     this.#offs.push(
       program.on("session.record", (params) => {
-        if (this.#program === program) this.#replay.record(params);
+        if (this.#program === program) {
+          this.#replay.record(params);
+        }
       }),
       program.on("session.closed", (params) => {
-        if (this.#program !== program) return;
+        if (this.#program !== program) {
+          return;
+        }
         this.#ended(
           String(params.sessionId),
           String(params.reason ?? "closed"),
         );
       }),
       program.on("session.gap", (params) => {
-        if (this.#program !== program) return;
+        if (this.#program !== program) {
+          return;
+        }
         const sessionId = String(params.sessionId);
-        for (const handler of [...this.#gapped]) {
+        const handlers = [...this.#gapped];
+        for (const handler of handlers) {
           handler(sessionId);
         }
         void this.#replay.gap(program, sessionId, params.earliestSeq);
@@ -373,7 +382,8 @@ export class RemoteRuntimes {
     }
     this.#bridgesOf.delete(sessionId);
     this.#rustActivations.delete(sessionId);
-    for (const handler of [...this.#closed]) {
+    const handlers = [...this.#closed];
+    for (const handler of handlers) {
       handler(sessionId, reason);
     }
   }
@@ -455,9 +465,14 @@ export class RemoteRuntimes {
       this.#inventories.set(runtimeId, inventory);
       return inventory;
     }
-    return this.#inventories.get(runtimeId, () =>
-      this.rpc("runtime.inventory", { runtimeId }, 120_000),
-    );
+    return this.#inventories.get(runtimeId, async () => {
+      const inventory = await this.rpc(
+        "runtime.inventory",
+        { runtimeId },
+        120_000,
+      );
+      return inventory;
+    });
   }
 
   inventory(runtimeId: string): Inventory | undefined {
@@ -504,7 +519,12 @@ export class RemoteRuntimes {
 
   /** Every runtime as `agents.runtimes` shows them, each asked on its own and kept a minute. */
   async infos(fresh = false): Promise<AgentRuntimeInfo[]> {
-    return Promise.all(this.ids.map((id) => this.info(id, fresh)));
+    return Promise.all(
+      this.ids.map(async (id) => {
+        const runtime = await this.info(id, fresh);
+        return runtime;
+      }),
+    );
   }
 
   /** What a runtime is called in a sentence: by what its machine declared, when that is a name and not the id repeated. */
@@ -590,7 +610,7 @@ export class RemoteRuntimes {
           installation,
           options,
           runtimeLibrary: extra?.runtimeLibrary === true,
-          ...(extra?.rustSignature !== undefined && extra?.rustSignature !== ""
+          ...(extra?.rustSignature !== undefined && extra.rustSignature !== ""
             ? { rustSignature: extra.rustSignature }
             : {}),
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
@@ -604,12 +624,16 @@ export class RemoteRuntimes {
         },
         180_000,
       );
-      if (this.#program !== program) throw offline(this.machineId);
+      if (this.#program !== program) {
+        throw offline(this.machineId);
+      }
     } catch (error) {
       for (const { bridgeId } of bridges) {
         this.#bridge.forget(bridgeId);
       }
-      if (this.#program !== program) throw offline(this.machineId);
+      if (this.#program !== program) {
+        throw offline(this.machineId);
+      }
       // Only the daemon can attest that the failed open was disposed before
       // any prompt. Re-register with fresh bridge IDs so late replies are isolated.
       if (
@@ -694,8 +718,9 @@ export class RemoteRuntimes {
     if (
       this.#program !== program ||
       this.#replay.get(started.sessionId) !== mirror
-    )
+    ) {
       throw offline(this.machineId);
+    }
     return sealMirror(mirror, started, this);
   }
 
@@ -722,8 +747,9 @@ export class RemoteRuntimes {
       false,
       true,
     );
-    if (this.#program !== program || this.#replay.get(sessionId) !== mirror)
+    if (this.#program !== program || this.#replay.get(sessionId) !== mirror) {
       throw offline(this.machineId);
+    }
     return sealMirror(mirror, { ...started, lastSeq: attached.toSeq }, this);
   }
 
@@ -750,8 +776,9 @@ export class RemoteRuntimes {
       sessionId,
       hasCustomBridges,
     );
-    if (this.#program !== program || this.#replay.get(sessionId) !== mirror)
+    if (this.#program !== program || this.#replay.get(sessionId) !== mirror) {
       throw offline(this.machineId);
+    }
     // The host's tools the session was opened with are served from here again (a host that started
     // again has new ones), or, with none to serve them, answer nothing.
     const again = served ?? null;
@@ -955,7 +982,10 @@ function sealMirror(
             }),
         }
       : {}),
-    abort: async () => control({ op: "abort", args: {} }),
+    abort: async () => {
+      const result = await control({ op: "abort", args: {} });
+      return result;
+    },
     rawEvents: (observer: RawEventObserver, cursor?: Cursor) =>
       mirror.kernel.rawEvents(observer, cursor),
     records: () => mirror.kernel.records(),

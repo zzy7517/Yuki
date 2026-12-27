@@ -34,8 +34,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { type NodeOptions, sha256Of } from "../src/ssh/node-runtime";
 import type { Timings } from "../src/ssh/connection";
@@ -48,15 +47,69 @@ import {
   World,
 } from "./world";
 
+export const checkoutBundle = bundleOf(
+  join(import.meta.dirname, "..", "..", ".."),
+);
+
+export function scratchDirectory(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+/**
+ * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
+ * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
+ * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
+ * (naming the files from the checkout's root).
+ */
+export function checkoutWhoseBuildFailsFirst() {
+  const root = scratchDirectory("yuki-build-root-");
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "no-room"), "");
+  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
+  writeFileSync(
+    join(root, "scripts", "remote.mjs"),
+    `import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+if (existsSync(join(root, "no-room"))) {
+  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
+  process.exit(1);
+}
+const from = ${JSON.stringify(built)};
+const dist = join(root, "apps", "remote", "dist");
+mkdirSync(dist, { recursive: true });
+const put = (name) => {
+  copyFileSync(join(from, name), join(dist, name));
+  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
+};
+const program = put("yuki-remote.cjs");
+const relay = put("yuki-remote-relay.cjs");
+writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ inputs: { "scripts/remote.mjs": createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex") }, file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
+console.log(program.file + ": sha256 " + program.sha256);
+`,
+  );
+  return {
+    bundle: bundleOf(root),
+    /** Room is made on this computer: the build goes from now on. */
+    roomMade: () => {
+      rmSync(join(root, "no-room"));
+    },
+    close: () => {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
 /**
  * Another build of the program, as a later one of the host's is sent: the build of this checkout
  * first, then the same program with one line more (another hash, the same ways), for a daemon of
  * the one build to be met by a connection with the other.
  */
 export async function anotherBuild() {
-  // Three up from this file's directory: the checkout's root.
-  const first = await bundleOf(join(import.meta.dirname, "..", "..", ".."))();
-  const dir = mkdtempSync(join(tmpdir(), "yuki-build-"));
+  const first = await checkoutBundle();
+  const dir = scratchDirectory("yuki-build-");
   const program = join(dir, "yuki-remote.cjs");
   writeFileSync(
     program,
@@ -465,7 +518,7 @@ export async function yard(
   } = {},
   make: (home: string) => void = () => undefined,
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-"));
+  const dir = scratchDirectory("yuki-ssh-");
   const home = join(dir, "the-host", "home");
   mkdirSync(home, { recursive: true });
   make(home);
@@ -510,7 +563,7 @@ export async function yard(
           // A session of a test's runs the scripted CLI, never a real one.
           "--with-runtimes",
           join(
-            dirname(fileURLToPath(import.meta.url)),
+            import.meta.dirname,
             "..",
             "..",
             "remote",
@@ -589,10 +642,23 @@ export async function yard(
     hostId: string,
     status: SshConnectionStatus,
   ): Promise<SshConnection> => {
-    await until(
-      () => connection(hostId)?.status === status,
-      `the connection to be ${status} (it reads ${connection(hostId)?.status})`,
-    );
+    try {
+      await until(
+        () => connection(hostId)?.status === status,
+        `the connection to be ${status}`,
+      );
+    } catch (error) {
+      const report = await details(hostId);
+      // Startup failures can precede the socket and the daemon's own logging.
+      const output = join(home, ".yuki-remote", "logs", "daemon.out");
+      const diagnostic = existsSync(output)
+        ? readFileSync(output, "utf8").slice(-3000)
+        : "";
+      throw new Error(
+        `Expected SSH status ${status}, received ${connection(hostId)?.status}\n${report.log}\n${diagnostic}`,
+        { cause: error },
+      );
+    }
     return expectPresent(connection(hostId));
   };
   /** The remote program put on the "host" by a connection, if a test left it running: ended, as a daemon ends. */

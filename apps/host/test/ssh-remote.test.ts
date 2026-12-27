@@ -18,7 +18,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -26,7 +25,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   AgentResults,
@@ -46,17 +44,22 @@ import type {
 } from "@yuki/client-contracts";
 import { section, until } from "./world";
 import { reads } from "./sentence";
-import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
-import { bundleOf, Deployer } from "../src/ssh/deploy";
-import { putBytes, type LinkAccess } from "../src/ssh/transfer";
+import {
+  anotherBuild,
+  checkoutBundle,
+  checkoutWhoseBuildFailsFirst,
+  scratchDirectory,
+  FENCE,
+  repository,
+  usual,
+  yard,
+} from "./sshyard";
 import { sha256Of } from "../src/ssh/node-runtime";
-import { shellQuote, spawnSshStream } from "../src/ssh/run";
 import { beforeAll, describe, expect, it } from "vitest";
 
-const repoRoot = join(import.meta.dirname, "..", "..", "..");
 beforeAll(async () => {
   // Ensure `apps/remote/dist` exists even when Vitest sharding runs this file first in a fresh checkout.
-  await bundleOf(repoRoot)();
+  await checkoutBundle();
 }, 120_000);
 
 /** The build the host sends, as its build says of it. */
@@ -136,6 +139,13 @@ type Seen = {
     };
   };
 };
+function readyEvent(records: readonly Seen[]): Record<string, unknown> {
+  const ready = records.find(
+    (one) => one.record.body?.native?.path0 !== undefined,
+  );
+  return expectPresent(ready?.record.body?.native, "CLI ready event");
+}
+
 const eventsOf = (
   records: Seen[],
   sessionId: string,
@@ -161,7 +171,7 @@ const saysOf = (home: string, lines: string[]): string =>
  * (`-ilc`), as the probe writes them.
  */
 function machineWithoutNode() {
-  const fixture = mkdtempSync(join(tmpdir(), "yuki-node-fixture-"));
+  const fixture = scratchDirectory("yuki-node-fixture-");
   const tools = join(fixture, "tools");
   mkdirSync(tools);
   for (const tool of [
@@ -298,59 +308,12 @@ ${
 }
 
 /**
- * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
- * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
- * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
- * (naming the files from the checkout's root).
- */
-function checkoutWhoseBuildFailsFirst() {
-  const root = mkdtempSync(join(tmpdir(), "yuki-build-root-"));
-  mkdirSync(join(root, "scripts"), { recursive: true });
-  writeFileSync(join(root, "no-room"), "");
-  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
-  writeFileSync(
-    join(root, "scripts", "remote.mjs"),
-    `import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-if (existsSync(join(root, "no-room"))) {
-  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
-  process.exit(1);
-}
-const from = ${JSON.stringify(built)};
-const dist = join(root, "apps", "remote", "dist");
-mkdirSync(dist, { recursive: true });
-const put = (name) => {
-  copyFileSync(join(from, name), join(dist, name));
-  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
-};
-const program = put("yuki-remote.cjs");
-const relay = put("yuki-remote-relay.cjs");
-writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ inputs: { "scripts/remote.mjs": createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex") }, file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
-console.log(program.file + ": sha256 " + program.sha256);
-`,
-  );
-  return {
-    root,
-    /** Room is made on this computer: the build goes from now on. */
-    roomMade: () => {
-      rmSync(join(root, "no-room"));
-    },
-    close: () => {
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
-}
-
-/**
  * A "host" whose `cat` waits before it takes anything, as a machine on a slow or a busy disk
  * would have it: a file being put there is under way, its temporary file on disk and still empty,
  * for that long. Every other tool is this machine's.
  */
 function hostWhoseCatWaits(ms: number): { path: string; close(): void } {
-  const fixture = mkdtempSync(join(tmpdir(), "yuki-slow-cat-"));
+  const fixture = scratchDirectory("yuki-slow-cat-");
   const tools = join(fixture, "tools");
   mkdirSync(tools);
   writeFileSync(
@@ -371,7 +334,7 @@ describe("the program on an SSH host, built from this checkout", {
 }, () => {
   it("is built again at the next connection after a build did not go, as that failure's step says", async () => {
     const one = checkoutWhoseBuildFailsFirst();
-    const lab = await yard({ bundle: bundleOf(one.root) }, usual);
+    const lab = await yard({ bundle: one.bundle }, usual);
     try {
       const { host } = await lab.lab();
       await lab.connect(host.id);
@@ -399,152 +362,6 @@ describe("the program on an SSH host, built from this checkout", {
     } finally {
       await lab.close();
       one.close();
-    }
-  });
-});
-
-describe("the program put on a machine over a connection", () => {
-  it("keeps simultaneous transfers to the same name independent", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-twin-upload-"));
-    const target = join(dir, "file");
-    const body = Buffer.from("identical content");
-    const started = join(dir, "started");
-    const release = join(dir, "release");
-    const waiting = [
-      "cat() {",
-      `  : > ${shellQuote(started)}`,
-      `  while [ ! -e ${shellQuote(release)} ]; do sleep 0.03; done`,
-      '  command cat "$@"',
-      "}",
-    ].join("\n");
-    const link = (scriptPrefix: string): LinkAccess => ({
-      command: async () => ({
-        code: 0,
-        stdout: "@@yuki@@\nabsent\n",
-        stderr: "",
-      }),
-      stream: async (script) =>
-        spawnSshStream("sh", ["-c", `${scriptPrefix}\n${script}`]),
-      transferMs: 10_000,
-      deploying: () => undefined,
-      note: () => undefined,
-    });
-    const first = putBytes(link(waiting), shellQuote(target), body);
-    try {
-      await until(
-        () => existsSync(started),
-        "the first writer to own its temporary file",
-      );
-      expect(existsSync(target)).toBe(false);
-      await expect(putBytes(link(""), shellQuote(target), body)).resolves.toBe(
-        target,
-      );
-      writeFileSync(release, "");
-      await expect(first).resolves.toBe(target);
-      expect(readFileSync(target)).toEqual(body);
-      expect(readdirSync(dir).toSorted()).toEqual([
-        "file",
-        "release",
-        "started",
-      ]);
-    } finally {
-      writeFileSync(release, "");
-      await first;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not acknowledge an upload if publication failed", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-failed-move-"));
-    const target = join(dir, "file");
-    try {
-      const link: LinkAccess = {
-        command: async () => ({
-          code: 0,
-          stdout: "@@yuki@@\nabsent\n",
-          stderr: "",
-        }),
-        stream: async (script) =>
-          spawnSshStream("sh", ["-c", `mv() { return 1; }\n${script}`]),
-        deploying: () => undefined,
-        note: () => undefined,
-      };
-      const result = await putBytes(
-        link,
-        shellQuote(target),
-        Buffer.from("file"),
-      );
-      expect(result).toBeUndefined();
-      expect(readdirSync(dir)).toEqual([]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("waits no longer than a transfer's time for a machine that stops taking the file: the program is not put there, and said so", async () => {
-    // An ssh whose machine stopped taking the file (a disk or a channel stuck): its stream never
-    // ends until it is stopped.
-    const standing = spawnSshStream(process.execPath, [
-      "-e",
-      "setInterval(() => undefined, 1000)",
-    ]);
-    const notes: string[] = [];
-    const link: LinkAccess = {
-      command: () => Promise.reject(new Error("Unexpected remote cleanup")),
-      stream: () => Promise.resolve(standing),
-      deploying: () => undefined,
-      note: (line) => {
-        notes.push(line);
-      },
-      // The fifteen minutes a transfer has, short for the test.
-      transferMs: 50,
-    };
-    try {
-      const dist = join(import.meta.dirname, "..", "..", "remote", "dist");
-      const deployer = new Deployer({
-        bundle: async () => ({
-          program: join(dist, "yuki-remote.cjs"),
-          relay: join(dist, "yuki-remote-relay.cjs"),
-          sha256: built().sha256,
-          relaySha256: sha256Of(join(dist, "yuki-remote-relay.cjs")),
-        }),
-        // Never asked: the machine has a Node of its own.
-        node: { dir: join(tmpdir(), "yuki-node-never-asked") },
-      });
-      const machine = Deployer.machine([
-        "arch=x86_64",
-        "libc=glibc",
-        "node=/usr/bin/node",
-        "nodeversion=v24.1.0",
-        "have=sha256sum",
-        "daemon=none",
-        "socket=no",
-      ]);
-      const deployed = await Promise.race([
-        deployer.bringUp("host-1", link, machine),
-        sleep(2000).then(() => "still uploading" as const),
-      ]);
-      const text =
-        "Yuki's remote program could not be put on the machine, or what arrived was not what was sent.";
-      const next =
-        "Check that there is room in the home directory on the machine and that it can be written to, then connect again.";
-      expect(deployed, notes.join("\n")).toEqual({
-        program: null,
-        failure: { kind: "other", text, next },
-        update: false,
-      });
-      // Said in the Details as a transfer that did not go, not as one that arrived wrong. The
-      // relay is sent first, named as the build names it (by the program's hash).
-      const said = notes.join("\n");
-      expect(said).toContain(
-        `sending ${built().sha256}.relay.cjs did not go (-1)`,
-      );
-      expect(said).not.toContain("wrong");
-      expect(standing.ended()).toBe(true);
-    } finally {
-      if (!standing.ended()) {
-        standing.kill();
-      }
     }
   });
 });
@@ -578,12 +395,12 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         attempts: 0,
         remote: {
           version: sha256,
-          nodeVersion: expect.stringMatching(/^v\d+\.\d+/u),
           platform: "linux",
         },
         // How the program stands, for a page: running.
         program: { status: "running", failure: null },
       });
+      expect(up.remote?.nodeVersion).toMatch(/^v\d+\.\d+/u);
       // On the machine: the two files under the root, named by the build, and the daemon's own
       // files, each the user's alone.
       const root = join(lab.home, ".yuki-remote");
@@ -1267,13 +1084,7 @@ esac
           records.some((one) => one.record.body?.native?.path0 !== undefined),
         "the CLI's ready",
       );
-      const ready = expectPresent(
-        expectPresent(
-          expectPresent(
-            records.find((one) => one.record.body?.native?.path0 !== undefined),
-          ).record.body,
-        ).native,
-      );
+      const ready = readyEvent(records);
       expect(ready.sshClient).toBeNull();
       expect(ready.probe).toEqual([]);
       expect(
@@ -1660,9 +1471,7 @@ esac
       expect(error.message).toBe(text);
       expect(error.problem.params?.detail).toBe(next);
       expect(reads(error.message)).toBe(true);
-      expect(
-        reads(expectPresent(expectPresent(error.problem.params).detail)),
-      ).toBe(true);
+      expect(reads(expectPresent(error.problem.params?.detail))).toBe(true);
       expect(() => world.host.ssh.requireProgram(host.machineId)).toThrow(text);
       // Its folders can still be walked, by a command of their own over the connection, as in the
       // second phase: nothing is asked of a program there.
@@ -1831,13 +1640,10 @@ esac
           records.some((one) => one.record.body?.native?.path0 !== undefined),
         "the CLI's ready, read by the host",
       );
-      const cli = expectPresent(
-        expectPresent(
-          expectPresent(
-            records.find((one) => one.record.body?.native?.path0 !== undefined),
-          ).record.body,
-        ).native,
-      ).pid as number;
+      const cli = readyEvent(records).pid;
+      if (typeof cli !== "number" || !Number.isInteger(cli) || cli <= 0) {
+        throw new Error("Expected a CLI process id");
+      }
       const run = join(lab.home, ".yuki-remote", "run");
       const pidFile = join(run, "agent-1.pid");
       expect(existsSync(pidFile)).toBe(true);

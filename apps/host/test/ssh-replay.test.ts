@@ -592,9 +592,8 @@ describe("RemoteRuntimes.open", () => {
         (n) => n.method === "mcp.write" && n.params.bridgeId === "b-yuki",
       );
       expect(yukiReply).toBeDefined();
-      expect(
-        JSON.parse(String(expectPresent(yukiReply).params.data)),
-      ).toMatchObject({
+      const yukiData = expectPresent(yukiReply).params.data;
+      expect(JSON.parse(String(yukiData))).toMatchObject({
         id: 1,
         result: { from: "yuki" },
       });
@@ -602,9 +601,8 @@ describe("RemoteRuntimes.open", () => {
         (n) => n.method === "mcp.write" && n.params.bridgeId === "b-browser",
       );
       expect(browserReply).toBeDefined();
-      expect(
-        JSON.parse(String(expectPresent(browserReply).params.data)),
-      ).toMatchObject({
+      const browserData = expectPresent(browserReply).params.data;
+      expect(JSON.parse(String(browserData))).toMatchObject({
         id: 2,
         error: { code: ErrorCode.unknown_bridge },
       });

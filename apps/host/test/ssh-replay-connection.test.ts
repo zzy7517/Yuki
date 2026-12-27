@@ -23,12 +23,17 @@ class Peer {
   constructor() {
     vi.spyOn(this.#socket, "write").mockImplementation(
       (chunk: unknown): boolean => {
-        if (!Buffer.isBuffer(chunk))
-          throw new Error("Expected a framed request");
+        if (!Buffer.isBuffer(chunk)) {
+          throw new TypeError("Expected a framed request");
+        }
         for (const frame of decodeAllFrames(this.#decoder, chunk)) {
-          if (!isJsonFrame(frame)) continue;
+          if (!isJsonFrame(frame)) {
+            continue;
+          }
           const message = parseJson(frame.payload);
-          if (!("method" in message && "id" in message)) continue;
+          if (!("method" in message && "id" in message)) {
+            continue;
+          }
           if (message.method === "hello") {
             this.send({
               jsonrpc: "2.0",
@@ -39,7 +44,9 @@ class Peer {
                 capabilities: [],
               },
             });
-          } else this.calls.push(message);
+          } else {
+            this.calls.push(message);
+          }
         }
         return true;
       },
@@ -61,8 +68,9 @@ class Peer {
 
   take(): number {
     const call = this.calls.shift();
-    if (call?.method !== "session.attach")
+    if (call?.method !== "session.attach") {
       throw new Error("Expected an attach request");
+    }
     return call.id;
   }
 
@@ -123,7 +131,9 @@ class Peer {
 describe("SSH replay is scoped to the active connection and attach", () => {
   const programs = new Set<RemoteProgram>();
   afterEach(() => {
-    for (const program of programs) program.close();
+    for (const program of programs) {
+      program.close();
+    }
     programs.clear();
     vi.restoreAllMocks();
   });
@@ -146,17 +156,21 @@ describe("SSH replay is scoped to the active connection and attach", () => {
       await second;
       const latest = remote.mirrorOf("s");
 
-      if (reply === "success") old.attached(pending);
-      else
+      if (reply === "success") {
+        old.attached(pending);
+      } else {
         old.failed(
           pending,
           reply === "gap" ? ErrorCode.gap : ErrorCode.unknown_session,
         );
+      }
       if (reply === "gap") {
         await new Promise<void>((resolve) => {
           setImmediate(resolve);
         });
-        if (current.calls.length) current.attached(current.take());
+        if (current.calls.length > 0) {
+          current.attached(current.take());
+        }
       }
       await first;
       expect(remote.mirrorOf("s")).toBe(latest);

@@ -31,12 +31,10 @@
  * of it says it is that; and what arrives is checked before it is given the name, so that a
  * transfer cut short leaves nothing under it.
  */
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import type { RemoteBundle } from "./remote-bundle";
 import type { SshFailure } from "@yuki/client-contracts";
-import { Refusal } from "@yuki/host-core/wire";
+import { DeployFailure } from "./deploy-failure";
 import {
   AGENT_PID_NAME,
   AGENT_SOCKET_NAME,
@@ -64,7 +62,7 @@ import {
   type NodeTarget,
 } from "./node-runtime";
 import { shellQuote } from "./run";
-import { afterFence, FENCE } from "./shell-output";
+import { afterFence, FENCE, isReportedPath } from "./shell-output";
 import {
   HASH,
   type LinkAccess,
@@ -73,15 +71,11 @@ import {
   installNodeScript,
 } from "./transfer";
 
-/** The built remote program, as the host sends it. */
-export interface RemoteBundle {
-  readonly program: string;
-  readonly relay: string;
-  /** The program's content hash: the build's name. */
-  readonly sha256: string;
-  /** The relay's own: it is another file, checked by its own hash. */
-  readonly relaySha256: string;
-}
+export {
+  remoteBundleRootOf,
+  bundleOf,
+  type RemoteBundle,
+} from "./remote-bundle";
 
 /** The machine as the probe found it. */
 export interface Machine {
@@ -137,22 +131,6 @@ export interface Deployed {
   update: boolean;
 }
 
-/**
- * A stage that could not be done: the page's sentence and step. What the machine or a program of
- * this computer said of it is for the Details of the host alone (`said`): the sentence is a
- * page's, naming no code, program or path.
- */
-class DeployFailure extends Refusal {
-  readonly failure: SshFailure;
-  /** What was said of it, as it came; null when nothing was. */
-  readonly said: string | null;
-  constructor(text: string, next: string, said: string | null = null) {
-    super("remote_deploy_failed", text);
-    this.failure = { kind: "other", text, next };
-    this.said = said;
-  }
-}
-
 interface DeployOptions {
   /** The built program, built when it is not or when its sources are newer. */
   readonly bundle: () => Promise<RemoteBundle>;
@@ -201,9 +179,6 @@ const ROOM_NEEDED = 300 * 1024 * 1024;
 const STOP_MS = 10_000;
 /** How many bytes a file of this computer's is, as a machine without `sha256sum` is asked to compare. */
 const sizeOf = (path: string): number => statSync(path).size;
-
-/** What may be a path a machine reported of itself. */
-const PATH_OK = /^\/[^\u0000-\u001f\u007f]{0,4095}$/u;
 
 export class Deployer {
   readonly #options: DeployOptions;
@@ -274,8 +249,8 @@ export class Deployer {
     const files = new Map<string, string>();
     for (const line of lines) {
       const read = /^file=(\S+) (size:\d+|[0-9a-f]{64})$/u.exec(line);
-      if (read !== null) {
-        files.set(read[1]!, read[2]!);
+      if (read?.[1] !== undefined && read[2] !== undefined) {
+        files.set(read[1], read[2]);
       }
     }
     return {
@@ -287,7 +262,9 @@ export class Deployer {
           ? glibc
           : null,
       node:
-        nodePath !== undefined && nodePath !== "none" && PATH_OK.test(nodePath)
+        nodePath !== undefined &&
+        nodePath !== "none" &&
+        isReportedPath(nodePath)
           ? { path: nodePath, version: of("nodeversion") ?? "" }
           : null,
       have: new Set(
@@ -503,7 +480,7 @@ export class Deployer {
       login
         .find((line) => line.startsWith("login-nodeversion="))
         ?.slice("login-nodeversion=".length) ?? "";
-    if (path !== undefined && PATH_OK.test(path) && nodeOk(version)) {
+    if (path !== undefined && isReportedPath(path) && nodeOk(version)) {
       note(`Node ${version} is on the login shell's PATH (${path})`);
       return { kind: "machine", word: shellQuote(path), version };
     }
@@ -848,133 +825,8 @@ export class Deployer {
     const run = await link.command(script);
     for (const line of run.stdout
       .split("\n")
-      .filter((line) => line.startsWith("gone "))) {
+      .filter((entry) => entry.startsWith("gone "))) {
       link.note(`took ${line.slice(5)} away, a build no longer run`);
     }
   }
-}
-
-/**
- * Resolve the root directory containing `apps/remote/dist` from the `@yuki/host` package root
- * (`apps/host` in a source checkout, or `Contents/Resources/host/runtime` in a packaged app).
- * Prefers the packaged sibling layout (`../apps/remote/dist`) when present, and falls back to
- * the monorepo checkout root (`../..`).
- */
-export function remoteBundleRootOf(hostDir: string): string {
-  const packaged = resolve(hostDir, "..");
-  if (
-    existsSync(
-      join(packaged, "apps", "remote", "dist", "yuki-remote.meta.json"),
-    )
-  ) {
-    return packaged;
-  }
-  return resolve(hostDir, "..", "..");
-}
-
-/**
- * Installed hosts read the embedded bundle. A checkout compares both entry graphs and
- * injected files with the build manifest before deciding whether to reuse it.
- */
-export function bundleOf(root: string): () => Promise<RemoteBundle> {
-  const dist = join(root, "apps", "remote", "dist");
-  const checkout = existsSync(join(root, "scripts", "remote.mjs"));
-  let building: Promise<RemoteBundle> | undefined;
-  return () => {
-    building ??= (async (): Promise<RemoteBundle> => {
-      const read = (): RemoteBundle | null => {
-        try {
-          const parsed = JSON.parse(
-            readFileSync(join(dist, "yuki-remote.meta.json"), "utf8"),
-          ) as {
-            inputs?: unknown;
-            file?: unknown;
-            sha256?: unknown;
-            relay?: { file?: unknown; sha256?: unknown };
-          };
-          if (
-            (checkout && stale(root, parsed.inputs)) ||
-            typeof parsed.file !== "string" ||
-            parsed.file.length === 0 ||
-            typeof parsed.sha256 !== "string" ||
-            parsed.sha256.length === 0 ||
-            typeof parsed.relay?.file !== "string" ||
-            parsed.relay.file.length === 0 ||
-            typeof parsed.relay.sha256 !== "string" ||
-            parsed.relay.sha256.length === 0
-          ) {
-            return null;
-          }
-          // The build names its files from the checkout's root (or packaged `Resources/host`).
-          const program = join(root, parsed.file);
-          const relay = join(root, parsed.relay.file);
-          if (!statSync(program).isFile() || !statSync(relay).isFile()) {
-            return null;
-          }
-          return {
-            program,
-            relay,
-            sha256: parsed.sha256,
-            relaySha256: parsed.relay.sha256,
-          };
-        } catch {
-          return null;
-        }
-      };
-      let bundle = read();
-      if (bundle === null && checkout) {
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            process.execPath,
-            [join(root, "scripts", "remote.mjs"), "build"],
-            { cwd: root, maxBuffer: 16 * 1024 * 1024 },
-            (error, _stdout, stderr) => {
-              error === null
-                ? resolve()
-                : reject(
-                    new DeployFailure(
-                      "Yuki's remote program is not built on this computer and could not be built.",
-                      "Look at what is kept of the attempt in Settings › Logs, then connect again.",
-                      `the build ended with ${error.message}; its last words: ${stderr.toString().trim().split("\n").at(-1)?.slice(0, 300) ?? "nothing"}`,
-                    ),
-                  );
-            },
-          );
-        });
-        bundle = read();
-      }
-      if (bundle === null) {
-        throw new DeployFailure(
-          "Yuki's remote program could not be built on this computer.",
-          "Look at what is kept of the attempt in Settings › Logs, then connect again.",
-        );
-      }
-      return bundle;
-    })().finally(() => {
-      // Coalesce concurrent connections but re-check after a checkout edit or a failed build.
-      building = undefined;
-    });
-    return building;
-  };
-}
-
-/** Missing metadata from an older build, unreadable paths and deleted files also require a rebuild. */
-function stale(root: string, inputs: unknown): boolean {
-  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) {
-    return true;
-  }
-  const entries = Object.entries(inputs);
-  return (
-    entries.length === 0 ||
-    entries.some(([name, digest]) => {
-      if (!name || name.includes("\\") || name.split("/").includes("..")) {
-        return true;
-      }
-      return (
-        createHash("sha256")
-          .update(readFileSync(join(root, name)))
-          .digest("hex") !== digest
-      );
-    })
-  );
 }

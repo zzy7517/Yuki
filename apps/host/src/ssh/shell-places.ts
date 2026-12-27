@@ -14,11 +14,10 @@ import {
   type ListingEntry,
   type PathRules,
 } from "@yuki/places";
-import { posix } from "node:path";
 import { Refusal } from "@yuki/host-core/wire";
 import { Deployer, type Machine } from "./deploy";
 import { SshRefused, UNREADABLE } from "./failure";
-import { afterFence, FENCE } from "./shell-output";
+import { afterFence, FENCE, isReportedPath } from "./shell-output";
 import { shellQuote, type SshRun } from "./run";
 
 /** What a host said of itself, once connected. */
@@ -32,8 +31,6 @@ export interface RemoteFacts {
 /** The most folders, and the most files, a listing reads of a host, and the most entries it looks at for them. */
 const MAX_READ = 2001;
 const MAX_LOOKED = 20_000;
-/** The most a path a host reports of itself may be long: a longer one is not a path. */
-const MAX_REPORTED = 4096;
 /** What a host may call its system (`uname -s`, lower-cased); anything else was not said. */
 const OS_OK = /^[a-z0-9_.-]{1,32}$/u;
 
@@ -61,7 +58,9 @@ const PLACE_SAID: Record<PlaceFailure["code"], string> = {
 export function placeRefusal(failure: PlaceFailure): Refusal {
   return new Refusal(
     failure.code,
-    PLACE_SAID[failure.code] ?? PLACE_SAID.other,
+    Object.hasOwn(PLACE_SAID, failure.code)
+      ? PLACE_SAID[failure.code]
+      : PLACE_SAID.other,
     failure.detail === undefined
       ? undefined
       : { detail: failure.detail.slice(0, 300) },
@@ -74,12 +73,7 @@ export function placeRefusal(failure: PlaceFailure): Refusal {
  * is anyone's, and a path is where a command is run.
  */
 export function reportedPath(raw: string | undefined): string | null {
-  return raw !== undefined &&
-    raw.length <= MAX_REPORTED &&
-    !/[\u0000-\u001f\u007f]/u.test(raw) &&
-    posix.isAbsolute(raw)
-    ? raw
-    : null;
+  return raw !== undefined && isReportedPath(raw) ? raw : null;
 }
 
 /** The system a host said it has (`uname -s`), lower-cased; "" when it is not a name. */
@@ -296,7 +290,7 @@ export async function probeShellRepository(
       "    fi",
       '    if bare_marker "$p"; then root="$p"; repo=yes; break; fi',
       '    [ "$p" = "/" ] && break',
-      '    p="${p%/*}"; [ -n "$p" ] || p=/',
+      `    p="\${p%/*}"; [ -n "$p" ] || p=/`,
       "  done",
       "fi",
       `printf 'root=%s\\nrepo=%s\\n' "$root" "$repo"`,

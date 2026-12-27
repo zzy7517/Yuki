@@ -200,7 +200,9 @@ export class RemoteProgram {
       }
     });
     this.on("session.closed", (params) => {
-      if (!this.#current()) return;
+      if (!this.#current()) {
+        return;
+      }
       const sessionId = String(params.sessionId);
       this.attached.delete(sessionId);
       const session = this.#sessions.get(sessionId);
@@ -222,7 +224,9 @@ export class RemoteProgram {
       );
     });
     this.on("session.gap", (params) => {
-      if (!this.#current()) return;
+      if (!this.#current()) {
+        return;
+      }
       // What the host asks for is no longer kept: it is detached, and attaches again from what is.
       const sessionId = String(params.sessionId);
       this.attached.delete(sessionId);
@@ -540,7 +544,7 @@ export class RemoteProgram {
 
   async #ask(
     method: string,
-    params: Record<string, unknown>,
+    params: object,
     limitMs?: number,
   ): Promise<unknown> {
     if (this.#ended !== null) {
@@ -560,7 +564,11 @@ export class RemoteProgram {
       }, limit);
       this.#waiting.set(id, { timer, resolve, reject });
       this.#write(
-        encodeJson({ jsonrpc: "2.0", id, method, params }, id, this.#applied),
+        encodeJson(
+          { jsonrpc: "2.0", id, method, params: { ...params } },
+          id,
+          this.#applied,
+        ),
       );
     });
     if (message.error !== undefined) {
@@ -610,8 +618,9 @@ export class RemoteProgram {
     limitMs?: number,
   ): Promise<Started> {
     const opened = await this.request("session.start", params, limitMs);
-    if (!this.#current())
+    if (!this.#current()) {
       throw new RemoteRefusal(-1, "The session connection was replaced.");
+    }
     // The records the start produced came before its answer: the stream was read to the last of them.
     const last = this.#seen.get(opened.sessionId) ?? -1;
     this.attached.set(opened.sessionId, last);
@@ -639,7 +648,7 @@ export class RemoteProgram {
     }
     this.attached.set(sessionId, this.#cursor(sessionId));
     if (session !== undefined) {
-      session.dead = attached.dead === true;
+      session.dead = attached.dead;
     }
     return attached;
   }
@@ -655,7 +664,9 @@ export class RemoteProgram {
     dead = false,
     reason: string | null = null,
   ): void {
-    if (!this.#current()) return;
+    if (!this.#current()) {
+      return;
+    }
     const last = this.#cursor(sessionId);
     this.attached.set(sessionId, last);
     this.#sessions.set(sessionId, {
@@ -675,7 +686,9 @@ export class RemoteProgram {
   forget(sessionId: string): void {
     this.#seen.delete(sessionId);
     this.attached.delete(sessionId);
-    if (this.#current()) this.#sessions.delete(sessionId);
+    if (this.#current()) {
+      this.#sessions.delete(sessionId);
+    }
   }
 
   /** Whether anything is kept here of a session of the machine: where its stream was read to, or that it is over. */
@@ -687,39 +700,53 @@ export class RemoteProgram {
     );
   }
 
+  /** A known replay boundary lets the mirror recover instead of marking the session dead. */
+  #reportGap(sessionId: string, error: unknown): boolean {
+    if (
+      !(error instanceof RemoteRefusal) ||
+      error.remoteCode !== ErrorCode.gap ||
+      !isRecord(error.data)
+    ) {
+      return false;
+    }
+    const { earliestSeq, lastSeq } = error.data;
+    if (
+      typeof earliestSeq !== "number" ||
+      !Number.isSafeInteger(earliestSeq) ||
+      earliestSeq <= 0
+    ) {
+      return false;
+    }
+    for (const handler of this.#handlers.get("session.gap") ?? []) {
+      handler({ sessionId, earliestSeq, lastSeq });
+    }
+    return true;
+  }
+
   /** Attach again every session of this machine that is not closed, as a new client does after the connection went. */
   async reattach(limitMs?: number): Promise<void> {
-    for (const session of [...this.#sessions.values()]) {
-      if (!this.#current()) return;
-      if (this.#sessions.get(session.sessionId) !== session) continue;
+    const sessions = [...this.#sessions.values()];
+    for (const session of sessions) {
+      if (!this.#current()) {
+        return;
+      }
+      if (this.#sessions.get(session.sessionId) !== session) {
+        continue;
+      }
       if (session.dead) {
         continue;
       }
       try {
         await this.attach(session.sessionId, limitMs);
       } catch (error) {
-        if (!this.#current()) return;
-        if (this.#sessions.get(session.sessionId) !== session) continue;
-        if (
-          error instanceof RemoteRefusal &&
-          error.remoteCode === ErrorCode.gap
-        ) {
-          const data = isRecord(error.data) ? error.data : undefined;
-          const earliest = data?.earliestSeq;
-          if (
-            typeof earliest === "number" &&
-            Number.isSafeInteger(earliest) &&
-            earliest > 0
-          ) {
-            for (const handler of this.#handlers.get("session.gap") ?? []) {
-              handler({
-                sessionId: session.sessionId,
-                earliestSeq: earliest,
-                lastSeq: data?.lastSeq,
-              });
-            }
-            continue;
-          }
+        if (!this.#current()) {
+          return;
+        }
+        if (this.#sessions.get(session.sessionId) !== session) {
+          continue;
+        }
+        if (this.#reportGap(session.sessionId, error)) {
+          continue;
         }
         // Not known there any more (the daemon restarted, or forgot it), or what it kept is gone:
         // the host's record of the session is nothing now either way, and the consumer is told by the closed one.
@@ -763,7 +790,9 @@ export class RemoteProgram {
   }
 
   #took(sessionId: string, seq: number): void {
-    if (!this.#current() || !Number.isSafeInteger(seq) || seq < 0) return;
+    if (!this.#current() || !Number.isSafeInteger(seq) || seq < 0) {
+      return;
+    }
     const current = Math.max(this.#cursor(sessionId), seq);
     this.#seen.set(sessionId, current);
     if (this.attached.has(sessionId)) {
@@ -914,7 +943,9 @@ export class RemoteProgram {
     if (this.#ended !== null) {
       return;
     }
-    if (this.#current()) RemoteProgram.#owners.delete(this.#sessions);
+    if (this.#current()) {
+      RemoteProgram.#owners.delete(this.#sessions);
+    }
     this.#ended = end;
     clearInterval(this.#keepalive);
     for (const { timer, reject } of this.#waiting.values()) {

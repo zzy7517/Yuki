@@ -161,16 +161,10 @@ export async function obtainNode(
   return { path, archive };
 }
 
-async function downloadNode(
-  path: string,
-  archive: NodeArchive,
-  options: NodeOptions,
-  timeoutMs: number,
-): Promise<void> {
-  let stage: string;
+function downloadDirectory(dir: string): string {
   try {
-    mkdirSync(options.dir, { recursive: true, mode: 0o700 });
-    stage = mkdtempSync(join(options.dir, ".download-"));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return mkdtempSync(join(dir, ".download-"));
   } catch (error) {
     throw new NodeFailure(
       "Node.js could not be kept under Yuki's data directory on this computer, so it was not fetched to be brought to the host.",
@@ -178,6 +172,15 @@ async function downloadNode(
       error instanceof Error ? error.message : String(error),
     );
   }
+}
+
+async function downloadNode(
+  path: string,
+  archive: NodeArchive,
+  options: NodeOptions,
+  timeoutMs: number,
+): Promise<void> {
+  const stage = downloadDirectory(options.dir);
   try {
     const part = join(stage, "archive");
     await fetchNode(part, archive, options, timeoutMs);
@@ -195,7 +198,7 @@ async function downloadNode(
   }
 }
 
-function fetchNode(
+async function fetchNode(
   part: string,
   archive: NodeArchive,
   options: NodeOptions,
@@ -203,7 +206,7 @@ function fetchNode(
 ): Promise<void> {
   const url = `${options.dist ?? NODE_DIST}/${archive.file}`;
   const program = options.fetch ?? "curl";
-  return new Promise<void>((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     const child = spawn(
       program,
       [

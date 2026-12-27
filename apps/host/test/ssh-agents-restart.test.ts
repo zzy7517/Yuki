@@ -84,7 +84,13 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       );
       await world.follow(`conversations.${chat}`);
       const reply = expectPresent(
-        world.timeline(chat).find((row) => row.data.taskRunId),
+        world
+          .timeline(chat)
+          .find(
+            (row) =>
+              typeof row.data.taskRunId === "string" &&
+              row.data.taskRunId.length > 0,
+          ),
       );
       expect(reply.status).toBe("working");
       await world.halt();
@@ -218,17 +224,19 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           ),
         "the CLI of the session only open",
       );
-      const idleCli = expectPresent(
-        expectPresent(
-          expectPresent(
-            said.find(
-              (one) =>
-                one.sessionId === idle.sessionId &&
-                one.record.body?.native?.pid !== undefined,
-            ),
-          ).record.body,
-        ).native,
-      ).pid as number;
+      const ready = said.find(
+        (one) =>
+          one.sessionId === idle.sessionId &&
+          one.record.body?.native?.pid !== undefined,
+      );
+      const idleCli = ready?.record.body?.native?.pid;
+      if (
+        typeof idleCli !== "number" ||
+        !Number.isInteger(idleCli) ||
+        idleCli <= 0
+      ) {
+        throw new Error("Expected an idle CLI process id");
+      }
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         projectId: project.id,
         tasks: [

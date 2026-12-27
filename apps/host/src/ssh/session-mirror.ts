@@ -1,19 +1,7 @@
 import { createSessionKernel, type SessionKernel } from "@botiverse/oar/kernel";
 import type { RawEvent, ControlResult } from "@botiverse/oar";
 
-/** The daemon no longer has the records after `afterSeq`: the host must open the conversation again, not resume. */
-export class GapError extends Error {
-  constructor(
-    readonly sessionId: string,
-    readonly afterSeq: number,
-    readonly earliestSeq: number | null,
-  ) {
-    super(
-      `records after seq ${afterSeq} of session ${sessionId} are gone on the machine${earliestSeq === null ? "" : ` (earliest kept: ${earliestSeq})`}`,
-    );
-    this.name = "GapError";
-  }
-}
+import { GapError } from "./session-record";
 
 /** One session's stream as the host holds it: the machine's records, in a kernel of the host's own. */
 export class Mirror {
@@ -47,7 +35,7 @@ export class Mirror {
         ? record
         : { ...record, seq: record.seq + this.#seqOffset },
     );
-    const baseRawEvents = base.rawEvents;
+    const baseRawEvents = base.rawEvents.bind(base);
     // OAR 0.159+ seeks cursor replays by array index (`afterSeq + 1`), assuming
     // 0-based dense `seq`. `Mirror` restores daemon seqs starting at `first` (and
     // after `resync`), where `log[i].seq` can exceed `i`. When shifted, replay from
@@ -167,7 +155,8 @@ export class Mirror {
     requestId: string,
     ms = 30_000,
   ): Promise<ControlResult | null> {
-    return this.#wait(() => this.pair(requestId), ms);
+    const pair = await this.#wait(() => this.pair(requestId), ms);
+    return pair;
   }
 
   /** Resolves once every record up to `seq` is applied (at once when they already are). */
@@ -200,12 +189,12 @@ export class Mirror {
     if (done()) {
       return read();
     }
-    return new Promise<T | null>((resolve) => {
-      const finish = (result: T | null): void => {
+    const result = await new Promise<T | null>((resolve) => {
+      const finish = (value: T | null): void => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancel);
         this.#waiters = this.#waiters.filter((entry) => entry !== check);
-        resolve(result);
+        resolve(value);
       };
       const cancel = (): void => {
         finish(null);
@@ -221,6 +210,7 @@ export class Mirror {
       };
       this.#waiters.push(check);
     });
+    return result;
   }
 
   #wake(): void {

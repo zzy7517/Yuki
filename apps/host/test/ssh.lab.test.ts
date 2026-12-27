@@ -220,14 +220,15 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
     config,
     own,
     theirs,
-    imported: async (name) =>
-      expectPresent(
-        (
-          await call<SshHostResults["importConfig"]>("importConfig", {
-            aliases: [expectPresent(lab).aliases[name]],
-          })
-        ).hosts[0],
-      ),
+    imported: async (name) => {
+      const imported = await call<SshHostResults["importConfig"]>(
+        "importConfig",
+        {
+          aliases: [expectPresent(lab).aliases[name]],
+        },
+      );
+      return expectPresent(imported.hosts[0]);
+    },
     socket: (host) =>
       controlSocket(
         {
@@ -302,9 +303,8 @@ describe.skipIf(lab === undefined)(
       const s = await station();
       try {
         const host = await s.imported("key");
-        expect(
-          expectPresent((await s.connect(host.id)).host.connection).status,
-        ).toBe("connecting");
+        const firstConnection = await s.connect(host.id);
+        expect(firstConnection.host.connection?.status).toBe("connecting");
         const up = await s.standing(host.id, "connected");
         expect(up).toMatchObject({ stage: null, failure: null, attempts: 0 });
         // The key, as ssh wrote it: one line, in the host's own file; nothing in the user's.
@@ -322,9 +322,8 @@ describe.skipIf(lab === undefined)(
         );
         // Asked for again, it is left as it is; taken down, the master and its socket are gone,
         // and a command is one ssh of its own again, let in by the key ssh kept.
-        expect(
-          expectPresent((await s.connect(host.id)).host.connection).status,
-        ).toBe("connected");
+        const nextConnection = await s.connect(host.id);
+        expect(nextConnection.host.connection?.status).toBe("connected");
         expect((await s.disconnect(host.id)).host.connection).toMatchObject({
           status: "disconnected",
           failure: null,
@@ -402,9 +401,8 @@ describe.skipIf(lab === undefined)(
           "did not accept the sign-in",
         );
         expect(s.prompt()).toBeNull();
-        expect(
-          masterUp(s.config, expectPresent(s.socket(host)), host.host),
-        ).toBe(false);
+        const failedSocket = expectPresent(s.socket(host));
+        expect(masterUp(s.config, failedSocket, host.host)).toBe(false);
 
         // No word: declined, the same end in the host's words.
         await s.connect(host.id);
@@ -413,7 +411,8 @@ describe.skipIf(lab === undefined)(
         const declined = await s.standing(host.id, "auth-failed");
         expect(declined.failure).toEqual(DECLINED);
         expect(s.prompt()).toBeNull();
-        expect(existsSync(expectPresent(s.socket(host)))).toBe(false);
+        const declinedSocket = expectPresent(s.socket(host));
+        expect(existsSync(declinedSocket)).toBe(false);
       } finally {
         await s.halt();
       }

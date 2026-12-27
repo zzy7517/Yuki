@@ -89,12 +89,13 @@ async function servedHere(
   const { port } = server.address() as { port: number };
   return {
     dist: `http://127.0.0.1:${port}`,
-    close: () =>
-      new Promise<void>((resolve) => {
+    close: async () => {
+      await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();
         });
-      }),
+      });
+    },
   };
 }
 
@@ -174,9 +175,10 @@ async function station(
   const dir = mkdtempSync(join(tmpdir(), "yuki-remote-lab-"));
   const theirs = join(dir, "known_hosts-of-the-user");
   const config = join(dir, "config");
+  const labConfig = join(expectPresent(LAB), "ssh", "remote-lab");
   writeFileSync(
     config,
-    readFileSync(join(expectPresent(LAB), "ssh", "remote-lab"), "utf8").replace(
+    readFileSync(labConfig, "utf8").replace(
       /^(\s*UserKnownHostsFile\s).*/mu,
       `$1${theirs}`,
     ),
@@ -446,21 +448,22 @@ describe.skipIf(LAB === undefined)(
         );
         // A command run on the machine through the daemon.
         const ssh = s.world.host.ssh;
-        expect(
-          await ssh.git(host.machineId, ["--version"], "/home/lab"),
-        ).toMatchObject({
-          code: 0,
-          stdout: expect.stringMatching(/^git version /u),
-        });
+        const gitVersion = await ssh.git(
+          host.machineId,
+          ["--version"],
+          "/home/lab",
+        );
+        expect(gitVersion.code).toBe(0);
+        expect(gitVersion.stdout).toMatch(/^git version /u);
         const hello = await ssh
           .requireProgram(host.machineId)
           .request("hello", {});
         expect(hello).toMatchObject({
           sha256,
-          // (The system's node is a link: the daemon names it by where the link points.)
-          execPath: expect.stringMatching(/^[^\s]*\/bin\/node$/u),
           home: "/home/lab",
         });
+        // The daemon reports the target of the system node symlink.
+        expect(hello.execPath).toMatch(/^[^\s]*\/bin\/node$/u);
         expect(hello.runtimes).toContain("scripted");
         // Its places and repositories, asked there; a new project made there.
         const listed = await s.world.call<PlaceListing>("places", "list", {
@@ -655,16 +658,13 @@ describe.skipIf(LAB === undefined)(
           /^\/home\/lab\/\.yuki-remote\/runtimes\/node-[0-9a-f]{64}\/bin\/node$/u,
         );
         expect(hello.node).toBe(`v${NODE_VERSION}`);
-        expect(
-          await s.world.host.ssh.git(
-            host.machineId,
-            ["--version"],
-            "/home/lab",
-          ),
-        ).toMatchObject({
-          code: 0,
-          stdout: expect.stringMatching(/^git version /u),
-        });
+        const gitVersion = await s.world.host.ssh.git(
+          host.machineId,
+          ["--version"],
+          "/home/lab",
+        );
+        expect(gitVersion.code).toBe(0);
+        expect(gitVersion.stdout).toMatch(/^git version /u);
         // The archive and what it unpacked to, and nothing else.
         expect(
           s.direct("ls ~/.yuki-remote/runtimes").trim().split("\n"),

@@ -16,8 +16,9 @@ export function isSessionRecord(value: unknown): value is RawEvent {
     typeof value.seq !== "number" ||
     !Number.isSafeInteger(value.seq) ||
     value.seq < 0
-  )
+  ) {
     return false;
+  }
   switch (value.kind) {
     case "frame":
       return (
@@ -36,5 +37,19 @@ export function isSessionRecord(value: unknown): value is RawEvent {
       );
     default:
       return false;
+  }
+}
+
+/** The daemon no longer has the records after `afterSeq`: the host must open the conversation again, not resume. */
+export class GapError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly afterSeq: number,
+    readonly earliestSeq: number | null,
+  ) {
+    super(
+      `records after seq ${afterSeq} of session ${sessionId} are gone on the machine${earliestSeq === null ? "" : ` (earliest kept: ${earliestSeq})`}`,
+    );
+    this.name = "GapError";
   }
 }

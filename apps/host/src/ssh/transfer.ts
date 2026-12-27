@@ -192,7 +192,7 @@ export async function writeThrough(
     stream.kill();
   }, link.transferMs ?? TRANSFER_MS);
   try {
-    stream.stdin.on("error", () => undefined);
+    stream.stdin.on("error", () => {});
     stream.stdin.end(bytes);
     const run = await stream.done;
     const lines = afterFence(run.stdout) ?? [];
@@ -201,7 +201,7 @@ export async function writeThrough(
       stdout: run.stdout,
       stderr: run.stderr,
       said: lines[0] ?? "",
-      path: lines.length > 1 ? (lines[lines.length - 1] ?? "") : "",
+      path: lines.length > 1 ? (lines.at(-1) ?? "") : "",
     };
   } finally {
     clearTimeout(timer);

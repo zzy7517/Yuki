@@ -1260,9 +1260,8 @@ describe("connecting to a host", () => {
       );
       expect(statSync(join(own, "askpass")).mode & 0o777).toBe(0o700);
       expect(statSync(join(own, "known_hosts")).mode & 0o777).toBe(0o600);
-      expect(
-        existsSync(expectPresent(expectPresent(ssh.told()[0]).socket)),
-      ).toBe(false);
+      const promptSocket = expectPresent(ssh.told()[0]?.socket);
+      expect(existsSync(promptSocket)).toBe(false);
       // One helper, made once: the next command is told of the same, and of a socket of its own.
       await test(host.id);
       expect(ssh.told()[1]).toMatchObject({ askpass: join(own, "askpass") });
@@ -1889,9 +1888,7 @@ describe("connecting to a host", () => {
         ok: false,
         failure: { kind: "timeout" },
       });
-      expect(
-        reads(expectPresent(expectPresent(slow.host.lastTest).failure).text),
-      ).toBe(true);
+      expect(reads(expectPresent(slow.host.lastTest?.failure).text)).toBe(true);
       ssh.plan({ flood: true });
       const loud = await test(host.id);
       expect(loud.host.lastTest).toMatchObject({
@@ -1957,9 +1954,9 @@ describe("connecting to a host", () => {
       expect(
         expectPresent(expectPresent(after.host.lastTest).failure).text,
       ).toContain("ssh program is not on this machine");
-      expect(
-        reads(expectPresent(expectPresent(after.host.lastTest).failure).text),
-      ).toBe(true);
+      expect(reads(expectPresent(after.host.lastTest?.failure).text)).toBe(
+        true,
+      );
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -2743,9 +2740,8 @@ describe("on the host", () => {
       // Adding a project asks the same way.
       const added = await addProject(machineId, "~/it's");
       expect(added.project.path).toBe(join(home, "it's"));
-      expect(
-        scriptOf(expectPresent(expectPresent(ssh.connections().at(-1)).at(-1))),
-      ).toContain(`d=${word(join(home, "it's"))}\n`);
+      const command = expectPresent(ssh.connections().at(-1)?.at(-1));
+      expect(scriptOf(command)).toContain(`d=${word(join(home, "it's"))}\n`);
     } finally {
       await close();
     }
@@ -2821,16 +2817,17 @@ describe("on the host", () => {
       const { project: onHost } = await addProject(host.machineId, "~/srv");
       const local = await world.project();
       const ada = await world.agent("Ada");
-      const parent = expectPresent(
-        (
-          await world.call<TaskResults["create"]>("tasks", "create", {
-            projectId: local.project.id,
-            // In the backlog, so that nothing starts running.
-            status: "backlog",
-            tasks: [{ title: "Parent", assignee: ada.id }],
-          })
-        ).tasks[0],
+      const parentResult = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: local.project.id,
+          // In the backlog, so that nothing starts running.
+          status: "backlog",
+          tasks: [{ title: "Parent", assignee: ada.id }],
+        },
       );
+      const parent = expectPresent(parentResult.tasks[0]);
       // Under a parent of this machine's project, with a project on a host named beside it:
       // the parent's is the project worked in, as `board.make` takes it.
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -2981,12 +2978,9 @@ describe("changing a host", () => {
         hostId: id,
       });
       // Described by hand now: what the record says is passed to ssh.
-      expect(ssh.connections()[0]).toContain("-l");
-      expect(
-        expectPresent(ssh.connections()[0]).at(
-          expectPresent(ssh.connections()[0]).indexOf("-l") + 1,
-        ),
-      ).toBe("root");
+      const args = expectPresent(ssh.connections()[0]);
+      expect(args).toContain("-l");
+      expect(args.at(args.indexOf("-l") + 1)).toBe("root");
     } finally {
       await close();
     }

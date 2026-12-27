@@ -71,7 +71,7 @@ import {
   type SshOptions,
   type SshRoute,
   type SshRun,
-  type SshRunError,
+  isSshRunError,
   slaveArgs,
   spawnSsh,
   spawnSshStream,
@@ -634,10 +634,10 @@ export class Link {
       // its own already (its own words stand).
       if (channel !== undefined) {
         channel.clock = {
-          stop: () => {
+          stop: (): void => {
             clock.stop();
           },
-          start: () => {
+          start: (): void => {
             clock.start();
           },
         };
@@ -699,24 +699,10 @@ export class Link {
         `connected in ${((Date.now() - started) / 1000).toFixed(1)} s`,
       );
       this.#set("connected");
-      master.done.then((run) => {
-        this.#dropped(generation, run);
-      });
-      // The program's client ending is the connection going: the daemon died, or its ssh did.
-      deployed.program?.ended.then((end) => {
-        if (
-          generation !== this.#generation ||
-          this.program !== deployed.program
-        ) {
-          return;
-        }
-        this.#note(`the remote program's connection ended: ${end.why}`);
-        this.#dropped(generation, {
-          code: end.code ?? -1,
-          stdout: "",
-          stderr: end.stderr,
-        });
-      });
+      void this.#watchMaster(generation, master);
+      if (deployed.program) {
+        void this.#watchProgram(generation, deployed.program);
+      }
       // Held this long, the next drop counts from the start of the ladder.
       this.#stable = setTimeout(() => {
         if (this.status !== "connected") {
@@ -744,6 +730,28 @@ export class Link {
     }
   }
 
+  async #watchMaster(generation: number, master: SshChild): Promise<void> {
+    const run = await master.done;
+    this.#dropped(generation, run);
+  }
+
+  /** A closed relay is a lost connection, unless another generation has replaced it. */
+  async #watchProgram(
+    generation: number,
+    program: RemoteProgram,
+  ): Promise<void> {
+    const end = await program.ended;
+    if (generation !== this.#generation || this.program !== program) {
+      return;
+    }
+    this.#note(`the remote program's connection ended: ${end.why}`);
+    this.#dropped(generation, {
+      code: end.code ?? -1,
+      stdout: "",
+      stderr: end.stderr,
+    });
+  }
+
   /** Until the master is up, by its socket answering; ended, by what it said; or out of time. A word waited for is no time, and a word declined is ssh's end, said as that. */
   async #ready(
     master: SshChild,
@@ -766,7 +774,7 @@ export class Link {
         checkArgs(this.#route, deps.options, socket),
         CHECK_MS,
       ).catch((error: unknown) => {
-        if ((error as SshRunError).kind === "no_ssh") {
+        if (isSshRunError(error) && error.kind === "no_ssh") {
           throw new SshRefused(NO_SSH, false);
         }
         return undefined;

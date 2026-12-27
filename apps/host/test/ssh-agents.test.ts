@@ -431,8 +431,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // whose it is and what it is for: the task's run is the task's.
       const after = await sessionsOf(world, host.id);
       expect(after).toHaveLength(2);
-      expect(after.map((one) => one.hostId).sort()).toEqual(
-        [session, expectPresent(run.session_id)].sort(),
+      const sessionIds = after.map((one) => expectPresent(one.hostId));
+      expect(sessionIds.toSorted()).toEqual(
+        [session, expectPresent(run.session_id)].toSorted(),
       );
       expect(
         after.map((one) => [one.agentId, one.taskId, one.conversationId]),

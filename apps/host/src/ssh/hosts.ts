@@ -94,7 +94,8 @@ import { isValidMachineResources } from "./machine-resources";
 import { lookupSessionOwner } from "../sessions/owner";
 import { type Row, type Store, newId, sqlNumber } from "@yuki/host-core/store";
 
-import { op, publish, Refusal } from "@yuki/host-core/wire";
+import { hasControlCharacters } from "./shell-output";
+import { op as registerOp, publish, Refusal } from "@yuki/host-core/wire";
 import { Askpass, type Channel, type Word } from "./askpass";
 import { type SshConfigHost } from "./config";
 import {
@@ -133,7 +134,7 @@ import {
   type SshOptions,
   type SshRoute,
   type SshRun,
-  type SshRunError,
+  isSshRunError,
   RUN_MS,
   runSsh,
   sshArgs,
@@ -197,8 +198,6 @@ const MAX_LABEL = 200;
 const FAILED_MS = 5000;
 /** What is waited for `worktree.create` beyond the install it may do: the copy of what it installed, on a disk without copy-on-write. */
 const WORKTREE_CREATE_MARGIN_MS = 5 * 60 * 1000;
-/** What a name of the user's may not hold: not a space, and not a control character either (each goes to ssh as one argument). */
-const CONTROL = /[\s\u0000-\u001f\u007f]/u;
 /** The most a host's Details keep, in lines and in characters, the oldest line going first. */
 const MAX_KEPT = 300;
 const MAX_KEPT_CHARS = 64 * 1024;
@@ -399,7 +398,7 @@ export class SshHosts {
       options,
       socketDir: () => this.#socketDirectory(),
       known: this.#known,
-      open: async (record) => this.#open(record),
+      open: this.#open.bind(this),
       now: this.#now,
       timings: this.#timings,
       probe: async (record, run) => {
@@ -433,16 +432,15 @@ export class SshHosts {
         this.#wire.pushNow("machines");
         this.#notifyChange(record.machineId);
       },
-      note: (record, line) => {
-        this.#note(record, line);
-      },
+      note: this.#note.bind(this),
       warn: options.warn,
     });
   }
 
   #notifyChange(machineId: string, removed = false): void {
     // A handler must not take the link down: what it had to say is for the log.
-    for (const handler of [...this.#moved]) {
+    const handlers = [...this.#moved];
+    for (const handler of handlers) {
       try {
         handler(machineId, removed);
       } catch (error) {
@@ -719,7 +717,15 @@ export class SshHosts {
     const make = async (parent: string, name: string): Promise<PlaceRef> => {
       const made = await this.serve(machineId, { op: "mkdir", parent, name });
       if (made.ok) {
-        return made.value as PlaceRef;
+        const { value } = made;
+        if (
+          !isRecord(value) ||
+          typeof value.path !== "string" ||
+          typeof value.display !== "string"
+        ) {
+          throw new SshRefused(UNREADABLE, false);
+        }
+        return { path: value.path, display: value.display };
       }
       throw new Refusal(
         "create_directory_failed",
@@ -1261,7 +1267,8 @@ export class SshHosts {
     }
     // Whoever works in the session is told first: a run stops its turn by its own word, and ends
     // as interrupted.
-    for (const tell of [...this.#stoppers]) {
+    const stoppers = [...this.#stoppers];
+    for (const tell of stoppers) {
       tell(sessionId);
     }
     await runtimes.stop(sessionId);
@@ -1809,8 +1816,10 @@ export class SshHosts {
         throw this.#unreached(error);
       }
     }
-    return probeShellRepository(await this.rules(record), raw, (script) =>
-      this.run(record, script),
+    return probeShellRepository(
+      await this.rules(record),
+      raw,
+      this.run.bind(this, record),
     );
   }
 
@@ -1879,14 +1888,10 @@ export class SshHosts {
       if (error instanceof SshRefused) {
         throw error;
       }
-      if ((error as SshRunError).kind === undefined) {
+      if (!isSshRunError(error)) {
         throw error;
       }
-      throw this.#refused(
-        record,
-        failureOfRun(error as SshRunError, this.#known.own),
-        "",
-      );
+      throw this.#refused(record, failureOfRun(error, this.#known.own), "");
     }
   }
 
@@ -2182,7 +2187,7 @@ export class SshHosts {
         { list: () => this.views(), prompt: () => this.prompt() },
         { eager: true },
       ),
-      op(this.#wire, "sshHosts", "add", (args) => {
+      registerOp(this.#wire, "sshHosts", "add", (args) => {
         const { record, existed } = this.add({
           label: args.optionalString("name"),
           // Blank is refused as a host that is not there (`host_required`), not as a bad call.
@@ -2196,7 +2201,7 @@ export class SshHosts {
         moved();
         return { host: this.view(record), existed };
       }),
-      op(this.#wire, "sshHosts", "update", (args) => {
+      registerOp(this.#wire, "sshHosts", "update", (args) => {
         const record = this.update(args.string("hostId"), {
           label: args.optionalString("name"),
           host: args.optionalString("host"),
@@ -2209,19 +2214,19 @@ export class SshHosts {
         moved();
         return { host: this.view(record) };
       }),
-      op(this.#wire, "sshHosts", "remove", (args) => {
+      registerOp(this.#wire, "sshHosts", "remove", (args) => {
         const removed = this.remove(args.string("hostId"));
         moved();
         return removed;
       }),
       // Bringing a connection up returns at once: how it goes is read off the host's
       // `connection`, never thrown. Taking it down may wait for what runs on the host to stop.
-      op(this.#wire, "sshHosts", "connect", (args) => {
+      registerOp(this.#wire, "sshHosts", "connect", (args) => {
         const record = this.connect(args.string("hostId"));
         this.#wire.pushNow("sshHosts");
         return { host: this.view(record) };
       }),
-      op(
+      registerOp(
         this.#wire,
         "sshHosts",
         "disconnect",
@@ -2230,16 +2235,16 @@ export class SshHosts {
         }),
         { unordered: true },
       ),
-      op(this.#wire, "sshHosts", "submit", (args) => {
+      registerOp(this.#wire, "sshHosts", "submit", (args) => {
         this.submit(args.string("promptId"), args.nullableString("value"));
         return {};
       }),
-      op(this.#wire, "sshHosts", "details", (args) => ({
+      registerOp(this.#wire, "sshHosts", "details", (args) => ({
         ...this.details(args.string("hostId")),
       })),
       // The sessions the remote program has on the computer, and an end to one of them: refused
       // as a place on the computer is when it is not linked.
-      op(
+      registerOp(
         this.#wire,
         "sshHosts",
         "sessions",
@@ -2248,7 +2253,7 @@ export class SshHosts {
         }),
         { unordered: true },
       ),
-      op(
+      registerOp(
         this.#wire,
         "sshHosts",
         "stopSession",
@@ -2264,7 +2269,7 @@ export class SshHosts {
       // The calls that may wait on a connection are `unordered` (`pipe/types.ts`): a host that
       // does not answer holds up nothing else on the same connection. Each of them waits for a
       // connection only (`test` writes what came of it, and re-reads its host before it does).
-      op(
+      registerOp(
         this.#wire,
         "sshHosts",
         "test",
@@ -2275,17 +2280,23 @@ export class SshHosts {
         },
         { unordered: true },
       ),
-      op(this.#wire, "sshHosts", "configHosts", () => this.configHosts(), {
-        unordered: true,
-      }),
-      op(
+      registerOp(
+        this.#wire,
+        "sshHosts",
+        "configHosts",
+        this.configHosts.bind(this),
+        {
+          unordered: true,
+        },
+      ),
+      registerOp(
         this.#wire,
         "sshHosts",
         "resolveConfigHost",
         (args) => this.resolveConfigHost(args.string("alias")),
         { unordered: true },
       ),
-      op(this.#wire, "sshHosts", "importConfig", async (args) => {
+      registerOp(this.#wire, "sshHosts", "importConfig", async (args) => {
         const { records, added, existed } = await this.importConfig(
           args.strings("aliases"),
         );
@@ -2353,7 +2364,7 @@ export class SshHosts {
     }
     const username =
       (input.username ?? "").trim() || (parsed.username ?? "") || "";
-    if (CONTROL.test(username)) {
+    if (/\s/u.test(username) || hasControlCharacters(username)) {
       throw new Refusal(
         "host_invalid",
         "the user name has no space or control character in it",
@@ -2388,13 +2399,13 @@ export class SshHosts {
     const jumpHost = (input.jumpHost ?? "").trim();
     // Each goes to ssh as one argument: a control character in it is never meant, and a newline
     // would be another command in a proxy command.
-    if (/[\u0000-\u001f\u007f]/u.test(proxyCommand)) {
+    if (hasControlCharacters(proxyCommand)) {
       throw new Refusal(
         "host_invalid",
         "the proxy command has no control character in it",
       );
     }
-    if (CONTROL.test(jumpHost)) {
+    if (/\s/u.test(jumpHost) || hasControlCharacters(jumpHost)) {
       throw new Refusal(
         "host_invalid",
         "the jump host has no space or control character in it",

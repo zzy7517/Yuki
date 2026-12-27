@@ -93,19 +93,18 @@ export function routeKey(route: SshWay): string {
       n: route.alias,
       "%": "%",
     };
-    let unknown = false;
-    // One pass, as OpenSSH expands: what a token became is not read again.
-    const expanded = raw.replaceAll(/%(.)/gu, (token: string) => {
-      const name = token.slice(1);
-      if (Object.hasOwn(tokens, name)) {
-        return tokens[name]!;
+    // Expand exactly once, leaving percent signs introduced by a replacement untouched.
+    let expanded = "";
+    let cursor = 0;
+    for (const token of raw.matchAll(/%(.)/gu)) {
+      const value = tokens[token[0].slice(1)];
+      if (value === undefined) {
+        return "";
       }
-      unknown = true;
-      return "";
-    });
-    if (unknown) {
-      return "";
+      expanded += raw.slice(cursor, token.index) + value;
+      cursor = token.index + token[0].length;
     }
+    expanded += raw.slice(cursor);
     proxy = `${route.proxy.kind}:${expanded.trim()}`;
   }
   return [host, route.port, route.username.trim(), proxy].join("\u0000");
@@ -445,8 +444,9 @@ export async function importSshConfigHosts(
   );
   const byRoute = new Map<string, SshHostRecord>();
   routes.existing.forEach((key, at) => {
-    if (key !== "") {
-      byRoute.set(key, existing[at]!);
+    const record = existing[at];
+    if (key !== "" && record !== undefined) {
+      byRoute.set(key, record);
     }
   });
   const keyOf = new Map(asked.map((at, i) => [at, routes.wanted[i] ?? ""]));

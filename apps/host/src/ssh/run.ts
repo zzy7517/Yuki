@@ -379,6 +379,17 @@ export interface SshRunError extends Error {
   kind: SshTrouble["kind"];
 }
 
+export function isSshRunError(error: unknown): error is SshRunError {
+  return (
+    error instanceof Error &&
+    "kind" in error &&
+    (error.kind === "no_ssh" ||
+      error.kind === "timeout" ||
+      error.kind === "output" ||
+      error.kind === "declined")
+  );
+}
+
 /** ssh failed to connect or to sign in: its own exit status for that is 255. */
 export const CONNECTION_FAILED = 255;
 

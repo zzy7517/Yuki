@@ -68,6 +68,13 @@ interface RuntimeAccess {
   ): Promise<Session>;
 }
 
+type CatalogMethod =
+  | "runtime.skills"
+  | "runtime.mcpServers"
+  | "runtime.tools"
+  | "runtime.commands";
+type Unsupported = Extract<InventoryResult<never>, { kind: "unsupported" }>;
+
 interface LaunchBinding {
   readonly hostId: string;
   readonly extra: SessionLaunch | undefined;
@@ -79,16 +86,23 @@ export class ThinRuntime implements Runtime {
    * The machine's own command or skill list, its CLI asked there. An older daemon, or a failed
    * ask, is unsupported.
    */
-  readonly #catalog =
-    <T>(
-      ask: (
-        installation: AvailableInstallation,
-        options?: InventoryOptions,
-      ) => Promise<InventoryResult<T>>,
-    ): InventoryReader<T> =>
-    async (installation, options) => {
+  #catalog<M extends CatalogMethod>(
+    method: M,
+  ): (
+    installation: AvailableInstallation,
+    options?: InventoryOptions,
+  ) => Promise<ReplyOf<M> | Unsupported> {
+    return async (installation, options): Promise<ReplyOf<M> | Unsupported> => {
       try {
-        return await ask(installation, options);
+        return await this.runtimes.rpc(
+          method,
+          {
+            runtimeId: this.id,
+            installation,
+            ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+          },
+          120_000,
+        );
       } catch (error) {
         return {
           kind: "unsupported",
@@ -100,55 +114,15 @@ export class ThinRuntime implements Runtime {
         };
       }
     };
+  }
 
-  readonly skills: InventoryReader<SkillEntry> = this.#catalog(
-    async (installation, options) =>
-      this.runtimes.rpc(
-        "runtime.skills",
-        {
-          runtimeId: this.id,
-          installation,
-          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        120_000,
-      ),
-  );
-  readonly mcpServers: InventoryReader<McpServerEntry> = this.#catalog(
-    async (installation, options) =>
-      this.runtimes.rpc(
-        "runtime.mcpServers",
-        {
-          runtimeId: this.id,
-          installation,
-          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        120_000,
-      ),
-  );
-  readonly tools: InventoryReader<ToolEntry> = this.#catalog(
-    async (installation, options) =>
-      this.runtimes.rpc(
-        "runtime.tools",
-        {
-          runtimeId: this.id,
-          installation,
-          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        120_000,
-      ),
-  );
-  readonly commands: InventoryReader<CommandEntry> = this.#catalog(
-    async (installation, options) =>
-      this.runtimes.rpc(
-        "runtime.commands",
-        {
-          runtimeId: this.id,
-          installation,
-          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        120_000,
-      ),
-  );
+  readonly skills: InventoryReader<SkillEntry> =
+    this.#catalog("runtime.skills");
+  readonly mcpServers: InventoryReader<McpServerEntry> =
+    this.#catalog("runtime.mcpServers");
+  readonly tools: InventoryReader<ToolEntry> = this.#catalog("runtime.tools");
+  readonly commands: InventoryReader<CommandEntry> =
+    this.#catalog("runtime.commands");
 
   constructor(
     readonly runtimes: RuntimeAccess,
@@ -217,36 +191,41 @@ export class ThinRuntime implements Runtime {
   readonly listModels: ModelLister = async (
     installation: AvailableInstallation,
     options?: ListModelsOptions,
-  ): Promise<ListModelsResult> =>
-    this.runtimes.rpc("runtime.models", {
+  ): Promise<ListModelsResult> => {
+    const models = await this.runtimes.rpc("runtime.models", {
       runtimeId: this.id,
       installation,
       options,
     });
+    return models;
+  };
 
   async authStatus(
     installation: AvailableInstallation,
     options?: AuthStatusOptions,
   ): Promise<AuthStatus> {
-    return this.runtimes.rpc("runtime.authStatus", {
+    const status = await this.runtimes.rpc("runtime.authStatus", {
       runtimeId: this.id,
       installation,
       options,
     });
+    return status;
   }
 
   /** Open a session on the machine for whoever asks by name; the host opens through `RemoteRuntimes.open`. */
   readonly session = async (
     installation: AvailableInstallation,
     options: SessionOptions,
-  ): Promise<Session> =>
-    this.runtimes.open(
+  ): Promise<Session> => {
+    const session = await this.runtimes.open(
       this,
       installation,
       options,
       this.binding?.hostId ?? randomUUID(),
       this.binding?.extra,
     );
+    return session;
+  };
 
   /** Return a ThinRuntime view that opens sessions under a deterministic `hostId` (used for tracked manual subagents). */
   forHostId(
