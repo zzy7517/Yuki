@@ -63,7 +63,6 @@ const READ_IN_THE_SDK = [
   "kAXTextAreaRole",
   "kAXTextFieldRole",
   "kAXTitleAttribute",
-  "kAXTrustedCheckOptionPrompt",
   "kAXValueAttribute",
   "kAXWindowsAttribute",
   "kCFBooleanFalse",

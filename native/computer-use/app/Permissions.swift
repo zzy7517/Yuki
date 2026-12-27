@@ -32,8 +32,9 @@ final class PermissionCenter {
     func request(_ kind: PermissionKind) -> Permissions {
         switch kind {
         case .accessibility:
-            let prompt = kAXTrustedCheckOptionPrompt as String
-            let options: [String: Bool] = [prompt: true]
+            // The key is the value of `kAXTrustedCheckOptionPrompt`, spelled out: the SDK brings
+            // that constant over as a `CFString`, not as the `String` its attribute names are.
+            let options: [CFString: CFBoolean] = ["AXTrustedCheckOptionPrompt" as CFString: kCFBooleanTrue]
             _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
         case .screenRecording:
             _ = CGRequestScreenCaptureAccess()
