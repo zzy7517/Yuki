@@ -360,7 +360,10 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
 });
 
 function makeBundleFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
+  const made = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
+  // The real path of the temp directory: macOS keeps it under /var, a link to /private/var, and
+  // the built program reports where it is by the real one.
+  const root = realpathSync(made);
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
   });
