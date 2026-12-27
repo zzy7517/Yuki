@@ -41,16 +41,19 @@ function track(ws: WebSocket): WebSocket {
   return ws;
 }
 
+function messageBuffer(raw: WebSocket.RawData): Buffer {
+  if (Buffer.isBuffer(raw)) {
+    return raw;
+  }
+  return Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
+}
+
 function nextMessage(
   ws: WebSocket,
 ): Promise<{ data: Buffer; isBinary: boolean }> {
   return new Promise((resolve, reject) => {
     ws.once("message", (raw, isBinary) => {
-      const data = Buffer.isBuffer(raw)
-        ? raw
-        : Array.isArray(raw)
-          ? Buffer.concat(raw)
-          : Buffer.from(raw);
+      const data = messageBuffer(raw);
       resolve({ data, isBinary });
     });
     ws.once("error", reject);
@@ -457,9 +460,9 @@ describe("standalone single-node relay server", () => {
     const clientWs = track(
       new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       clientWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     clientWs.send(
@@ -493,9 +496,9 @@ describe("standalone single-node relay server", () => {
         },
       }),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       hostDataWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     await nextMessage(clientWs);
@@ -550,9 +553,9 @@ describe("standalone single-node relay server", () => {
     const client2 = track(
       new WebSocket(`${relayLongTtl.wsUrl}/v1/connect/${host2.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       client2.once("open", () => {
-        r();
+        resolve();
       });
     });
     client2.send(
@@ -578,9 +581,9 @@ describe("standalone single-node relay server", () => {
         },
       }),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       data2.once("open", () => {
-        r();
+        resolve();
       });
     });
     await nextMessage(client2);
@@ -627,9 +630,9 @@ describe("standalone single-node relay server", () => {
     const clientWs = track(
       new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       clientWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     clientWs.send(
@@ -665,9 +668,9 @@ describe("standalone single-node relay server", () => {
         },
       }),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       hostDataWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     await nextMessage(clientWs);
@@ -711,25 +714,34 @@ describe("standalone single-node relay server", () => {
     const host = await connectHostControl(relay);
 
     // Pipeline credential-install and device-revoke back-to-back in the same tick.
-    const receivedControl: RelayToHostControl[] = [];
-    const controlWaiters: Array<(msg: RelayToHostControl) => void> = [];
+    const receivedControl: string[] = [];
+    const controlWaiters: ((type: string) => void)[] = [];
     host.ws.on("message", (raw) => {
-      const parsed = JSON.parse(raw.toString("utf8")) as RelayToHostControl;
+      const msg: unknown = JSON.parse(messageBuffer(raw).toString("utf8"));
+      if (
+        typeof msg !== "object" ||
+        msg === null ||
+        !("type" in msg) ||
+        typeof msg.type !== "string"
+      ) {
+        throw new TypeError("Expected a relay control message");
+      }
       const waiter = controlWaiters.shift();
       if (waiter !== undefined) {
-        waiter(parsed);
+        waiter(msg.type);
       } else {
-        receivedControl.push(parsed);
+        receivedControl.push(msg.type);
       }
     });
-    const nextControl = (): Promise<RelayToHostControl> => {
+    const nextControlType = async (): Promise<string> => {
       const queued = receivedControl.shift();
       if (queued !== undefined) {
-        return Promise.resolve(queued);
+        return queued;
       }
-      return new Promise((resolve) => {
+      const type = await new Promise<string>((resolve) => {
         controlWaiters.push(resolve);
       });
+      return type;
     };
 
     const revokedToken = randomTokenB64Url(32);
@@ -759,12 +771,9 @@ describe("standalone single-node relay server", () => {
         expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
       }),
     );
-    const r1 = await nextControl();
-    const r2 = await nextControl();
-    const r3 = await nextControl();
-    expect(r1.type).toBe("credential-installed");
-    expect(r2.type).toBe("device-revoked");
-    expect(r3.type).toBe("credential-installed");
+    expect(await nextControlType()).toBe("credential-installed");
+    expect(await nextControlType()).toBe("device-revoked");
+    expect(await nextControlType()).toBe("credential-installed");
     expect(
       relay.store.verifyCredential(
         host.relayHostId,
@@ -784,9 +793,9 @@ describe("standalone single-node relay server", () => {
       const ws = track(
         new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
       );
-      await new Promise<void>((r) => {
+      await new Promise<void>((resolve) => {
         ws.once("open", () => {
-          r();
+          resolve();
         });
       });
       ws.send(
@@ -797,8 +806,7 @@ describe("standalone single-node relay server", () => {
           e2eeHello,
         }),
       );
-      const openMsg = await nextControl();
-      expect(openMsg.type).toBe("conn-open");
+      expect(await nextControlType()).toBe("conn-open");
       pendingCloses.push(waitClose(ws));
     }
 
@@ -806,9 +814,9 @@ describe("standalone single-node relay server", () => {
     const overflowWs = track(
       new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       overflowWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     overflowWs.send(
@@ -996,9 +1004,9 @@ describe("standalone single-node relay server", () => {
     const clientWs = track(
       new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       clientWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     clientWs.send(
@@ -1032,9 +1040,9 @@ describe("standalone single-node relay server", () => {
         },
       }),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       hostDataWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     await nextMessage(clientWs);
@@ -1042,9 +1050,9 @@ describe("standalone single-node relay server", () => {
 
     // Start second control socket up to host-challenge, then send host-proof and drop first socket simultaneously.
     const ws2 = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       ws2.once("open", () => {
-        r();
+        resolve();
       });
     });
     ws2.send(
@@ -1088,8 +1096,8 @@ describe("standalone single-node relay server", () => {
     expect(ack2.activeConnIds).toContain(connOpen.connId);
 
     // Wait well past detachedHostTtlMs (80ms) — healthy resumed host splice must stay alive!
-    await new Promise((r) => {
-      setTimeout(r, 200);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
     });
     expect(relay.activeSplices()).toBe(1);
     clientWs.send(Buffer.from("after-ttl"), { binary: true });
@@ -1129,12 +1137,12 @@ describe("standalone single-node relay server", () => {
     const client1Frames: string[] = [];
     client1.on("message", (raw, isBinary) => {
       if (!isBinary) {
-        client1Frames.push(raw.toString("utf8"));
+        client1Frames.push(messageBuffer(raw).toString("utf8"));
       }
     });
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       client1.once("open", () => {
-        r();
+        resolve();
       });
     });
     client1.send(
@@ -1178,8 +1186,8 @@ describe("standalone single-node relay server", () => {
     ]);
     expect(loser.code).toBe(RelayCloseCode.HostOffline);
     expect(loser.reason).toBe("unknown_conn");
-    await new Promise((r) => {
-      setTimeout(r, 50);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
     });
     expect(client1Frames).toHaveLength(1);
     expect(relay.activeSplices()).toBe(1);
@@ -1189,9 +1197,9 @@ describe("standalone single-node relay server", () => {
     const client2 = track(
       new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
     );
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       client2.once("open", () => {
-        r();
+        resolve();
       });
     });
     client2.send(
@@ -1243,9 +1251,9 @@ describe("standalone single-node relay server", () => {
     const relayHostId = await deriveRelayHostId(xSer.publicKeyB64);
 
     const deadWs = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
-    await new Promise<void>((r) => {
+    await new Promise<void>((resolve) => {
       deadWs.once("open", () => {
-        r();
+        resolve();
       });
     });
     deadWs.send(
@@ -1280,8 +1288,8 @@ describe("standalone single-node relay server", () => {
       }),
     );
     deadWs.close();
-    await new Promise((r) => {
-      setTimeout(r, 80);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 80);
     });
     expect(relay.hosts()).toBe(0);
 

@@ -45,7 +45,7 @@ function parseArgs(argv: readonly string[]) {
     const eq = arg.indexOf("=");
     const key = eq < 0 ? arg : arg.slice(0, eq);
     const val = eq < 0 ? argv[i + 1] : arg.slice(eq + 1);
-    if (eq < 0) {
+    if (eq === -1) {
       i += 1;
     }
     if (val === undefined || val === "") {

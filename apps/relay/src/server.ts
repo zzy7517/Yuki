@@ -91,6 +91,14 @@ interface DetachedHost {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a, "utf8");
   const bb = Buffer.from(b, "utf8");
@@ -260,6 +268,8 @@ export function startRelayServer(
     firstTimer.unref();
 
     let cleanedUp = false;
+    const controlIsOpen = (): boolean =>
+      !cleanedUp && socket.readyState === WebSocket.OPEN;
     const cleanup = (): void => {
       if (cleanedUp) {
         return;
@@ -319,7 +329,7 @@ export function startRelayServer(
     socket.on("message", (raw) => {
       recvChain = recvChain
         .then(async () => {
-          if (socket.readyState !== WebSocket.OPEN) {
+          if (!controlIsOpen()) {
             return;
           }
           const obj = parseJsonObject(raw);
@@ -356,7 +366,7 @@ export function startRelayServer(
               const derived = await deriveRelayHostId(
                 msg.hostX25519PubB64,
               ).catch(() => "");
-              if (cleanedUp || socket.readyState !== WebSocket.OPEN) {
+              if (!controlIsOpen()) {
                 return;
               }
               if (derived === "" || derived !== msg.relayHostId) {
@@ -471,7 +481,7 @@ export function startRelayServer(
               const controlResumeSecret = randomTokenB64Url(32);
               const controlResumeSecretHash =
                 await sha256B64Url(controlResumeSecret);
-              if (cleanedUp || socket.readyState !== WebSocket.OPEN) {
+              if (!controlIsOpen()) {
                 return;
               }
 
@@ -1073,11 +1083,7 @@ export function startRelayServer(
           detachedHosts.clear();
           controlWss.close();
           dataWss.close();
-          await new Promise<void>((done) => {
-            server.close(() => {
-              done();
-            });
-          });
+          await closeServer(server);
           store.close();
         },
       });

@@ -93,6 +93,7 @@ export function spliceSockets(
   ];
 
   let closed = false;
+  const isClosed = (): boolean => closed;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
 
   const needsFlush = (): boolean =>
@@ -212,7 +213,7 @@ export function spliceSockets(
     const now = Date.now();
     for (const dir of directions) {
       drainDirection(dir);
-      if (closed) {
+      if (isClosed()) {
         return;
       }
       if (dir.paused && dir.stallSince !== null) {
