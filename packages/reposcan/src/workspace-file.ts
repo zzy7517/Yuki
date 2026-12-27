@@ -256,7 +256,12 @@ async function searchFiles(
   ) {
     return { error: "bad_path" };
   }
-  const tree = await walkProjectFiles(workspaceFilesFs, op.root, MAX_FILES);
+  const tree = await walkProjectFiles(
+    workspaceFilesFs,
+    op.root,
+    MAX_FILES,
+    "search",
+  );
   const result: WorkspaceSearchResult = {
     matches: [],
     truncated: tree.truncated,

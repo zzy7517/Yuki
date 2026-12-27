@@ -6,7 +6,7 @@
  *
  * A walk of the directory, not of what git tracks, so it is the same for a project that keeps no
  * repository; the directories a project holds without being it are left out (`SKIPPED_PROJECT_DIRS`,
- * unified with `scan.ts`). An unreadable entry leaves the rest of the walk usable but incomplete.
+ * unified with `scan.ts`). Both listings and searches skip entries they cannot read.
  */
 import { lstat, readdir, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -98,12 +98,14 @@ export const workspaceFilesFs: ProjectFilesFs = {
 /**
  * The files under `root`, relative to it: shallow ones first, each level in the order a person
  * reads. One file past `limit` (2000 unless asked, 5000 at most) says there is more without
- * walking the rest (`truncated`), and so does a tree past `MAX_LOOKED` entries.
+ * walking the rest (`truncated`), and so does a tree past `MAX_LOOKED` entries. Only searches
+ * count unreadable entries as incomplete, so a single match cannot imply a unique definition.
  */
 export async function walkProjectFiles(
   fs: ProjectFilesFs,
   root: string,
   limit?: number,
+  purpose: "list" | "search" = "list",
 ): Promise<{ files: string[]; truncated: boolean }> {
   const max = Math.min(Math.max(limit ?? 2000, 1), MAX_FILES);
   const files: string[] = [];
@@ -182,5 +184,8 @@ export async function walkProjectFiles(
     }
     level = deeper;
   }
-  return { files: files.slice(0, max), truncated: truncated || unreadable };
+  return {
+    files: files.slice(0, max),
+    truncated: truncated || (purpose === "search" && unreadable),
+  };
 }

@@ -12,6 +12,7 @@ import {
   VCS_METADATA_DIRS,
 } from "../src";
 import {
+  MAX_FILES,
   nodeProjectFilesFs,
   SKIPPED_PROJECT_DIRS as PROJECT_FILES_SKIPPED,
   walkProjectFiles,
@@ -143,7 +144,15 @@ const git = (cwd: string, ...args: string[]): string =>
     { encoding: "utf8", env: gitEnv(process.env) },
   ).trim();
 
-it("marks a walk partial when a directory is unreadable and still searches its siblings", async () => {
+it("lists a missing project root as empty without reporting a limit", async () => {
+  const root = join(tempDir("project-files-"), "missing");
+  expect(await walkProjectFiles(nodeProjectFilesFs, root)).toEqual({
+    files: [],
+    truncated: false,
+  });
+});
+
+it("marks a search partial when a directory is unreadable and still searches its siblings", async () => {
   const root = tmpdir();
   const result = await walkProjectFiles(
     {
@@ -162,6 +171,8 @@ it("marks a walk partial when a directory is unreadable and still searches its s
       },
     },
     root,
+    MAX_FILES,
+    "search",
   );
   expect(result).toEqual({
     files: [join("readable", "good.ts")],

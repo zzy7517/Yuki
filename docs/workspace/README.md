@@ -43,7 +43,7 @@
 
 先在当前文件查找定义，没有命中再查整个目录。只有本次查找完整且命中一处时才直接跳转。多处命中或范围不完整时，列出路径、行号和片段供选择。引用按完整名称列出，排除识别为声明的位置。[匹配规则](../../packages/client-contracts/src/workspace-search.ts)识别常见的函数、类型和变量声明，不解析导入别名或类型关系，注释和字符串也可能出现在引用中。[工作区状态](../../apps/client/src/pages/chat/workspace-state.ts)在客户端用未保存的草稿替换对应文件的磁盘结果。移动光标、切换文件、弹出对话框、关闭搜索或切换分支后，旧查询不能自动跳走。
 
-[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行，范围或结果有截断时提示。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
+[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
 
 用 `pnpm test:client test/workspace-navigation.test.tsx test/workspace-shortcuts.test.tsx --offline` 验证[搜索、连续跳转与回退](../../apps/client/test/workspace-navigation.test.tsx)和[快捷键设置](../../apps/client/test/workspace-shortcuts.test.tsx)。默认测试引擎只派发已绑定的命令。要验证录入框接收原始按键，在有 GTK 和 Xvfb 的 Linux 环境运行 `pnpm test:client test/workspace-shortcuts.test.tsx --target linux --headless --offline`。用 `pnpm exec vitest run apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts -t "searches only|compares a remote project"` 检查本机和 SSH。
 
