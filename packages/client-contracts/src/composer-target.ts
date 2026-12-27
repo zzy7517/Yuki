@@ -28,10 +28,14 @@ const written = (text: string, label: string): RegExpExecArray | null =>
     "u",
   ).exec(text);
 // Both aliases remain valid in saved drafts after switching language.
-const everyoneMention = (text: string) =>
-  [written(text, "所有人"), written(text, "everyone")]
-    .filter((result) => result !== null)
-    .sort((a, b) => a.index - b.index)[0];
+function everyoneMention(text: string): RegExpExecArray | undefined {
+  const chinese = written(text, "所有人");
+  const english = written(text, "everyone");
+  if (!chinese) {
+    return english ?? undefined;
+  }
+  return english && english.index < chinese.index ? english : chinese;
+}
 
 /** Disambiguate equal display names without exposing an id for every member. */
 export function mentionLabel(

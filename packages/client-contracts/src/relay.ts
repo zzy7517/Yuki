@@ -1,3 +1,4 @@
+import type { PairingOfferV2, RelayRouteMode } from "@yuki/relay-contract";
 /* ------------------------------------------------------------------ relay */
 
 export interface RelayStatusView {
@@ -23,7 +24,7 @@ export interface RelayDeviceView {
 
 export interface RelayPairingCodeView {
   uri: string;
-  offer: import("@yuki/relay-contract").PairingOfferV2;
+  offer: PairingOfferV2;
   expiresAt: number;
 }
 
@@ -33,7 +34,7 @@ export interface RelayArgs {
   configure: { url: string | null; joinSecret?: string };
   startLocal: Record<string, never>;
   createPairingCode: {
-    mode?: import("@yuki/relay-contract").RelayRouteMode;
+    mode?: RelayRouteMode;
   };
   revokeDevice: { deviceId: string };
 }

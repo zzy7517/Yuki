@@ -84,8 +84,8 @@ const sameMarks = (a: Mark[], b: Mark[]): boolean =>
   a.length === b.length && a.every((mark, i) => sameMark(mark, b[i]!));
 
 /** A paste's text stands in the Markdown as one of these until the end: one character each. */
-export const TOKEN_BASE = 0xe000;
-export const TOKEN_END = 0xf8_ff;
+export const TOKEN_BASE = 57_344; // U+E000, first private-use character in the BMP.
+export const TOKEN_END = 63_743; // U+F8FF, last character in that range.
 const isToken = (code: number): boolean =>
   code >= TOKEN_BASE && code <= TOKEN_END;
 
@@ -144,7 +144,7 @@ class Writer {
       mark.type === RICH_MARKS.link ? "[" : closer(mark);
     const close = (keep: number): void => {
       for (let i = open.length - 1; i >= keep; i--) {
-        out += closer(open[i]!);
+        out += closer(open[i]);
       }
       open = open.slice(0, keep);
     };
@@ -599,7 +599,7 @@ function literals(
       }
       for (let row = at; row < stop; row++) {
         const text = lines[row]!;
-        if ([...text].some((char) => isToken(char.charCodeAt(0)))) {
+        if (/[\uE000-\uF8FF]/u.test(text)) {
           continue;
         }
         lines[row] = stand({ type: DOC_NODES.text, text }) ?? text;
@@ -618,10 +618,10 @@ function literals(
 /** An inline block's text, where only text may go (a code block, inline code). */
 export function standText(node: Stand): string {
   if (node.type === DOC_NODES.paste) {
-    return String(node.attrs?.text ?? "");
+    return typeof node.attrs?.text === "string" ? node.attrs.text : "";
   }
   if (node.type === DOC_NODES.mention) {
-    return `@${String(node.attrs?.label ?? "")}`;
+    return `@${typeof node.attrs?.label === "string" ? node.attrs.label : ""}`;
   }
   return node.text ?? "";
 }
@@ -655,11 +655,9 @@ function splitTokens(text: string, stands: readonly Stand[]): DocNode[] {
   return out;
 }
 
-function withMarks(node: DocNode, marks: Mark[] | undefined): DocNode {
-  return marks?.length !== undefined &&
-    Boolean(marks?.length) &&
-    node.type === DOC_NODES.text
-    ? ({ ...node, marks } as DocNode)
+function withMarks(node: DocNode, marks: Mark[] | undefined): MarkedNode {
+  return marks && marks.length > 0 && node.type === DOC_NODES.text
+    ? { ...node, marks }
     : node;
 }
 
@@ -732,23 +730,26 @@ function restoreInline(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
 
 /** A paragraph's lines (soft breaks, hard breaks) as paragraphs of their own. */
 function splitLines(content: DocNode[]): DocNode[][] {
-  const lines: DocNode[][] = [[]];
+  let current: DocNode[] = [];
+  const lines = [current];
   for (const node of content) {
     if (node.type === RICH_NODES.hardBreak) {
-      lines.push([]);
+      current = [];
+      lines.push(current);
       continue;
     }
     if (node.type !== DOC_NODES.text || node.text?.includes("\n") !== true) {
-      lines.at(-1)!.push(node);
+      current.push(node);
       continue;
     }
     const parts = node.text.split("\n");
     parts.forEach((part, index) => {
       if (index > 0) {
-        lines.push([]);
+        current = [];
+        lines.push(current);
       }
       if (part) {
-        lines.at(-1)!.push({ ...node, text: part });
+        current.push({ ...node, text: part });
       }
     });
   }
@@ -854,7 +855,7 @@ function restoreBlocks(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
         } else if (node.type === RICH_NODES.orderedList) {
           out.attrs = { start: Number(attrs?.start ?? 1) };
         }
-        if (content.length) {
+        if (content.length > 0) {
           out.content = content;
         }
         return [out];

@@ -119,10 +119,11 @@ function compact(value: string): Compact {
   let text = "";
   const offsets: number[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    if (!/[a-z0-9]/iu.test(value[index]!)) {
+    const character = value.charAt(index);
+    if (!/[a-z0-9]/iu.test(character)) {
       continue;
     }
-    text += value[index]!.toLowerCase();
+    text += character.toLowerCase();
     offsets.push(index);
   }
   return { value: text, offsets };

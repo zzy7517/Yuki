@@ -117,7 +117,10 @@ export function classifyClipboard(
     files.length > 0 &&
     files.every((file) => file.type.startsWith("image/")) &&
     text.trim().length > 0;
-  if (options.files && (uris.length || (files.length && !pictureOfText))) {
+  if (
+    options.files &&
+    (uris.length > 0 || (files.length > 0 && !pictureOfText))
+  ) {
     return { kind: "files" };
   }
   if (!text) {

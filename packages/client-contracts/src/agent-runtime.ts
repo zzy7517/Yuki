@@ -1,3 +1,5 @@
+import { isOneOf } from "@yuki/json";
+
 /** Machine runtimes in the order offered by the client. */
 export const AGENT_RUNTIMES = [
   "claude",
@@ -25,10 +27,7 @@ const ACP_RUNTIME = /^acp\.[a-z0-9][a-z0-9-]*$/u;
 
 /** Whether a string names a runtime: a built-in one, or `acp.<slug>`. */
 export function isAgentRuntime(value: string): value is AgentRuntime {
-  return (
-    (AGENT_RUNTIMES as readonly string[]).includes(value) ||
-    ACP_RUNTIME.test(value)
-  );
+  return isOneOf(value, AGENT_RUNTIMES) || ACP_RUNTIME.test(value);
 }
 
 /** A model an external runtime can run, in its own names. */

@@ -5,6 +5,7 @@ import {
   type ServerFrame,
   type SessionViewSubagent,
   OPERATION_ACTIONS,
+  type OperationTarget,
 } from "@yuki/client-contracts";
 import {
   type CallFrame,
@@ -73,7 +74,7 @@ const message: AgentMessage = {
 void [bad, runtime, message];
 
 // Removed operations cannot be sent by a same-protocol client.
-type Target = import("@yuki/client-contracts").OperationTarget;
+type Target = OperationTarget;
 export const noProviderTarget: Extract<"providers", Target> extends never
   ? true
   : false = true;

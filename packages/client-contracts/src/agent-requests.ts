@@ -1,3 +1,4 @@
+import type { LibraryRequest, LibraryReply } from "./library";
 import type {
   AgentRuntime,
   RuntimeAdminArgs,
@@ -57,7 +58,7 @@ export interface AgentFields {
 
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 export interface AgentArgs {
-  library: import("./library").LibraryRequest;
+  library: LibraryRequest;
   resolveRuntime: Pick<
     AgentFields,
     "machineId" | "model" | "thinkingLevel" | "profileId"
@@ -93,7 +94,7 @@ export interface AgentArgs {
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
-  library: import("./library").LibraryReply;
+  library: LibraryReply;
   resolveRuntime: { agent: AgentView };
   setDefault: { agentId: string | null };
   create: { agent: AgentView };

@@ -117,10 +117,11 @@ function extractSectionsFromArg(arg: ts.Expression): string[] {
     if (ts.isObjectLiteralExpression(arg.body)) {
       return extractObjectKeys(arg.body);
     }
-    if (ts.isParenthesizedExpression(arg.body)) {
-      if (ts.isObjectLiteralExpression(arg.body.expression)) {
-        return extractObjectKeys(arg.body.expression);
-      }
+    if (
+      ts.isParenthesizedExpression(arg.body) &&
+      ts.isObjectLiteralExpression(arg.body.expression)
+    ) {
+      return extractObjectKeys(arg.body.expression);
     }
     if (ts.isBlock(arg.body)) {
       const keys: string[] = [];

@@ -105,7 +105,7 @@ export function splitReply(blocks: readonly RunBlock[]): {
   answer: RunBlock[];
 } {
   let end = blocks.length;
-  while (end > 0 && blocks[end - 1]!.type === "text") {
+  while (end > 0 && blocks.at(end - 1)?.type === "text") {
     end -= 1;
   }
   return { steps: blocks.slice(0, end), answer: blocks.slice(end) };

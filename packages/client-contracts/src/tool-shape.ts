@@ -1,3 +1,4 @@
+import { isList, isRecord } from "@yuki/json";
 import { type ToolBlock, commandOf } from "./run";
 import { createPatch } from "diff";
 
@@ -41,9 +42,6 @@ type ToolShape =
   | { kind: "other" };
 
 type Fields = Record<string, unknown>;
-
-const isRecord = (value: unknown): value is Fields =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const str = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
@@ -258,17 +256,31 @@ export function summarizeArgs(args: unknown, limit = 60): string {
   if (typeof args === "string") {
     return cut(args, limit);
   }
-  if (typeof args !== "object") {
+  if (isList(args)) {
+    const example = args.find(
+      (value): value is string =>
+        typeof value === "string" && value.trim().length > 0,
+    );
+    return example === undefined ? "" : cut(example, limit);
+  }
+  if (
+    typeof args === "number" ||
+    typeof args === "boolean" ||
+    typeof args === "bigint" ||
+    typeof args === "symbol"
+  ) {
     return cut(String(args), limit);
   }
-  const record = args as Record<string, unknown>;
+  if (!isRecord(args)) {
+    return "";
+  }
   for (const key of PREFERRED) {
-    const value = record[key];
+    const value = args[key];
     if (typeof value === "string" && value.trim().length > 0) {
       return cut(value, limit);
     }
   }
-  for (const value of Object.values(record)) {
+  for (const value of Object.values(args)) {
     if (typeof value === "string" && value.trim().length > 0) {
       return cut(value, limit);
     }

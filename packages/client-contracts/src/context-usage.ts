@@ -81,7 +81,7 @@ function formatCompactTokens(count: number): string {
     return `${(count / 1_000_000).toFixed(1)}M`;
   }
   if (count >= 1000) {
-    return `${(count / 1_000).toFixed(1)}K`;
+    return `${(count / 1000).toFixed(1)}K`;
   }
   return String(Math.round(count));
 }
@@ -136,6 +136,13 @@ export interface GenerationRate {
   basis: "estimate" | "measured";
 }
 
+function compactSpend(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1)}M`;
+  }
+  return count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count);
+}
+
 export function displaySpend(
   field: ReportedTokens | null | undefined,
   locale: string,
@@ -143,13 +150,7 @@ export function displaySpend(
   if (!field) {
     return "—";
   }
-  const count = field.value;
-  const value =
-    count >= 1_000_000
-      ? `${(count / 1_000_000).toFixed(1)}M`
-      : count >= 1000
-        ? `${(count / 1000).toFixed(1)}k`
-        : String(count);
+  const value = compactSpend(field.value);
   return field.coverage === "complete"
     ? value
     : `${value} (${locale.startsWith("zh") ? "部分" : "partial"})`;

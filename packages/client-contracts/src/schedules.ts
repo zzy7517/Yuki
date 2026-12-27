@@ -339,7 +339,7 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
   for (let index = 0; index < 5; index++) {
     const parsed = parseField(tokens[index]!, FIELD_BOUNDS[index]!);
     if (typeof parsed === "string") {
-      throw new Error(parsed);
+      throw new TypeError(parsed);
     }
     fields.push(parsed);
   }

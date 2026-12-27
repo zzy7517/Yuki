@@ -1,3 +1,11 @@
+import type { MessageArtifactCitation } from "./artifacts";
+import type {
+  SpeechLocation,
+  InventoryKind,
+  SlashList,
+  DictationReply,
+  RuntimeList,
+} from "./runtime-inventory";
 import type { ChatAnswer } from "./ask";
 import type {
   ChatNamingMode,
@@ -140,7 +148,7 @@ export interface ConversationArgs {
      */
     attachments?: string[];
     /** Artifacts cited via `@artifact:<id>` so the host injects concise context into the turn. */
-    artifactRefs?: import("./artifacts").MessageArtifactCitation[];
+    artifactRefs?: MessageArtifactCitation[];
   };
   /** Retry the last failed single-agent reply without discarding the transcript.
    * messageId is the failed reply. Its original user input is reused. */
@@ -226,14 +234,14 @@ export interface ConversationArgs {
   dictation: {
     conversationId: string;
     agentId: string;
-    location?: import("./runtime-inventory").SpeechLocation;
+    location?: SpeechLocation;
     id?: string;
     data?: string;
   };
   inventory: {
     agentId: string;
     projectId: string;
-    kind: import("./runtime-inventory").InventoryKind;
+    kind: InventoryKind;
   };
   /**
    * Answer a question the runtime asked during a direct chat's turn (`data.ask` on the reply).
@@ -407,9 +415,9 @@ export interface ConversationResults {
     delivered: boolean;
     landed: "steered" | "prompted" | "queued" | "rejected";
   };
-  commands: import("./runtime-inventory").SlashList;
-  dictation: import("./runtime-inventory").DictationReply;
-  inventory: import("./runtime-inventory").RuntimeList;
+  commands: SlashList;
+  dictation: DictationReply;
+  inventory: RuntimeList;
   stop: { stopped: MessageView[] };
   read: { conversation: ConversationSummary };
   history: HistoryResult;
