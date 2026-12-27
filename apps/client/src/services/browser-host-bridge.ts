@@ -226,12 +226,16 @@ export function createBrowserHostBridge(
   const resolveCommand = options.command ?? packagedBrowserAgentCommand;
   const spawnProc = options.spawnProcess ?? spawnChild;
   const loadStored =
-    options.loadStored ??
-    ((): Promise<string | null> => readStored(STORAGE_KEY));
+    options.loadStored ?? readStored.bind(undefined, STORAGE_KEY);
   const saveStored =
     options.saveStored ??
-    ((raw: string): Promise<void> =>
-      Storage.setItem(STORAGE_KEY, raw).catch(() => {}));
+    (async (raw: string): Promise<void> => {
+      try {
+        await Storage.setItem(STORAGE_KEY, raw);
+      } catch {
+        // A missing local preference store cannot prevent this node from running.
+      }
+    });
 
   const persisted = signal<PersistedDesktopBrowserNodeState>(
     DEFAULT_PERSISTED_STATE,

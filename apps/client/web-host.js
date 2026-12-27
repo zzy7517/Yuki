@@ -7,21 +7,24 @@ function confirmEmptyInput(player) {
     return;
   }
   function confirm({ target }) {
+    if (!(target instanceof HTMLTextAreaElement)) {
+      return;
+    }
+    const { _composing: composing, _known: known, _count: count } = target;
     if (
-      !(target instanceof HTMLTextAreaElement) ||
-      target._composing ||
+      composing ||
       target.value !== "" ||
-      target._known !== "" ||
-      !target._count ||
+      known !== "" ||
+      !count ||
       !target.closest('[data-testid="editor"]')
     ) {
       return;
     }
-    const view = player.viewOf(target);
-    if (view?._field === target) {
-      player.event(view._id, "onChangeText", {
+    const { _field: field, _id: id } = player.viewOf(target) ?? {};
+    if (field === target) {
+      player.event(id, "onChangeText", {
         text: "",
-        count: target._count,
+        count,
       });
     }
   }

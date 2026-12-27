@@ -239,8 +239,9 @@ export function sshConnectionNotes(host: SshHostView): string[] {
   }
   const out: string[] = [];
   if (now.status === "deploying" || now.status === "connecting") {
-    if (now.stage !== null) {
-      out.push(sshStageLine(now.stage, host.name)!);
+    const stage = sshStageLine(now.stage, host.name);
+    if (stage !== undefined) {
+      out.push(stage);
     }
     out.push(uiText("sshStageNote", { name: host.name }));
   }
@@ -344,11 +345,11 @@ export function parseSshTarget(raw: string): SshTarget | null {
     username = rest.slice(0, at).trim();
     rest = rest.slice(at + 1).trim();
   }
-  const match = rest.match(/^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/u);
+  const match = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/u.exec(rest);
   if (match === null) {
     return null;
   }
-  const host = match[1]!.replaceAll(/^\[|\]$/gu, "");
+  const host = match[1].replaceAll(/^\[|\]$/gu, "");
   const port = match[2] === undefined ? undefined : Number(match[2]);
   if (port !== undefined && !(port >= 1 && port <= 65_535)) {
     return null;

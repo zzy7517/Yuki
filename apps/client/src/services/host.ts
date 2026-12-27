@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import { reflow } from "../ui/motion";
 import type {
   AgentView,
@@ -14,7 +15,6 @@ import type {
   StateSectionNameOf,
   StateSectionPayloadOf,
   UpgradeCheckView,
-  UpgradeStatusView,
 } from "@yuki/client-contracts";
 import {
   type WireEvent,
@@ -304,6 +304,7 @@ function openSocket(
 
   let socket: WebSocketConnection | undefined;
   let closed = false;
+  const isClosed = (): boolean => closed;
   let writes: Promise<void> = Promise.resolve();
   function lost(): void {
     if (closed) {
@@ -323,7 +324,7 @@ function openSocket(
       events.open();
       for (;;) {
         const frame = await started.read();
-        if (closed || frame === null) {
+        if (isClosed() || frame === null) {
           break;
         }
         if (typeof frame === "string") {
@@ -387,12 +388,28 @@ export interface HostOptions {
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
 }
 
+/** Give the local preview a short head start. Connecting is independent of storage. */
+async function connectAfterPreview(
+  connection: Wire,
+  preview: ReturnType<typeof createChatCache>,
+): Promise<void> {
+  await Promise.race([
+    preview.load(),
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 60);
+    }),
+  ]);
+  connection.connect();
+}
+
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) {
     return false;
   }
   for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
+    if (a[i] !== b[i]) {
+      return false;
+    }
   }
   return true;
 }
@@ -516,6 +533,7 @@ export function createHost(options: HostOptions = {}) {
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
   const upgrades = createUpgradeWatch(recheckUpgrade, async (abortSignal) => {
+    const isAborted = (): boolean => abortSignal.aborted;
     const current = untracked(state);
     if (!wire || current.status !== "open") {
       return "unavailable";
@@ -527,16 +545,16 @@ export function createHost(options: HostOptions = {}) {
       return "unavailable";
     }
     try {
-      const reply = await call<{ status: UpgradeStatusView | null }>(
+      const reply = await call<unknown>(
         "upgrade",
         "status",
         {},
         { timeoutMs: AUTHED_GET_TIMEOUTS.probe },
       );
-      if (abortSignal.aborted) {
+      if (isAborted()) {
         return "unavailable";
       }
-      if (!reply || typeof reply !== "object") {
+      if (!isRecord(reply)) {
         return "unknown";
       }
       return { status: reply.status };
@@ -839,7 +857,7 @@ export function createHost(options: HostOptions = {}) {
         },
       },
       observer: {
-        incompatible: () => {
+        incompatible: (): void => {
           failures.set(1);
           upgrades.refresh();
           recheckUpgrade();
@@ -901,15 +919,7 @@ export function createHost(options: HostOptions = {}) {
     if (open) {
       connection.connect();
     } else {
-      // A slow or unavailable storage backend must never stall the connection.
-      void Promise.race([
-        preview.load(),
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 60);
-        }),
-      ]).then(() => {
-        connection.connect();
-      });
+      void connectAfterPreview(connection, preview);
     }
   }
 
@@ -1138,14 +1148,14 @@ export function createHost(options: HostOptions = {}) {
   ): Promise<CallResult<Given, Target, Action>>;
   async function call(
     target: string,
-    action: string,
+    chosenAction: string,
     args?: unknown,
-    options?: { timeoutMs?: number },
+    settings?: { timeoutMs?: number },
   ): Promise<unknown> {
     if (!wire) {
       throw new Error(uiText("connectHostFirst"));
     }
-    const result = await wire.call(target, action, args, options);
+    const result = await wire.call(target, chosenAction, args, settings);
     return result;
   }
 
@@ -1215,7 +1225,7 @@ export function createHost(options: HostOptions = {}) {
     // A failed rollback may prevent any future hello. Show its recovery
     // instructions as soon as the supervisor reports the failure.
     if (isUpgradeFailure(status) || connection.status === "incompatible") {
-      mac.checked(undefined);
+      mac.checked();
     }
     recheckPending =
       connection.status !== "open" || status?.state === "running";
@@ -1246,7 +1256,7 @@ export function createHost(options: HostOptions = {}) {
       }
     } catch (problem) {
       if (generation === checkGeneration) {
-        mac.checked(undefined);
+        mac.checked();
         throw problem;
       }
     } finally {
@@ -1261,7 +1271,7 @@ export function createHost(options: HostOptions = {}) {
   const conversations = (): ConversationSummary[] => {
     const live = section("conversations", "list") ?? cache?.list() ?? [];
     const archived = list("archivedConversations");
-    if (!archived.length) {
+    if (archived.length === 0) {
       return live;
     }
     // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
@@ -1367,7 +1377,7 @@ export function createHost(options: HostOptions = {}) {
     /** Display info for active or soft-deleted agents, for historical timelines, tasks, and usage. */
     agentDisplay: (id: string | null | undefined) => {
       if (id === undefined || id === null || id === "") {
-        return undefined;
+        return;
       }
       return api.agent(id) ?? api.deletedAgent(id);
     },
@@ -1380,7 +1390,7 @@ export function createHost(options: HostOptions = {}) {
     /** Display info for active or soft-deleted projects, for historical tasks, chats, and messages. */
     projectDisplay: (id: string | null | undefined) => {
       if (id === undefined || id === null || id === "") {
-        return undefined;
+        return;
       }
       return (
         api.projects().find((project) => project.id === id) ??

@@ -69,7 +69,7 @@ export function useLoadState(options: {
     if (
       options.op !== undefined &&
       options.op !== "" &&
-      ops().length &&
+      ops().length > 0 &&
       !host.can(options.op)
     ) {
       return "unsupported";
@@ -123,7 +123,9 @@ export function useLoadState(options: {
     });
     if (waiting) {
       timer = setTimeout(() => {
-        untracked(() => late.set(true));
+        untracked(() => {
+          late.set(true);
+        });
       }, LOAD_PATIENCE_MS);
     }
   });
