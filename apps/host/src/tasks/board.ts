@@ -44,11 +44,14 @@ import type { Store } from "../store";
 import { Refusal } from "../wire";
 import {
   artifactData,
+  commentEntry,
+  commentForExecutor,
+  executorOf,
   deriveTaskNextAction,
   statusData,
   statusEntry,
 } from "@yuki/client-contracts";
-import { branchOf, taskNumberIn } from "@yuki/reposcan";
+import { taskNumberIn } from "@yuki/reposcan";
 import { resolveAssignee } from "./assignee";
 import { baseTaskNumber, taskTitle } from "./creation";
 import {
@@ -80,6 +83,7 @@ export interface NewTaskInput {
   bugReview?: import("@yuki/client-contracts").TaskBugReviewSpec | undefined;
   review?: import("./worker-runtime").ReviewAssignment | undefined;
   title: string;
+  branchSlug?: string | undefined;
   description?: string | undefined;
   /** Who executes it: an agent's name or id. */
   assignee: string;
@@ -146,6 +150,8 @@ export interface TaskRuns {
 interface BoardChange {
   taskId: string;
   kind: "created" | "changed" | "removed";
+  /** Only the task receiving this new user message, never a related task. */
+  executorComment?: boolean;
 }
 
 /** The fields of a task as a caller sends them; anything that came off the wire is a `string`. */
@@ -465,19 +471,31 @@ export class TaskBoard {
   baseFor(
     task: TaskRecord,
     directoryId: string | null = task.workspaces[0]?.directoryId ?? null,
-  ): { base: string | null; why?: string } {
-    // A base that names a task (`#N`, kept as that task's default branch name) is the branch that
-    // task's worktree is on now: it may have taken another of its names since the base was written.
+  ): { base: string | null; why?: string; baseTaskNumber?: number } {
     if (
       directoryId !== null &&
-      directoryId === task.workspaces[0]?.directoryId &&
-      task.baseBranch !== null
-    )
-      return { base: this.#branchNow(task.baseBranch) };
+      directoryId === task.workspaces[0]?.directoryId
+    ) {
+      if (task.baseTaskNumber !== undefined) {
+        return { base: task.baseBranch, baseTaskNumber: task.baseTaskNumber };
+      }
+      if (task.baseBranch !== null) {
+        // Legacy records stored a task reference as its old default branch.
+        const number = taskNumberIn(task.baseBranch);
+        if (number === undefined) {
+          return { base: task.baseBranch };
+        }
+        const upstream = this.find(`#${number}`);
+        const branch =
+          upstream && branchKnown(graphTaskOf(upstream), directoryId);
+        return { base: branch ?? task.baseBranch, baseTaskNumber: number };
+      }
+    }
     const derived = this.graph().derivedBase(task.id, directoryId);
     if (derived.kind !== "branch") return { base: null };
     return {
       base: derived.branch,
+      baseTaskNumber: derived.task.number,
       why: `it starts at ${derived.branch}, the branch of ${nameOf(derived.task)}, the one task it depends on, which is not done`,
     };
   }
@@ -798,6 +816,7 @@ export class TaskBoard {
       return {
         title,
         description,
+        branchSlug: entry.branchSlug,
         assigneeAgent,
         review: entry.review,
         modelOverride,
@@ -829,6 +848,7 @@ export class TaskBoard {
       const rows = planned.map((entry) =>
         this.#deps.tasks.create({
           title: entry.title,
+          branchSlug: entry.branchSlug,
           description: entry.description,
           status,
           assigneeAgent: entry.assigneeAgent,
@@ -1153,27 +1173,33 @@ export class TaskBoard {
     write: () => MessageRecord,
   ): MessageRecord {
     const before = this.#existing(id);
-    let message!: MessageRecord;
     let resumed = false;
-    this.#commit(id, "changed", () => {
-      message = write();
+    const message = this.#write(() => {
+      const written = write();
       this.#deps.tasks.record(id, "comment", actor, {
-        messageId: message.id,
+        messageId: written.id,
         // A restore may finish after the user has archived the task.
         keepArchived:
           actor.kind === "system" &&
-          message.data.code === "bug_review_write_reverted",
+          written.data.code === "bug_review_write_reverted",
       });
       if (
         actor.kind === "user" &&
         before.status === "later" &&
-        message.data.delivery !== "record" &&
+        written.data.delivery !== "record" &&
         !this.isPlan(id)
       ) {
         this.#deps.tasks.update(id, { status: "in_progress" }, actor);
         resumed = true;
       }
+      return written;
     });
+    this.#tellOf(
+      id,
+      "changed",
+      actor.kind === "user" &&
+        commentForExecutor(commentEntry(message.data), executorOf(before)),
+    );
     if (resumed) this.#graphChanged();
     return message;
   }
@@ -1334,8 +1360,16 @@ export class TaskBoard {
     path: string,
     branch: string,
     baseSync?: TaskBaseSyncView,
+    allocated = false,
   ): void {
-    this.#deps.tasks.setWorktree(id, directoryId, path, branch, baseSync);
+    this.#deps.tasks.setWorktree(
+      id,
+      directoryId,
+      path,
+      branch,
+      baseSync,
+      allocated,
+    );
     this.#commit(id, "changed", () => undefined);
   }
 
@@ -1545,28 +1579,21 @@ export class TaskBoard {
     );
   }
 
-  /** A base that is a task's default branch name: that task's branch when its worktree was made on another of its names. */
-  #branchNow(base: string): string {
-    const number = taskNumberIn(base);
-    const named = number === undefined ? undefined : this.find(String(number));
-    if (number === undefined || named === undefined) return base;
-    return branchKnown({ number, branch: named.worktreeBranch });
-  }
-
   /**
-   * A base a task names, resolved: `#N` is that task's branch (`yuki/task-<N>`, or the name
-   * its worktree took when that one was another task's), so one task can build on another. A
+   * Preserve an explicit task reference as a number until the upstream checkout is known. A
    * branch or commit is kept as written. An empty base is none at all (null), so where the
    * worktree starts is derived, as for a task that names none. One git would take for an option
    * of its own is refused.
    */
-  #baseOf(base: string, targetProjectId: string): string | null {
+  #baseOf(base: string, targetProjectId: string): string | number | null {
     const trimmed = base.trim();
     if (trimmed === "") return null;
     const number = baseTaskNumber(trimmed, targetProjectId, (ref) =>
       this.find(ref),
     );
-    if (number !== undefined) return this.#branchNow(branchOf(number));
+    if (number !== undefined) {
+      return number;
+    }
     if (trimmed.startsWith("-"))
       throw new Error(
         "a base is a branch, a commit or a task's number (#N), not an option of git",
@@ -1843,8 +1870,12 @@ export class TaskBoard {
    * another is compared before anything is sent, so an announcement that changes nothing is not
    * a frame.
    */
-  #tellOf(id: string, kind: BoardChange["kind"]): void {
-    this.#announce(id, kind);
+  #tellOf(
+    id: string,
+    kind: BoardChange["kind"],
+    executorComment = false,
+  ): void {
+    this.#announce(id, kind, executorComment);
     this.#tellReadersOf(id);
   }
 
@@ -1875,8 +1906,16 @@ export class TaskBoard {
   }
 
   /** The news of a change: now, or when the write going on around it is in. */
-  #announce(taskId: string, kind: BoardChange["kind"]): void {
-    const change = { taskId, kind };
+  #announce(
+    taskId: string,
+    kind: BoardChange["kind"],
+    executorComment = false,
+  ): void {
+    const change = {
+      taskId,
+      kind,
+      ...(executorComment ? { executorComment } : {}),
+    };
     if (this.#writing > 0) this.#news.push(change);
     else this.#tell(change);
   }
@@ -1891,19 +1930,16 @@ export class TaskBoard {
       descriptionAttachments,
       projectId,
       workspaceMode,
-      baseBranch,
       worktreePath,
       worktreeBranch,
       workspaces,
       originConversationId,
     } = task;
     const graph = this.graph();
-    // Each project's base is worked out as a run of it would find it; the first one's is what the
-    // task was given, as its own `workspace` has always said.
-    const baseIn = (at: string): TaskBaseBranch =>
-      at === workspaces[0]?.directoryId && baseBranch !== null
-        ? baseBranch
-        : this.baseFor(task, at).base;
+    const baseIn = (at?: string): TaskBaseBranch => {
+      const { base, baseTaskNumber: upstream } = this.baseFor(task, at);
+      return base ?? (upstream === undefined ? null : `#${upstream}`);
+    };
     const executionConversationId = this.#deps.chats.id(task.id);
     const first = workspaces[0];
     return {
@@ -1917,7 +1953,7 @@ export class TaskBoard {
       originConversationId,
       workspace: {
         mode: workspaceMode,
-        base: baseBranch ?? this.baseFor(task).base,
+        base: baseIn(),
         ...(first?.baseRef !== undefined ? { baseRef: first.baseRef } : {}),
         ...(first?.baseCommit !== undefined
           ? { baseCommit: first.baseCommit }

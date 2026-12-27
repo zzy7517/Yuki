@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { test as asyncTest } from "./async-test";
 
 for (const width of [1440, 834, 390]) {
   test(`edit and confirm opens the draft without creating a task at ${width}px`, async () => {
@@ -304,6 +305,7 @@ test("a cross-project draft shows its target project, filters executors to that 
   expect(app.texts()).toContain("GPU Repo");
   await app.press("label:Edit and confirm");
   await app.waitFor("label:Executor >> text:Bo");
+  expect(app.shows("label:Branch name")).toBe(false);
   expect(app.texts()).toContain("Project");
   expect(app.texts()).toContain("GPU Repo");
   // Only Bo runs on the target project’s machine.
@@ -319,6 +321,26 @@ test("a cross-project draft shows its target project, filters executors to that 
     .find((text) => text.startsWith("tasks.confirmDraft"))!;
   expect(sent).toContain('"projectId":"gpu-repo"');
   expect(sent).toContain('"assignee":"Bo"');
+  expect(sent).not.toContain("branchSlug");
+});
+
+asyncTest("a Git draft allows clearing the suggested branch", async () => {
+  const app = await open("./fixtures/draft-conversation.tsx", {
+    urlScheme: "yuki://fixture/inherit-machine",
+    locale: "en-US",
+  });
+  await app.press("label:Edit and confirm");
+  const field = "label:Branch name";
+  await app.waitFor(field);
+  expect(app.value(field)).toBe("train-model");
+  await app.clear(field);
+  await app.type(field, "private/path");
+  await app.type("label:Title", " (edited)");
+  await app.waitFor("text:Use 2 to 5 lowercase words joined by hyphens");
+  await app.clear(field);
+  await app.press("label:Confirm and start");
+  await app.waitFor("text:Calls: 1");
+  expect(app.texts().join("\n")).toContain('"branchSlug":""');
 });
 
 test("a same-project Git draft inherits the parent machine even in a chat on another machine", async () => {

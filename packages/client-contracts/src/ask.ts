@@ -103,7 +103,7 @@ export function parseChatAnswer(value: unknown): ChatAnswer | undefined {
     };
   }
   if (value.kind !== "answered" || !isRecord(value.answers)) return undefined;
-  const answers: Record<string, { selected?: string[]; text?: string }> = {};
+  const answers = new Map<string, { selected?: string[]; text?: string }>();
   for (const [id, given] of Object.entries(value.answers)) {
     if (!isRecord(given)) return undefined;
     const selected = given.selected;
@@ -115,10 +115,10 @@ export function parseChatAnswer(value: unknown): ChatAnswer | undefined {
     )
       return undefined;
     if (text !== undefined && typeof text !== "string") return undefined;
-    answers[id] = {
+    answers.set(id, {
       ...(selected === undefined ? {} : { selected: selected as string[] }),
       ...(text === undefined ? {} : { text }),
-    };
+    });
   }
-  return { kind: "answered", answers };
+  return { kind: "answered", answers: Object.fromEntries(answers) };
 }

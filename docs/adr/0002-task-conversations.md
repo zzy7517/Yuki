@@ -48,7 +48,7 @@
 
 新消息和从草稿恢复的消息共用排队规则。发送失败后重试沿用原消息 ID 和附件，丢弃时只释放其他草稿及待发消息未引用的附件。
 
-[提问分流](../../apps/client/src/pages/chat/question-row.ts) 按问题 ID 去重。有回复 ID 的原生问题在回复内作答，滚出可视区时由提示条定位。没有回复 ID 的跨轮问题按任务运行的 Session 匹配，显示在输入框上方。两类问题[共用卡片和提交保护](../../apps/client/src/pages/chat/question-card.tsx)，分别通过 `conversations.answerAsk` 和 `inbox.answer` 回答。
+[提问分流](../../apps/client/src/pages/chat/question-row.ts) 按问题 ID 去重。有回复 ID 的原生问题在回复内作答，滚出可视区时由提示条定位。跨轮问题按主机给出的 `taskId` 在执行任务输入框上方展示，来源聊天可直接跳到对应任务，无需订阅候选任务。旧主机缺少任务 ID 时，仍按运行的 Session 匹配，包含已结束运行、等待回答的阻塞任务。两类问题[共用卡片和提交保护](../../apps/client/src/pages/chat/question-card.tsx)，分别通过 `conversations.answerAsk` 和 `inbox.answer` 回答。
 
 ## 职责与取舍
 

@@ -81,6 +81,7 @@ import {
 import type { Sessions, TaskToolServer } from "../sessions";
 import type { LocalDaemon } from "../local-daemon";
 import type { Settings } from "../settings";
+import { branchPrefix } from "./branch-name";
 import type { SshHosts } from "../ssh/hosts";
 import type { Store } from "../store";
 import type { PriceCatalog } from "../usage/pricing";
@@ -535,8 +536,7 @@ export class Tasks {
       settled: () => this.#runner.pump(),
       hasChildren: (taskId) => tasks.hasChildren(taskId),
       letGo: (taskId) => deps.sessions.letGoTask(taskId),
-      clearWorktree: (taskId, directoryId) =>
-        tasks.clearWorktree(taskId, directoryId),
+      clearWorktree: (...args): boolean => tasks.clearWorktree(...args),
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
@@ -612,6 +612,7 @@ export class Tasks {
         ? undefined
         : attachSshBrowserNodes(deps.ssh, this.#browsers);
     this.#runner = new TaskRunner({
+      branchPrefix: (): string => branchPrefix(deps.settings),
       reviews: this.#reviews,
       store: deps.store,
       dataDir: deps.dataDir,

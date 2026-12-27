@@ -6,10 +6,11 @@ import {
 } from "./question-card";
 import type {
   CaptainOperationView,
+  ChatAsk,
   InboxResponse,
   InteractionView,
 } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
+import { effect, type JSX, signal, View } from "nsh";
 import {
   Button,
   Caption,
@@ -23,18 +24,51 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { StatusDot } from "../../components/status-dot";
 import { control, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
-import { Descriptions, Disclosure, Selectable } from "../../ui";
+import { Descriptions, Disclosure, Selectable, StatusDot } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
+import { AskCard } from "./ask";
 
 /** Height of the proposal header. */
 const cardHeaderHeight = 32;
 
 /** The strip above the transcript naming a question waiting off screen. */
 export const pendingStripHeight = 32;
+
+/** All durable question surfaces use the same connection and acknowledgement rules. */
+function createInboxAnswer(item: () => InteractionView): {
+  busy: () => boolean;
+  key: () => string;
+  unavailable: () => boolean;
+  answer: (response: InboxResponse, key: string) => Promise<boolean>;
+} {
+  const host = useHost();
+  const submission = questionSubmission(() => item().id);
+  const unavailable = (): boolean =>
+    host.state().status !== "open" ||
+    !host.can("inbox.answer") ||
+    item().status !== "pending";
+  async function answer(
+    response: InboxResponse,
+    key: string,
+  ): Promise<boolean> {
+    if (submission.busy() || unavailable()) {
+      return false;
+    }
+    const id = item().id;
+    const accepted = await submission.submit(key, async () => {
+      const result = await host.call("inbox", "answer", { id, response });
+      if (!result.answered) {
+        throw new Error(uiText("needsChanged"));
+      }
+      return item().id === id;
+    });
+    return accepted === true;
+  }
+  return { busy: submission.busy, key: submission.key, unavailable, answer };
+}
 
 export function QuestionForm(props: {
   item: InteractionView;
@@ -48,27 +82,18 @@ export function QuestionForm(props: {
   const c = colors();
   const selected = signal<string[]>([]);
   const reply = signal("");
-  /** Which answer is on its way: skipping, or the answer. */
-  const { key: busy, submit: submitAnswer } = questionSubmission(
-    () => props.item.id,
-  );
+  const {
+    key: busy,
+    unavailable,
+    answer: sendAnswer,
+  } = createInboxAnswer(() => props.item);
   const conversation = () => host.conversation(props.item.conversationId);
-  const offline = (): boolean => !props.sheet && host.state().status !== "open";
   async function answer(response: InboxResponse) {
-    if (busy() || offline()) return;
-    const result = await submitAnswer(
-      response.kind === "none" ? "skip" : "answer",
-      async () => {
-        const result = await host.call("inbox", "answer", {
-          id: props.item.id,
-          response,
-        });
-        if (!props.sheet && !result.answered)
-          throw new Error(uiText("needsChanged"));
-        return result;
-      },
-    );
-    if (result) props.onDone?.();
+    if (
+      await sendAnswer(response, response.kind === "none" ? "skip" : "answer")
+    ) {
+      props.onDone?.();
+    }
   }
   function toggle(option: string) {
     selected.update((items) =>
@@ -136,6 +161,7 @@ export function QuestionForm(props: {
                 selected={selected().includes(option())}
                 tone={selected().includes(option()) ? "primary" : "plain"}
                 end={selected().includes(option()) ? "check" : undefined}
+                disabled={busy() !== "" || unavailable()}
                 size={control.touch}
                 style={{
                   width: "100%",
@@ -149,7 +175,7 @@ export function QuestionForm(props: {
                 showHint
                 label={option()}
                 selected={selected().includes(option())}
-                disabled={!!busy() || offline()}
+                disabled={busy() !== "" || unavailable()}
                 onPress={() => toggle(option())}
               />
             )
@@ -227,7 +253,7 @@ export function QuestionForm(props: {
           <Button
             label={uiText("skip")}
             size={props.sheet ? control.touch : undefined}
-            disabled={busy() === "answer"}
+            disabled={unavailable() || busy() === "answer"}
             busy={busy() === "skip"}
             onPress={() => void answer({ kind: "none" })}
           />
@@ -238,7 +264,7 @@ export function QuestionForm(props: {
           size={props.sheet ? control.touch : undefined}
           labelWeight={props.sheet ? weight.strong : undefined}
           style={props.sheet ? { paddingHorizontal: space[16] } : undefined}
-          disabled={offline() || !!busy() || empty()}
+          disabled={unavailable() || busy() !== "" || empty()}
           busy={busy() === "answer"}
           onPress={() => void submit()}
         />
@@ -486,12 +512,86 @@ export function Question(props: {
   sheet?: boolean;
   keys?: boolean;
 }) {
+  const host = useHost();
+  const native = ():
+    | { ask: ChatAsk; conversationId: string; replyId: string }
+    | undefined => {
+    const { ask, conversationId, replyId } = props.item;
+    return ask !== undefined &&
+      conversationId !== null &&
+      conversationId !== "" &&
+      replyId !== null &&
+      replyId !== ""
+      ? { ask, conversationId, replyId }
+      : undefined;
+  };
+  // Key by request so a follow-up on the same reply starts with empty controls.
+  function NativeAnswer(): JSX.Element {
+    return (
+      <If when={native()} else={<Label>{props.item.prompt}</Label>}>
+        {(current) => (
+          <Each
+            of={[current()]}
+            key={(request) =>
+              JSON.stringify([request.replyId, request.ask.requestId])
+            }
+          >
+            {(request) => (
+              <AskCard
+                inline={props.sheet}
+                keys={props.keys}
+                ask={request().ask}
+                conversationId={request().conversationId}
+                messageId={request().replyId}
+                agentId={props.item.agentId}
+                onDone={props.onDone}
+              />
+            )}
+          </Each>
+        )}
+      </If>
+    );
+  }
   return (
     <If
-      when={props.sheet}
-      else={<QuestionCard item={props.item} keys={props.keys} />}
+      when={props.item.ask}
+      else={
+        <If
+          when={host.can("inbox.answer")}
+          else={<Label>{props.item.prompt}</Label>}
+        >
+          <If
+            when={props.sheet}
+            else={<QuestionCard item={props.item} keys={props.keys} />}
+          >
+            <QuestionForm {...props} />
+          </If>
+        </If>
+      }
     >
-      <QuestionForm {...props} />
+      <If when={props.sheet} else={<NativeAnswer />}>
+        <SmoothScroll style={grow} scrollbar={false}>
+          <View style={{ padding: space[16], gap: space[12] }}>
+            <NativeAnswer />
+            <If when={props.onConversation}>
+              <Button
+                label={uiText("openConversation")}
+                tone="ghost"
+                size={control.touch}
+                onPress={() => props.onConversation?.()}
+              />
+            </If>
+            <If when={props.onSource}>
+              <Button
+                label={uiText("jumpToSource")}
+                tone="ghost"
+                size={control.touch}
+                onPress={() => props.onSource?.()}
+              />
+            </If>
+          </View>
+        </SmoothScroll>
+      </If>
     </If>
   );
 }
@@ -504,8 +604,9 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
   const {
     busy,
     key: busyKey,
-    submit,
-  } = questionSubmission(() => props.item.id);
+    unavailable,
+    answer,
+  } = createInboxAnswer(() => props.item);
   const freeform = () => !props.item.options.length;
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
   const keyed = () =>
@@ -524,7 +625,7 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
   effect(() => {
     if (!keyed()) return;
     return bindCardKeys({
-      enabled: () => !busy(),
+      enabled: () => !unavailable() && !busy(),
       enter: send,
       escape: () => void answer({ kind: "none" }, "none"),
       digit: (digit) => {
@@ -533,12 +634,6 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
       },
     });
   });
-  async function answer(response: InboxResponse, key: string) {
-    if (busy()) return;
-    await submit(key, () =>
-      host.call("inbox", "answer", { id: props.item.id, response }),
-    );
-  }
   function choose(option: string) {
     // One choice answers at once; several are sent together.
     if (!props.item.multi) {
@@ -606,7 +701,9 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
             <Choice
               label={option()}
               selected={selected().includes(option())}
-              disabled={busy() && busyKey() !== `opt:${option()}`}
+              disabled={
+                unavailable() || (busy() && busyKey() !== `opt:${option()}`)
+              }
               busy={busyKey() === `opt:${option()}`}
               onPress={() => choose(option())}
             />
@@ -616,6 +713,7 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
           <Choice
             label={uiText("send")}
             disabled={
+              unavailable() ||
               (busy() && busyKey() !== "send") ||
               (freeform() ? !reply().trim() : !selected().length)
             }
@@ -626,7 +724,7 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
         <Choice
           label={uiText("giveUp")}
           quiet
-          disabled={busy() && busyKey() !== "none"}
+          disabled={unavailable() || (busy() && busyKey() !== "none")}
           busy={busyKey() === "none"}
           onPress={() => void answer({ kind: "none" }, "none")}
         />

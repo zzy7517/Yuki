@@ -79,6 +79,7 @@ function Fixture() {
   if (scenario === "yuki://fixture/cross-project" || inherited)
     sample.data = {
       title: "Train model",
+      branchSlug: "train-model",
       description: "## Scope\n\nRun training on GPU.",
       assignee: "Bo",
       ...(inherited ? { parentId: "parent" } : { projectId: "gpu-repo" }),
@@ -107,6 +108,7 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
+            ...(inherited ? { settings: { branchPrefix: "yuki" } } : {}),
             list: inherited
               ? [
                   {
@@ -170,6 +172,7 @@ function Fixture() {
                 id: "gpu-repo",
                 name: "GPU Repo",
                 kind: "project",
+                git: true,
                 mode: inherited ? "git" : "local",
                 machineId: inherited ? null : "far",
               },

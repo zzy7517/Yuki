@@ -17,6 +17,9 @@ export {
 export {
   branchNames,
   branchOf,
+  isTaskBranchName,
+  isValidTaskBranchName,
+  matchesTaskBranchAllocation,
   parseLegacyWorktreeDir,
   parseWorktreeDir,
   projectMark,

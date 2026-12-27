@@ -4,6 +4,7 @@ export {
   hasLayer,
   isBrokenMount,
   isBrokenMountError,
+  layerDependency,
   layerfsSessionEnv,
   layerPaths,
   LayerRecoveryError,

@@ -3,7 +3,7 @@ import type {
   ChatAsk,
   ChatAskQuestion,
 } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
+import { effect, type JSX, signal, View } from "nsh";
 import {
   Field,
   Label,
@@ -21,25 +21,46 @@ import {
   answerWidth,
   questionSubmission,
 } from "./question-card";
-import { bindCardKeys, CardKeys } from "./card-keys";
+import { bindCardKeys, CardKeys as useCardKeys } from "./card-keys";
 
 /**
  * A question the runtime asked in a conversation (`data.ask`). The answer is
  * `Session.answerQuestion`: the turn is still the runtime's, and it goes on
  * from here.
  */
-export function AskCard(props: {
+interface AskCardProps {
   ask: ChatAsk;
   inline?: boolean;
+  /** The docked panel owns shortcuts while it is open. */
+  keys?: boolean;
   conversationId: string;
   messageId: string;
   agentId: string | null;
   onDone?: () => void;
-}) {
+}
+
+export function AskCard(props: AskCardProps): JSX.Element {
+  const host = useHost();
+  return (
+    <If
+      when={host.can("conversations.answerAsk")}
+      else={
+        <Each of={props.ask.questions}>
+          {(question) => <Label>{question().question}</Label>}
+        </Each>
+      }
+    >
+      <AnswerCard {...props} />
+    </If>
+  );
+}
+
+function AnswerCard(props: AskCardProps): JSX.Element {
   const host = useHost();
   const type = textFaces();
-  const picked = signal<Record<string, string[]>>({});
-  const texts = signal<Record<string, string>>({});
+  // A runtime may use the question text itself as an ID.
+  const picked = signal(new Map<string, string[]>());
+  const texts = signal(new Map<string, string>());
   const cardId = (): string =>
     host
       .pending()
@@ -48,10 +69,10 @@ export function AskCard(props: {
           q.replyId === props.messageId && q.questionId === props.ask.requestId,
       )?.id ?? `ask:${props.messageId}`;
   const keyed = (): boolean =>
-    !props.inline && CardKeys()({ kind: "question", id: cardId() });
+    props.inline !== true &&
+    (props.keys ?? useCardKeys()({ kind: "question", id: cardId() }));
   const { busy: submitting, submit } = questionSubmission(cardId);
-  const busy = (): boolean =>
-    submitting() || (Boolean(props.inline) && host.state().status !== "open");
+  const busy = (): boolean => submitting() || host.state().status !== "open";
   const instant = () => {
     const question = props.ask.questions[0];
     return (
@@ -65,10 +86,10 @@ export function AskCard(props: {
   const ready = () =>
     props.ask.questions.every((question) => answered(question));
   function selected(id: string): string[] {
-    return picked()[id] ?? [];
+    return picked().get(id) ?? [];
   }
   function written(id: string): string {
-    return texts()[id] ?? "";
+    return texts().get(id) ?? "";
   }
   function answered(question: ChatAskQuestion): boolean {
     const choice = selected(question.id);
@@ -79,15 +100,19 @@ export function AskCard(props: {
     return text !== "";
   }
   function answer(): ChatAnswer {
-    const answers: Record<string, { selected?: string[]; text?: string }> = {};
-    for (const question of props.ask.questions) {
-      const choice = selected(question.id);
-      const text = written(question.id).trim();
-      answers[question.id] = {
-        ...(choice.length === 0 ? {} : { selected: choice }),
-        ...(text === "" ? {} : { text }),
-      };
-    }
+    const answers = Object.fromEntries(
+      props.ask.questions.map((question) => {
+        const choice = selected(question.id);
+        const text = written(question.id).trim();
+        return [
+          question.id,
+          {
+            ...(choice.length === 0 ? {} : { selected: choice }),
+            ...(text === "" ? {} : { text }),
+          },
+        ] as const;
+      }),
+    );
     return { kind: "answered", answers };
   }
   async function send(given: ChatAnswer) {
@@ -99,8 +124,9 @@ export function AskCard(props: {
         requestId: props.ask.requestId,
         answer: given,
       });
-      if (props.inline && !result.answered)
+      if (!result.answered) {
         throw new Error(uiText("needsChanged"));
+      }
       return true;
     });
     if (ok) props.onDone?.();
@@ -115,13 +141,13 @@ export function AskCard(props: {
       return;
     }
     picked.update((current) => {
-      const had = current[question.id] ?? [];
+      const had = current.get(question.id) ?? [];
       const next = question.multiSelect
         ? had.includes(label)
           ? had.filter((one) => one !== label)
           : [...had, label]
         : [label];
-      return { ...current, [question.id]: next };
+      return new Map(current).set(question.id, next);
     });
   }
   effect(() => {
@@ -181,7 +207,7 @@ export function AskCard(props: {
                   <Choice
                     label={option().label}
                     hint={option().description}
-                    showHint={props.inline}
+                    showHint={props.inline === true || props.keys !== undefined}
                     selected={selected(question().id).includes(option().label)}
                     disabled={busy()}
                     onPress={() => choose(question(), option().label)}
@@ -198,12 +224,11 @@ export function AskCard(props: {
                 label={uiText("yourAnswer")}
                 value={written(question().id)}
                 masked={question().secret}
-                onChange={(text) =>
-                  texts.update((current) => ({
-                    ...current,
-                    [question().id]: text,
-                  }))
-                }
+                onChange={(text) => {
+                  texts.update((current) =>
+                    new Map(current).set(question().id, text),
+                  );
+                }}
                 onSubmit={() => {
                   if (ready()) void send(answer());
                 }}

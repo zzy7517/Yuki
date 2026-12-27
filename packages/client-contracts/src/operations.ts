@@ -672,6 +672,8 @@ export type BrowserOperationCall<
 export interface NewTaskInput {
   bugReview?: TaskBugReviewSpec;
   title: string;
+  /** Public branch suggestion without the host's prefix. */
+  branchSlug?: string;
   description?: string;
   /** Who does it: an agent's id, or its name as the user typed it. */
   assignee: string;

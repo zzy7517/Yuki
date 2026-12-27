@@ -109,6 +109,95 @@ afterEach(() => {
 });
 
 it.skipIf(process.platform === "win32")(
+  "isolates same-number LayerFS tasks and reopens a saved alternate after the primary is gone",
+  async () => {
+    const shared = {
+      projectPath: project(),
+      root: root(),
+      number: 1,
+      branchName: "yuki/fix-cache",
+    };
+    const first = await prepareWorktree(runner, {
+      ...shared,
+      projectId: "alpha",
+    });
+    const another = { ...shared, projectId: "bravo" };
+    const second = await prepareWorktree(runner, another);
+    expect(second.path).toBe(join(root(), "task-1-bravo"));
+    expect(second.layerfs).toBe(true);
+    expect(
+      await prepareWorktree(runner, {
+        ...another,
+        place: second.path,
+        known: second.branch,
+      }),
+    ).toMatchObject({
+      path: second.path,
+      layerfs: true,
+      created: false,
+    });
+    await expect(prepareWorktree(runner, another)).rejects.toThrow(
+      "another checkout",
+    );
+    writeFileSync(join(second.path, "f"), "bravo");
+    git(second.path, "commit", "-qam", "Only on bravo");
+    expect(await take(second.path)).toMatchObject({ result: "removed" });
+    expect(
+      await takeAwayWorktree(runner, {
+        path: first.path,
+        projectPath: project(),
+        branch: first.branch,
+        deleteBranch: true,
+      }),
+    ).toMatchObject({ result: "removed", branch: "deleted" });
+    const reopened = await prepareWorktree(runner, {
+      ...another,
+      known: second.branch,
+    });
+    expect(reopened.path).toBe(second.path);
+    expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("bravo");
+  },
+  30_000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "keeps reserved semantic branches unique and seeds from an unmounted upstream by task identity",
+  async () => {
+    const shared = {
+      projectPath: project(),
+      root: root(),
+      projectId: "alpha",
+      branchName: "yuki/add-cache",
+    };
+    const first = await prepareWorktree(runner, { ...shared, number: 1 });
+    git(first.path, "tag", first.branch);
+    writeFileSync(join(first.path, "f"), "changed");
+    git(first.path, "commit", "-qam", "upstream");
+    const tip = git(first.path, "rev-parse", "HEAD");
+    expect(await take(first.path)).toMatchObject({ result: "removed" });
+    const child = await prepareWorktree(runner, {
+      ...shared,
+      number: 2,
+      reservedBranches: [first.branch],
+      base: first.branch,
+      baseTaskNumber: 1,
+    });
+    expect(child.branch).toBe("yuki/add-cache-2");
+    expect(child.baseGone).toBeUndefined();
+    expect(git(child.path, "rev-parse", "HEAD")).toBe(tip);
+    const reopened = await prepareWorktree(runner, {
+      ...shared,
+      number: 1,
+      known: first.branch,
+      place: null,
+    });
+    expect(reopened.path).toBe(first.path);
+    expect(git(reopened.path, "rev-parse", "HEAD")).toBe(tip);
+  },
+  30_000,
+);
+
+it.skipIf(process.platform === "win32")(
   "forks independent repositories from a clean SHA and resumes a saved branch",
   async () => {
     const [a, b] = await Promise.all([make(1), make(2)]);
@@ -569,6 +658,12 @@ it.skipIf(process.platform === "win32")(
     expect(git(first.path, "rev-parse", "HEAD")).toBe(tip);
     expect(git(first.path, "status", "--porcelain")).toBe("");
     git(project(), "fetch", first.path, "HEAD:refs/heads/landed");
+    git(project(), "tag", "main", "landed");
+    expect(await takeAwayWorktree(runner, { ...input, base: "main" })).toEqual({
+      result: "removed",
+      branch: "kept",
+    });
+    await make(1);
     expect(
       await takeAwayWorktree(runner, { ...input, base: "landed" }),
     ).toEqual({ result: "removed", branch: "deleted" });

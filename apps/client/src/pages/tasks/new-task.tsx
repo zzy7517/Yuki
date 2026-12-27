@@ -1,4 +1,5 @@
 import { BugReviewPicker } from "./bug-review-picker";
+import { BranchNameField, createBranchName, gitTarget } from "./branch-name";
 import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
@@ -18,6 +19,7 @@ import {
   Label,
   Modal,
   row,
+  SmoothScroll,
   textFaces,
   textStyle,
 } from "../../components";
@@ -122,6 +124,14 @@ export function NewTask(props: {
     return found && found.kind !== "agent_home" ? found : undefined;
   };
   const isGitProject = () => activeProject()?.mode === "git";
+  const branch = createBranchName(
+    () =>
+      host.can("tasks.create") &&
+      gitTarget(
+        activeProject(),
+        selectedParent()?.directoryIds ?? directories.ids(),
+      ),
+  );
   const boundMachinesOfActive = () =>
     new Set((activeProject()?.checkouts ?? []).map((one) => one.machineId));
   const projectMachineId = () => {
@@ -227,6 +237,7 @@ export function NewTask(props: {
     (!free() || !!parent() || !!shownProjectId()) &&
     !!title().trim() &&
     !!executor() &&
+    branch.valid() &&
     !busy() &&
     !description.tooLong();
   function selectConversation(id: string) {
@@ -256,6 +267,7 @@ export function NewTask(props: {
   }
   async function save() {
     titleField.reveal();
+    branch.reveal();
     if (!ready()) return;
     busy.set(true);
     const text = description.read();
@@ -275,6 +287,7 @@ export function NewTask(props: {
         tasks: [
           {
             title: title().trim(),
+            ...branch.args(),
             description: text,
             assignee: executor(),
             ...(review() && host.can("tasks.skipBugReview")
@@ -318,8 +331,9 @@ export function NewTask(props: {
       compact={!props.phone}
       onClose={props.onClose}
     >
-      <View
-        style={
+      <SmoothScroll
+        style={{ flexShrink: 1 }}
+        contentStyle={
           props.phone
             ? { padding: space[16], gap: space[12] }
             : { paddingTop: space[16], gap: space[12] }
@@ -350,6 +364,7 @@ export function NewTask(props: {
               phone={props.phone}
             />
           </FormField>
+          <BranchNameField branch={branch} />
         </View>
         <View style={{ gap: space[8], flexShrink: 0 }}>
           <NewTaskRow label={uiText("newTaskStart")}>
@@ -649,7 +664,7 @@ export function NewTask(props: {
             onPress={() => void save()}
           />
         </View>
-      </View>
+      </SmoothScroll>
     </Modal>
   );
 }

@@ -30,7 +30,7 @@ import {
   lockfileKeyFrom,
   prepareDeps,
 } from "../deps";
-import { CLEANUP_STATUS_ARGS, gitEnv } from "../git";
+import { CLEANUP_STATUS_ARGS, cleanupBaseRef, gitEnv } from "../git";
 import { nonInteractiveRemoteGitArgs } from "../remote-git";
 import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
 import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
@@ -576,46 +576,56 @@ export async function layerPaths(
   return paths;
 }
 
-// A task branch lives in its own repository. A dependency can refer to it even after unmount.
-async function fromTask<T>(
+/** A dependency can live in a separate repository even after unmount. */
+export async function layerDependency(
   input: WorktreeInput,
   base: string,
-  cli: LayerCli,
-  use: (source: string) => Promise<T>,
-): Promise<T | undefined> {
-  const number = taskNumberFromBranch(base);
+): Promise<{ path: string; record: RecordOfLayer } | undefined> {
+  const number = input.baseTaskNumber ?? taskNumberFromBranch(base);
   if (number === undefined || number === input.number) return undefined;
-  for (const path of [
-    join(input.root, worktreeDirName(number, input.projectId, true)),
-    join(input.root, worktreeDirName(number, input.projectId, false)),
-  ]) {
+  for (const primary of [true, false]) {
+    const path = join(
+      input.root,
+      worktreeDirName(number, input.projectId, primary),
+    );
     const record = await read(path);
     if (
-      !record ||
-      record.branch !== base ||
-      record.source !== input.projectPath ||
-      record.directory !== input.projectId
-    )
-      continue;
-    if (!record.ready) throw new Error("The dependency is not ready");
-    if ((await probeMount(path)) === "mounted") {
-      await owned(path, record);
-      return use(path);
+      record &&
+      record.source === input.projectPath &&
+      record.directory === input.projectId &&
+      (input.baseTaskNumber !== undefined || record.branch === base)
+    ) {
+      return { path, record };
     }
-    return temporary(cli.root, async (dir) => {
-      await cli.call(
-        "project",
-        "export",
-        record.project,
-        dir,
-        "--branch",
-        record.id,
-      );
-      await owned(dir, record);
-      return use(dir);
-    });
   }
   return undefined;
+}
+
+async function fromTask<T>(
+  dependency: { path: string; record: RecordOfLayer },
+  cli: LayerCli,
+  use: (source: string) => Promise<T>,
+): Promise<T> {
+  const { path, record } = dependency;
+  if (!record.ready) {
+    throw new Error("The dependency is not ready");
+  }
+  if ((await probeMount(path)) === "mounted") {
+    await owned(path, record);
+    return use(path);
+  }
+  return temporary(cli.root, async (dir) => {
+    await cli.call(
+      "project",
+      "export",
+      record.project,
+      dir,
+      "--branch",
+      record.id,
+    );
+    await owned(dir, record);
+    return use(dir);
+  });
 }
 
 function assertCredentialFreeRemoteUrl(url: string): void {
@@ -1169,22 +1179,35 @@ export async function prepareLayer(
   base?: string,
   baseGone?: true,
   resolvedStart?: string,
-): Promise<Worktree | undefined> {
+): Promise<Worktree | "occupied" | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
+    const hasKnownBranch = (input.known ?? "") !== "";
+    // A saved layer outlives its mount. Check ownership before opening it, even
+    // when a competing task registered it while our base was being resolved.
+    if (
+      layer &&
+      (input.branchName ?? "") !== "" &&
+      (layer.directory !== input.projectId ||
+        layer.source !== input.projectPath ||
+        (!hasKnownBranch && input.place !== path))
+    ) {
+      return "occupied";
+    }
     if (!layer) {
       if (!branch) {
         await checkOrphan(path);
         return undefined;
       }
       const bin = await layerBinary(dirname(resolve(path)));
+      const upstream =
+        base !== undefined && base !== "" && !hasKnownBranch
+          ? await layerDependency(input, base)
+          : undefined;
       if (!bin) {
-        if (
-          baseGone &&
-          base &&
-          (await hasLayer(join(input.root, base.replace("yuki/", ""))))
-        )
+        if (upstream) {
           throw new Error("The dependency requires LayerFS");
+        }
         return undefined;
       }
       const cli = new LayerCli(bin, rootOf(path));
@@ -1210,18 +1233,19 @@ export async function prepareLayer(
         }
       };
       const dependency =
-        base && !input.known
-          ? await fromTask(input, base, cli, (source) =>
-              seed(
+        base !== undefined && upstream
+          ? await fromTask(upstream, cli, async (source) => {
+              const seeded = await seed(
                 runner,
                 cli,
                 input,
                 source,
-                base,
+                `refs/heads/${base}`,
                 branch,
                 registerTaskRecord,
-              ),
-            )
+              );
+              return seeded;
+            })
           : undefined;
       if (dependency) baseGone = undefined;
       layer =
@@ -1657,16 +1681,25 @@ export async function takeLayer(
       )) === branchRef &&
       (await git(runner, path, "branch", "--show-current")) === layer.branch;
     // Never drop the only copy of a commit. Verify ancestry in the original project itself.
-    const landed =
+    const projectPath = input.projectPath ?? "";
+    const named = input.base?.trim() ?? "";
+    const base =
       input.deleteBranch &&
       onlyTask &&
       input.branch === layer.branch &&
-      !input.base?.trim().startsWith("-") &&
-      input.projectPath &&
+      projectPath !== ""
+        ? await cleanupBaseRef(
+            runner,
+            projectPath,
+            named === "" ? "HEAD" : named,
+          )
+        : null;
+    const landed =
+      base !== null &&
       (
         await runner.ask(
-          ["merge-base", "--is-ancestor", head, input.base?.trim() || "HEAD"],
-          input.projectPath,
+          ["merge-base", "--is-ancestor", head, base],
+          projectPath,
           "checking the task branch",
         )
       ).ok;

@@ -13,7 +13,6 @@
  *   executor's (`runTools`) or a reviewer's (`reviewTools`). Which run of the task the session is
  *   working on is asked at each call: a session outlives its runs, since a comment that arrives
  *   later wakes another one in the same session.
- * - The branch is `yuki/task-<N>`.
  * - The tools that write do so only for a run that is going of its own will. One that was stopped
  *   (its task made done, cancelled or archived; its agent deleted) is in its last turn for a
  *   moment yet, and what the model says in it is not written.
@@ -53,7 +52,6 @@ import type { HostTool } from "@botiverse/oar/mcp";
 import { failure, schema, stringOf } from "./tool-input";
 import { requireTask } from "./graph";
 import { baseTaskNumber } from "./creation";
-import { branchOf } from "@yuki/reposcan";
 import type { Agents } from "../agents";
 import type { Artifacts } from "../artifacts";
 import { sessionArtifactTools } from "../artifacts/tools";
@@ -466,7 +464,7 @@ export function readingTool(
         // Where it works, a project at a time: a task that works in several has a line each.
         const isAt = (one: typeof detail.workspace): string =>
           one.mode === "worktree"
-            ? `a git worktree${one.path === null ? "" : ` at ${one.path}`} on branch ${one.branch ?? branchOf(detail.number)}`
+            ? `a git worktree${one.path === null ? "" : ` at ${one.path}`}${one.branch === null ? "" : ` on branch ${one.branch}`}`
             : "the project directory";
         const places = detail.workspaces ?? [detail.workspace];
         const where =

@@ -13,7 +13,7 @@ import {
   isValidBranchRef,
   nonInteractiveRemoteGitArgs,
   sanitizeGitErrorDetail,
-  taskNumberFromBranch,
+  isTaskBranchName,
   type GitReply,
 } from "@yuki/reposcan";
 import type { AskGit } from "./git";
@@ -155,11 +155,10 @@ export async function inspectCheckout(
   const branch = branchRaw === "" || branchRaw === "HEAD" ? null : branchRaw;
   const symRaw = symRef.ok ? symRef.stdout.trim() : "";
   const prefix = `${primaryRemote}/`;
+  const fallback = branch !== null && !isTaskBranchName(branch) ? branch : null;
   const defaultBranch = symRaw.startsWith(prefix)
     ? symRaw.slice(prefix.length)
-    : branch !== null && taskNumberFromBranch(branch) === undefined
-      ? branch
-      : null;
+    : fallback;
   const clean =
     cleanReply === undefined
       ? null
@@ -324,11 +323,7 @@ export async function prepareGitRemoteBase(
           "read checkout HEAD branch",
         );
         const current = head.ok ? head.stdout.trim() : "";
-        if (
-          current !== "" &&
-          current !== "HEAD" &&
-          taskNumberFromBranch(current) === undefined
-        )
+        if (current !== "" && current !== "HEAD" && !isTaskBranchName(current))
           branch = current;
       }
     }

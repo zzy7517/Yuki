@@ -85,15 +85,24 @@ export function parseSnoozeTime(
     text.trim(),
   );
   if (match === null) return undefined;
-  const at = new Date(
-    Number(match[1]),
-    Number(match[2]) - 1,
-    Number(match[3]),
-    Number(match[4]),
-    Number(match[5]),
-  ).getTime();
-  if (Number.isNaN(at) || at <= now) return undefined;
-  return at;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const local = new Date(year, month, day, hour, minute);
+  // Date normalizes overflows and nonexistent local times during DST changes.
+  if (
+    local.getFullYear() !== year ||
+    local.getMonth() !== month ||
+    local.getDate() !== day ||
+    local.getHours() !== hour ||
+    local.getMinutes() !== minute ||
+    local.getTime() <= now
+  ) {
+    return undefined;
+  }
+  return local.getTime();
 }
 
 /** Unread rows that are in the list: archived and still-snoozed ones stay out of the count. */

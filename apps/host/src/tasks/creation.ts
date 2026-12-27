@@ -47,6 +47,7 @@ export function taskFromDraft(
   assignee: string,
   edits?: {
     title?: string | undefined;
+    branchSlug?: string | undefined;
     description?: string | undefined;
     modelOverride?: string | null | undefined;
   },
@@ -54,6 +55,7 @@ export function taskFromDraft(
   const confirming = edits !== undefined;
   const task: NewTaskInput = {
     title: edits?.title ?? draft.title,
+    branchSlug: edits?.branchSlug ?? draft.branchSlug,
     description: edits?.description ?? draft.description,
     dispatch: draft.dispatch,
     assignee,

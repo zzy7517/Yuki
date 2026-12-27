@@ -593,7 +593,9 @@ exec git "$@"
         "create",
         {
           projectId: project.id,
-          tasks: [{ title: "Race", assignee: agent.id }],
+          tasks: [
+            { title: "Race", branchSlug: "resume-work", assignee: agent.id },
+          ],
         },
       );
       const one = tasks[0]!;
@@ -651,7 +653,7 @@ exec git "$@"
           "SELECT branch FROM task_workspace WHERE task_id = ?",
           one.id,
         ),
-      ).toBe("yuki/task-1");
+      ).toBe("yuki/resume-work");
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });

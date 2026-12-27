@@ -150,7 +150,12 @@ export function buildQuestionIndex(
   }
   const sessionIds = new Set<string>();
   for (const item of pendingInteractions) {
-    if (item.status === "pending" && item.sessionId) {
+    if (item.status !== "pending") {
+      continue;
+    }
+    if (item.taskId !== undefined && item.taskId !== "") {
+      taskIds.add(item.taskId);
+    } else if (item.sessionId !== "") {
       sessionIds.add(item.sessionId);
     }
   }

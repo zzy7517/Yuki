@@ -78,8 +78,11 @@ function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
   const panel = UrlScheme.url() === "yuki://fixture/panel";
-  const native = UrlScheme.url() === "yuki://fixture/native";
+  const unsupported = UrlScheme.url() === "yuki://fixture/no-answer-op";
+  const native = unsupported || UrlScheme.url() === "yuki://fixture/native";
   const readOnly = UrlScheme.url() === "yuki://fixture/readonly";
+  const parked = UrlScheme.url() === "yuki://fixture/parked";
+  const currentTask = parked ? { ...task, status: "later" } : task;
   const sent = signal("");
   const prompt = "Which branch should I cut?";
   const entry = {
@@ -125,6 +128,9 @@ function Fixture() {
     host.state.update((state) => ({
       ...state,
       status: "open",
+      ops: unsupported
+        ? ["inbox.answer"]
+        : ["inbox.answer", "conversations.answerAsk"],
       targets: {
         ...state.targets,
         agents: {
@@ -140,13 +146,17 @@ function Fixture() {
               ? status === "pending"
                 ? [entry]
                 : []
-              : [question(status)],
+              : [
+                  parked
+                    ? { ...question(status), taskId: task.id, sessionId: "" }
+                    : question(status),
+                ],
           },
         },
         tasks: {
           version: 1,
           revisions: {},
-          sections: { list: [task], archived: [] },
+          sections: { list: [currentTask], archived: [] },
         },
         "conversations.execution": {
           version: 1,
@@ -184,14 +194,18 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            task: readOnly ? { ...task, status: "done" } : task,
+            task: readOnly ? { ...task, status: "done" } : currentTask,
             activity: [],
           },
         },
       },
     }));
   seed(readOnly ? "answered" : "pending");
-  host.call = async <T,>(target: string, op: string, input?: unknown) => {
+  async function call(
+    target: string,
+    op: string,
+    input?: unknown,
+  ): Promise<unknown> {
     if (target === "conversations" && op === "commands") sent.set("commands");
     if (
       (target === "inbox" && op === "answer") ||
@@ -199,9 +213,11 @@ function Fixture() {
     ) {
       sent.set(JSON.stringify(input));
       seed("answered");
+      return { answered: true };
     }
-    return undefined as T;
-  };
+    return undefined;
+  }
+  Object.assign(host, { call });
   const layout = () =>
     windowSize().width < 600
       ? "phone"

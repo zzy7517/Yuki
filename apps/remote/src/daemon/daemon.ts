@@ -811,6 +811,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
               : null,
         }),
     ...(params.explicitBase === true ? { explicitBase: true } : {}),
+    ...(typeof params.taskBranchPrefix === "string"
+      ? { taskBranchPrefix: params.taskBranchPrefix }
+      : {}),
     ...(params.savedComparison === undefined
       ? {}
       : {

@@ -1,5 +1,6 @@
 import type { InteractionView } from "@yuki/client-contracts";
-import { mount, Storage, View, windowSize } from "nsh";
+import { mount, signal, Storage, Text, UrlScheme, View, windowSize } from "nsh";
+import { Question } from "../../src/pages/chat/approvals";
 import { QuestionDialog } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
 
@@ -24,9 +25,57 @@ const question: InteractionView = {
 
 function Fixture(props: { context?: string }) {
   const host = createHost();
+  const scenario = UrlScheme.url()?.split("/").at(-1) ?? "";
+  const native = scenario.startsWith("native");
+  const literalIds = scenario === "native-literal-panel";
+  const item: InteractionView = native
+    ? {
+        ...question,
+        id: "ask:r:c1",
+        replyId: "r",
+        options: [],
+        ask: {
+          requestId: "c1",
+          questions: [
+            {
+              id: literalIds ? "constructor" : "database",
+              question: question.prompt,
+              multiSelect: false,
+              allowOther: false,
+              secret: false,
+              options: [
+                { label: "SQLite", description: "Single file" },
+                { label: "Postgres" },
+              ],
+            },
+            {
+              id: literalIds ? "__proto__" : "replica",
+              question: "Use a replica?",
+              multiSelect: false,
+              allowOther: false,
+              secret: false,
+              options: [{ label: "Yes" }, { label: "No" }],
+            },
+          ],
+        },
+      }
+    : { ...question, context: props.context };
+  const sent = signal("");
+  const closed = signal(false);
+  Object.assign(host, {
+    call: async (target: string, method: string, args?: unknown) => {
+      sent.set(`${target}.${method}:${JSON.stringify(args)}`);
+      return { answered: !scenario.includes("stale") };
+    },
+  });
+  const ops = scenario === "readonly" ? [] : ["inbox.answer"];
+  if (native && scenario !== "native-readonly") {
+    ops.push("conversations.answerAsk");
+  }
   host.state.update((state) => ({
     ...state,
-    status: "open",
+    status: scenario.includes("offline") ? "reconnecting" : "open",
+    ops,
     targets: {
       ...state.targets,
       agents: {
@@ -37,18 +86,27 @@ function Fixture(props: { context?: string }) {
       inbox: {
         version: 1,
         revisions: {},
-        sections: { list: [{ ...question, context: props.context }] },
+        sections: { list: [item] },
       },
     },
   }));
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <QuestionDialog
-          item={{ ...question, context: props.context }}
-          phone={windowSize().width < 600}
-          onClose={() => {}}
-        />
+        <Text>{sent() || "Not sent"}</Text>
+        <Text>{closed() ? "Closed" : "Still open"}</Text>
+        <Text>{host.error()}</Text>
+        {scenario.endsWith("panel") ? (
+          <Question item={item} keys />
+        ) : (
+          <QuestionDialog
+            item={item}
+            phone={windowSize().width < 600}
+            onClose={() => {
+              closed.set(true);
+            }}
+          />
+        )}
       </View>
     </Host.Provider>
   );

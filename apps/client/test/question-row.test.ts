@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
+  conversationQuestions,
   questionRowIndex,
   questionSource,
 } from "../src/pages/chat/question-row";
@@ -21,6 +22,38 @@ const tasks = [
   { id: "t1", runs: [{ sessionId: null }, { sessionId: "s-task" }] },
   { id: "t2", runs: [] },
 ];
+
+test("a paused task's question opens by task id without loading candidate runs", () => {
+  const item = {
+    id: "q",
+    replyId: null,
+    sessionId: "s-task",
+    taskId: "t2",
+    conversationId: "source",
+    createdAt: 1,
+  };
+  expect(questionSource(item, rows, [])).toEqual({
+    kind: "task",
+    taskId: "t2",
+  });
+  expect(questionSource(item, rows, tasks)).toEqual({
+    kind: "task",
+    taskId: "t2",
+  });
+  const native = { ...item, replyId: "b" };
+  expect(questionSource(native, rows, tasks)).toEqual({
+    kind: "row",
+    index: 1,
+  });
+  const sibling = { ...item, id: "sibling", taskId: "t1" };
+  expect(
+    conversationQuestions([item, sibling], "execution", [], "t2").standalone,
+  ).toEqual([item]);
+  expect(
+    conversationQuestions([item], "execution", tasks[0]?.runs, "t1").standalone,
+  ).toEqual([]);
+  expect(conversationQuestions([item], "source").strip).toEqual([item]);
+});
 
 test("a question on a loaded reply row is sourced from that row", () => {
   expect(

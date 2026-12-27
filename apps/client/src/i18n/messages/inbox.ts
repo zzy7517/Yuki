@@ -91,7 +91,11 @@ export const inboxMessages = {
   inboxKindCreated: ["New task", "新任务"],
   inboxKindSchedule: ["Schedule", "定时任务"],
   inboxCustomTime: ["Time", "时间"],
-  inboxCustomHint: ["2026-12-10 09:00", "2026-12-10 09:00"],
+  inboxCustomHint: ["YYYY-MM-DD HH:mm", "YYYY-MM-DD HH:mm"],
+  inboxCustomInvalid: [
+    "Enter a valid date and time in the future.",
+    "请填写有效的未来日期和时间。",
+  ],
   inboxLineQuestion: ["Waiting for your answer", "等你回答"],
   inboxLineReview: ["For you to review", "交给你验收"],
   inboxLineBlocked: ["Needs your decision", "要你决定"],

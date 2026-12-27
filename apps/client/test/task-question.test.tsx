@@ -1,10 +1,12 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 
 // A question a task's run asked is on no reply in the chat: the task is where it is answered, on
 // its page at every size and in the chat's task panel.
 const fixture = "./fixtures/task-question.tsx";
 
 const places = [
+  ["the parked task itself", 1440, 900, "yuki://fixture/parked"],
   ["the desktop page", 1440, 900, undefined],
   ["the tablet page", 1024, 768, undefined],
   ["the phone page", 390, 844, undefined],
@@ -50,6 +52,20 @@ test("a native task question uses its reply only and answers the runtime", async
     app.texts().some((t) => t.includes('"requestId":"call-1"')),
   );
   await app.waitUntil(() => !app.shows("id:ask-reply"));
+});
+
+test("a missing native answer capability leaves a readable reply without choices or shortcuts", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "yuki://fixture/no-answer-op",
+  });
+  await app.waitFor("text:Which branch should I cut?");
+  expect(app.shows("label:release/0.9")).toBe(false);
+  await app.keyboard.press("1");
+  expect(app.shows("text:Which branch should I cut?")).toBe(true);
 });
 
 test("task input does not advertise or load unsupported slash commands", async () => {
