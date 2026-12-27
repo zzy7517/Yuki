@@ -135,6 +135,8 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 手机配对
 
+[主机上的本地中继](../../apps/host/src/relay/lan.ts)在控制连接断线重连期间保持原监听端口。停止时等待正在绑定的服务完成关闭，重新启动才会占用端口。见[本地中继生命周期测试](../../apps/host/test/relay-local.test.ts)。
+
 [手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
 
 配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[手机中转](../state-machines.md#手机中转)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。

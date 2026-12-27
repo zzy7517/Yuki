@@ -152,4 +152,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 097  | 2026-12-27 | [远端包把 dirname 改成了未定义的变量](097-remote-import-meta.md)                                                      | PR #424           |
 | 098  | 2026-12-27 | [损坏的收件人列表仍使待发消息进入可写草稿](098-malformed-outbox-recipients.md)                                        | PR #424           |
 | 099  | 2026-12-27 | [本地会话代理在主机停止后重新接入，旧代断线时误删目录](099-local-daemon-lifetime.md)                                  | PR #424           |
+| 100  | 2026-12-27 | [本地中继重连时重复监听，停止早于端口释放](100-local-relay-stop.md)                                                   | PR #424           |
 | 101  | 2026-12-28 | [打开应用时更改外观会被旧的存储值覆盖](101-appearance-restore-race.md)                                                | PR #424           |

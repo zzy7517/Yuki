@@ -4,7 +4,7 @@ import { type NetworkInterfaceInfo, tmpdir } from "node:os";
 
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   buildDeviceAuthMessage,
@@ -24,7 +24,7 @@ import {
   type RelayClientAuthFrame,
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/server";
+import { type RelayServer, startRelayServer } from "@yuki/relay/server";
 import {
   applyMigrations,
   loadMigrations,
@@ -34,7 +34,8 @@ import {
 import { servePipe, type PipeServer } from "../src/pipe/serve";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { PairedDevices } from "../src/relay/devices";
-import { pickLanIpv4, RelayBridge } from "../src/relay/bridge";
+import { RelayBridge } from "../src/relay/bridge";
+import { pickLanIpv4 } from "../src/relay/lan";
 import { Settings } from "../src/settings";
 import { Store } from "@yuki/host-core/store";
 
@@ -116,7 +117,24 @@ async function makeBridge(options: {
   return { dataDir, store, bridge };
 }
 
+async function pauseFirstBind() {
+  const relayServers = await import("@yuki/relay/server");
+  const bound = Promise.withResolvers<RelayServer>();
+  const release = Promise.withResolvers<void>();
+  const start = relayServers.startRelayServer;
+  const started = vi
+    .spyOn(relayServers, "startRelayServer")
+    .mockImplementationOnce(async (options) => {
+      const server = await start(options);
+      bound.resolve(server);
+      await release.promise;
+      return server;
+    });
+  return { started, bound: bound.promise, release: release.resolve };
+}
+
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const b of bridges.splice(0)) {
     await b.stop();
   }
@@ -166,6 +184,77 @@ describe("pickLanIpv4", () => {
 });
 
 describe("RelayBridge built-in on-demand local relay", () => {
+  test("stop waits for a pending bind to release the listening server", async () => {
+    const { bridge } = await makeBridge({});
+    const { bound, release } = await pauseFirstBind();
+    const starting = bridge.startLocal();
+    const server = await bound;
+    const close = vi.spyOn(server, "stop");
+    let stopped = false;
+    const stop = async (): Promise<void> => {
+      await bridge.stop();
+      stopped = true;
+    };
+    const stopping = stop();
+    try {
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(stopped).toBe(false);
+    } finally {
+      release();
+      await Promise.allSettled([starting, stopping]);
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(bridge.status().managedLocal).toBeUndefined();
+    expect(bridge.status().status).toBe("disabled");
+  });
+
+  test("a start after cancellation cannot reuse the cancelled bind", async () => {
+    const { bridge } = await makeBridge({});
+    const { bound, release } = await pauseFirstBind();
+    const starting = bridge.startLocal();
+    await bound;
+    bridge.configure(null);
+    const restarting = bridge.startLocal();
+    release();
+    await starting;
+    const restarted = await restarting;
+    expect(restarted.status).toBe("connected");
+    expect(restarted.managedLocal).toBe(true);
+  });
+
+  test("startLocal during control reconnect keeps its listening server and port", async () => {
+    const { bridge } = await makeBridge({});
+    const sent = vi.spyOn(WebSocket.prototype, "send");
+    const { started, bound, release } = await pauseFirstBind();
+    release();
+    const first = await bridge.startLocal();
+    const server = await bound;
+    const expectedUrl = `${server.wsUrl}/v1/host/control`;
+    const control = expectPresent(
+      sent.mock.contexts.find(
+        (socket): socket is WebSocket =>
+          socket instanceof WebSocket && socket.url === expectedUrl,
+      ),
+    );
+    const restarting = Promise.withResolvers<typeof first>();
+    control.once("close", () => {
+      restarting.resolve(bridge.startLocal());
+    });
+    control.terminate();
+    try {
+      const second = await restarting.promise;
+      expect(second.status).toBe("connected");
+      expect(second.url).toBe(first.url);
+      expect(started).toHaveBeenCalledTimes(1);
+    } finally {
+      if (started.mock.calls.length > 1) {
+        await server.stop();
+      }
+    }
+  });
+
   test("stays disabled on fresh start, starts on demand, pairs a real E2EE client, and shuts down on disconnect", async () => {
     const { bridge } = await makeBridge({
       pickLanIp: () => "192.168.50.10",

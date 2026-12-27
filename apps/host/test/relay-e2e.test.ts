@@ -32,7 +32,7 @@ import {
 import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { startHost, type Host } from "../src/host";
-import { lanDirectOrigins } from "../src/relay/bridge";
+import { lanDirectOrigins } from "../src/relay/lan";
 import { MutationDedup, PairedDevices } from "../src/relay/devices";
 import {
   KEYPAIR_FILENAME,
