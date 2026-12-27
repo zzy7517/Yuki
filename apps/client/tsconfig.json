@@ -1,6 +1,6 @@
 {
   "extends": "./.nsh/tsconfig.json",
-  "include": ["**/*.ts", "**/*.tsx"],
+  "include": ["**/*.ts", "**/*.tsx", "test/.native/**/*.tsx"],
   // Bun scripts run at check time, not in the app.
   "exclude": ["scripts"]
 }

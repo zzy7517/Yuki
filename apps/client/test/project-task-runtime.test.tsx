@@ -1,13 +1,13 @@
 import { avatar, icon, space } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/project-task-runtime.tsx";
 const side = "id:desktop-sidebar >> ";
 
 async function sidebar(
   options: { scheme?: "light" | "dark"; width?: number } = {},
-) {
+): Promise<App> {
   const app = await open(fixture, {
     platform: "web",
     width: options.width ?? 1440,
@@ -75,7 +75,7 @@ test("reassigning a task updates its runtime mark", async () => {
 test("dropping agent records removes marks instead of guessing a brand", async () => {
   const app = await sidebar();
   await app.press("label:Drop agents");
-  await app.waitUntil(() => app.shows(mark("task-codex", "codex")) === false);
+  await app.waitUntil(() => !app.shows(mark("task-codex", "codex")));
   expect(app.shows(mark("task-claude", "claude"))).toBe(false);
   expect(app.shows(mark("task-direct", "claude"))).toBe(false);
   // A runtime: assignee still names the runtime itself.

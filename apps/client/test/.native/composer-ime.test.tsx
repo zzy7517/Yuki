@@ -18,7 +18,9 @@ for (const prefix of ["你", "你好"]) {
       if (clear === "send") {
         await app.keyboard.press("enter");
       } else {
-        for (const _ of prefix) await app.keyboard.press("backspace");
+        for (let remaining = prefix.length; remaining > 0; remaining--) {
+          await app.keyboard.press("backspace");
+        }
       }
 
       await app.compose(editor, "你好啊");
