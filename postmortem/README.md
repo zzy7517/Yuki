@@ -134,6 +134,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 079  | 2026-12-27 | [先发的附件被后发的文字越过](079-steer-order-and-receipts.md)                                                         | 本地排查          |
 | 080  | 2026-12-27 | [插件停用后旧回调仍能访问资源](080-plugin-lifetime.md)                                                                | 本地排查          |
 | 082  | 2026-12-27 | [并发部署会清掉另一条 SSH 连接的临时文件](082-ssh-deployment-temp-collision.md)                                       | 本地排查          |
+| 083  | 2026-12-27 | [重连前的回放请求会抹掉新连接的会话](083-stale-ssh-session-replay.md)                                                 | 本地排查          |
 | 084  | 2026-12-27 | [旧安装会话验证完成后覆盖新会话](084-layerfs-install-chat.md)                                                         | 本地排查          |
 | 085  | 2026-12-27 | [工作树错误在 SSH 和任务消息之间丢了来源](085-worktree-failure-source.md)                                             | 本地排查          |
 | 086  | 2026-12-27 | [技能预览沿父目录软链接越界](086-skill-preview-directory-link.md)                                                     | 本地排查          |

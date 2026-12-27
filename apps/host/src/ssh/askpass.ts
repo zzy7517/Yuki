@@ -23,7 +23,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import { shellQuote, type AskpassEnv } from "./run";
+import { shellQuote, type PromptControl } from "./run";
 
 type PromptKind = SshCredentialPrompt["kind"];
 
@@ -40,15 +40,20 @@ export function sortQuestion(question: string): {
   kind: PromptKind;
   detail: string;
 } {
-  const key = /^Enter passphrase for key '(.+)': ?$/.exec(question);
-  if (key !== null) return { kind: "passphrase", detail: key[1]! };
-  const password = /^(\S+)'s password: ?$/.exec(question);
-  if (password !== null) return { kind: "password", detail: password[1]! };
-  const server = /^\(([^()\s]+)\) (.*?)\s*$/.exec(question);
-  if (server !== null)
-    return /password/i.test(server[2]!)
+  const key = /^Enter passphrase for key '(.+)': ?$/u.exec(question);
+  if (key !== null) {
+    return { kind: "passphrase", detail: key[1]! };
+  }
+  const password = /^(\S+)'s password: ?$/u.exec(question);
+  if (password !== null) {
+    return { kind: "password", detail: password[1]! };
+  }
+  const server = /^\(([^()\s]+)\) (.*?)\s*$/u.exec(question);
+  if (server !== null) {
+    return /password/iu.test(server[2]!)
       ? { kind: "password", detail: server[1]! }
       : { kind: "verification", detail: server[2]! };
+  }
   // Anything else a server asked, as it put it.
   return { kind: "verification", detail: question.trim() };
 }
@@ -64,12 +69,7 @@ export interface Word {
 }
 
 /** One ssh's way of asking: what a run is given for it. */
-export interface Channel {
-  readonly env: AskpassEnv;
-  /** The run's clock: it stops while a word is waited for, and starts again after. */
-  clock: { stop(): void; start(): void };
-  /** The word was declined: ssh is to be stopped. */
-  declined: () => void;
+export interface Channel extends PromptControl {
   /** ssh asked for a word. */
   onAsk: (word: Word) => void;
   /** The channel is closed: a word still waited for will not be answered through it. */
@@ -106,8 +106,12 @@ export class Askpass {
     // Asked of the directory every time: one that was the user's own may have stopped being so,
     // and nothing of the host's is run from a directory anyone else could write in.
     const dir = this.#options.dir();
-    if (dir === undefined || process.platform === "win32") return undefined;
-    if (this.#helper !== null) return this.#helper;
+    if (dir === undefined || process.platform === "win32") {
+      return undefined;
+    }
+    if (this.#helper !== null) {
+      return this.#helper;
+    }
     this.#helper = undefined;
     try {
       const script = join(dir, "askpass-helper.mjs");
@@ -116,7 +120,9 @@ export class Askpass {
       // and the node on the PATH need not be the one.
       const text = `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`;
       const put = (path: string, content: string, mode: number): void => {
-        if (this.#read(path) === content) return;
+        if (this.#read(path) === content) {
+          return;
+        }
         const staging = `${path}.new`;
         writeFileSync(staging, content, { mode });
         renameSync(staging, path);
@@ -146,7 +152,9 @@ export class Askpass {
   async open(): Promise<Channel | undefined> {
     const helper = this.helper();
     const dir = this.#options.dir();
-    if (helper === undefined || dir === undefined) return undefined;
+    if (helper === undefined || dir === undefined) {
+      return undefined;
+    }
     const socket = join(dir, `ask-${randomBytes(8).toString("hex")}.sock`);
     const channel: Channel & { server?: Server; closed?: boolean } = {
       env: { helper, socket },
@@ -160,7 +168,9 @@ export class Askpass {
         channel.onClose?.();
       },
     };
-    const server = createServer((client) => this.#serve(channel, client));
+    const server = createServer((client) => {
+      this.#serve(channel, client);
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(socket, () => {
@@ -169,7 +179,9 @@ export class Askpass {
       });
     }).catch(() => undefined);
     // Not listening (the path too long for a socket, or the directory gone): nothing is asked.
-    if (server.listening === false) return undefined;
+    if (server.listening === false) {
+      return undefined;
+    }
     channel.server = server;
     return channel;
   }
@@ -192,7 +204,9 @@ export class Askpass {
       heard += chunk;
       const end = heard.indexOf("\n");
       if (end === -1) {
-        if (heard.length > MAX_QUESTION) client.destroy();
+        if (heard.length > MAX_QUESTION) {
+          client.destroy();
+        }
         return;
       }
       // One question a connection (ssh runs the helper once for each), and none for a channel
@@ -220,7 +234,9 @@ export class Askpass {
         detail,
         question,
         answer: (value) => {
-          if (settled || channel.closed === true) return;
+          if (settled || channel.closed === true) {
+            return;
+          }
           settled = true;
           if (value === null || value === "") {
             // Declined: the helper hears nothing and ends, and ssh is stopped by the run.

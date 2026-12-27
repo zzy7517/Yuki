@@ -30,7 +30,6 @@ import { spawnBoundedProcess } from "@yuki/runtimes/process";
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { SshFailure } from "@yuki/client-contracts";
-import type { Channel } from "./askpass";
 import { classify, DECLINED, NO_SSH, TOO_MUCH, TOO_SLOW } from "./failure";
 
 /** How a host is reached: what the record says, everything empty that was not said. */
@@ -60,6 +59,13 @@ export interface AskpassEnv {
   socket: string;
 }
 
+/** The process owns its timeout and cancellation. Prompt routing lives with askpass. */
+export interface PromptControl {
+  readonly env: AskpassEnv;
+  clock: { stop(): void; start(): void };
+  declined: () => void;
+}
+
 export interface SshOptions {
   /** The ssh program; the system's `ssh` unless a test hands in a scripted one. */
   program?: string | undefined;
@@ -75,13 +81,13 @@ export interface SshOptions {
 
 /** How long a command on a host has; `ssh -G` gets less. */
 export const RUN_MS = 20_000;
-export const CONFIG_MS = 5_000;
+export const CONFIG_MS = 5000;
 /** How long all the `ssh -G` of one call may take together: past it, what is not known is left unknown. */
 export const RESOLVE_MS = 10_000;
 /** How long asking the master whether it is up has. */
-export const CHECK_MS = 5_000;
+export const CHECK_MS = 5000;
 /** How long a master has to go when asked to over its socket. */
-export const EXIT_MS = 5_000;
+export const EXIT_MS = 5000;
 /** The most a command may say, on each of its streams, before it is stopped. */
 const MAX_STDOUT = 1024 * 1024;
 const MAX_STDERR = 64 * 1024;
@@ -165,7 +171,9 @@ export function controlSocket(
   prefix = "",
 ): string | null {
   // OpenSSH for Windows has no control sockets.
-  if (process.platform === "win32") return null;
+  if (process.platform === "win32") {
+    return null;
+  }
   const key = createHash("sha256")
     .update(
       JSON.stringify([
@@ -187,12 +195,21 @@ export function controlSocket(
 function destination(route: SshRoute, explicit: boolean): string[] {
   const args: string[] = [];
   if (explicit) {
-    if (route.port !== 22) args.push("-p", String(route.port));
-    if (route.username !== "") args.push("-l", route.username);
-    if (route.identityFile !== "") args.push("-i", route.identityFile);
-    if (route.jumpHost !== "") args.push("-J", route.jumpHost);
-    if (route.proxyCommand !== "")
+    if (route.port !== 22) {
+      args.push("-p", String(route.port));
+    }
+    if (route.username !== "") {
+      args.push("-l", route.username);
+    }
+    if (route.identityFile !== "") {
+      args.push("-i", route.identityFile);
+    }
+    if (route.jumpHost !== "") {
+      args.push("-J", route.jumpHost);
+    }
+    if (route.proxyCommand !== "") {
       args.push("-o", `ProxyCommand=${route.proxyCommand}`);
+    }
   }
   // `--`: a host that reads like an option is still the destination.
   args.push("--", route.host);
@@ -375,9 +392,15 @@ export function failureOfRun(
   own?: string,
 ): SshFailure {
   if ("kind" in error) {
-    if (error.kind === "no_ssh") return NO_SSH;
-    if (error.kind === "output") return TOO_MUCH;
-    if (error.kind === "declined") return DECLINED;
+    if (error.kind === "no_ssh") {
+      return NO_SSH;
+    }
+    if (error.kind === "output") {
+      return TOO_MUCH;
+    }
+    if (error.kind === "declined") {
+      return DECLINED;
+    }
     return TOO_SLOW;
   }
   return classify(error.stderr, own);
@@ -420,7 +443,7 @@ export interface SshStream extends Watched {
 function start(
   program: string,
   args: readonly string[],
-  channel: Channel | undefined,
+  channel: PromptControl | undefined,
   stdio: "ignore" | "pipe",
 ): {
   child: ChildProcess;
@@ -452,7 +475,7 @@ function start(
 export function spawnSsh(
   program: string,
   args: readonly string[],
-  channel?: Channel,
+  channel?: PromptControl,
 ): SshChild {
   const started = start(program, args, channel, "ignore");
   return {
@@ -473,7 +496,7 @@ export function spawnSsh(
 export function spawnSshStream(
   program: string,
   args: readonly string[],
-  channel?: Channel,
+  channel?: PromptControl,
 ): SshStream {
   const started = start(program, args, channel, "pipe");
   return {
@@ -502,7 +525,7 @@ export function runSsh(
   program: string,
   args: readonly string[],
   limit: number | null = RUN_MS,
-  channel?: Channel,
+  channel?: PromptControl,
   spawned?: (child: SshChild) => void,
 ): Promise<SshRun> {
   return new Promise((resolve, reject) => {
@@ -511,7 +534,9 @@ export function runSsh(
     let left = limit ?? 0;
     let ended = false;
     const fail = (kind: SshTrouble["kind"], message: string): void => {
-      if (ended) return;
+      if (ended) {
+        return;
+      }
       ended = true;
       clearTimeout(timer);
       ssh.kill();
@@ -520,45 +545,53 @@ export function runSsh(
       reject(error);
     };
     const start = (): void => {
-      if (limit === null || ended) return;
+      if (limit === null || ended) {
+        return;
+      }
       since = Date.now();
-      timer = setTimeout(
-        () => fail("timeout", `ssh did not answer in ${limit} ms`),
-        left,
-      );
+      timer = setTimeout(() => {
+        fail("timeout", `ssh did not answer in ${limit} ms`);
+      }, left);
     };
     const halt = (): void => {
-      if (limit === null || timer === undefined) return;
+      if (limit === null || timer === undefined) {
+        return;
+      }
       clearTimeout(timer);
       timer = undefined;
       left -= Date.now() - since;
     };
     if (channel !== undefined) {
       channel.clock = { stop: halt, start };
-      channel.declined = () =>
+      channel.declined = (): void => {
         fail(
           "declined",
           "the word ssh asked for was declined, so it was stopped",
         );
+      };
     }
     const ssh = spawnSsh(program, args, channel);
     start();
     spawned?.(ssh);
     ssh.done.then((run) => {
-      if (ended) return;
+      if (ended) {
+        return;
+      }
       ended = true;
       clearTimeout(timer);
       if (ssh.missing()) {
         const error = new Error(`there is no ${program} to run`) as SshRunError;
         error.kind = "no_ssh";
         reject(error);
-      } else if (ssh.tooMuch())
+      } else if (ssh.tooMuch()) {
         reject(
           Object.assign(new Error("the command said more than a command may"), {
             kind: "output",
           }) as SshRunError,
         );
-      else resolve(run);
+      } else {
+        resolve(run);
+      }
     });
   });
 }
@@ -571,7 +604,9 @@ function sshEnvironment(asking: AskpassEnv | undefined): NodeJS.ProcessEnv {
     // is named and there is no terminal, which a session of its own leaves none of.
     env.SSH_ASKPASS = asking.helper;
     env.SSH_ASKPASS_REQUIRE = "force";
-    if (env.DISPLAY === undefined || env.DISPLAY === "") env.DISPLAY = ":0";
+    if (env.DISPLAY === undefined || env.DISPLAY === "") {
+      env.DISPLAY = ":0";
+    }
     env.YUKI_SSH_ASKPASS = asking.socket;
   } else {
     // Batch commands have no prompt channel. A launcher may have set
