@@ -1,6 +1,5 @@
 import type { MessageView } from "@yuki/client-contracts";
-import type { Outgoing } from "./composer-draft";
-import type { Delivery } from "./outbox";
+import type { Delivery, Outgoing } from "./outbox";
 import { effect, keymap, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";

@@ -7,7 +7,12 @@ import {
   retryAction,
 } from "../src/pages/chat/conversation-policy";
 import { conversationQuestions } from "../src/pages/chat/question-row";
-import { placeOutgoing } from "../src/pages/chat/composer-draft";
+import {
+  deliveries,
+  placeOutgoing,
+  removeOutgoing,
+  restoreOutgoing,
+} from "../src/pages/chat/outbox";
 
 const direct = {
   kind: "group",
@@ -276,4 +281,36 @@ test("a note repeated by the adjacent finish_task appears once", () => {
     steps: [note, { type: "steer" }, call],
     answer: text,
   });
+});
+
+test("an offline backlog checks each delivery ID a bounded number of times", () => {
+  let reads = 0;
+  const outgoing = Array.from({ length: 128 }, (_, index) => ({
+    get id() {
+      reads += 1;
+      return String(index);
+    },
+    at: index,
+    text: String(index),
+    waitsFor: [],
+    attachments: [],
+  }));
+  const rows = deliveries({
+    outgoing,
+    landed: { "1": { message: outgoing[1], held: ["ada"] } },
+    shown: new Set(["0"]),
+  });
+  expect(rows.length).toBe(outgoing.length - 1);
+  expect(rows[0]?.waitsFor).toEqual(["ada"]);
+  expect(reads).toBeLessThan(outgoing.length * 6);
+});
+
+test("a finished send no longer dictates placement when an old draft is restored", () => {
+  const pending = placeOutgoing(
+    { id: "saved", text: "hello", attachments: [] },
+    { kind: "group", members: [], steward: null },
+  );
+  expect(restoreOutgoing(pending).waitsFor).toEqual([]);
+  expect(removeOutgoing([pending], pending.id)).toEqual([]);
+  expect(restoreOutgoing(pending).waitsFor).toBeUndefined();
 });

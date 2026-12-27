@@ -166,6 +166,21 @@ describe("artifact.pullChunk", () => {
 });
 
 describe("artifact.writeWorkspace", () => {
+  it("keeps the previous file when an overwrite contains invalid base64", async () => {
+    const file = join(workspace, "existing.txt");
+    writeFileSync(file, "original");
+    await expectRefusedCode(
+      artifactWriteWorkspace({
+        root: workspace,
+        path: "existing.txt",
+        dataBase64: "YQ==truncated",
+        overwrite: true,
+      }),
+      "file_io",
+    );
+    expect(readFileSync(file, "utf8")).toBe("original");
+  });
+
   it("creates missing parent directories and writes bytes atomically", async () => {
     const bytes = Buffer.from("# Architecture\n\nHello workspace.\n", "utf8");
     const reply = await artifactWriteWorkspace({

@@ -6,6 +6,7 @@ import {
   type ArtifactAssetRequest,
   type ArtifactAssetResult,
 } from "@yuki/client-contracts";
+import { decodeArtifactBytes } from "@yuki/reposcan/workspace-artifact";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -49,15 +50,13 @@ export function artifactAssetMime(filename: string): string | undefined {
 }
 
 export function decodeArtifactBase64(value: string, limit: number): Buffer {
-  if (typeof value !== "string" || value.length > Math.ceil(limit / 3) * 4) {
+  const data = decodeArtifactBytes(value, limit);
+  if (data === "too_large") {
     throw new Refusal("artifact_too_large", "encoded file exceeds size limit");
   }
-  const data = Buffer.from(value, "base64");
-  if (data.toString("base64") !== value) {
+  if (data === "invalid") {
     throw new Refusal("bad_args", "file must be canonical base64");
   }
-  if (data.length > limit)
-    throw new Refusal("artifact_too_large", "file exceeds size limit");
   return data;
 }
 

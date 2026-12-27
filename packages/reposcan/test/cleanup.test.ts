@@ -265,6 +265,25 @@ describe("what a worktree holds", () => {
     });
   });
 
+  it("does not compare a task to its own HEAD when the project checkout is missing", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const runner = runnerOf("host");
+    writeFileSync(join(work, "README.md"), "unmerged");
+    git(work, "commit", "-qam", "Private");
+    const input = { path: work, base: "HEAD" };
+    const checked = await inspectWorktree(runner, {
+      ...input,
+      projectPath: project,
+    });
+    const missing = await inspectWorktree(runner, input);
+    const alias = await inspectWorktree(runner, { path: work, base: "@" });
+    const named = await inspectWorktree(runner, { path: work, base: "main" });
+    expect(checked.ahead).toBe(1);
+    expect(missing.ahead).toBeNull();
+    expect(alias.ahead).toBeNull();
+    expect(named.ahead).toBe(1);
+  });
+
   it("recognizes squash-merged and rebased branches as landed, even after main moves on", async () => {
     const dir = scratch();
     const { project, work } = projectWithWorktree(dir);

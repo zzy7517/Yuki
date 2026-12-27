@@ -16,7 +16,7 @@ import type { CallFrame } from "@yuki/client-wire-proto";
 import type { ChatAnswer } from "./ask";
 import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
-import { OPERATION_ACTIONS } from "./operations";
+import type { OperationActions } from "./operations";
 import type { MachineResourcesView } from "./resources";
 import type { RustAccelerationMode } from "./rust-acceleration";
 
@@ -804,8 +804,7 @@ export interface ConversationListSections {
 /* ------------------------------------------------------------------ agents */
 
 /** What this target has, from the catalog (`operations.ts`): the actions the host registers. */
-const AGENT_ACTIONS = OPERATION_ACTIONS.agents;
-type AgentAction = (typeof AGENT_ACTIONS)[number];
+type AgentAction = OperationActions["agents"][number];
 
 /** Machine runtimes in the order offered by the client. */
 export const AGENT_RUNTIMES = [
@@ -1871,8 +1870,7 @@ export interface ProjectResults {
 /* ------------------------------------------------------------------ conversations */
 
 /** What this target has, from the catalog (`operations.ts`): the actions the host registers. */
-const CONVERSATION_ACTIONS = OPERATION_ACTIONS.conversations;
-type ConversationAction = (typeof CONVERSATION_ACTIONS)[number];
+type ConversationAction = OperationActions["conversations"][number];
 
 export interface ConversationArgs {
   setLeaderInstructions: { instructions: string };

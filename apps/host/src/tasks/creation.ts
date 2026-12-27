@@ -19,14 +19,28 @@ export function baseTaskNumber(
     number: string,
   ) => { projectId: string | null; number: number } | undefined,
 ): number | undefined {
-  const number = /^#?(\d+)$/.exec(base)?.[1];
-  if (number === undefined) return undefined;
-  const target = find(number);
+  const digits = /^#?(\d+)$/u.exec(base)?.[1];
+  if (digits === undefined) {
+    return undefined;
+  }
+  // A full Git object ID can consist entirely of digits, including leading zeroes.
+  const explicit = base.startsWith("#");
+  if (!explicit && (digits.length === 40 || digits.length === 64)) {
+    return undefined;
+  }
+  const number = Number(digits);
+  if (!Number.isSafeInteger(number) || number < 1) {
+    if (explicit) {
+      throw new Error("Invalid base task number. Use a positive safe integer.");
+    }
+    return undefined;
+  }
+  const target = find(digits);
   if (target && target.projectId !== projectId)
     throw new Error(
       `base #${target.number} belongs to a different project; choose a branch or task in the target project`,
     );
-  return Number(number);
+  return number;
 }
 
 /** A model override belongs to the draft's assignee. A user can replace

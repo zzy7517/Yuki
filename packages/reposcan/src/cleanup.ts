@@ -244,18 +244,8 @@ async function directorySizeBytes(path: string): Promise<number | null> {
 const hasDirectory = async (path: string | undefined): Promise<boolean> =>
   path !== undefined && (await isDirectory(path));
 
-/** The base a worktree's work is measured against: what the task named, else the checkout's HEAD; null when there is neither. */
-const baseOf = (
-  input: Pick<InspectInput, "base">,
-  checkout: string | undefined,
-): string | null => {
-  const named = input.base?.trim() ?? "";
-  if (named.startsWith("-")) return null;
-  return named !== "" ? named : checkout === undefined ? null : "HEAD";
-};
-
 /**
- * The base as it can be read (`baseOf`). One that names a task's branch may be gone — taken with
+ * A base that names a task's branch may be gone — taken with
  * its worktree once its work landed (`deleteBranch`), or by hand — and is then the checkout's
  * HEAD, where that work is now: the same reading `worktree.ts` makes of a base in making a
  * worktree, so a branch that went because it landed does not leave the worktree that started from
@@ -267,9 +257,10 @@ async function baseThere(
   input: Pick<InspectInput, "base" | "path">,
   checkout: string | undefined,
 ): Promise<string | null> {
-  const base = baseOf(input, checkout);
-  if (base === null) {
-    return null;
+  const base = input.base?.trim() ?? "";
+  // Without the project checkout, HEAD would compare the task to itself.
+  if (base === "" || base === "HEAD" || base === "@") {
+    return checkout === undefined ? null : "HEAD";
   }
   if (checkout === undefined || taskNumberIn(base) === undefined) {
     return cleanupBaseRef(runner, checkout ?? input.path, base);

@@ -14,6 +14,8 @@
 
 - 操作名单由主机维护。[Wire](../../packages/client-contracts/src/wire.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。旧主机只发 `hello`，新连接总以新主机的声明为准。
 - Generative UI 的新差异卡片在调用前查询 `host.can("generativeUi.resolveDiff")`。同一连接停用后隐藏入口，再启用即可调用。[主机切换测试](../../apps/host/test/generative-ui-plugin.test.ts)和[客户端协议测试](../../packages/client-contracts/test/wire.test.ts)覆盖名单增删及旧主机回退。
+- 多个组件同时查看同一会话时，[客户端](../../apps/client/src/services/host.ts)在当前连接内共享一次 `sessions.resync`。失败后仍尝试订阅，再次进入时重新同步。[重连](../../apps/client/test/follow-session-reconnect.test.tsx)后不复用上次的结果。
+- [待发消息](../../apps/client/src/pages/chat/outbox.ts)按消息 ID 去重，主机确认的位置优先。发送成功、丢弃或取回编辑时清除本次排队记录，移交草稿时保留。
 - 聊天更新沿用任务列表引用时，[列表比较和完成提示](../../apps/client/src/services/rows-moved.ts)直接跳过。列表变动时按 ID 比对已完成任务。[千条任务用例](../../apps/client/test/rows-moved.test.ts)检查无关帧零读取和真实完成只提醒一次。
 - 客户端问「能不能调用」：`createHost` 返回的 `can`（`apps/client/src/services/host.ts`），实现是 `state().ops.includes(op)`。
 - 导航和设置里哪些区块出现：`useFeatures`（`apps/client/src/services/features.ts`），只看 `can` 和 `state.targets`。
