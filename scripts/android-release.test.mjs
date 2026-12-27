@@ -30,7 +30,9 @@ const commit = execFileSync("git", ["rev-parse", "HEAD"], {
 
 test("release preflight rejects untracked sources hidden by git status", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-release-checkout-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
   const git = (...args) => execFileSync("git", args, { cwd: dir, env });
   git("init", "-q", "-b", "main");
@@ -58,9 +60,9 @@ test("release preflight rejects untracked sources hidden by git status", (t) => 
       },
     );
   writeFileSync(join(dir, "ignored.tmp"), "output");
-  assert.throws(preflight, /Expected a stable version/);
+  assert.throws(preflight, /Expected a stable version/u);
   writeFileSync(join(dir, "untracked.ts"), "draft");
-  assert.throws(preflight, /Use a clean release checkout/);
+  assert.throws(preflight, /Use a clean release checkout/u);
 });
 
 test("androidConfig validates stable version, build number and ABIs", () => {
@@ -90,12 +92,16 @@ test("androidConfig validates stable version, build number and ABIs", () => {
 
 test("signingOptions fails closed when release credentials are missing or inside checkout", (t) => {
   const outside = mkdtempSync(join(tmpdir(), "yuki-android-key-"));
-  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
   const outsideKey = join(outside, "release.p12");
   writeFileSync(outsideKey, "fake-p12");
 
   const inside = mkdtempSync(join(root, "apps/client/.android-key-"));
-  t.after(() => rmSync(inside, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(inside, { recursive: true, force: true });
+  });
   const insideKey = join(inside, "release.p12");
   writeFileSync(insideKey, "fake-p12");
 
@@ -194,7 +200,9 @@ test("packageArgs passes target, keystore and alias without leaking password on 
 
 test("stage exports client with requested Android version, build and generated icon", async (t) => {
   const dir = mkdtempSync(join(root, "apps/client/.android-stage-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const { config } = androidConfig("2.3.4", 17);
   const app = await stage(dir, commit, config);
   const staged = JSON.parse(readFileSync(join(app, "nsh.json"), "utf8"));
@@ -209,7 +217,9 @@ test("stage exports client with requested Android version, build and generated i
 
 test("verifyRuntimeDir and findBuildTool check runtime layout and pick newest build-tools", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-android-runtime-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   assert.match(ANDROID_RUNTIME.sha256, /^[0-9a-f]{64}$/u);
   assert.throws(() => verifyRuntimeDir(dir), /classes\.dex/u);

@@ -42,7 +42,7 @@
 | 职责6  | [client-contracts/context-usage.ts](../packages/client-contracts/src/context-usage.ts)           | 契约包除数据类型外还提供 `displayContext`、`displaySpend`、`composer-draft.fileSize` 和 `tool-shape.summarizeArgs` 等展示规则。   | 中/中       |
 | 职责7  | [reposcan/layerfs/workspace.ts](../packages/reposcan/src/layerfs/workspace.ts)                   | 工作区直接启动子进程。安装、清理与依赖处理也各自调用系统工具，无法只替换一处进程入口来测试失败分支。                              | 中/中-大    |
 | 职责9  | [host-core/pipe/wire-service.ts](../packages/host-core/src/pipe/wire-service.ts)                 | `Wire` 同时提供操作注册和传输能力，还公开 `registry`、`state`。普通业务模块可以接触到连接内部状态。                               | 中          |
-| 职责10 | [client-contracts/wire.ts](../packages/client-contracts/src/wire.ts)                             | 客户端的连接状态机仍与共享数据形状在同一个包内发布，协议变更和客户端重连行为共用一个发布边界。                                    | 中          |
+| 职责10 | [client-contracts/wire.ts](../packages/client-transport/src/index.ts)                            | 客户端的连接状态机仍与共享数据形状在同一个包内发布，协议变更和客户端重连行为共用一个发布边界。                                    | 中          |
 | 职责11 | [client/pages/chat/conversation.tsx](../apps/client/src/pages/chat/conversation.tsx)             | 普通聊天仍有较多可选回调，需核对哪些回调只用于特定场景。                                                                          | 中          |
 | 职责14 | [runtimes/cursor-cli.ts](../packages/runtimes/src/cursor-cli.ts)                                 | Cursor 的环境目录、MCP 写入、模型解析和会话启动同处一文件，修改命令行兼容规则需要翻阅多段无关逻辑。                               | 中/中       |
 | 职责16 | [client/app/workspace.tsx](../apps/client/src/app/workspace.tsx)                                 | 工作区入口同时组合窗口、返回键和 Escape、任务和设置路由、命令面板与通知。快捷键优先级依赖装配顺序。                               | 中/高       |

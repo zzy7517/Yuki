@@ -47,11 +47,15 @@ function run(command, ...args) {
 }
 
 export function parseAbis(raw) {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
   const list = (Array.isArray(raw) ? raw : String(raw).split(","))
     .map((item) => item.trim())
     .filter(Boolean);
-  if (list.length === 0) return undefined;
+  if (list.length === 0) {
+    return undefined;
+  }
   const seen = new Set();
   for (const abi of list) {
     if (!VALID_ABIS.has(abi)) {
@@ -87,15 +91,23 @@ export function androidConfig(version, build, { abis, debug = false } = {}) {
 }
 
 export function signingOptions(env, repoRoot, { debug = false } = {}) {
-  if (debug) return null;
+  if (debug) {
+    return null;
+  }
   const keystoreRaw = env.ANDROID_KEYSTORE_PATH?.trim();
   const alias = env.ANDROID_KEY_ALIAS?.trim();
   const password = (
     env.NSH_KEYSTORE_PASSWORD ?? env.ANDROID_KEYSTORE_PASSWORD
   )?.trim();
-  if (!keystoreRaw) throw new Error("Missing ANDROID_KEYSTORE_PATH");
-  if (!alias) throw new Error("Missing ANDROID_KEY_ALIAS");
-  if (!password) throw new Error("Missing NSH_KEYSTORE_PASSWORD");
+  if (!keystoreRaw) {
+    throw new Error("Missing ANDROID_KEYSTORE_PATH");
+  }
+  if (!alias) {
+    throw new Error("Missing ANDROID_KEY_ALIAS");
+  }
+  if (!password) {
+    throw new Error("Missing NSH_KEYSTORE_PASSWORD");
+  }
   if (!existsSync(keystoreRaw)) {
     throw new Error(`Android keystore not found: ${keystoreRaw}`);
   }
@@ -139,19 +151,27 @@ function compareVersions(a, b) {
   const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i++) {
     const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
+    if (diff !== 0) {
+      return diff;
+    }
   }
   return a.localeCompare(b);
 }
 
 export function findBuildTool(sdkRoot, name) {
-  if (!sdkRoot) return undefined;
+  if (!sdkRoot) {
+    return undefined;
+  }
   const buildToolsDir = join(sdkRoot, "build-tools");
-  if (!existsSync(buildToolsDir)) return undefined;
+  if (!existsSync(buildToolsDir)) {
+    return undefined;
+  }
   const versions = readdirSync(buildToolsDir).sort(compareVersions);
   for (let i = versions.length - 1; i >= 0; i--) {
     const candidate = join(buildToolsDir, versions[i], name);
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      return candidate;
+    }
   }
   return undefined;
 }

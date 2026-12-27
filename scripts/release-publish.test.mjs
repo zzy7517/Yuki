@@ -120,7 +120,9 @@ function createFakeGitHub({
 
 function makeAssets(t) {
   const dir = mkdtempSync(join(tmpdir(), "yuki-release-publish-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const apkBytes = Buffer.from("android-apk-bytes");
   const zipBytes = Buffer.from("macos-universal-zip-bytes");
   const apkPath = join(dir, `Yuki-${version}-android.apk`);

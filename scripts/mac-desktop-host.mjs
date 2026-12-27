@@ -30,10 +30,10 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
 const THIN_MACH_O_MAGICS = new Set([
-  0xfeedface, // MH_MAGIC (32-bit BE)
-  0xcefaedfe, // MH_CIGAM (32-bit LE)
-  0xfeedfacf, // MH_MAGIC_64 (64-bit BE)
-  0xcffaedfe, // MH_CIGAM_64 (64-bit LE)
+  0xfe_ed_fa_ce, // MH_MAGIC (32-bit BE)
+  0xce_fa_ed_fe, // MH_CIGAM (32-bit LE)
+  0xfe_ed_fa_cf, // MH_MAGIC_64 (64-bit BE)
+  0xcf_fa_ed_fe, // MH_CIGAM_64 (64-bit LE)
 ]);
 
 export const NODE_VERSION = "24.22.3";
@@ -123,7 +123,9 @@ export function verifyArchive(path, expected) {
 
 export async function fetchDarwinNode(cacheDir, arch) {
   const pin = DARWIN_NODE[arch];
-  if (!pin) throw new Error(`No Darwin Node pin for ${arch}`);
+  if (!pin) {
+    throw new Error(`No Darwin Node pin for ${arch}`);
+  }
   mkdirSync(cacheDir, { recursive: true });
   const archive = join(cacheDir, pin.archive);
   if (!existsSync(archive)) {
@@ -174,23 +176,29 @@ export function deployHostArgs(dest) {
 }
 
 export function isMachOHeader(header, fileSize = header.length) {
-  if (header.length < 4 || fileSize < 4) return false;
+  if (header.length < 4 || fileSize < 4) {
+    return false;
+  }
   const magic = header.readUInt32BE(0);
-  if (THIN_MACH_O_MAGICS.has(magic)) return true;
-  if (header.length < 8) return false;
+  if (THIN_MACH_O_MAGICS.has(magic)) {
+    return true;
+  }
+  if (header.length < 8) {
+    return false;
+  }
   // Universal Mach-O shares 0xcafebabe with Java .class files (whose bytes 4..7
   // encode minor/major version with major >= 45). Mach-O fat headers store a
   // small positive architecture count in bytes 4..7.
-  if (magic === 0xcafebabe || magic === 0xcafebabf) {
+  if (magic === 0xca_fe_ba_be || magic === 0xca_fe_ba_bf) {
     const archCount = header.readUInt32BE(4);
-    const entrySize = magic === 0xcafebabf ? 32 : 20;
+    const entrySize = magic === 0xca_fe_ba_bf ? 32 : 20;
     return (
       archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
     );
   }
-  if (magic === 0xbebafeca || magic === 0xbfbafeca) {
+  if (magic === 0xbe_ba_fe_ca || magic === 0xbf_ba_fe_ca) {
     const archCount = header.readUInt32LE(4);
-    const entrySize = magic === 0xbfbafeca ? 32 : 20;
+    const entrySize = magic === 0xbf_ba_fe_ca ? 32 : 20;
     return (
       archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
     );
@@ -202,13 +210,17 @@ export function isMachOFile(filePath) {
   let fd;
   try {
     const stats = lstatSync(filePath);
-    if (!stats.isFile() || stats.size < 4) return false;
+    if (!stats.isFile() || stats.size < 4) {
+      return false;
+    }
     fd = openSync(filePath, "r");
     const buf = Buffer.alloc(Math.min(8, stats.size));
     const bytesRead = readSync(fd, buf, 0, buf.length, 0);
     return isMachOHeader(buf.subarray(0, bytesRead), stats.size);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
   }
 }
 
@@ -220,7 +232,9 @@ export function findMachOBinaries(rootDir) {
   const found = [];
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
@@ -438,7 +452,9 @@ export function assertEmbedded(bundle) {
     join(layout.runtime, "supervisor.mjs"),
     join(layout.runtime, "desktop-launch.mjs"),
   ]) {
-    if (!existsSync(path)) throw new Error(`Packaged host is missing ${path}`);
+    if (!existsSync(path)) {
+      throw new Error(`Packaged host is missing ${path}`);
+    }
   }
   assertUniversalRuntime(layout.runtime);
   assertEmbeddedRemote(layout.host);
