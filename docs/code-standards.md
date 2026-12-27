@@ -81,6 +81,8 @@ PR 只有在维护者把它拉下来、合进当前的 `main`、并在结果上�
 
 ## TypeScript
 
+nsh 按文件执行测试时固定加载 `apps/client/App.tsx`。这个入口按 PascalCase 检查，其余文件沿用仓库默认命名规则。主机测试同时核对入口的精确大小写和 TypeScript 编译范围。
+
 - 继承 `tsconfig.base.json` 的工程使用：`strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`noImplicitOverride`、`noImplicitReturns`、`noFallthroughCasesInSwitch`、`noUnusedLocals`、`noUnusedParameters`、`useUnknownInCatchVariables`、`verbatimModuleSyntax`、`isolatedModules`。客户端的类型检查是 `nsh check`，不继承这份基座。
 - oxlint 的类别 `correctness`、`suspicious`、`pedantic`、`perf`、`style` 都是 error。禁止 `any`（`typescript/no-explicit-any`），禁止非空断言（`typescript/no-non-null-assertion`），类型断言 `assertionStyle: never`（`typescript/consistent-type-assertions`），全部 `no-unsafe-*`，显式返回类型，switch 穷尽（`typescript/switch-exhaustiveness-check`），`typescript/strict-boolean-expressions`。全量命令是 `pnpm lint`（`oxlint --type-aware --deny-warnings`），存量树清零前由 `pnpm lint:changed` 在提交门拦截新增与改动文件的新违规。
 - 关掉的风格噪音：魔法数字、`id-length`、`sort-keys`、函数长度、`max-params`、`max-statements`、`sort-imports` 等。见根上的 `.oxlintrc.json`。

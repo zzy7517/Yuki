@@ -15,6 +15,9 @@ test("the client typecheck includes every test, including platform-only cases", 
     client,
   );
   const included = new Set(program.fileNames.map((name) => resolve(name)));
+  // nsh test resolves this name independently of the explicit package and run commands.
+  expect(readdirSync(client)).toContain("App.tsx");
+  expect(included.has(resolve(client, "App.tsx"))).toBe(true);
   const missing = readdirSync(resolve(client, "test"), {
     recursive: true,
     encoding: "utf8",

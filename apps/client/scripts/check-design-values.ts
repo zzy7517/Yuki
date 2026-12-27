@@ -106,7 +106,7 @@ function allowed(
     if (!found) {
       continue;
     }
-    const reason = found[1]!.replace(/\*\/\}?\s*$/u, "").trim();
+    const reason = (found[1] ?? "").replace(/\*\/\}?\s*$/u, "").trim();
     if (!reason) {
       return {
         ok: false,
