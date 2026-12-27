@@ -163,7 +163,7 @@ function Fixture() {
     parsed.searchParams.get("theme") === "dark" ? "dark" : "light";
   const { theme, paletteId, changePalette, changeTheme } =
     createAppearancePreferences();
-  theme.set(initialTheme);
+  changeTheme(initialTheme);
   const mode = parsed.searchParams.get("mode");
   if (mode === "fullScreen" || mode === "maximized") {
     currentWindow().setMode(mode);

@@ -10,11 +10,11 @@ export async function storedKeys(): Promise<string[]> {
 
 export interface StoredSignal<T> {
   /** Read the current value (starts hydration once on first read when not eager). */
-  get(): T;
+  get: () => T;
   /** Whether storage hydration has settled or a user choice has been written. */
-  loaded(): boolean;
+  loaded: () => boolean;
   /** Persist a new value; prevents any in-flight initial read from overwriting it. */
-  set(next: T): void;
+  set: (next: T) => void;
 }
 
 /**

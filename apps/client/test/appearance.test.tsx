@@ -1,3 +1,6 @@
+import { Storage } from "nsh";
+import { test as asyncTest } from "./async-test";
+import { createAppearancePreferences } from "../src/app/appearance-preferences";
 import { fixtureList, fixtureRecord, storedJson } from "./fixture-values";
 import { parseJson } from "@yuki/json";
 import { expectPresent } from "../../../test/expect-present";
@@ -394,3 +397,25 @@ test("phone theme previews fit two across and keep imported themes aligned", asy
   expect(Math.abs(builtIn.height - (builtIn.width * 10) / 16)).toBeLessThan(1);
   app.dispose();
 });
+
+asyncTest(
+  "preferences chosen before storage resolves stay active",
+  async () => {
+    await Storage.setItem("yuki.appearance", "dark");
+    await Storage.setItem("yuki.appearance.palette", "local:previous");
+    await Storage.setItem(
+      "yuki.appearance.fonts",
+      JSON.stringify({ interface: "old", mono: "old" }),
+    );
+    const prefs = createAppearancePreferences();
+    prefs.changeTheme("light");
+    prefs.changePalette("local:next");
+    prefs.changeFonts({ interface: "next", mono: "next" });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(prefs.theme()).toBe("light");
+    expect(prefs.paletteId()).toBe("local:next");
+    expect(prefs.fonts()).toEqual({ interface: "next", mono: "next" });
+  },
+);
