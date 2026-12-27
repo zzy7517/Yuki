@@ -23,10 +23,9 @@ function Fixture() {
   const calls = signal<string[]>([]);
   const opened = signal<string[]>([]);
   const sent = signal("");
-  const openTask = (id: string) =>
-    opened.update((all) => [...all, "opened:" + id]);
-  const openChat = (id: string) =>
-    opened.update((all) => [...all, "opened-chat:" + id]);
+  const openChat = (id: string) => {
+    opened.update((all) => [...all, `opened-chat:${id}`]);
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -38,9 +37,7 @@ function Fixture() {
       "layerfs.disable",
       "conversations.ensureGlobalLeader",
       "conversations.send",
-      "tasks.create",
       ...(chatScenario ? ["layerfs.installChat"] : []),
-      ...(url.includes("old") ? [] : ["layerfs.installTask"]),
     ],
     targets: {
       ...state.targets,
@@ -63,19 +60,15 @@ function Fixture() {
       maxWorkspaces?: number;
       conversationId?: string;
       title?: string;
-      description?: string;
-      projectId?: string;
       agentId?: string;
       locale?: string;
     };
     const id = given.machineId ?? given.conversationId ?? "";
     calls.update((all) => [
       ...all,
-      target +
-        "." +
-        action +
-        (id ? " " + id : "") +
-        (given.maxWorkspaces !== undefined ? " " + given.maxWorkspaces : ""),
+      `${target}.${action}${
+        id ? " " + id : ""
+      }${given.maxWorkspaces !== undefined ? " " + given.maxWorkspaces : ""}`,
     ]);
     if (action === "setLimit") {
       if (inUseScenario) {
@@ -105,45 +98,42 @@ function Fixture() {
         fail = false;
         throw new Error("offline");
       }
-      if (url.includes("need-agent") && !given.agentId)
-        return { kind: "agent" } as T;
-      sent.set([given.machineId, given.title, given.locale].join(" "));
-      return {
-        kind: "chat",
-        conversationId: "chat-" + given.machineId,
-        created: true,
-      } as T;
-    }
-    if (action === "installTask") {
-      if (fail) {
-        fail = false;
-        throw new Error("offline");
-      }
-      if (url.includes("slow"))
+      if (url.includes("slow")) {
         await new Promise<void>((done) => {
           release = done;
         });
-      if (url.includes("choose") && !given.projectId)
-        return {
-          kind: "project",
-          choices: [
-            { id: "site", name: "Website" },
-            { id: "app", name: "Mobile" },
-          ],
-        } as T;
-      if (url.includes("worker"))
-        return { kind: "worker", projectId: "site" } as T;
-      sent.set([given.projectId, given.title, given.description].join(" "));
-      states.set("local", "automatic");
-      return { kind: "task", taskId: "task-37", created: true } as T;
+      }
+      if (url.includes("recheck")) {
+        states.set(id, "automatic");
+        return { kind: "changed" } as T;
+      }
+      if (
+        url.includes("need-agent") &&
+        (given.agentId === undefined || given.agentId === "")
+      ) {
+        return { kind: "agent" } as T;
+      }
+      if (!chatScenario) {
+        throw new Error("Installation chat not available");
+      }
+      sent.set([given.machineId, given.title, given.locale].join(" "));
+      return {
+        kind: "chat",
+        conversationId: `chat-${given.machineId}`,
+        created: true,
+      } as T;
     }
-    if (action === "install" && failures.length) return failures.shift() as T;
-    if (action === "install" || action === "disable")
+    if (action === "install" && failures.length) {
+      return failures.shift() as T;
+    }
+    if (action === "install" || action === "disable") {
       states.set(id, action === "install" ? "enabled" : "disabled");
-    if (states.has(id))
+    }
+    if (states.has(id)) {
       return (
         action === "guide" ? { status: states.get(id) } : states.get(id)
       ) as T;
+    }
     if (action === "guide") {
       if (slotsScenario) {
         return {
@@ -185,10 +175,10 @@ function Fixture() {
         checks,
       } as T;
     }
-    if (action === "status")
+    if (action === "status") {
       return (
         askScenario
-          ? id === "blocked" && chatScenario
+          ? id === "blocked"
             ? "needsFuse"
             : "noPackage"
           : id === "local"
@@ -197,9 +187,10 @@ function Fixture() {
               ? "needsFuse"
               : "disabled"
       ) as T;
+    }
     return (action === "disable" ? "disabled" : "enabled") as T;
   };
-  if (guided || slotsScenario)
+  if (guided || slotsScenario) {
     return (
       <Host.Provider value={host}>
         <View style={{ flex: 1 }}>
@@ -208,6 +199,7 @@ function Fixture() {
         </View>
       </Host.Provider>
     );
+  }
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
@@ -219,14 +211,23 @@ function Fixture() {
             machineId={local()}
             projectId={url.includes("project") ? "site" : undefined}
             online
-            onTask={openTask}
             onConversation={chatScenario ? openChat : undefined}
           />
         </If>
-        <View testID="switch" onPress={() => local.set("dev")}>
+        <View
+          testID="switch"
+          onPress={() => {
+            local.set("dev");
+          }}
+        >
           <Text>Switch</Text>
         </View>
-        <View testID="leave" onPress={() => shown.set(false)}>
+        <View
+          testID="leave"
+          onPress={() => {
+            shown.set(false);
+          }}
+        >
           <Text>Leave</Text>
         </View>
         <View testID="release" onPress={() => release?.()}>
@@ -235,7 +236,6 @@ function Fixture() {
         <LayerPanel
           machineId="dev"
           online
-          onTask={openTask}
           onConversation={chatScenario ? openChat : undefined}
         />
         <LayerPanel

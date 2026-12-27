@@ -15,7 +15,7 @@ export function layerMachine(variant: string) {
   ): Promise<LayerGuide | LayerStatus> => {
     const blocked = variant.includes("layer-guide");
     const state = states.get(id) ?? (blocked ? "needsFuse" : "installable");
-    if (action === "guide")
+    if (action === "guide") {
       return {
         status: state,
         checks: {
@@ -26,11 +26,16 @@ export function layerMachine(variant: string) {
           installed: state === "enabled" || state === "disabled",
         },
       };
+    }
     if (action === "install") {
-      await new Promise((done) => setTimeout(done, 450));
+      await new Promise((done) => {
+        setTimeout(done, 450);
+      });
       states.set(id, "enabled");
     }
-    if (action === "disable") states.set(id, "disabled");
+    if (action === "disable") {
+      states.set(id, "disabled");
+    }
     return states.get(id) ?? state;
   };
 }

@@ -1,3 +1,20 @@
+import {
+  type Layout,
+  colors,
+  fill,
+  grow,
+  keyboardShown,
+  row,
+  sizes,
+  border,
+  control,
+  icon,
+  space,
+  fade,
+  motion,
+  passing,
+  pushed,
+} from "../ui";
 import type {
   AgentView,
   ConversationInfo,
@@ -6,16 +23,10 @@ import type {
   GlobalLeaderView,
   InboxItemView,
   MachineView,
+  ProjectView,
 } from "@yuki/client-contracts";
-import type { ViewRef } from "nsh";
-import type { PaletteCommand } from "../components/command-palette";
-import type { Layout } from "../components";
-import type { PaletteId } from "../components/palettes";
-import { ownsTasks, taskRoute, type TaskAction } from "./task-navigation";
-import type { Page } from "../navigation/routes";
-import type { ChatWidth, Theme } from "../pages/settings/appearance";
-import type { SettingsSection } from "../pages/settings/overview";
 import {
+  type ViewRef,
   cleanup,
   computed,
   effect,
@@ -26,10 +37,21 @@ import {
   UrlScheme,
   View,
   windowSize,
+  type JSX,
 } from "nsh";
+import {
+  type PaletteCommand,
+  CommandPalette,
+} from "../components/command-palette";
+
+import type { PaletteId } from "../components/palettes";
+import { ownsTasks, taskRoute, type TaskAction } from "./task-navigation";
+import { type Page, sectionsOf } from "../navigation/routes";
+import type { ChatWidth, Theme } from "../pages/settings/appearance";
+import type { SettingsSection } from "../pages/settings/overview";
+
 import { BackHandler } from "nsh/mobile";
-import { colors, fill, grow, keyboardShown, row, sizes } from "../components";
-import { border, control, icon, space } from "../components/tokens";
+
 import { ZenHeaderLeading } from "../ui/header";
 import { RailButton } from "../navigation/rail-controls";
 import { useZenLayout } from "./zen-layout";
@@ -50,7 +72,7 @@ import { paneWidth } from "./pane-width";
 import { PRODUCT } from "../product";
 import { Island } from "../components/island";
 import { showToast } from "../components/toast";
-import { CommandPalette } from "../components/command-palette";
+
 import {
   PluginReportModal,
   invokePluginAction,
@@ -59,7 +81,7 @@ import {
 } from "../plugins";
 import { iconPaths, type IconName } from "../ui/icons";
 import { useModels } from "../services/models";
-import { fade, motion, passing, pushed } from "../components/motion";
+
 import { projectsOf } from "../services/bindings";
 import { hasProjectChats, singleLeader } from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
@@ -84,7 +106,7 @@ import {
 import { createFocusAreas, FocusAreas } from "./focus-areas";
 import { ChatColumn } from "../pages/tasks/reading-column";
 import { link, workspaceLocation } from "../navigation/location";
-import { sectionsOf } from "../navigation/routes";
+
 import { PhoneNavigation } from "../navigation/phone-tabs";
 import { DesktopSidebar } from "../navigation/sidebar";
 import { TabletRail } from "../navigation/tablet-rail";
@@ -147,7 +169,7 @@ export function Workspace(props: {
   chatRail: boolean;
   onChatRail: (on: boolean) => void;
   onFonts: (fonts: { interface: string; mono: string }) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const features = useFeatures();
   const c = colors();
@@ -174,46 +196,52 @@ export function Workspace(props: {
   );
   const mobileOpen = signal(Boolean(start.conversation));
   const zen = useZenLayout();
-  const collapsed = () => zen.sidebarCollapsed();
+  const collapsed = (): boolean => zen.sidebarCollapsed();
   const settings = signal<SettingsSection | undefined>(
     start.page === "settings"
-      ? start.update
+      ? start.update === true
         ? "Update"
         : "Agents"
       : undefined,
   );
   // Only a breakpoint change should remount the workspace and reset the settings section.
   const layout = computed(() => props.layout);
-  const desktopSettings = () => layout() === "desktop" && !!settings();
-  const sidebar = () => props.layout === "desktop";
+  const desktopSettings = (): boolean => layout() === "desktop" && !!settings();
+  const sidebar = (): boolean => props.layout === "desktop";
 
   /** A tablet's group list folded away, so the conversation takes the width. */
   const listFolded = signal(false);
-  const listHidden = () => props.layout === "tablet" && listFolded();
+  const listHidden = (): boolean => props.layout === "tablet" && listFolded();
   // The button that folds the list and the one that brings it back are two views: the one pressed
   // is gone once the list changes, so the other takes the focus, as the desktop toggle does.
   let focusListToggle = false;
-  function toggleList() {
+  function toggleList(): void {
     focusListToggle = true;
     listFolded.set(!listFolded());
   }
-  function attachListToggle(node: ViewRef | null) {
-    if (!node || !focusListToggle) return;
+  function attachListToggle(node: ViewRef | null): void {
+    if (!node || !focusListToggle) {
+      return;
+    }
     focusListToggle = false;
     node.focus();
   }
-  const zenActive = () => sidebar() && zen.zenMode();
-  const desktopSidebarShown = () => sidebar() && !zenActive();
-  const desktopRail = () => desktopSidebarShown() && collapsed();
-  const leftColumnWidth = () => {
-    if (desktopSidebarShown())
+  const zenActive = (): boolean => sidebar() && zen.zenMode();
+  const desktopSidebarShown = (): boolean => sidebar() && !zenActive();
+  const desktopRail = (): boolean => desktopSidebarShown() && collapsed();
+  const leftColumnWidth = (): number => {
+    if (desktopSidebarShown()) {
       return desktopRail() ? sizes.rail : paneWidth("sidebar");
-    if (props.layout === "tablet") return sizes.rail;
+    }
+    if (props.layout === "tablet") {
+      return sizes.rail;
+    }
     return 0;
   };
   const chrome = (): WindowChromeState => {
-    if (framed() || props.layout === "phone" || !win || !nativeWindowControls)
+    if (framed() || props.layout === "phone" || !win || !nativeWindowControls) {
       return noWindowChrome;
+    }
     const lights = trafficLightWidth(win);
     const overlap = Math.max(0, lights - leftColumnWidth());
     return {
@@ -227,8 +255,10 @@ export function Workspace(props: {
     ...chrome(),
     headerLeftInset: 0,
   });
-  const toggleSidebar = () => zen.toggleSidebar();
-  const zenLeading = () =>
+  const toggleSidebar = (): void => {
+    zen.toggleSidebar();
+  };
+  const zenLeading = (): JSX.Element =>
     zenActive() ? (
       <RailButton
         testID="zen-expand-sidebar"
@@ -237,16 +267,21 @@ export function Workspace(props: {
         size={control.md}
         iconSize={icon.md}
         expanded={false}
-        onPress={() => zen.showSidebar()}
+        onPress={() => {
+          zen.showSidebar();
+        }}
       />
     ) : undefined;
-  const chatColumn = () => ({
+  const chatColumn = (): {
+    width: "compact" | "comfortable" | "standard" | "wide";
+    rail: boolean;
+  } => ({
     width: props.chatWidth,
     rail: props.chatRail,
   });
   const taskStack = signal<readonly string[]>([]);
   const task = computed(() => taskStack().at(-1) ?? "");
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const pane = passing();
   /**
    * On a desktop or a tablet the page, the chat or the task taking the place of another fades
@@ -254,22 +289,35 @@ export function Workspace(props: {
    * plays out and nothing waits for it. The first one to show is simply there.
    */
   let swappedFor: string | undefined;
-  function swapIn(of: string) {
-    if (phone() || of === swappedFor) return;
+  function swapIn(of: string): void {
+    if (phone() || of === swappedFor) {
+      return;
+    }
     const first = swappedFor === undefined;
     swappedFor = of;
-    if (!first) void pane.play(fade(1, motion.pageSwap), true);
+    if (!first) {
+      void pane.play(fade(1, motion.pageSwap), true);
+    }
   }
   const chatPush = pushed();
   const taskPush = pushed();
   const settingsPush = pushed();
   /** The task going back off the page it opened from, drawn while it goes. */
   let leavingTask = "";
-  let projectDetailOpen = false;
-  let taskOrigin: { page: Page; mobileOpen: boolean } | undefined;
-  function changeTask(action: TaskAction) {
-    if (action.type !== "back" && action.type !== "related")
-      taskOrigin = undefined;
+  // Chats opened by a settings or project operation have one place to return to.
+  // A deliberate navigation discards the return address, even if it revisits this chat.
+  const chatOrigin = signal<{
+    destination: string;
+    page: Page;
+    projectId: string;
+    conversationId: string;
+    projectChatId: string;
+    mobileOpen: boolean;
+    taskStack: readonly string[];
+    trail: string[] | null;
+  }>();
+  let projectDetailId = "";
+  function changeTask(action: TaskAction): void {
     const was = task();
     const route = taskRoute(
       {
@@ -279,42 +327,36 @@ export function Workspace(props: {
         layout: props.layout,
         collapsed: collapsed(),
         tasksAvailable: features.tasks(),
-        projectDetailOpen,
+        projectDetailOpen: projectDetailId !== "",
         settingsOpen: Boolean(settings()),
       },
       action,
     );
-    if (route.show) showPage(route.show);
+    if (route.show) {
+      showPage(route.show);
+    }
     inboxTrail.set(route.trail);
     taskStack.set(route.stack);
-    if (action.type === "back" && taskOrigin && !route.stack.length) {
-      const origin = taskOrigin;
-      taskOrigin = undefined;
-      page.set(origin.page);
-      mobileOpen.set(origin.mobileOpen);
-      link(
-        origin.page,
-        origin.page === "chat"
-          ? projectChat()
-            ? `project:${projectChat()}`
-            : conversation() || undefined
-          : undefined,
-      );
-      taskPush.settle();
-      return;
-    }
-
     // Tasks and projects animate their own detail pane.
     const next = task();
-    if (!phone() || ownsTasks(page()) || action.type === "clear" || route.show)
+    if (
+      !phone() ||
+      ownsTasks(page()) ||
+      action.type === "clear" ||
+      route.show
+    ) {
       taskPush.settle();
-    else if (action.type === "back" && !next && was) {
+    } else if (action.type === "back" && !next && was) {
       leavingTask = was;
       void taskPush.leave();
     } else if (next && was !== next) {
-      if (action.type === "back") taskPush.swap("start");
-      else if (was || action.type === "related") taskPush.swap("end");
-      else void taskPush.enter();
+      if (action.type === "back") {
+        taskPush.swap("start");
+      } else if (was || action.type === "related") {
+        taskPush.swap("end");
+      } else {
+        void taskPush.enter();
+      }
     }
     // Pressing the row of the task already open blurs its composer (the web
     // host drops a field's focus on a press that lands on no input), and no
@@ -326,24 +368,29 @@ export function Workspace(props: {
       props.layout === "desktop" &&
       action.type !== "back" &&
       action.type !== "clear"
-    )
+    ) {
       areas.focusComposer();
+    }
   }
-  function openOnTaskPage(id: string) {
-    if (!id) return;
+  function openOnTaskPage(id: string): void {
+    if (!id) {
+      return;
+    }
     taskTabs(host, id).select(MAIN_TAB_ID);
     changeTask({ type: "inbox", id });
   }
-  function openChatTask(id: string, focusMain = false) {
+  function openChatTask(id: string, focusMain = false): void {
     if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
       showToast({ title: uiText("taskUnavailable"), tone: "red" });
       return;
     }
-    if (focusMain) taskTabs(host, id).select(MAIN_TAB_ID);
+    if (focusMain) {
+      taskTabs(host, id).select(MAIN_TAB_ID);
+    }
     changeTask({ type: "transcript", id });
   }
   /** Opens a task on the global Tasks page and returns its center strip to the main task chat. */
-  function openTaskMain(id: string) {
+  function openTaskMain(id: string): void {
     if (!id) {
       leaveTasks();
       return;
@@ -352,7 +399,7 @@ export function Workspace(props: {
   }
   const taskLinks = createTaskLinks(host, openChatTask);
   /** Opens a conversation by id, routing task-workspace temp sessions into their task's center tabs. */
-  function openConversationTarget(id: string, write = false) {
+  function openConversationTarget(id: string, write = false): void {
     const target = host.conversation(id);
     if (target?.workspaceTask) {
       const wt = target.workspaceTask;
@@ -366,25 +413,31 @@ export function Workspace(props: {
     chatTabs(host, id).select(MAIN_TAB_ID);
     open(id, write);
   }
-  function openTask(id: string) {
-    if (id) changeTask({ type: "current", id });
-    else leaveTasks();
+  function openTask(id: string): void {
+    if (id) {
+      changeTask({ type: "current", id });
+    } else {
+      leaveTasks();
+    }
   }
-  function openRelatedTask(id: string) {
+  function openRelatedTask(id: string): void {
     changeTask({ type: "related", id });
   }
-  function closeTask() {
+  function closeTask(): void {
     changeTask({ type: "back" });
   }
-  function leaveTasks() {
+  function leaveTasks(): void {
     changeTask({ type: "clear" });
   }
   /** On a phone, the conversation comes in over the chat list or goes back off it. */
   let leavingChat = "";
-  function showConversation(shown: boolean) {
-    if (!shown) leavingChat = conversation();
-    if (phone() && shown !== mobileOpen())
+  function showConversation(shown: boolean): void {
+    if (!shown) {
+      leavingChat = conversation();
+    }
+    if (phone() && shown !== mobileOpen()) {
       void (shown ? chatPush.enter() : chatPush.leave());
+    }
     mobileOpen.set(shown);
   }
   /** A free chat waiting on the agent list (or the machine list) before it can pick someone. */
@@ -398,28 +451,31 @@ export function Workspace(props: {
         leader: boolean;
       }
     | undefined
-  >(undefined);
+  >();
   const startingChat = signal(false);
   const choosingChat = signal<
     { projectId: string; onCancel?: (() => void) | undefined } | undefined
-  >(undefined);
+  >();
   /** Opens the agent creator on a machine; `onCreated` goes on with the agent it made. */
   function createAgent(
     machineId: string | undefined,
     onCreated: (agent: AgentView) => void,
     leader = false,
-  ) {
-    if (agentCreator()) return;
+  ): void {
+    if (agentCreator()) {
+      return;
+    }
     agentCreator.set({ machineId, onCreated, leader });
   }
-  const primaryMachineId = () =>
+  const primaryMachineId = (): string | undefined =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
   function directInput(projectId?: string) {
-    const project = projectId
-      ? host.projects().find((entry) => entry.id === projectId)
-      : undefined;
-    const known = (name: string) =>
+    const project =
+      projectId !== undefined && projectId !== ""
+        ? host.projects().find((entry) => entry.id === projectId)
+        : undefined;
+    const known = (name: string): boolean =>
       host.state().targets[name] !== undefined ||
       Boolean(host.state().missing[name]);
     const machinesKnown =
@@ -442,8 +498,10 @@ export function Workspace(props: {
       machinesKnown,
     });
   }
-  function beginDirect(agentId: string, projectId?: string) {
-    if (startingChat()) return;
+  function beginDirect(agentId: string, projectId?: string): void {
+    if (startingChat()) {
+      return;
+    }
     if (host.state().ops.length > 0 && !host.can("conversations.create")) {
       showToast({ title: uiText("groupsReadOnly"), tone: "red" });
       return;
@@ -451,7 +509,10 @@ export function Workspace(props: {
     startingChat.set(true);
     void finishDirect(agentId, projectId);
   }
-  async function finishDirect(agentId: string, projectId?: string) {
+  async function finishDirect(
+    agentId: string,
+    projectId?: string,
+  ): Promise<void> {
     try {
       const origin = hostIdentity(host.address());
       const draft = host.can("conversations.discardDraft") ? true : undefined;
@@ -463,7 +524,7 @@ export function Workspace(props: {
           ...(draft ? { draft: true } : {}),
         },
       );
-      if (created.draft && origin) {
+      if (created.draft && origin !== undefined && origin !== "") {
         registerConversationDraft(origin, {
           id: created.conversation.id,
           summary: created.conversation,
@@ -484,11 +545,13 @@ export function Workspace(props: {
     }
   }
   /** The project a free chat (or, on an older host, a project's chat) waits to be opened in. */
-  const pendingProject = signal<string | undefined>(undefined);
-  function openDirectChat(projectId?: string, onCancel?: () => void) {
-    if (startingChat() || agentCreator()) return;
+  const pendingProject = signal<string | undefined>();
+  function openDirectChat(projectId?: string, onCancel?: () => void): void {
+    if (startingChat() || agentCreator()) {
+      return;
+    }
     if (
-      !projectId &&
+      (projectId === undefined || projectId === "") &&
       host.can("agents.resolveRuntime") &&
       host.can("conversations.create")
     ) {
@@ -503,27 +566,35 @@ export function Workspace(props: {
     }
     pendingDirect.set(false);
     if (plan.kind === "need-agent") {
-      createAgent(plan.machineId, (agent) => beginDirect(agent.id, projectId));
+      createAgent(plan.machineId, (agent) => {
+        beginDirect(agent.id, projectId);
+      });
       return;
     }
     beginDirect(plan.agentId, projectId);
   }
   // A click that landed before the agent list arrived tries again once it has.
   effect(() => {
-    if (!pendingDirect()) return;
+    if (!pendingDirect()) {
+      return;
+    }
     host.state();
     host.people();
     const projectId = pendingProject();
     const plan = directInput(projectId);
-    if (plan.kind === "wait") return;
+    if (plan.kind === "wait") {
+      return;
+    }
     untracked(() => {
       pendingDirect.set(false);
       pendingProject.set(undefined);
-      if (plan.kind === "need-agent")
-        createAgent(plan.machineId, (agent) =>
-          beginDirect(agent.id, projectId),
-        );
-      else beginDirect(plan.agentId, projectId);
+      if (plan.kind === "need-agent") {
+        createAgent(plan.machineId, (agent) => {
+          beginDirect(agent.id, projectId);
+        });
+      } else {
+        beginDirect(plan.agentId, projectId);
+      }
     });
   });
   /**
@@ -534,12 +605,12 @@ export function Workspace(props: {
    */
   const startingTopic = signal(false);
   /** The dialog on a topic's folders: one being made in a project with several folders, or one that exists. */
-  const topicFolders = signal<{ project?: string; topic?: string } | undefined>(
-    undefined,
-  );
+  const topicFolders = signal<
+    { project?: string; topic?: string } | undefined
+  >();
   /** One chat per project and agent. A late answer cannot take over later navigation. */
   let openingContact = 0;
-  const currentLocation = () => [
+  const currentLocation = (): (string | boolean | undefined)[] => [
     page(),
     conversation(),
     projectChat(),
@@ -548,11 +619,14 @@ export function Workspace(props: {
     mobileOpen(),
     managed()?.id,
   ];
-  async function openContact(projectId: string, agentId: string) {
+  async function openContact(
+    projectId: string,
+    agentId: string,
+  ): Promise<void> {
     const request = ++openingContact;
     const from = currentLocation();
     const origin = hostIdentity(host.address());
-    const stillHere = () =>
+    const stillHere = (): boolean =>
       request === openingContact &&
       currentLocation().every((part, index) => part === from[index]);
     try {
@@ -572,7 +646,7 @@ export function Workspace(props: {
         }
         return;
       }
-      if (result.draft && origin) {
+      if (result.draft && origin !== undefined && origin !== "") {
         registerConversationDraft(origin, {
           id: result.conversation.id,
           summary: result.conversation,
@@ -580,17 +654,20 @@ export function Workspace(props: {
       }
       open(result.conversation.id);
     } catch (problem) {
-      if (stillHere())
+      if (stillHere()) {
         showToast({
           title: uiText("chatDidNotOpen"),
           body: problemText(problem, host.names),
           tone: "red",
         });
+      }
     }
   }
-  async function newTopic(projectId: string) {
+  async function newTopic(projectId: string): Promise<void> {
     const project = host.projects().find((entry) => entry.id === projectId);
-    if (!project || startingTopic()) return;
+    if (!project || startingTopic()) {
+      return;
+    }
     if (host.state().ops.length > 0 && !host.can("conversations.create")) {
       showToast({ title: uiText("groupsReadOnly"), tone: "red" });
       return;
@@ -606,9 +683,11 @@ export function Workspace(props: {
         "create",
         {
           projectId,
-          directoryIds: project.directories?.length
-            ? [project.directories[0].id]
-            : undefined,
+          directoryIds:
+            project.directories?.length !== undefined &&
+            Boolean(project.directories?.length)
+              ? [project.directories[0].id]
+              : undefined,
         },
       );
       open(created.conversation.id);
@@ -631,7 +710,7 @@ export function Workspace(props: {
    */
   function createChat(projectId?: string, onCancel?: () => void) {
     if (singleLeader(host)) {
-      if (projectId) {
+      if (projectId !== undefined && projectId !== "") {
         // A project's own new chat: pick who answers, then open (or make) the direct chat.
         if (
           host.can("agents.resolveRuntime") &&
@@ -641,24 +720,30 @@ export function Workspace(props: {
           return;
         }
         const plan = directInput(projectId);
-        if (plan.kind === "create")
+        if (plan.kind === "create") {
           return void openContact(projectId, plan.agentId);
+        }
         if (plan.kind === "need-agent") {
-          return createAgent(plan.machineId, (agent) =>
-            openContact(projectId, agent.id),
-          );
+          createAgent(plan.machineId, (agent) => {
+            openContact(projectId, agent.id);
+          });
+          return;
         }
         return;
       }
       openDirectChat(undefined, onCancel);
       return;
     }
-    if (projectId) void newTopic(projectId);
-    else openDirectChat();
+    if (projectId !== undefined && projectId !== "") {
+      void newTopic(projectId);
+    } else {
+      openDirectChat();
+    }
   }
   /** A project's page, opened from wherever its settings are asked for. */
-  const managed = signal<{ id: string; n: number } | undefined>(undefined);
-  function manage(request: { id: string; n: number }) {
+  const managed = signal<{ id: string; n: number } | undefined>();
+  function manage(request: { id: string; n: number }): void {
+    chatOrigin.set(undefined);
     leaveTasks();
     settings.set(undefined);
     settingsPush.settle();
@@ -669,15 +754,19 @@ export function Workspace(props: {
     managed.set(request);
   }
   /** The template gallery, open on a template id ("" for none in particular). */
-  const templateGallery = signal<string | undefined>(undefined);
+  const templateGallery = signal<string | undefined>();
   // A template link (`yuki://template?id=…`, `?template=…`) opens the gallery on it.
   effect(() => {
     const id = requestedTemplate();
-    if (!id) return;
+    if (id === undefined || id === "") {
+      return;
+    }
     requestedTemplate.set(undefined);
     // An agent is made in Settings › Agents now: a link gets out of Settings first.
     const section = settings();
-    if (section) closeSettings(section);
+    if (section) {
+      closeSettings(section);
+    }
     templateGallery.set(id);
   });
   const newTask = signal(false);
@@ -691,49 +780,70 @@ export function Workspace(props: {
   bindEscapeStack();
   // Settings keeps the previous page mounted, including its tab shortcuts.
   trackPopup(() => Boolean(settings()));
-  keymap.bind(shortcuts.palette, () => palette.set(true), { when: "always" });
+  keymap.bind(
+    shortcuts.palette,
+    () => {
+      palette.set(true);
+    },
+    { when: "always" },
+  );
   keymap.bind(
     shortcuts.zen,
     () => {
-      if (props.layout === "desktop" && !desktopSettings() && !setup())
+      if (props.layout === "desktop" && !desktopSettings() && !setup()) {
         zen.toggle();
+      }
     },
     { when: "notEditing" },
   );
   // Plain F6 for the app, with `mod` for a browser whose toolbar takes the plain one.
   keymap.bind({
-    f6: () => areas.next(),
-    "shift+f6": () => areas.next(true),
-    "mod+f6": () => areas.next(),
-    "mod+shift+f6": () => areas.next(true),
+    f6: () => {
+      areas.next();
+    },
+    "shift+f6": () => {
+      areas.next(true);
+    },
+    "mod+f6": () => {
+      areas.next();
+    },
+    "mod+shift+f6": () => {
+      areas.next(true);
+    },
   });
-  const hasGlobalHome = () => host.can("conversations.ensureGlobalLeader");
-  const globalLeader = () =>
+  const hasGlobalHome = (): boolean =>
+    host.can("conversations.ensureGlobalLeader");
+  const globalLeader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  function openGlobalLeader() {
+  function openGlobalLeader(): void {
     open(globalLeader()?.conversationId ?? "", true);
   }
-  const createChatLabel = () =>
+  const createChatLabel = (): string =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
   /** What the palette runs: the pages the host has, settings, and a new chat.
    * Inbox is one of those pages (`sectionsOf`), not a second command beside it. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
-    for (const [target, name, icon] of sectionsOf(features))
+    for (const [target, name, icon] of sectionsOf(features)) {
       out.push({
         id: `page:${target}`,
         label: text(name),
         icon,
-        run: () => navigate(target),
+        run: () => {
+          navigate(target);
+        },
       });
+    }
     out.push({
       id: "settings",
       label: text("settings"),
       icon: "settings",
-      run: () => showSettings(),
+      run: () => {
+        showSettings();
+      },
     });
     const door = globalLeader();
-    if (hasGlobalHome() || door)
+    if (hasGlobalHome() || door) {
       out.push({
         id: "global-leader",
         label: hasGlobalHome()
@@ -746,31 +856,42 @@ export function Workspace(props: {
         icon: "chat",
         run: openGlobalLeader,
       });
+    }
     out.push({
       id: "new-group",
       label: createChatLabel(),
       icon: "plus",
-      run: () => createChat(),
+      run: () => {
+        createChat();
+      },
     });
-    if (props.layout === "desktop")
+    if (props.layout === "desktop") {
       out.push({
         id: "zen-mode",
         label: uiText(zen.zenMode() ? "zenModeExit" : "zenModeEnter"),
         icon: "sidebar",
         shortcut: shortcuts.zen,
-        run: () => zen.toggle(),
+        run: () => {
+          zen.toggle();
+        },
       });
+    }
     for (const action of pluginActionsOf(host)) {
-      if (!action.palette) continue;
+      if (action.palette !== true) {
+        continue;
+      }
       const actionIcon: IconName =
-        action.icon && Object.hasOwn(iconPaths, action.icon)
+        action.icon !== undefined &&
+        action.icon !== "" &&
+        Object.hasOwn(iconPaths, action.icon)
           ? (action.icon as IconName)
           : "plugins";
       out.push({
         id: `plugin:${action.id}`,
-        label: action.slash
-          ? `${pluginActionLabel(action)} (/${action.slash})`
-          : pluginActionLabel(action),
+        label:
+          action.slash !== undefined && action.slash !== ""
+            ? `${pluginActionLabel(action)} (/${action.slash})`
+            : pluginActionLabel(action),
         icon: actionIcon,
         run: () => {
           const activeTaskId = task();
@@ -792,8 +913,8 @@ export function Workspace(props: {
   const setup = signal(start.page === "onboard");
   let checkedSetup = false;
   const models = useModels();
-  const phoneTabs = () => phone() && !keyboardShown();
-  const waitingForHost = () =>
+  const phoneTabs = (): boolean => phone() && !keyboardShown();
+  const waitingForHost = (): boolean =>
     phone() &&
     start.page === "chat" &&
     host.state().status === "open" &&
@@ -815,7 +936,7 @@ export function Workspace(props: {
   follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   follow(() => (features.artifacts() ? "artifacts" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
-  if (platform.os === "web")
+  if (platform.os === "web") {
     cleanup(
       UrlScheme.on("change", () => {
         const next = workspaceLocation();
@@ -836,10 +957,11 @@ export function Workspace(props: {
         showConversation(Boolean(next.conversation));
       }),
     );
+  }
   // The system back key on Android: what closes next comes from backAction, which reads the
   // layers in the order a user sees them. The web and desktop builds never register it, so their
   // behavior is unchanged.
-  if (platform.os === "android")
+  if (platform.os === "android") {
     cleanup(
       BackHandler.on("press", () => {
         const action = backAction({
@@ -877,6 +999,7 @@ export function Workspace(props: {
         return true;
       }),
     );
+  }
   // The groups opened before this one, newest last: archiving the open group goes back to them.
   const previous: string[] = [];
   /** The main chats whose page-draft was handed over in this run: asked of the storage once each. */
@@ -884,7 +1007,24 @@ export function Workspace(props: {
   // A restored page still takes workspace shortcuts. Only an explicit chat
   // selection asks for the keyboard in an empty composer.
   let selectedChat = "";
-  function open(id: string, write = false) {
+  function openFromPage(id: string): void {
+    const origin = {
+      destination: id,
+      page: page(),
+      projectId: page() === "projects" ? projectDetailId : "",
+      conversationId: conversation(),
+      projectChatId: projectChat(),
+      mobileOpen: mobileOpen(),
+      taskStack: taskStack(),
+      trail: inboxTrail(),
+    };
+    open(id);
+    if (origin.page !== "chat" || origin.conversationId !== id) {
+      chatOrigin.set(origin);
+    }
+  }
+  function open(id: string, write = false): void {
+    chatOrigin.set(undefined);
     selectedChat = write ? id : "";
     const reselect = page() === "chat" && !task() && conversation() === id;
     openingContact++;
@@ -892,29 +1032,64 @@ export function Workspace(props: {
     settings.set(undefined);
     settingsPush.settle();
     page.set("chat");
-    if (conversation() && conversation() !== id) previous.push(conversation());
+    if (conversation() && conversation() !== id) {
+      previous.push(conversation());
+    }
     projectChat.set("");
     conversation.set(id);
     showConversation(true);
     link("chat", id);
-    if (write && reselect && props.layout === "desktop") areas.focusComposer();
+    if (write && reselect && props.layout === "desktop") {
+      areas.focusComposer();
+    }
   }
-  function back() {
+  function back(): void {
+    const location = chatOrigin();
+    chatOrigin.set(undefined);
+    if (
+      location &&
+      location.destination === conversation() &&
+      page() === "chat"
+    ) {
+      if (location.projectId !== "") {
+        manage({ id: location.projectId, n: Date.now() });
+      } else {
+        showPage(location.page);
+      }
+      conversation.set(location.conversationId);
+      projectChat.set(location.projectChatId);
+      mobileOpen.set(location.mobileOpen);
+      taskStack.set(location.taskStack);
+      inboxTrail.set(location.trail);
+      if (location.page === "chat") {
+        link(
+          "chat",
+          location.projectChatId !== ""
+            ? `project:${location.projectChatId}`
+            : location.conversationId || undefined,
+        );
+      }
+      return;
+    }
     const origin = hostIdentity(host.address());
     const abandoningDraft = isUnsavedConversationDraft(origin, conversation());
     showConversation(false);
-    if (abandoningDraft) conversation.set("");
+    if (abandoningDraft) {
+      conversation.set("");
+    }
     link("chat");
   }
   /** The section Settings goes back off the page under it with. */
   let leavingSettings: SettingsSection = "Agents";
-  function showSettings(section: SettingsSection = "Agents") {
-    if (phone() && !settings()) void settingsPush.enter();
+  function showSettings(section: SettingsSection = "Agents"): void {
+    if (phone() && !settings()) {
+      void settingsPush.enter();
+    }
     settings.set(section);
     link("settings");
   }
   /** Settings closes the way its own close does, off the page under it. */
-  function closeSettings(section: SettingsSection) {
+  function closeSettings(section: SettingsSection): void {
     leavingSettings = section;
     settings.set(undefined);
     if (phone() && page() === "chat" && !conversation()) {
@@ -922,23 +1097,30 @@ export function Workspace(props: {
     } else {
       link(page(), page() === "chat" ? conversation() : undefined);
     }
-    if (phone()) void settingsPush.leave();
+    if (phone()) {
+      void settingsPush.leave();
+    }
   }
   /** The chat of an agent just made from a template: a group of its own, opened. */
-  async function chatWith(agent: AgentView) {
+  async function chatWith(agent: AgentView): Promise<void> {
     const id = await openAgentChat(host, agent);
-    if (id) open(id);
+    if (id !== undefined && id !== "") {
+      open(id);
+    }
   }
-  function navigate(next: Page) {
+  function navigate(next: Page): void {
     // Desktop settings cover the task. Back should return to it.
-    if (next !== "settings" || props.layout !== "desktop") leaveTasks();
+    if (next !== "settings" || props.layout !== "desktop") {
+      leaveTasks();
+    }
     if (next === "settings") {
       showSettings();
       return;
     }
     showPage(next);
   }
-  function showPage(next: Page) {
+  function showPage(next: Page): void {
+    chatOrigin.set(undefined);
     settings.set(undefined);
     settingsPush.settle();
     chatPush.settle();
@@ -947,7 +1129,7 @@ export function Workspace(props: {
     link(next);
   }
   setChatOpener(open);
-  const activeId = () => conversation();
+  const activeId = (): string => conversation();
   /**
    * The agent creator, opened for the global Leader: the home's own chat, where there is nobody
    * to choose one from. The agent it makes is seated as the global Leader, so its form is a
@@ -956,8 +1138,12 @@ export function Workspace(props: {
   const createLeaderAgent = (
     machineId: string | undefined,
     onCreated: (agent: AgentView) => void,
-  ) => createAgent(machineId, onCreated, true);
-  const toProjectSettings = (id: string) => manage({ id, n: Date.now() });
+  ): void => {
+    createAgent(machineId, onCreated, true);
+  };
+  const toProjectSettings = (id: string): void => {
+    manage({ id, n: Date.now() });
+  };
   function defaultChat(
     all: readonly ConversationSummary[],
     exclude = "",
@@ -966,12 +1152,15 @@ export function Workspace(props: {
       ? globalLeader()?.conversationId
       : undefined;
     if (
-      leaderId &&
+      leaderId !== undefined &&
+      leaderId !== "" &&
       leaderId !== exclude &&
       !host.missing(`conversations.${leaderId}`)
     ) {
       const home = all.find((item) => item.id === leaderId && !item.archived);
-      if (home) return home;
+      if (home) {
+        return home;
+      }
     }
     return all.find(
       (item) =>
@@ -981,7 +1170,7 @@ export function Workspace(props: {
         !host.missing(`conversations.${item.id}`),
     );
   }
-  function leaveUnavailableChat() {
+  function leaveUnavailableChat(): void {
     const next = defaultChat(host.conversations(), activeId());
     if (!phone() && next) {
       open(next.id);
@@ -992,9 +1181,11 @@ export function Workspace(props: {
     navigate(phone() || !features.tasks() ? "chat" : "tasks");
   }
   /** A group archived from the sidebar: if it was open, the one opened before it, else the empty page. */
-  function leaveArchived(id: string) {
-    if (conversation() !== id) return;
-    const live = (other: string) =>
+  function leaveArchived(id: string): void {
+    if (conversation() !== id) {
+      return;
+    }
+    const live = (other: string): boolean =>
       host
         .conversations()
         .some(
@@ -1004,21 +1195,25 @@ export function Workspace(props: {
     let back: string | undefined;
     while (back === undefined && previous.length) {
       const other = previous.pop()!;
-      if (other !== id && live(other)) back = other;
+      if (other !== id && live(other)) {
+        back = other;
+      }
     }
-    if (back && !phone()) {
+    if (back !== undefined && back !== "" && !phone()) {
       open(back);
       return;
     }
     conversation.set("");
-    if (!phone()) link("chat");
+    if (!phone()) {
+      link("chat");
+    }
   }
   /** The conversation drawn: the open one, or on a phone the one going back off the list. */
-  const shownChat = () =>
+  const shownChat = (): string =>
     page() === "chat" && phone() && !mobileOpen() && chatPush.leaving()
       ? leavingChat
       : activeId();
-  const conversationVisible = () =>
+  const conversationVisible = (): boolean =>
     Boolean(shownChat()) && (!phone() || mobileOpen() || chatPush.leaving());
   let trackedChat = "";
   let activeWasListed = false;
@@ -1040,16 +1235,18 @@ export function Workspace(props: {
         !settings() &&
         !projectChat() &&
         !conversation()
-      )
+      ) {
         mobileOpen.set(true);
+      }
       if (
         start.page === "chat" &&
         !phone() &&
         !host.can("agents.resolveRuntime") &&
         !host.people().length &&
         !host.conversations().some((item) => item.kind === "group")
-      )
+      ) {
         setup.set(true);
+      }
     }
     const all = host.conversations();
     /**
@@ -1060,13 +1257,23 @@ export function Workspace(props: {
      */
     const pending = projectChat();
     const from = hostIdentity(host.address());
-    if (from && host.hasTarget("conversations")) {
-      for (const item of all) clearAcceptedConversationDraft(from, item.id);
+    if (from !== undefined && from !== "" && host.hasTarget("conversations")) {
+      for (const item of all) {
+        clearAcceptedConversationDraft(from, item.id);
+      }
     }
     if (host.hasTarget("projects") && host.hasTarget("conversations")) {
       for (const project of host.projects()) {
         const made = mainChatIdOf(project, all);
-        if (!made || !from || handed.has(made)) continue;
+        if (
+          made === undefined ||
+          made === "" ||
+          from === undefined ||
+          from === "" ||
+          handed.has(made)
+        ) {
+          continue;
+        }
         handed.add(made);
         void handDraft(from, pendingMainChat(project.id), made);
       }
@@ -1079,11 +1286,16 @@ export function Workspace(props: {
       if (made) {
         projectChat.set("");
         conversation.set(made);
-        if (page() === "chat" && (!phone() || mobileOpen())) link("chat", made);
+        if (page() === "chat" && (!phone() || mobileOpen())) {
+          link("chat", made);
+        }
       } else if (!project || project.archived) {
         projectChat.set("");
-        if (phone()) showConversation(false);
-        else if (!conversation()) link("chat");
+        if (phone()) {
+          showConversation(false);
+        } else if (!conversation()) {
+          link("chat");
+        }
       }
     }
     const active = conversation();
@@ -1092,7 +1304,9 @@ export function Workspace(props: {
       activeWasListed = false;
     }
     const inList = Boolean(active) && all.some((item) => item.id === active);
-    if (inList) activeWasListed = true;
+    if (inList) {
+      activeWasListed = true;
+    }
     const disappearedFromList =
       activeWasListed &&
       host.section<ConversationInfo>(`conversations.${active}`, "info")
@@ -1112,14 +1326,22 @@ export function Workspace(props: {
     ) {
       const next = phone() ? undefined : defaultChat(all, active);
       conversation.set(next?.id ?? "");
-      if (phone()) showConversation(false);
-      if (!settings() && page() === "chat") link("chat", next?.id || undefined);
+      if (phone()) {
+        showConversation(false);
+      }
+      if (!settings() && page() === "chat") {
+        link("chat", (next?.id ?? "") || undefined);
+      }
     }
-    if (conversation() || projectChat()) return;
+    if (conversation() || projectChat()) {
+      return;
+    }
     if (hasGlobalHome()) {
       // Stay on the requested chat or project if creation finishes after navigation.
       const id = globalLeader()?.conversationId;
-      if (id && all.some((item) => item.id === id)) conversation.set(id);
+      if (id !== undefined && id !== "" && all.some((item) => item.id === id)) {
+        conversation.set(id);
+      }
     } else if (!phone() && host.hasTarget("conversations")) {
       const first = all.find(
         (item) =>
@@ -1127,13 +1349,15 @@ export function Workspace(props: {
           !item.archived &&
           !host.missing(`conversations.${item.id}`),
       );
-      if (first) conversation.set(first.id);
+      if (first) {
+        conversation.set(first.id);
+      }
     }
   });
   /** The project whose main chat is open before it has a chat, while the host lists that project
    * (one the address names and the host has not is nothing, until the effect above sends the
    * page elsewhere). */
-  const pendingPage = () => {
+  const pendingPage = (): ProjectView | undefined => {
     const id = projectChat();
     return id
       ? (host.projects().find((entry) => entry.id === id) ?? undefined)
@@ -1141,21 +1365,21 @@ export function Workspace(props: {
   };
   // In a phone chat, give the unread line space under the header so it never covers a
   // notice, the first message, or a button of the chat that is open.
-  const viewingChat = () =>
+  const viewingChat = (): boolean =>
     page() === "chat" && !settings() && (!phone() || mobileOpen());
-  const listStatus = () =>
+  const listStatus = (): boolean =>
     phone() &&
     page() === "chat" &&
     !settings() &&
     !mobileOpen() &&
     hasProjectChats(host);
   // Task controls and the first list heading both sit directly below the title.
-  const taskStatus = () => page() === "tasks" && !settings();
-  const inlineStatus = () =>
+  const taskStatus = (): boolean => page() === "tasks" && !settings();
+  const inlineStatus = (): boolean =>
     taskStatus() ||
     listStatus() ||
     (phone() && viewingChat() && Boolean(pendingPage() || conversation()));
-  const chat = () => (
+  const chat = (): JSX.Element => (
     <If
       when={conversationVisible()}
       else={
@@ -1169,12 +1393,16 @@ export function Workspace(props: {
           else={
             <ConversationEmpty
               captain={false}
-              onCreate={() => createChat()}
+              onCreate={() => {
+                createChat();
+              }}
               onExpandList={
                 listHidden()
                   ? toggleList
                   : zenActive()
-                    ? () => zen.showSidebar()
+                    ? (): void => {
+                        zen.showSidebar();
+                      }
                     : undefined
               }
               attachExpandList={attachListToggle}
@@ -1186,9 +1414,11 @@ export function Workspace(props: {
             onBack={phone() ? back : undefined}
             onExpandList={listHidden() ? toggleList : undefined}
             attachExpandList={attachListToggle}
-            onCreateAgent={(choose) =>
-              createLeaderAgent(primaryMachineId(), (agent) => choose(agent.id))
-            }
+            onCreateAgent={(choose) => {
+              createLeaderAgent(primaryMachineId(), (agent) =>
+                choose(agent.id),
+              );
+            }}
           />
         </If>
       }
@@ -1204,17 +1434,27 @@ export function Workspace(props: {
               !task() &&
               !settings()
             }
-            onReadDraft={() => mobileOpen.set(true)}
+            onReadDraft={() => {
+              mobileOpen.set(true);
+            }}
             captain={false}
             layout={props.layout}
             onExpandList={listHidden() ? toggleList : undefined}
             attachExpandList={attachListToggle}
-            onPending={() => navigate("pending")}
+            onPending={() => {
+              navigate("pending");
+            }}
             onTask={openTask}
             onNeedConversation={openConversationTarget}
-            onNeedChannels={() => showSettings("Messaging")}
+            onNeedChannels={() => {
+              showSettings("Messaging");
+            }}
             onOpenTasksOverview={
-              features.tasks() ? () => navigate("tasks") : undefined
+              features.tasks()
+                ? (): void => {
+                    navigate("tasks");
+                  }
+                : undefined
             }
             onTaskPage={page() === "chat" ? openChatTask : undefined}
             onAccessLost={leaveUnavailableChat}
@@ -1222,14 +1462,19 @@ export function Workspace(props: {
             taskId={task()}
             onCloseTask={closeTask}
             phoneStatus={inlineStatus() ? status : undefined}
-            onBack={phone() && page() === "chat" ? back : undefined}
+            onBack={
+              page() === "chat" &&
+              (phone() || chatOrigin()?.destination === id())
+                ? back
+                : undefined
+            }
             onManageProject={toProjectSettings}
           />
         )}
       </Each>
     </If>
   );
-  const status = () => (
+  const status = (): JSX.Element => (
     <Island
       phone={phone()}
       inline={inlineStatus()}
@@ -1243,12 +1488,16 @@ export function Workspace(props: {
       inbox={() => host.list<InboxItemView>("inbox", "items")}
       onOpenConversation={openConversationTarget}
       onOpenTask={openTaskMain}
-      onOpenInbox={() => navigate("pending")}
+      onOpenInbox={() => {
+        navigate("pending");
+      }}
     />
   );
   // Keep navigation reactive without re-creating the whole workspace and its subscriptions.
-  effect(() => swapIn(`${page()}|${conversation()}|${task()}`));
-  const workspace = () => {
+  effect(() => {
+    swapIn(`${page()}|${conversation()}|${task()}`);
+  });
+  const workspace = (): JSX.Element => {
     layout();
     return (
       <FocusAreas.Provider value={areas}>
@@ -1277,9 +1526,10 @@ export function Workspace(props: {
               </If>
               <If
                 when={
-                  host.disconnected() &&
-                  (!phone() ||
-                    !(page() === "chat" && mobileOpen() && conversation()))
+                  host.status() === "incompatible" ||
+                  (host.disconnected() &&
+                    (!phone() ||
+                      !(page() === "chat" && mobileOpen() && conversation())))
                 }
               >
                 <ReconnectingBanner phone={phone()} />
@@ -1304,19 +1554,23 @@ export function Workspace(props: {
                       selected={
                         page() === "chat" && !settings() ? conversation() : ""
                       }
-                      onConversation={(id) =>
-                        open(id, host.conversation(id)?.type === "free")
-                      }
+                      onConversation={(id) => {
+                        open(id, host.conversation(id)?.type === "free");
+                      }}
                       onOpenContact={openContact}
                       onGlobalLeader={openGlobalLeader}
                       taskLinks={taskLinks}
                       onCreate={createChat}
                       onArchived={leaveArchived}
-                      onPalette={() => palette.set(true)}
-                      onManageProject={(id) => manage({ id, n: Date.now() })}
-                      onTopicDirectories={(id) =>
-                        topicFolders.set({ topic: id })
-                      }
+                      onPalette={() => {
+                        palette.set(true);
+                      }}
+                      onManageProject={(id) => {
+                        manage({ id, n: Date.now() });
+                      }}
+                      onTopicDirectories={(id) => {
+                        topicFolders.set({ topic: id });
+                      }}
                       collapsed={desktopRail()}
                       onToggle={toggleSidebar}
                       taskId={task()}
@@ -1378,11 +1632,15 @@ export function Workspace(props: {
                         taskLinks={taskLinks}
                         onCreate={createChat}
                         onArchived={leaveArchived}
-                        onPalette={() => palette.set(true)}
-                        onManageProject={(id) => manage({ id, n: Date.now() })}
-                        onTopicDirectories={(id) =>
-                          topicFolders.set({ topic: id })
-                        }
+                        onPalette={() => {
+                          palette.set(true);
+                        }}
+                        onManageProject={(id) => {
+                          manage({ id, n: Date.now() });
+                        }}
+                        onTopicDirectories={(id) => {
+                          topicFolders.set({ topic: id });
+                        }}
                         onFold={
                           props.layout === "tablet" ? toggleList : undefined
                         }
@@ -1429,22 +1687,26 @@ export function Workspace(props: {
                         onOpen={openTask}
                         onRelatedTask={openRelatedTask}
                         onClose={closeTask}
-                        onCreate={() => newTask.set(true)}
+                        onCreate={() => {
+                          newTask.set(true);
+                        }}
                       />
                     </If>
                     <If when={page() === "projects"}>
                       <Projects
                         layout={props.layout}
                         taskId={task()}
-                        onDetailChange={(visible) => {
-                          projectDetailOpen = visible;
+                        onDetailChange={(id) => {
+                          projectDetailId = id;
                         }}
                         openProject={managed()}
-                        onOpenConversation={open}
+                        onOpenConversation={openFromPage}
                         onOpenContact={openContact}
                         onNewTopic={newTopic}
                         onOpenTask={(id) => {
-                          if (!settings()) openTask(id);
+                          if (!settings()) {
+                            openTask(id);
+                          }
                         }}
                         onRelatedTask={openRelatedTask}
                         onCloseTask={closeTask}
@@ -1458,7 +1720,13 @@ export function Workspace(props: {
                     <If when={page() === "artifacts" && features.artifacts()}>
                       <ArtifactsPage
                         layout={props.layout}
-                        onBack={phone() ? () => navigate("more") : undefined}
+                        onBack={
+                          phone()
+                            ? (): void => {
+                                navigate("more");
+                              }
+                            : undefined
+                        }
                       />
                     </If>
                     <If when={page() === "schedules" && features.schedules()}>
@@ -1521,9 +1789,15 @@ export function Workspace(props: {
                     <If when={page() === "more"}>
                       <More
                         layout={props.layout}
-                        onSettings={() => showSettings()}
-                        onSchedules={() => navigate("schedules")}
-                        onArtifacts={() => navigate("artifacts")}
+                        onSettings={() => {
+                          showSettings();
+                        }}
+                        onSchedules={() => {
+                          navigate("schedules");
+                        }}
+                        onArtifacts={() => {
+                          navigate("artifacts");
+                        }}
                       />
                     </If>
                   </View>
@@ -1538,7 +1812,13 @@ export function Workspace(props: {
                   phone={phone()}
                   hidden={phone() && keyboardShown()}
                   subscriptionEnabled={host.can("subscription.refresh")}
-                  onSettings={!phone() ? () => navigate("settings") : undefined}
+                  onSettings={
+                    !phone()
+                      ? (): void => {
+                          navigate("settings");
+                        }
+                      : undefined
+                  }
                   settingsSelected={!phone() && Boolean(settings())}
                   settingsUpdateAvailable={
                     !phone() && host.upgradeCheck()?.available === true
@@ -1600,10 +1880,7 @@ export function Workspace(props: {
                       }}
                     >
                       <Settings
-                        onConversation={(id) => {
-                          closeSettings(section());
-                          open(id);
-                        }}
+                        onConversation={openFromPage}
                         initial={section()}
                         layout={props.layout}
                         theme={props.theme}
@@ -1615,27 +1892,15 @@ export function Workspace(props: {
                         chatRail={props.chatRail}
                         onChatRail={props.onChatRail}
                         onFonts={props.onFonts}
-                        onTask={(id, returnToPage) => {
-                          if (!settings()) return;
-                          // The project list has no task pane until a project is open.
-                          if (
-                            returnToPage &&
-                            (page() === "tasks" ||
-                              (page() === "projects" && projectDetailOpen))
-                          ) {
-                            closeSettings(section());
-                            openRelatedTask(id);
-                            return;
+                        onTask={(id) => {
+                          if (settings()) {
+                            navigate("tasks");
+                            openTask(id);
                           }
-                          const origin = {
-                            page: page(),
-                            mobileOpen: mobileOpen(),
-                          };
-                          navigate("tasks");
-                          openTask(id);
-                          if (returnToPage) taskOrigin = origin;
                         }}
-                        onClose={() => closeSettings(section())}
+                        onClose={() => {
+                          closeSettings(section());
+                        }}
                         onTemplates={() => {
                           closeSettings(section());
                           templateGallery.set("");
@@ -1651,13 +1916,18 @@ export function Workspace(props: {
                     layout={props.layout}
                     initialProject={request().projectId}
                     onSelect={(id, projectId) => {
-                      if (projectId) void openContact(projectId, id);
-                      else beginDirect(id);
+                      if (projectId) {
+                        void openContact(projectId, id);
+                      } else {
+                        beginDirect(id);
+                      }
                     }}
                     onClose={(cancelled) => {
                       const restore = request().onCancel;
                       choosingChat.set(undefined);
-                      if (cancelled) restore?.();
+                      if (cancelled) {
+                        restore?.();
+                      }
                     }}
                   />
                 )}
@@ -1670,7 +1940,9 @@ export function Workspace(props: {
                     tablet={props.layout === "tablet"}
                     machineId={pending().machineId}
                     leader={pending().leader}
-                    onClose={() => agentCreator.set(undefined)}
+                    onClose={() => {
+                      agentCreator.set(undefined);
+                    }}
                     onCreated={(agent) => {
                       const goOn = agentCreator()?.onCreated;
                       agentCreator.set(undefined);
@@ -1682,8 +1954,10 @@ export function Workspace(props: {
               <If when={templateGallery() !== undefined}>
                 <TemplateGallery
                   phone={phone()}
-                  initialId={templateGallery() || undefined}
-                  onClose={() => templateGallery.set(undefined)}
+                  initialId={(templateGallery() ?? "") || undefined}
+                  onClose={() => {
+                    templateGallery.set(undefined);
+                  }}
                   onCreated={(agent) => {
                     templateGallery.set(undefined);
                     void chatWith(agent);
@@ -1706,8 +1980,9 @@ export function Workspace(props: {
               topic on A+B, another on B alone). */}
               <If when={topicFolders()}>
                 {(asked) => {
-                  const topic = () => host.conversation(asked().topic ?? "");
-                  const found = () =>
+                  const topic = (): ConversationSummary | undefined =>
+                    host.conversation(asked().topic ?? "");
+                  const found = (): ProjectView | undefined =>
                     host
                       .projects()
                       .find(
@@ -1727,7 +2002,9 @@ export function Workspace(props: {
                           project={one().project}
                           topic={one().topic}
                           phone={phone()}
-                          onClose={() => topicFolders.set(undefined)}
+                          onClose={() => {
+                            topicFolders.set(undefined);
+                          }}
                           onCreated={open}
                         />
                       )}
@@ -1781,7 +2058,9 @@ export function Workspace(props: {
               <CommandPalette
                 open={palette()}
                 phone={phone()}
-                onClose={() => palette.set(false)}
+                onClose={() => {
+                  palette.set(false);
+                }}
                 groups={() => {
                   const names = new Map(
                     host
