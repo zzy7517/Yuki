@@ -207,11 +207,10 @@ describe("a dropped connection", () => {
     const { wire, last } = setup();
     last().events.open();
     last().receive(hello());
-    const waiting = wire.call("a", "go").catch((error: unknown) => error);
+    const waiting = wire.call("a", "go");
     last().events.close();
-    const failure = await waiting;
-    expect(failure).toBeInstanceOf(WireError);
-    expect((failure as WireError).code).toBe("disconnected");
+    await expect(waiting).rejects.toBeInstanceOf(WireError);
+    await expect(waiting).rejects.toMatchObject({ code: "disconnected" });
     await expect(wire.call("a", "go")).rejects.toMatchObject({
       code: "disconnected",
       message: "not connected",
@@ -367,7 +366,7 @@ describe("the heartbeat", () => {
   it("counts a connection that stops answering as dropped, and reconnects", async () => {
     const { wire, sockets, last, state, seen } = greeted();
     const socket = last();
-    const waiting = wire.call("a", "go").catch((error: unknown) => error);
+    const waiting = wire.call("a", "go");
     vi.advanceTimersByTime(1000);
     expect(pings(socket)).toBe(1);
     vi.advanceTimersByTime(499);
@@ -377,7 +376,7 @@ describe("the heartbeat", () => {
     expect(socket.closed).toBe(true);
     expect(seen.at(-1)).toBe("dropped");
     // The call it was waiting on is rejected, not sent again.
-    expect(await waiting).toMatchObject({ code: "disconnected" });
+    await expect(waiting).rejects.toMatchObject({ code: "disconnected" });
     // Its late close changes nothing.
     socket.events.close();
     vi.advanceTimersByTime(100);
