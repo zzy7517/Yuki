@@ -54,7 +54,9 @@ export class BrowserEngine {
   readonly #pendingAdoptions = new Set<Promise<void>>();
   readonly #downloads = new BrowserDownloads(
     this.#tabs,
-    (event) => this.#emit(event),
+    (event) => {
+      this.#emit(event);
+    },
     () => this.#closed,
   );
 
@@ -76,12 +78,12 @@ export class BrowserEngine {
     this.#options = options;
     this.#mode =
       options.mode ?? (options.attach !== undefined ? "attach" : "managed");
-    this.#limits = new TabLimits(this.#tabs, options, (tabId, reason) =>
-      this.#closeTabInternal(tabId, reason, {
+    this.#limits = new TabLimits(this.#tabs, options, async (tabId, reason) => {
+      await this.#closeTabInternal(tabId, reason, {
         closeCdpTarget: true,
         emitClosedEvent: true,
-      }),
-    );
+      });
+    });
     this.#browserIdleTimeoutMs =
       options.idle?.browserIdleTimeoutMs ?? DEFAULT_BROWSER_IDLE_TIMEOUT_MS;
     this.#defaultViewport = options.defaultViewport ?? DEFAULT_VIEWPORT;

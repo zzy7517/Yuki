@@ -52,13 +52,12 @@ import type {
 } from "./types";
 
 import { TabInput } from "./tab-input";
-import { TabActions } from "./tab-actions";
+import { TabActions, type TabActionGate } from "./tab-actions";
 import {
   TabDiagnostics,
   MAX_NETWORK_BYTES,
   MAX_NETWORK_RESOURCE_BYTES,
 } from "./tab-diagnostics";
-import type { TabActionGate } from "./tab-access";
 import { TabNavigation } from "./tab-navigation";
 
 const MAX_DIALOG_HISTORY = 100;
@@ -159,38 +158,62 @@ export class BrowserTab {
     const interaction: TabActionGate = {
       session: this.#session,
       screencast: this.#screencast,
-      assertOpen: () => this.#assertOpen(),
-      touch: () => this.#touch(),
+      assertOpen: () => {
+        this.#assertOpen();
+      },
+      touch: () => {
+        this.#touch();
+      },
       isDisposed: () => this.#disposed,
       secretTaint: () => this.#secretTaint,
-      releaseRemoteObject: (id) => this.#releaseRemoteObject(id),
+      releaseRemoteObject: async (id) => {
+        await this.#releaseRemoteObject(id);
+      },
       now: this.#now,
-      assertActorAllowed: (actor) => this.#assertActorAllowed(actor),
-      runWithEffects: (actor, fn) => this.#runWithEffects(actor, fn),
+      assertActorAllowed: (actor) => {
+        this.#assertActorAllowed(actor);
+      },
+      runWithEffects: async (actor, fn) => {
+        const resolved = await this.#runWithEffects(actor, fn);
+        return resolved;
+      },
     };
     this.#input = new TabInput(interaction, init);
     this.#navigation = new TabNavigation({
       ...interaction,
       tabId: this.tabId,
-      emitState: () => this.#emitState(),
-      resetSnapshotAndRefs: () => this.#resetSnapshotAndRefs(),
-      resetNetwork: () => this.#diagnostics.resetNavigation(),
+      emitState: (): void => {
+        this.#emitState();
+      },
+      resetSnapshotAndRefs: (): void => {
+        this.#resetSnapshotAndRefs();
+      },
+      resetNetwork: (): void => {
+        this.#diagnostics.resetNavigation();
+      },
     });
     this.#diagnostics = new TabDiagnostics({
       ...interaction,
-      emitState: () => this.#emitState(),
-      loadFailed: (reason) => {
+      emitState: (): void => {
+        this.#emitState();
+      },
+      loadFailed: (reason): void => {
         this.#navigation.loadFailed(reason);
       },
     });
     this.#actions = new TabActions({
       ...interaction,
       allowedUploadRoots: this.#allowedUploadRoots,
-      refreshPageMeta: () => this.#navigation.refreshPageMeta(),
-      cancellableSleep: (ms) => this.#navigation.cancellableSleep(ms),
-      url: () => this.#navigation.url,
-      title: () => this.#navigation.title,
-      hasInFlightRequests: () => this.#diagnostics.hasInFlightRequests(),
+      refreshPageMeta: async (): Promise<void> => {
+        await this.#navigation.refreshPageMeta();
+      },
+      cancellableSleep: async (ms): Promise<void> => {
+        await this.#navigation.cancellableSleep(ms);
+      },
+      url: (): string => this.#navigation.url,
+      title: (): string => this.#navigation.title,
+      hasInFlightRequests: (): boolean =>
+        this.#diagnostics.hasInFlightRequests(),
     });
   }
 
@@ -480,7 +503,8 @@ export class BrowserTab {
     expression: string,
     options: EvaluateOptions = {},
   ): Promise<EvaluateResult> {
-    return this.#actions.evaluate(expression, options);
+    const result = await this.#actions.evaluate(expression, options);
+    return result;
   }
 
   public dispose(): void {

@@ -2,6 +2,7 @@
 import type { BrowserTab } from "./tab";
 import type { BrowserEngineOptions } from "./types";
 import { BrowserEngineError } from "./errors";
+
 const DEFAULT_MAX_TABS_PER_SCOPE = 5;
 const DEFAULT_MAX_TOTAL_TABS = 16;
 const DEFAULT_TAB_IDLE_TIMEOUT_MS = 45 * 60_000;

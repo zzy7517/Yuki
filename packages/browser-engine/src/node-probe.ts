@@ -17,6 +17,7 @@ import {
   type BrowserNodeRunner,
 } from "./node-contract";
 import { type NodePool } from "./node-pool";
+
 const DEFAULT_ATTACH_PROBE_TIMEOUT_MS = 2000;
 
 export function bindProbe(pool: NodePool): Pick<BrowserNodeRunner, "probe"> {

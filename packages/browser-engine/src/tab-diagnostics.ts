@@ -115,7 +115,7 @@ export class TabDiagnostics {
   readonly #unsubscribers: (() => void)[] = [];
   readonly #consoleBuffer = new RingBuffer<StoredConsoleEntry>({
     maxItems: MAX_CONSOLE_ENTRIES,
-    onEvict: (entry) => {
+    onEvict: (entry): void => {
       if (entry.level === "error" && !entry.tainted) {
         this.#consoleErrorCount -= 1;
       }
@@ -163,7 +163,9 @@ export class TabDiagnostics {
     return this.#consoleBuffer.currentSeq();
   }
   errorsSince(seq: number): string[] {
-    if (this.#access.secretTaint()) return [];
+    if (this.#access.secretTaint()) {
+      return [];
+    }
     return this.#consoleBuffer
       .since(seq)
       .filter((entry) => !entry.tainted && entry.level === "error")
@@ -550,7 +552,9 @@ export class TabDiagnostics {
           existing.finishedAt = this.#access.now();
           this.#networkBuffer.updateBytes(existing);
         }
-        if (resourceType === "Document") this.#access.loadFailed(errorText);
+        if (resourceType === "Document") {
+          this.#access.loadFailed(errorText);
+        }
       }),
     );
   }

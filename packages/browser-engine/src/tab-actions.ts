@@ -1,5 +1,5 @@
 /** Agent actions and observations share the active document's ARIA reference map. */
-import type { TabActionGate } from "./tab-access";
+import type { TabInteraction } from "./tab-access";
 import { buildAriaSnapshot, parseRawAxNodes } from "./aria-snapshot";
 import { BrowserEngineError } from "./errors";
 import {
@@ -18,6 +18,8 @@ import {
   validateUploadPaths,
 } from "./security";
 import type {
+  ActionActor,
+  ActionEffects,
   ActionResult,
   ClickOptions,
   ElementTarget,
@@ -56,6 +58,15 @@ function extractExceptionMessage(
     readString(details, "text") ??
     "Script threw an exception"
   );
+}
+
+export interface TabActionGate extends TabInteraction {
+  assertActorAllowed(actor: ActionActor): void;
+  now(): number;
+  runWithEffects<T extends Record<string, unknown>>(
+    actor: ActionActor,
+    fn: () => Promise<T>,
+  ): Promise<T & { readonly effects: ActionEffects }>;
 }
 
 interface ActionAccess extends TabActionGate {

@@ -29,7 +29,7 @@ import {
   type BrowserTabState,
   type BrowserViewport,
 } from "@yuki/client-contracts/browser";
-import { BrowserEngine } from "./engine";
+import type { BrowserEngine } from "./engine";
 import {
   type BrowserEngineError,
   type BrowserEngineErrorCode,

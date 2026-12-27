@@ -351,7 +351,9 @@ export class BrowserDownloads {
 
   forgetTab(tabId: string): void {
     for (const record of this.#downloads.values()) {
-      if (record.tabId === tabId) void this.discardDownload(record.downloadId);
+      if (record.tabId === tabId) {
+        void this.discardDownload(record.downloadId);
+      }
     }
   }
 
@@ -365,8 +367,9 @@ export class BrowserDownloads {
     const root = this.#downloadPath;
     this.#downloadPath = null;
     for (const record of staged) {
-      if (record.filePath !== null && root !== null)
+      if (record.filePath !== null && root !== null) {
         await removeStagedDownloadFile(record.filePath, root);
+      }
     }
   }
 }

@@ -5,7 +5,8 @@ import {
   type BrowserNodeRunner,
   type BrowserNodeRunnerStatus,
 } from "./node-contract";
-import { NodeActivity, type NodePool } from "./node-pool";
+import type { NodeActivity, NodePool } from "./node-pool";
+
 const DEFAULT_UNATTENDED_MS = 10 * 60_000;
 
 type Lifecycle = Pick<

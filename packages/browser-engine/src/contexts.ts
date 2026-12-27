@@ -76,7 +76,9 @@ export class BrowserContexts {
 
   retain(contextKey: string): void {
     const record = this.#isolatedContexts.get(contextKey);
-    if (record !== undefined) record.refCount++;
+    if (record !== undefined) {
+      record.refCount++;
+    }
   }
 
   async release(
@@ -106,7 +108,9 @@ export class BrowserContexts {
   async disposeAll(connection: CdpConnection): Promise<void> {
     const pending = [...this.#isolatedContexts.values()];
     this.#isolatedContexts.clear();
-    if (connection.isClosed()) return;
+    if (connection.isClosed()) {
+      return;
+    }
     for (const record of pending) {
       try {
         await connection.send("Target.disposeBrowserContext", {

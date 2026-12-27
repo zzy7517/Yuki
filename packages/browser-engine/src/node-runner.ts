@@ -46,6 +46,7 @@ import { bindLifecycle } from "./node-lifetime";
 import { bindProbe } from "./node-probe";
 import { bindStreams } from "./node-streams";
 import { executeBrowserCommand } from "./node-commands";
+
 export {
   BrowserNodeRunnerError,
   isBrowserNodeRunnerError,
@@ -277,8 +278,6 @@ export function createBrowserNodeRunner(
           },
           cmd,
         );
-      } catch (error: unknown) {
-        throw wrapRunnerError(error);
       } finally {
         activity.inFlightCommands = Math.max(0, activity.inFlightCommands - 1);
       }

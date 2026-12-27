@@ -1,7 +1,6 @@
 /** Validate the actor at each policy boundary before reaching any tab or download method. */
-import type { BrowserCommand } from "@yuki/client-contracts/browser";
-import { isAbsolute, resolve as resolvePath } from "node:path";
 import {
+  type BrowserCommand,
   BROWSER_DOWNLOAD_CHUNK_BYTES,
   BROWSER_MAX_EVALUATE_CHARS,
   BROWSER_MAX_WAIT_TIMEOUT_MS,
@@ -15,12 +14,15 @@ import {
   type BrowserNetworkEntry,
   type BrowserNodeCommandParams,
 } from "@yuki/client-contracts/browser";
+import { isAbsolute, resolve as resolvePath } from "node:path";
+
 import { resolveKeyDefinition } from "./key-map";
 import type { BrowserTab } from "./tab";
 import type { ElementTarget } from "./types";
 
 import {
   BrowserNodeRunnerError,
+  wrapRunnerError,
   toBrowserTabState,
   toContractEffects,
   mergeContractEffects,
@@ -28,6 +30,7 @@ import {
   mapConsoleLevel,
   type TrackedTab,
 } from "./node-contract";
+
 function modifierBitmask(modifiers: BrowserInputModifiers | undefined): number {
   if (modifiers === undefined) {
     return 0;
@@ -71,17 +74,21 @@ function actionState(
 }
 
 function checkAgentControl({ actor, tab }: Scope, action: string): void {
-  if (actor !== "agent") return;
-  if (tab.secretTaint())
+  if (actor !== "agent") {
+    return;
+  }
+  if (tab.secretTaint()) {
     throw new BrowserNodeRunnerError(
       "browser_policy_denied",
-      "Agent cannot " + action + " while secret taint is active.",
+      `Agent cannot ${action} while secret taint is active.`,
     );
-  if (tab.controller() === "human")
+  }
+  if (tab.controller() === "human") {
     throw new BrowserNodeRunnerError(
       "browser_control_conflict",
-      "Agent cannot " + action + " while human is in control.",
+      `Agent cannot ${action} while human is in control.`,
     );
+  }
 }
 
 async function executeInputEvent(
@@ -256,6 +263,10 @@ async function navigate(
       const res = await tab.stop({ actor });
       return actionState(scope, toContractEffects(res.effects));
     }
+    default: {
+      const exhaustive: never = cmd;
+      return exhaustive;
+    }
   }
 }
 
@@ -375,6 +386,10 @@ async function readTab(
         droppedCount: tab.networkDroppedCount(),
       };
     }
+    default: {
+      const exhaustive: never = cmd;
+      return exhaustive;
+    }
   }
 }
 
@@ -457,6 +472,10 @@ async function interact(
       });
       return actionState(scope, toContractEffects(res.effects));
     }
+    default: {
+      const exhaustive: never = cmd;
+      return exhaustive;
+    }
   }
 }
 
@@ -536,6 +555,10 @@ async function workspaceAction(
       }
       return { kind: "evaluate", value: res.value };
     }
+    default: {
+      const exhaustive: never = cmd;
+      return exhaustive;
+    }
   }
 }
 
@@ -562,7 +585,7 @@ async function control(
           "Direct browser input events require a human actor.",
         );
       }
-      return await executeInputEvent(tab, cmd.event, scope.now);
+      return executeInputEvent(tab, cmd.event, scope.now);
     }
     case "control": {
       if (actor !== "human") {
@@ -639,6 +662,10 @@ async function control(
       });
       return actionState(scope);
     }
+    default: {
+      const exhaustive: never = cmd;
+      return exhaustive;
+    }
   }
 }
 
@@ -646,38 +673,42 @@ export async function executeBrowserCommand(
   scope: Scope,
   cmd: BrowserCommand,
 ): Promise<BrowserCommandResult> {
-  switch (cmd.kind) {
-    case "navigate":
-    case "back":
-    case "forward":
-    case "reload":
-    case "stop":
-      return navigate(scope, cmd);
-    case "snapshot":
-    case "screenshot":
-    case "console":
-    case "network":
-      return readTab(scope, cmd);
-    case "click":
-    case "fill":
-    case "type":
-    case "press":
-    case "select":
-    case "scroll":
-      return interact(scope, cmd);
-    case "upload":
-    case "wait":
-    case "evaluate":
-      return workspaceAction(scope, cmd);
-    case "input":
-    case "control":
-    case "setViewport":
-    case "readDownload":
-    case "discardDownload":
-      return control(scope, cmd);
-    default: {
-      const exhaustive: never = cmd;
-      return exhaustive;
+  try {
+    switch (cmd.kind) {
+      case "navigate":
+      case "back":
+      case "forward":
+      case "reload":
+      case "stop":
+        return await navigate(scope, cmd);
+      case "snapshot":
+      case "screenshot":
+      case "console":
+      case "network":
+        return await readTab(scope, cmd);
+      case "click":
+      case "fill":
+      case "type":
+      case "press":
+      case "select":
+      case "scroll":
+        return await interact(scope, cmd);
+      case "upload":
+      case "wait":
+      case "evaluate":
+        return await workspaceAction(scope, cmd);
+      case "input":
+      case "control":
+      case "setViewport":
+      case "readDownload":
+      case "discardDownload":
+        return await control(scope, cmd);
+      default: {
+        const exhaustive: never = cmd;
+        return exhaustive;
+      }
     }
+  } catch (error) {
+    throw wrapRunnerError(error);
   }
 }

@@ -3,7 +3,8 @@
  */
 
 import { isList, isRecord } from "@yuki/json";
-export { isRecord };
+
+export { isRecord } from "@yuki/json";
 
 export function readString(
   obj: Readonly<Record<string, unknown>>,

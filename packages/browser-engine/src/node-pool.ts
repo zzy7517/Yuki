@@ -18,6 +18,7 @@ import {
   type TrackedTab,
   type BrowserNodeRunnerOptions,
 } from "./node-contract";
+
 const DEFAULT_MAX_TABS_PER_SCOPE = 5;
 const DEFAULT_MAX_TOTAL_TABS = 16;
 const DEFAULT_BROWSER_IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -35,14 +36,15 @@ export interface NodePool {
   readonly browserIdleTimeoutMs: number;
   readonly engines: Map<string, EngineEntry>;
   readonly tabs: Map<string, TrackedTab>;
-  hasTabsForEngine(entry: EngineEntry): boolean;
+  hasTabsForEngine(this: void, entry: EngineEntry): boolean;
   getOrCreateEngine(
+    this: void,
     mode: BrowserBackendMode,
     profileName: string,
     attachPort: number | undefined,
   ): EngineEntry;
-  enforceGlobalLimits(scope: string): Promise<void>;
-  requireTab(browserId: string): TrackedTab;
+  enforceGlobalLimits(this: void, scope: string): Promise<void>;
+  requireTab(this: void, browserId: string): TrackedTab;
 }
 
 export class NodeActivity {

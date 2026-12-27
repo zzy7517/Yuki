@@ -21,7 +21,7 @@ import {
   type ViewerRecord,
   type BrowserNodeRunner,
 } from "./node-contract";
-import { NodeActivity, type NodePool } from "./node-pool";
+import type { NodeActivity, NodePool } from "./node-pool";
 
 type Streams = Pick<
   BrowserNodeRunner,

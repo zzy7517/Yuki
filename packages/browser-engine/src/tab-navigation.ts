@@ -16,7 +16,8 @@ import type {
   ReloadOptions,
 } from "./types";
 
-import type { TabActionGate } from "./tab-access";
+import type { TabActionGate } from "./tab-actions";
+
 function isSameDocumentUrl(a: string, b: string): boolean {
   try {
     const u1 = new URL(a);
