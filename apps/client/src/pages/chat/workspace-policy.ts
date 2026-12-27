@@ -8,6 +8,7 @@
 import type {
   BoardTaskDetail,
   WorkspacePullRequestState,
+  WorkspacePullRequestView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
@@ -66,6 +67,52 @@ const reviewStates = {
 export function pullRequestState(state: WorkspacePullRequestState) {
   const { icon, tone, label } = reviewStates[state];
   return { icon, tone, stateText: uiText(label) };
+}
+
+/** Shared presentation for both the workspace branch PR link and the composer status badge. */
+export interface PullRequestBadgePresentation {
+  icon: "gitPullRequest" | "gitMerge";
+  tone: "green" | "muted" | "purple";
+  stateText: string;
+  url: string;
+  label: string;
+  fullLabel: string;
+  iconTestID: string;
+}
+
+export function pullRequestBadge(
+  pr: WorkspacePullRequestView | null,
+  testIdPrefix: string,
+): PullRequestBadgePresentation | null {
+  if (pr === null) {
+    return null;
+  }
+  const meta = pullRequestState(pr.state);
+  const label =
+    pr.state === "open"
+      ? uiText("workspacePrNumber", { number: pr.number })
+      : uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: meta.stateText,
+        });
+  const fullLabel =
+    pr.title !== undefined && pr.title !== ""
+      ? uiText("workspacePrBadgeTitle", {
+          number: pr.number,
+          state: meta.stateText,
+          title: pr.title,
+        })
+      : uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: meta.stateText,
+        });
+  return {
+    ...meta,
+    url: pr.url,
+    label,
+    fullLabel,
+    iconTestID: `${testIdPrefix}-${pr.state}`,
+  };
 }
 
 /** Whether a file opens on its diff: where git listed it as changed. Any other opens on its words. */

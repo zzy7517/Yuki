@@ -9959,24 +9959,50 @@ describe("attached Bug Review", () => {
           title: "repair",
           bugReview: { enabled: true, assignee: "Lin" },
         });
+        const reviewTaskId = made.bugReview?.reviewTaskId ?? "";
+        expect(reviewTaskId).not.toBe("");
         await page(world, made.id);
+        await page(world, reviewTaskId);
         const done = await taskIs(world, made.id, "in_review");
+        const reviewTask = heldTask(world, reviewTaskId);
         expect(done.bugReview).toMatchObject({
           phase: verdict === "clean" ? "passed" : "escalated",
           round: 2,
           fixedCount: verdict === "clean" ? 1 : 0,
+          reviewTaskId,
+          reviewTaskNumber: reviewTask?.number,
         });
+        expect(reviewTask).toMatchObject({
+          parentId: done.id,
+          bugReviewTargetId: done.id,
+          status: verdict === "clean" ? "done" : "in_review",
+          workspace: {
+            path: done.workspace.path,
+            branch: done.workspace.branch,
+          },
+        });
+        expect(reviewTask?.bugReviewTarget).toMatchObject({
+          taskId: done.id,
+          number: done.number,
+          review: { phase: verdict === "clean" ? "passed" : "escalated" },
+        });
+        expect(done.bugReview?.conversationId).toBe(
+          reviewTask?.executionConversationId,
+        );
         expect(done.bugReview?.conversationId).not.toBe(
           done.executionConversationId,
         );
-        expect(done.runs.map((r) => r.role)).toEqual([
-          "executor",
+        expect(done.runs.map((r) => r.role)).toEqual(["executor", "executor"]);
+        expect(reviewTask?.runs.map((r) => r.role)).toEqual([
           "bug_review",
-          "executor",
           "bug_review",
         ]);
-        expect(done.runs[3]?.continuesRunId).toBe(done.runs[1]?.id);
-        expect(done.runs[3]?.sessionId).toBe(done.runs[1]?.sessionId);
+        expect(reviewTask?.runs[1]?.continuesRunId).toBe(
+          reviewTask?.runs[0]?.id,
+        );
+        expect(reviewTask?.runs[1]?.sessionId).toBe(
+          reviewTask?.runs[0]?.sessionId,
+        );
         expect(worker.told[2]?.input).toContain(finding.evidence);
         expect(worker.told[3]?.input).toContain("+repaired");
         expect(worker.told[1]?.disallowed).toContain("Write");
@@ -9985,8 +10011,31 @@ describe("attached Bug Review", () => {
         expect(nit).toBe(true);
         expect(new Set(worker.told.map((w) => w.cwd)).size).toBe(1);
         expect(worktrees(repo)).toHaveLength(2);
+        // Bug Review subtask shares the parent worktree without owning a task_workspace path.
+        expect(
+          world.host.store.value(
+            "SELECT path FROM task_workspace WHERE task_id=?",
+            reviewTaskId,
+          ),
+        ).toBeNull();
+        // Workspace panel reads the parent checkout read-only and refuses mutations.
+        await expect(
+          world.call("taskWorkspace", "commit", {
+            taskId: reviewTaskId,
+            message: "blocked",
+          }),
+        ).rejects.toThrow(/read-only/iu);
         expect(done.bugReview?.warning).toContain("restored");
-        expect(boardOf(world)).toHaveLength(1);
+        expect(boardOf(world)).toHaveLength(2);
+        // Accepting an escalated parent closes its review subtask while preserving the verdict.
+        if (verdict === "needs_fix") {
+          await world.call("tasks", "update", {
+            taskId: made.id,
+            status: "done",
+          });
+          await taskIs(world, reviewTaskId, "done");
+          expect(heldTask(world, made.id)?.bugReview?.phase).toBe("escalated");
+        }
       } finally {
         await world.stop();
       }
@@ -10016,14 +10065,18 @@ describe("attached Bug Review", () => {
           title: "stale checkout",
           bugReview: { enabled: true, assignee: "Ada" },
         });
+        const reviewTaskId = made.bugReview?.reviewTaskId ?? "";
+        expect(reviewTaskId).not.toBe("");
         await page(world, made.id);
+        await page(world, reviewTaskId);
         const done = await taskIs(world, made.id, "in_review");
+        const reviewTask = heldTask(world, reviewTaskId);
         const root = done.workspace.path!;
         expect(worker.told.map((t) => t.cwd)).toEqual(
           inside ? [root, join(root, "nested")] : [root],
         );
         expect(done.bugReview?.phase).toBe(inside ? "passed" : "escalated");
-        expect(!!done.bugReview?.conversationId).toBe(inside);
+        expect(Boolean(reviewTask?.runs[0]?.sessionId)).toBe(inside);
       } finally {
         await world.stop();
       }
@@ -10115,7 +10168,7 @@ describe("attached Bug Review", () => {
       }
     },
   );
-  it.each(["steer", "skip", "done", "cancelled", "archive"])(
+  it.each(["steer", "skip", "cancel-subtask", "done", "cancelled", "archive"])(
     "drains and restores before %s",
     async (action) => {
       const worker = model(
@@ -10134,7 +10187,10 @@ describe("attached Bug Review", () => {
           title: "preemption",
           bugReview: { enabled: true, assignee: "Ada" },
         });
+        const reviewTaskId = made.bugReview?.reviewTaskId ?? "";
+        expect(reviewTaskId).not.toBe("");
         await page(world, made.id);
+        await page(world, reviewTaskId);
         await until(
           () =>
             worker.told.length === 2 &&
@@ -10142,40 +10198,248 @@ describe("attached Bug Review", () => {
           "review is writing",
         );
         expect(heldTask(world, made.id)?.status).toBe("in_progress");
-        if (action === "steer")
+        expect(heldTask(world, reviewTaskId)?.status).toBe("in_progress");
+        if (action === "steer") {
           await world.send({
-            conversationId: made.executionConversationId!,
+            conversationId: made.executionConversationId ?? "",
             text: "new instructions",
           });
-        else if (action === "skip")
+        } else if (action === "skip") {
           await world.call("tasks", "skipBugReview", { taskId: made.id });
-        else if (action === "archive")
+        } else if (action === "cancel-subtask") {
+          await world.call("tasks", "update", {
+            taskId: reviewTaskId,
+            status: "cancelled",
+          });
+        } else if (action === "archive") {
           await world.call("tasks", "archive", {
             taskId: made.id,
             stopRuns: true,
           });
-        else
+        } else {
           await world.call("tasks", "update", {
             taskId: made.id,
             status: action,
           });
-        await runIs(world, made.id, "interrupted", 1);
+        }
+        await runIs(world, reviewTaskId, "interrupted", 0);
         expect(existsSync(join(worker.told[1]?.cwd ?? "", "junk"))).toBe(false);
         const current = heldTask(world, made.id);
+        const reviewTask = heldTask(world, reviewTaskId);
         expect(current?.bugReview?.phase).toBe(
           action === "steer" ? "idle" : "cancelled",
         );
-        if (action === "archive") expect(current?.archivedAt).toBeTruthy();
+        if (action === "archive") {
+          expect(current?.archivedAt).toBeTruthy();
+          expect(reviewTask?.archivedAt).toBeTruthy();
+        } else {
+          expect(reviewTask?.status).toBe(
+            action === "steer" ? "todo" : "cancelled",
+          );
+        }
         if (action === "steer") {
-          await runIs(world, made.id, "completed", 2);
+          await runIs(world, made.id, "completed", 1);
           expect(worker.told[2]?.input).toContain("new instructions");
         }
-        if (action === "skip") expect(current?.status).toBe("in_review");
+        if (action === "skip" || action === "cancel-subtask") {
+          expect(current?.status).toBe("in_review");
+        }
       } finally {
         await world.stop();
       }
     },
   );
+  it("guards Bug Review subtask against direct messages, reparenting, and arbitrary status edits", async () => {
+    const worker = model(finishes("done"), review("clean", []));
+    const { world, task } = await yard({
+      runtimes: [runtimeOf("claude", worker.turn)],
+    });
+    try {
+      const made = await task({
+        title: "guarded subtask",
+        bugReview: { enabled: true, assignee: "Ada" },
+      });
+      const reviewTaskId = made.bugReview?.reviewTaskId ?? "";
+      expect(reviewTaskId).not.toBe("");
+      await page(world, made.id);
+      await page(world, reviewTaskId);
+      await taskIs(world, made.id, "in_review");
+      const reviewTask = heldTask(world, reviewTaskId);
+      await expect(
+        world.call("conversations", "send", {
+          conversationId: reviewTask?.executionConversationId ?? "",
+          text: "hello",
+        }),
+      ).rejects.toThrow(/main task/iu);
+      await expect(
+        world.call("tasks", "setParent", {
+          taskId: reviewTaskId,
+          parent: null,
+        }),
+      ).rejects.toThrow(/parent/iu);
+      await expect(
+        world.call("tasks", "update", {
+          taskId: reviewTaskId,
+          status: "in_progress",
+        }),
+      ).rejects.toThrow(/automatically/iu);
+    } finally {
+      await world.stop();
+    }
+  });
+  it("cancels parent cleanly during Bug Review without escalation and allows finished worktree cleanup", async () => {
+    const gate = latch();
+    const worker = model(finishes("done"));
+    const reviewer = model(async (turn) => {
+      await waitFor(turn, gate.wait);
+      turn.say("still reviewing");
+    });
+    const { world, task, agent } = await yard({
+      runtimes: [
+        runtimeOf("claude", worker.turn),
+        runtimeOf("codex", reviewer.turn),
+      ],
+    });
+    try {
+      const reviewerAgent = await world.call<AgentView>("agents", "create", {
+        name: "RevCancel",
+        runtime: "codex",
+      });
+      const made = await task({
+        title: "cancel during review",
+        bugReview: { enabled: true, agentId: reviewerAgent.id },
+      });
+      await page(world, made.id);
+      const reviewTaskId = heldTask(world, made.id)?.bugReview?.reviewTaskId;
+      expect(reviewTaskId).toBeTruthy();
+      if (reviewTaskId === undefined || reviewTaskId === null) {
+        return;
+      }
+      // Bug Review subtask must not make the parent look like a plan parent for worktree cleanup.
+      expect(new TaskStore(world.host.store).hasChildren(made.id)).toBe(false);
+      await page(world, reviewTaskId);
+      await runIs(world, reviewTaskId, "running", 0);
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "cancelled",
+      });
+      gate.open();
+      await taskIs(world, made.id, "cancelled");
+      await taskIs(world, reviewTaskId, "cancelled");
+      await until(
+        () => heldTask(world, made.id)?.bugReview?.phase === "cancelled",
+        "review cancelled with parent",
+      );
+      expect(heldTask(world, made.id)?.bugReview?.warning).toBeNull();
+      expect(agent.id).toBeTruthy();
+    } finally {
+      gate.open();
+      await world.stop();
+    }
+  });
+  it("archives Bug Review subtask alone during review as a clean skip without spurious error warning", async () => {
+    const gate = latch();
+    const worker = model(finishes("ready for review"));
+    const reviewer = model(async (turn) => {
+      await waitFor(turn, gate.wait);
+      turn.say("still reviewing");
+    });
+    const { world, task } = await yard({
+      runtimes: [
+        runtimeOf("claude", worker.turn),
+        runtimeOf("codex", reviewer.turn),
+      ],
+    });
+    try {
+      const reviewerAgent = await world.call<AgentView>("agents", "create", {
+        name: "RevArchive",
+        runtime: "codex",
+      });
+      const made = await task({
+        title: "archive review subtask",
+        bugReview: { enabled: true, agentId: reviewerAgent.id },
+      });
+      await page(world, made.id);
+      const reviewTaskId = heldTask(world, made.id)?.bugReview?.reviewTaskId;
+      expect(reviewTaskId).toBeTruthy();
+      if (reviewTaskId === undefined || reviewTaskId === null) {
+        return;
+      }
+      await page(world, reviewTaskId);
+      await runIs(world, reviewTaskId, "running", 0);
+      await world.call("tasks", "archive", {
+        taskId: reviewTaskId,
+        stopRuns: true,
+      });
+      gate.open();
+      await taskIs(world, made.id, "in_review");
+      await until(
+        () => heldTask(world, made.id)?.bugReview?.phase === "cancelled",
+        "review skipped on subtask archive",
+      );
+      expect(heldTask(world, made.id)?.bugReview?.warning).toBeNull();
+    } finally {
+      gate.open();
+      await world.stop();
+    }
+  });
+  it("reads legacy attached Bug Review rows without review_task_id across restart", async () => {
+    const worker = model(finishes("legacy"));
+    const runtimes = [runtimeOf("claude", worker.turn)];
+    const before = await yard({ runtimes });
+    try {
+      const made = await before.task({ title: "legacy task" });
+      await page(before.world, made.id);
+      await taskIs(before.world, made.id, "in_review");
+      // Seed a legacy pre-0080 attached Bug Review row (review_task_id = NULL).
+      const agentId = before.agent.id;
+      const projectId = made.projectId ?? "";
+      expect(projectId).not.toBe("");
+      const legacyChatId = "legacy-review-chat";
+      const now = Date.now();
+      before.world.host.store.run(
+        `INSERT INTO conversation(id, name, kind, project_id, steward_id, bug_review_task_id, created_at, updated_at)
+         VALUES(?, ?, 'group', ?, ?, ?, ?, ?)`,
+        legacyChatId,
+        `Bug Review #${made.number}`,
+        projectId,
+        agentId,
+        made.id,
+        now,
+        now,
+      );
+      before.world.host.store.run(
+        `INSERT INTO task_bug_review(task_id, review_task_id, spec_json, resolved_agent_id, conversation_id, phase, round, max_rounds, last_verdict, last_summary, last_findings_json, fixed_count, updated_at)
+         VALUES(?, NULL, ?, ?, ?, 'passed', 1, 2, 'clean', 'Legacy clean review', '[]', 0, ?)`,
+        made.id,
+        JSON.stringify({ enabled: true }),
+        agentId,
+        legacyChatId,
+        now,
+      );
+      before.world.client.close();
+      const after = await yard({
+        runtimes,
+        dataDir: before.world.dataDir,
+        name: "Bob",
+      });
+      try {
+        await page(after.world, made.id);
+        const reloaded = heldTask(after.world, made.id);
+        expect(reloaded?.bugReview).toMatchObject({
+          phase: "passed",
+          summary: "Legacy clean review",
+          conversationId: legacyChatId,
+        });
+        expect(reloaded?.bugReview?.reviewTaskId).toBeUndefined();
+      } finally {
+        await after.world.halt();
+      }
+    } finally {
+      await before.world.halt();
+      rmSync(before.world.dataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 it("limits attached Bug Review to one selected sibling and never inherits it", async () => {

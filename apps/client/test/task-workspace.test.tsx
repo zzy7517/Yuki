@@ -1050,13 +1050,17 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
   // Open PR
   const openPr = await openAt("pr-open");
   await openPr.waitFor("label:src/util.ts");
-  // Lazy: PR lookup does not fire on the Files tab.
-  expect(sent(openPr)).not.toContain("taskWorkspace.pullRequest");
+  // Composer status strip loads the shared PR state even while the right panel is on Files.
+  await openPr.waitFor("id:composer-pr-open");
   await openPr.press("label:Changes");
   await openPr.waitFor("id:workspace-pr-open");
+  // Switching to Changes reuses the shared PR cache without issuing a duplicate RPC.
+  expect(
+    (sent(openPr).match(/taskWorkspace\.pullRequest/gu) ?? []).length,
+  ).toBe(1);
   expect(openPr.shows("id:workspace-pr-merged")).toBe(false);
   expect(openPr.texts()).toContain("PR #2591");
-  await openPr.press("text:PR #2591");
+  await openPr.press("id:workspace-pr-link >> text:PR #2591");
   expect(openPr.openedUrls()).toEqual([
     "https://github.com/acme/portal/pull/2591",
   ]);
@@ -1079,7 +1083,7 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
   await mergedPr.waitFor("id:workspace-pr-merged");
   expect(mergedPr.shows("id:workspace-pr-open")).toBe(false);
   expect(mergedPr.texts()).toContain("PR #2590 · Merged");
-  await mergedPr.press("text:PR #2590 · Merged");
+  await mergedPr.press("id:workspace-pr-link >> text:PR #2590 · Merged");
   expect(mergedPr.openedUrls()).toEqual([
     "https://github.com/acme/portal/pull/2590",
   ]);
@@ -1169,7 +1173,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     );
     expect(openPrBox.clipped).toBe(false);
     expect(changesSearchBtn.clipped).toBe(false);
-    const openColor = app.spanStyle("text:PR #2591").color;
+    const openColor = app.spanStyle(
+      "id:workspace-pr-link >> text:PR #2591",
+    ).color;
     await app.dispose();
 
     const merged = await open(fixture, {
@@ -1185,7 +1191,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     await merged.waitFor("id:workspace-pr-merged");
     const mergedPrBox = merged.layout("id:workspace-pr-link")!;
     expect(mergedPrBox.clipped).toBe(false);
-    const mergedColor = merged.spanStyle("text:PR #2590 · Merged").color;
+    const mergedColor = merged.spanStyle(
+      "id:workspace-pr-link >> text:PR #2590 · Merged",
+    ).color;
     // Open (green) and Merged (purple) render with distinct theme colors in both light and dark modes.
     expect(openColor).toBeTruthy();
     expect(mergedColor).toBeTruthy();
@@ -1196,7 +1204,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
 
 test("Bug Review keeps findings and its own timeline collapsed until opened", async () => {
   const app = await openAt("bug-review");
+  await app.waitFor("id:composer-status-strip");
   await app.waitFor("id:bug-review-badge");
+  expect(app.shows("id:composer-pr-badge")).toBe(false);
   expect(app.texts().join(" ")).not.toContain("Empty input crashes");
   await app.press("id:bug-review-badge");
   await app.waitFor("text:Empty input crashes");
@@ -1206,4 +1216,54 @@ test("Bug Review keeps findings and its own timeline collapsed until opened", as
   expect(app.shows("label:Load earlier messages…")).toBe(false);
   await app.press("label:Skip Bug Review");
   await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
+});
+
+test("Composer top-right shows PR status and Bug Review subtask capsule without duplicate PR fetches", async () => {
+  const app = await openAt("bug-review-child");
+  await app.waitFor("id:composer-status-strip");
+  await app.waitFor("id:composer-pr-badge");
+  await app.waitFor("id:bug-review-badge");
+  // Status strip sits above the composer rather than inside the top header.
+  const headerBox = app.layout("id:task-chat-context");
+  const stripBox = app.layout("id:composer-status-strip");
+  expect(headerBox).not.toBeNull();
+  expect(stripBox).not.toBeNull();
+  if (headerBox !== null && stripBox !== null) {
+    expect(stripBox.y).toBeGreaterThan(headerBox.y + headerBox.height);
+    expect(stripBox.clipped).toBe(false);
+  }
+  // Shared PR cache avoids issuing duplicate pullRequest RPCs alongside WorkspacePanel.
+  expect((sent(app).match(/taskWorkspace\.pullRequest/gu) ?? []).length).toBe(
+    1,
+  );
+  // Clicking the composer PR badge opens the external PR URL directly.
+  await app.press("id:composer-pr-badge");
+  expect(app.openedUrls()).toEqual([
+    "https://github.com/acme/portal/pull/2591",
+  ]);
+  // Clicking the Bug Review subtask capsule opens the subtask's standard task page directly.
+  await app.press("id:bug-review-badge");
+  await app.waitFor("id:bug-review-subtask-bar");
+  await app.waitFor("text:Inspecting the parser");
+  await app.waitFor("text:Empty input crashes");
+  // The Bug Review subtask page is read-only (no text composer), omits the parent status strip,
+  // avoids issuing extra PR lookups for the subtask id, and offers Skip + parent navigation.
+  expect(app.shows("id:conversation-composer")).toBe(false);
+  expect(app.shows("id:composer-status-strip")).toBe(false);
+  expect((sent(app).match(/taskWorkspace\.pullRequest/gu) ?? []).length).toBe(
+    1,
+  );
+  await app.press("id:bug-review-skip-button");
+  await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
+  await app.press("id:bug-review-parent-link");
+  await app.waitFor("id:conversation-composer");
+  await app.waitFor("id:composer-status-strip");
+});
+
+test("Composer status strip stays completely hidden when neither PR nor Bug Review exists", async () => {
+  const app = await openAt("changes");
+  await app.waitFor("id:conversation-composer");
+  expect(app.shows("id:composer-status-strip")).toBe(false);
+  expect(app.shows("id:composer-pr-badge")).toBe(false);
+  expect(app.shows("id:bug-review-badge")).toBe(false);
 });

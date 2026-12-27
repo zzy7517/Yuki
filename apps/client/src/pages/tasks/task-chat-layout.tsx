@@ -58,7 +58,8 @@ import {
 } from "../chat/workspace-review-draft";
 import { dispatchLabel } from "./dispatch";
 import { workspaceOf } from "../chat/workspace-policy";
-import { BugReviewBadge } from "./bug-review";
+import { useWorkspacePullRequest } from "../chat/workspace-state";
+import { BugReviewSubtaskBar, TaskComposerStatusStrip } from "./bug-review";
 import { StatusSelect } from "./status-select";
 
 export interface TaskCenterSlot {
@@ -78,6 +79,11 @@ export interface TaskCenterSlot {
   openArtifact: ((input: OpenArtifactInput) => void) | undefined;
 }
 
+export interface TaskComposerSlots {
+  composerStatusStrip: () => JSX.Element;
+  readOnlyFooter: () => JSX.Element;
+}
+
 /** Keyed by conversation so a different task starts with its own workspace and panel state. */
 export function TaskChatLayout(props: {
   id: string;
@@ -85,12 +91,14 @@ export function TaskChatLayout(props: {
   layout: Layout;
   docked?: boolean;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
+  onTask?: ((id: string) => void) | undefined;
   onBack: () => void;
   unread?: (() => JSX.Element) | undefined;
   children: (
     header: () => JSX.Element,
     open: () => OpenReference | undefined,
     center: TaskCenterSlot | undefined,
+    slots: TaskComposerSlots,
   ) => JSX.Element;
 }) {
   const state = props.state;
@@ -177,8 +185,68 @@ export function TaskChatLayout(props: {
         centerController.remove(tab.id);
   });
   const chosen = signal("");
-  const selected = () =>
-    bindings().find((one) => one.id === chosen()) ?? bindings()[0];
+  const selected = (): ReturnType<typeof bindings>[number] | undefined =>
+    bindings().find((one) => one.id === chosen()) ?? bindings().at(0);
+  const selectedBranch = (): string | null => {
+    const item = state.task();
+    const entry = selected();
+    if (item === undefined || entry === undefined) {
+      return null;
+    }
+    const matched = item.workspaces?.find(
+      (ws) => (ws.directoryId ?? ws.projectId) === entry.id,
+    );
+    return matched?.branch ?? item.workspace.branch;
+  };
+  const isBugReviewSubtask = (): boolean =>
+    state.task()?.bugReviewTarget !== undefined;
+  const sharedPullRequest = useWorkspacePullRequest(
+    host,
+    (): WorkspaceTarget | undefined =>
+      !isBugReviewSubtask() && workspaceToRead() !== undefined
+        ? selected()?.target
+        : undefined,
+    selectedBranch,
+    (): string | number | undefined => {
+      const item = state.task();
+      if (item === undefined) {
+        return undefined;
+      }
+      return item.runFinishedAt ?? item.status;
+    },
+  );
+  const openTask = (taskId: string): void => {
+    props.onTask?.(taskId);
+  };
+  const isReadOnlyAccess = (): boolean => {
+    const access = state.access();
+    return access.kind !== "task" || !access.writable;
+  };
+  const composerSlots: TaskComposerSlots = {
+    composerStatusStrip: (): JSX.Element => (
+      <If when={!isBugReviewSubtask()}>
+        <TaskComposerStatusStrip
+          taskId={props.id}
+          review={state.task()?.bugReview}
+          pr={sharedPullRequest()}
+          phone={state.phone()}
+          standalone={isReadOnlyAccess()}
+          onOpenTask={openTask}
+        />
+      </If>
+    ),
+    readOnlyFooter: (): JSX.Element => (
+      <If when={state.task()?.bugReviewTarget}>
+        {(target) => (
+          <BugReviewSubtaskBar
+            target={target()}
+            phone={state.phone()}
+            onOpenTask={openTask}
+          />
+        )}
+      </If>
+    ),
+  };
   const rootPath = (entry: {
     target: WorkspaceTarget;
     path: string | undefined;
@@ -497,15 +565,6 @@ export function TaskChatLayout(props: {
           </If>
         </View>
       </Header>
-      <If when={state.task()?.bugReview}>
-        {(review) => (
-          <BugReviewBadge
-            taskId={props.id}
-            review={review()}
-            phone={state.phone()}
-          />
-        )}
-      </If>
       <If
         when={
           state.task()?.status === "in_review" &&
@@ -654,7 +713,7 @@ export function TaskChatLayout(props: {
               : 0,
         }}
       >
-        {props.children(header, links.open, centerSlot)}
+        {props.children(header, links.open, centerSlot, composerSlots)}
       </View>
       <If when={workspaceShown()}>
         <WorkspaceDock

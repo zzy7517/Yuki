@@ -131,6 +131,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
       writable:
         !!executor() &&
         !item.archivedAt &&
+        item.bugReviewTarget === undefined &&
         (!item.children?.length || !!item.runsWithChildren) &&
         item.status !== "done" &&
         item.status !== "cancelled" &&

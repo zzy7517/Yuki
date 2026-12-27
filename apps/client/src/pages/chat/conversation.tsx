@@ -237,6 +237,8 @@ export function Conversation(props: {
     pendingRun: () => PendingTaskRun | undefined;
     questionRuns: () => readonly { sessionId: string | null }[];
     modelOverride: () => string | undefined;
+    composerStatusStrip?: (() => JSX.Element) | undefined;
+    readOnlyFooter?: (() => JSX.Element) | undefined;
   };
   contextHeader?: () => JSX.Element;
   /** A central temporary-session tab shows the directory strip instead of a page header. */
@@ -1617,6 +1619,7 @@ export function Conversation(props: {
               </If>
               <If when={capabilities().compose && !host.missing(target())}>
                 <Composer
+                  topRightSlot={props.taskSession?.composerStatusStrip}
                   onOpenSubagent={openSubagent()}
                   draft={outbox}
                   reviewDraft={reviewDraft}
@@ -1673,6 +1676,10 @@ export function Conversation(props: {
                 />
               </If>
               <If when={!capabilities().compose}>
+                <If when={!host.missing(target())}>
+                  {props.taskSession?.composerStatusStrip?.()}
+                  {props.taskSession?.readOnlyFooter?.()}
+                </If>
                 <ReadOnlySubagentsBar
                   sessionId={() =>
                     members().find((member) => member.sessionId)?.sessionId ??

@@ -503,7 +503,9 @@ export class TaskRunner implements TaskRuns {
     const hasOpenRun =
       task !== undefined &&
       (this.#openIn({ taskId: task.id, agentId: null }).length > 0 ||
-        this.#deps.runs.openOf(task.id).some((r) => r.role === "bug_review"));
+        this.#deps.runs
+          .openOf(this.#deps.reviews.runTaskId(task.id))
+          .some((r) => r.role === "bug_review"));
     const queuedInputCount =
       conversationId === undefined
         ? 0
@@ -619,8 +621,13 @@ export class TaskRunner implements TaskRuns {
   /** The task's first run (it was made workable, or taken out of the backlog). */
   start(taskId: string): void {
     if (!this.#attached) return;
-    // A manual plan runs only its subtasks.
-    if (this.#deps.board.isPlan(taskId)) return;
+    // A manual plan runs only its subtasks; Bug Review subtasks are scheduled by the review gate.
+    if (
+      this.#deps.board.isPlan(taskId) ||
+      this.#deps.reviews.parentOf(taskId) !== undefined
+    ) {
+      return;
+    }
     try {
       this.#queue(taskId);
     } catch (error) {
@@ -637,6 +644,9 @@ export class TaskRunner implements TaskRuns {
     taskId: string,
     inputs?: MessageView[],
   ): { task: BoardTaskDetail; run: RunRecord } {
+    if (this.#deps.reviews.parentOf(taskId) !== undefined) {
+      throw new Refusal("task_unavailable", "Rerun the main task instead.");
+    }
     const task = this.#task(taskId);
     if (this.#openIn({ taskId: task.id, agentId: null }).length > 0)
       throw new Error("this task already has a run that has not ended");
@@ -669,6 +679,14 @@ export class TaskRunner implements TaskRuns {
     for (const run of open) {
       if (this.#live.has(run.id)) anyLive = true;
       this.#stop(run, why);
+    }
+    const reviewTaskId = this.#deps.reviews.reviewTaskOf(taskId);
+    if (reviewTaskId !== undefined && reviewTaskId !== taskId) {
+      for (const run of this.#deps.runs.openOf(reviewTaskId)) {
+        if (run.role === "bug_review") {
+          this.#stop(run, why);
+        }
+      }
     }
     if (!anyLive) this.#inputs.forget(taskId);
   }
@@ -751,10 +769,21 @@ export class TaskRunner implements TaskRuns {
   }
 
   active(taskId: string): boolean {
-    if (this.#deps.reviews.guarded(taskId)) return true;
-    return this.#deps.runs
-      .openOf(taskId)
-      .some((run) => isExecutingRunStatus(run.status));
+    const { ownerId, sharedTaskIds } =
+      this.#deps.reviews.workspaceScope(taskId);
+    if (this.#deps.reviews.guarded(ownerId)) {
+      return true;
+    }
+    for (const id of sharedTaskIds) {
+      if (
+        this.#deps.runs
+          .openOf(id)
+          .some((run) => isExecutingRunStatus(run.status))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Board-originated notes and answers have the same message format as chat input. */
@@ -890,14 +919,19 @@ export class TaskRunner implements TaskRuns {
     agentId: string,
     result: Parameters<BugReviews["submit"]>[1],
   ): void {
-    const { runs, reviews } = this.#deps;
+    const { runs, reviews, tasks } = this.#deps;
+    const runTaskId = reviews.runTaskId(taskId);
+    const runTask = tasks.get(runTaskId);
     const run = runs
-      .openOf(taskId)
+      .openOf(runTaskId)
       .find(
         (r) =>
           r.role === "bug_review" &&
-          r.agentId === agentId &&
-          r.status === "running",
+          r.status === "running" &&
+          (r.agentId === agentId ||
+            (r.agentId === null &&
+              runTask !== undefined &&
+              executorOf(runTask) === agentId)),
       );
     if (!run || !this.#live.has(run.id) || reviews.owner(chatId) !== taskId)
       throw new Error("No active review");
@@ -909,25 +943,37 @@ export class TaskRunner implements TaskRuns {
   }
 
   preemptReview(taskId: string): void {
-    const { reviews, runs } = this.#deps;
+    const { reviews, runs, board } = this.#deps;
     if (!reviews.stop(taskId, "steer")) return;
-    for (const run of runs.openOf(taskId))
+    const runTaskId = reviews.runTaskId(taskId);
+    for (const run of runs.openOf(runTaskId))
       if (run.role === "bug_review")
         this.#stop(run, "The executor received new instructions.");
+    board.syncBugReviewSubtask(taskId, "todo");
   }
 
   async skipBugReview(id: string): Promise<BoardTaskDetail> {
     const { reviews, runs, board } = this.#deps;
-    const task = this.#task(id);
+    const parentTaskId = reviews.parentOf(id) ?? id;
+    const task = this.#task(parentTaskId);
     if (!reviews.stop(task.id, "skip"))
       throw new Error("No pending Bug Review");
-    for (const run of runs.openOf(task.id))
+    const runTaskId = reviews.runTaskId(task.id);
+    for (const run of runs.openOf(runTaskId))
       if (run.role === "bug_review") {
         this.#stop(run, "Bug Review skipped.");
         await this.settled(run.id);
       }
+    board.syncBugReviewSubtask(task.id, "cancelled");
     board.runEvent(task.id);
-    return board.detail(task.id)!;
+    if (runTaskId !== task.id) {
+      board.runEvent(runTaskId);
+    }
+    const detail = board.detail(id);
+    if (detail === undefined) {
+      throw new Error(`no such task: ${id}`);
+    }
+    return detail;
   }
 
   #resolveReview(id: string, error?: string): void {
@@ -935,7 +981,19 @@ export class TaskRunner implements TaskRuns {
     // A restart must see either the pending submission or its durable next step.
     const report = store.transaction(() => {
       const review = reviews.settle(id, error);
-      if (!review) return;
+      if (!review) {
+        return;
+      }
+      let subtaskStatus: "done" | "in_review" | "cancelled" | "in_progress" =
+        "in_progress";
+      if (review.phase === "passed") {
+        subtaskStatus = "done";
+      } else if (review.phase === "escalated") {
+        subtaskStatus = "in_review";
+      } else if (review.phase === "cancelled") {
+        subtaskStatus = "cancelled";
+      }
+      board.syncBugReviewSubtask(id, subtaskStatus);
       const task = this.#task(id);
       // A `later` task settles its Bug Review silently: keep `later`, skip repair turns and Leader delivery.
       if (
@@ -1011,9 +1069,10 @@ export class TaskRunner implements TaskRuns {
   #recoverGuards(): void {
     const { reviews, runs, board } = this.#deps;
     for (const id of reviews.pending()) {
+      const runTaskId = reviews.runTaskId(id);
       if (
         this.#restoring.has(id) ||
-        runs.openOf(id).some((r) => r.role === "bug_review")
+        runs.openOf(runTaskId).some((r) => r.role === "bug_review")
       )
         continue;
       this.#restoring.add(id);
@@ -1021,6 +1080,9 @@ export class TaskRunner implements TaskRuns {
         .then((error) => {
           this.#resolveReview(id, error ?? RUN_RESTART_TEXT);
           board.runEvent(id);
+          if (runTaskId !== id) {
+            board.runEvent(runTaskId);
+          }
         })
         .catch((e: unknown) => this.#deps.warn(messageOf(e)))
         .finally(() => {
@@ -1153,7 +1215,7 @@ export class TaskRunner implements TaskRuns {
     if (summary === "") throw new Error("finish_task needs a summary");
     const split = this.#deps.board.isPlan(task.id);
     const deferred = task.status === "later";
-    const gated = this.#deps.store.transaction(() => {
+    const reviewRunTaskId = this.#deps.store.transaction(() => {
       const pending =
         !split &&
         !deferred &&
@@ -1161,23 +1223,27 @@ export class TaskRunner implements TaskRuns {
         run.role === "executor"
           ? this.#deps.reviews.begin(task.id, summary)
           : undefined;
+      let scheduledTaskId: string | null = null;
       if (pending) {
+        const runTaskId = pending.review_task_id ?? task.id;
+        const runAgentId =
+          pending.review_task_id !== null ? null : pending.resolved_agent_id;
         const previous =
           pending.round > 1
-            ? this.#deps.runs.lastSessionOf(
-                task.id,
-                pending.resolved_agent_id,
-                "bug_review",
-              )
+            ? this.#deps.runs.lastSessionOf(runTaskId, runAgentId, "bug_review")
             : undefined;
         this.#deps.runs.create(
-          task.id,
+          runTaskId,
           run.machineId,
           previous?.id ?? null,
-          pending.resolved_agent_id,
+          runAgentId,
           false,
           "bug_review",
         );
+        if (pending.review_task_id !== null) {
+          this.#deps.board.syncBugReviewSubtask(task.id, "in_progress");
+        }
+        scheduledTaskId = runTaskId;
       }
       this.#deps.board.report(task.id, run.id, summary, executor, !!pending);
       // A manual plan takes its status from the children. A delegating Worker reports independently.
@@ -1189,10 +1255,14 @@ export class TaskRunner implements TaskRuns {
           executor,
         );
       this.#deps.runs.reported(run.id);
-      return !!pending;
+      return scheduledTaskId;
     });
-    if (gated)
+    if (reviewRunTaskId !== null) {
+      if (reviewRunTaskId !== task.id) {
+        this.#deps.board.runEvent(reviewRunTaskId);
+      }
       return "Summary recorded. Stop work now so Bug Review can begin.";
+    }
     if (deferred)
       return `Task #${task.number} stays [later] and your summary is posted.`;
     const review = deliverReport(
@@ -1346,11 +1416,14 @@ export class TaskRunner implements TaskRuns {
       // `runs.start` is what the rules' own question (`running`) reads, and this question and
       // that one are each asked and answered in one breath (`cleanup.ts`, `#takeOne`), so a run
       // and a removal never find the worktree free at the same time.
+      const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
+        run.taskId,
+      );
       if (
         workspaceBusy(
-          runs.busy(run),
-          this.#deps.reviews.guarded(run.taskId),
-          this.#deps.cleanup.taking(run.taskId),
+          runs.busy(run, sharedTaskIds),
+          this.#deps.reviews.guarded(ownerId),
+          this.#deps.cleanup.taking(ownerId),
         )
       )
         reason = "task_busy";
@@ -1437,12 +1510,18 @@ export class TaskRunner implements TaskRuns {
     const live = this.#live.get(run.id);
     if (live === undefined) {
       if (run.role === "bug_review") {
+        const parentTaskId =
+          this.#deps.reviews.parentOf(run.taskId) ?? run.taskId;
         this.#unwatch(run.id);
         this.#away.delete(run.id);
         if (this.#deps.runs.finish(run.id, "interrupted", why)) {
-          if (!this.#deps.reviews.guarded(run.taskId))
-            this.#resolveReview(run.taskId, why);
+          if (!this.#deps.reviews.guarded(parentTaskId)) {
+            this.#resolveReview(parentTaskId, why);
+          }
           this.#deps.board.runEvent(run.taskId);
+          if (run.taskId !== parentTaskId) {
+            this.#deps.board.runEvent(parentTaskId);
+          }
           this.#recoverGuards();
           this.pump();
         }
@@ -1519,9 +1598,13 @@ export class TaskRunner implements TaskRuns {
       this.#live.delete(run.id);
       return;
     }
-    if (run.role === "bug_review") {
+    const reviewParentId =
+      run.role === "bug_review"
+        ? (this.#deps.reviews.parentOf(run.taskId) ?? run.taskId)
+        : undefined;
+    if (run.role === "bug_review" && reviewParentId !== undefined) {
       this.#unwatch(run.id);
-      const error = await this.#verify(run.taskId);
+      const error = await this.#verify(reviewParentId);
       if (error) ended = { status: "failed", error };
     }
     if (live.stopped === "closing")
@@ -1555,9 +1638,9 @@ export class TaskRunner implements TaskRuns {
       ended.failure,
     );
     if (done !== undefined) {
-      if (run.role === "bug_review")
+      if (run.role === "bug_review" && reviewParentId !== undefined)
         this.#resolveReview(
-          run.taskId,
+          reviewParentId,
           ended.status === "completed"
             ? undefined
             : (ended.error ?? "Review failed."),
@@ -1588,6 +1671,9 @@ export class TaskRunner implements TaskRuns {
             ? {}
             : { body: ended.error }),
       });
+      if (reviewParentId !== undefined && reviewParentId !== run.taskId) {
+        this.#deps.board.runEvent(reviewParentId);
+      }
     }
     const continueResumedGone =
       live.resumedGone &&
@@ -1626,7 +1712,7 @@ export class TaskRunner implements TaskRuns {
     if (task === undefined)
       return { ended: { status: "failed", error: "The task is gone." } };
     // The executor, or the agent this lane is: a reviewer answers, it does not execute.
-    const reviewing = run.agentId !== null;
+    const reviewing = run.agentId !== null || run.role === "bug_review";
     const agentId = run.agentId ?? executorOf(task);
     const agent = agentId === null ? undefined : agents.get(agentId);
     if (agent === undefined)
@@ -1664,15 +1750,22 @@ export class TaskRunner implements TaskRuns {
         },
       };
     if (run.role === "bug_review") {
-      const { reviews, chats } = this.#deps;
-      const review = reviews.row(task.id);
+      const { reviews, chats, engine } = this.#deps;
+      const parentTaskId = reviews.parentOf(task.id) ?? task.id;
+      const parentTask =
+        parentTaskId === task.id ? task : tasks.get(parentTaskId);
+      const review = reviews.row(parentTaskId);
       if (
+        !parentTask ||
         machineId !== expectedMachineId ||
         machineId !== run.machineId ||
         !review ||
         agent.systemRole ||
-        task.archivedAt !== null ||
-        (task.status !== "in_progress" && task.status !== "later")
+        parentTask.archivedAt !== null ||
+        (parentTask.status !== "in_progress" &&
+          parentTask.status !== "later") ||
+        (task.id !== parentTaskId &&
+          (task.archivedAt !== null || task.status === "cancelled"))
       )
         return {
           ended: { status: "failed", error: "The review target changed." },
@@ -1686,22 +1779,34 @@ export class TaskRunner implements TaskRuns {
         if (review.phase !== "reviewing") live.stop("interrupt");
         return live.start(task, agent, { resume: true });
       }
-      const executor = runs.lastSessionOf(task.id);
+      const executor = runs.lastSessionOf(parentTask.id);
       if (
         !executor?.workspace ||
         executor.machineId !== machineId ||
-        !task.workspaces.length
-      )
+        parentTask.workspaces.length === 0
+      ) {
         throw new Error("No executor workspace");
+      }
       const cwd = executor.workspace;
       const reviewPrompt = await reviews.prepare(
-        task,
+        parentTask,
         run,
         cwd,
         this.#deps.machineOf,
       );
-      if (live.stopped) return { ended: { status: "interrupted" } };
-      if (!review.conversation_id) chats.reviewChat(task, agent.id);
+      if (live.stopped) {
+        return { ended: { status: "interrupted" } };
+      }
+      if (review.review_task_id === null) {
+        if (review.conversation_id === null) {
+          chats.reviewChat(parentTask, agent.id);
+        }
+      } else {
+        const reviewChatId = engine.conversations.taskChatId(task.id);
+        if (reviewChatId !== undefined) {
+          reviews.setConversation(parentTask.id, reviewChatId);
+        }
+      }
       return live.start(task, agent, {
         cwd,
         reviewPrompt,
@@ -1713,6 +1818,9 @@ export class TaskRunner implements TaskRuns {
             actor: actorOf(run),
             data: { workspace: cwd },
           });
+          if (task.id !== parentTaskId) {
+            board.runEvent(parentTaskId);
+          }
         },
       });
     }

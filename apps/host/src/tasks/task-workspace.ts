@@ -114,6 +114,8 @@ export type BoundCheckout = Checkout & {
   directoryId: string;
   /** The machine the directory is on, as the machines list names it. */
   machineId: string;
+  /** True when reading a parent task's shared worktree from its read-only Bug Review subtask. */
+  readOnly?: boolean;
 };
 
 export type Owner = string | { conversationId: string };
@@ -176,6 +178,11 @@ export interface TaskWorkspaceDeps {
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
   tasks: () => TaskWithWorkspaces[];
+  /** Redirect a Bug Review subtask to its parent task's worktree in read-only mode. */
+  resolveWorkspaceTaskId?: (taskId: string) => {
+    taskId: string;
+    readOnly: boolean;
+  };
   projects: () => ProjectOnMachine[];
   /** The machine a workspace is on, as every rule asks of it. */
   machineOf: MachineOf;
@@ -624,13 +631,13 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(
-      await this.#where(owner, directoryId, { probe: false }),
-      path,
-      {
-        save: { version, text },
-      },
-    );
+    const where = await this.#where(owner, directoryId, { probe: false });
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
+    return this.#file(where, path, {
+      save: { version, text },
+    });
   }
 
   async #file(
@@ -714,6 +721,9 @@ export class TaskWorkspace {
         "that commit message is too long to send",
       );
     const where = await this.#where(taskId, directoryId);
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
     return this.#exclusive(where, () => this.#commit(where, taskId, words));
@@ -781,8 +791,14 @@ export class TaskWorkspace {
     let agents: string[];
     let base: string | null = null;
     let explicitBase = false;
+    let readOnly = false;
     if (typeof owner === "string") {
-      const task = this.#deps.tasks().find((one) => one.id === owner);
+      const resolved = this.#deps.resolveWorkspaceTaskId?.(owner) ?? {
+        taskId: owner,
+        readOnly: false,
+      };
+      readOnly = resolved.readOnly;
+      const task = this.#deps.tasks().find((one) => one.id === resolved.taskId);
       if (!task) throw new Refusal("no_task", "No such task");
       const holder = projectOf(task.projectId);
       const first = task.workspaces[0]?.directoryId;
@@ -907,6 +923,7 @@ export class TaskWorkspace {
       machine,
       machineId: directory.machineId,
       local: directory.machineId === this.#deps.primaryId,
+      ...(readOnly ? { readOnly: true } : {}),
       warn: this.#warn,
       ...(this.#deps.read ? { read: this.#deps.read } : {}),
     };

@@ -164,7 +164,10 @@ export class TaskInbox {
     questions: Pick<TaskQuestions, "waiting">,
   ): void {
     const task = board.detail(taskId);
-    if (task === undefined) {
+    if (
+      task === undefined ||
+      (task.bugReviewTargetId !== undefined && task.bugReviewTargetId !== null)
+    ) {
       this.forget(taskId);
       return;
     }

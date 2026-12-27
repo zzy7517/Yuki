@@ -105,13 +105,17 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [执行者解析](../../apps/host/src/tasks/worker-runtime.ts)优先使用本次指定的同机智能体、显式运行配置或[难度档位](#按难度派单)。只传 `bug_review: { enabled: true }` 时使用默认评审者。自动选择沿用主任务的档位，无档位时沿用其运行配置。同机同档的可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。修改偏好不改变已有任务和已生成草稿的评审选择。确认草稿时可以改选或关闭评审。
 
-[附属记录](../../apps/host/src/migrations/0068-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
+[附属记录](../../apps/host/src/migrations/0068-task-bug-review.sql)经[子任务关联迁移](../../apps/host/src/migrations/0080-bug-review-subtask.sql)（`task_bug_review.review_task_id`）与父任务一对一绑定：开启 Bug 评审的任务由[看板](../../apps/host/src/tasks/board.ts)在同事务内保留父任务执行权（`runs_with_children = 1`），并创建挂在父任务下的真实 Bug 评审子任务 `#N`（`bugReviewTargetId` 指向父任务，`task_run.role = 'bug_review'` 记在评审子任务上）。该子任务自然显示在[左侧任务树](../../apps/client/src/navigation/task-tree.ts)中（评审通过标为 `done` 后在父任务关闭前保持可见，父任务结束后随父任务一同收起），点击直达标准任务页；评审子任务不新建独立 worktree 或 LayerFS 挂载，SQLite `task_workspace.path` 恒为空，运行时直接共享父任务工作目录并在[工作区面板](../../apps/host/src/tasks/task-workspace.ts)以只读方式复用父任务工作区（拒绝保存与提交）；不产生独立收件箱事项，也不允许跨 Worker `message_worker`、手动改父或直接发消息。
 
-- [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均将主任务转入「审核中」，保留结论或告警。
-- 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入「审核中」或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
-- [宿主快照](../../packages/reposcan/src/workspace-guard.ts)用临时 Git 索引保存 HEAD、分支、原索引、工作区字节和未忽略的新文件，LayerFS 在前后保存检查点。启动与还原都核对工作树专用的 Git 索引路径，允许仓库内的项目子目录，拒绝同仓库的另一棵工作树。发现改写时还原并向主任务写入系统告警。忽略的缓存、工作区外的文件与外部服务不在还原范围内。
+[执行器](../../apps/host/src/tasks/runner.ts)收到父任务送验总结后维持父任务进行中，同步将评审子任务转入 `in_progress`，等执行者退出、工作区保存后才运行评审。评审通过后子任务转入 `done`，升级交由人类确认时子任务转入 `in_review`（父任务随后验收 `done` 时同步将已升级的评审子任务收口为 `done` 并保留 `escalated` 结论与证据），取消或跳过评审（支持在父任务调用 `tasks.skipBugReview` 或直接取消评审子任务）将子任务转入 `cancelled`；归档或取消父任务联动停止并归档/取消评审子任务。升级前历史数据库中的旧附属记录（`review_task_id IS NULL`）仍按原只读弹窗兼容查看。
 
-定向验证可运行 `pnpm exec vitest run apps/host/test/bug-review.test.ts apps/host/test/task-runs.test.ts apps/host/test/ssh-agents-worktrees.test.ts packages/reposcan/test/workspace-guard.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
+任务对话页不再在顶栏下方放置独立评审横幅，改为在底部输入框右上方通过[状态胶囊](../../apps/client/src/pages/tasks/bug-review.tsx)按需展示：① 关联的只读 PR 状态徽章（通过[共享 PR 状态](../../apps/client/src/pages/chat/workspace-state.ts)直接复用工作区只读 PR 缓存，零重复 `gh` 请求，点击打开 PR）；② 关联的 Bug 评审子任务胶囊（点击直达该评审子任务页，旧记录回退只读弹窗）；无 PR 且无评审时完全隐藏。
+
+- [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审子任务会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均将父任务转入「审核中」，保留结论或告警。
+- 父任务与评审子任务共享同一工作区互斥域（`BugReviews.sharedTaskIds` / `workspaceOwnerOf`），与工作区清理互斥。用户插话会抢占评审、重置轮次并将评审子任务退回 `todo`。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到父任务转入「审核中」或修复请求入队，两者与评审状态、子任务状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
+- [宿主快照](../../packages/reposcan/src/workspace-guard.ts)用临时 Git 索引保存 HEAD、分支、原索引、工作区字节和未忽略的新文件，LayerFS 在前后保存检查点。启动与还原都核对工作树专用的 Git 索引路径，允许仓库内的项目子目录，拒绝同仓库的另一棵工作树。发现改写时还原并向父任务写入系统告警。忽略的缓存、工作区外的文件与外部服务不在还原范围内。
+
+定向验证可运行 `pnpm exec vitest run apps/host/test/bug-review.test.ts apps/host/test/task-runs.test.ts apps/host/test/ssh-agents-worktrees.test.ts packages/reposcan/test/workspace-guard.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx test/sidebar-task-tree.test.ts`。
 
 ## 新任务的描述附件
 
