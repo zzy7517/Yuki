@@ -19,38 +19,17 @@ import {
   View,
   windowSize,
   type ViewStyle,
+  type JSX,
 } from "nsh";
 import { HoverCard } from "nsh/base";
-import {
-  colors,
-  Compact,
-  focusRing,
-  grow,
-  Icon,
-  row,
-  SmoothScroll,
-} from "../components";
+
 import { canHover, touchSlop } from "../ui/pointer";
 import { logoSource } from "../components/model-logos";
-import {
-  curve,
-  hoverFade,
-  motion,
-  passing,
-  pressFade,
-} from "../components/motion";
+
 import { runtimeLogo } from "../components/runtime-logos";
-import { dotSize, StatusDot } from "../components/status-dot";
+
 import { showToast } from "../components/toast";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../components/tokens";
+
 import { uiText, useText } from "../i18n";
 import { holdHostWhile } from "../pages/settings/host-switch";
 import { localTime, percentText } from "../pages/settings/quota";
@@ -64,6 +43,27 @@ import {
   SettingGroup,
   SettingRow,
   ToggleSwitch,
+  colors,
+  Compact,
+  focusRing,
+  grow,
+  Icon,
+  row,
+  SmoothScroll,
+  curve,
+  hoverFade,
+  motion,
+  passing,
+  pressFade,
+  dotSize,
+  StatusDot,
+  border,
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+  weight,
 } from "../ui";
 import { createDismissable, createPressable } from "../ui/behaviors";
 import {
@@ -95,7 +95,9 @@ function percentage(ratio: number | undefined): string {
 }
 
 function overviewMotion(reduced: boolean) {
-  if (reduced) return { style: {}, starting: undefined, ending: undefined };
+  if (reduced) {
+    return { style: {}, starting: undefined, ending: undefined };
+  }
   const away: ViewStyle = {
     opacity: 0,
     transform: [{ translateY: space[4] }, { scale: motion.menuScale }],
@@ -127,7 +129,7 @@ function hostEmptyText(entry: SubscriptionHostEntry): string {
   return firstProblem ? readingProblem(firstProblem) : uiText("subNoData");
 }
 
-function Mark(props: { source: SubscriptionSource }) {
+function Mark(props: { source: SubscriptionSource }): JSX.Element {
   const c = colors();
   return (
     <Image
@@ -145,9 +147,9 @@ function SegmentBody(props: {
   data: SubscriptionSummary;
   compact: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const data = (): SubscriptionSummary => props.data;
-  const caption = () =>
+  const caption = (): string =>
     [data().reading.profileLabel, data().label].filter(Boolean).join(" · ");
   return (
     <>
@@ -191,7 +193,7 @@ function SegmentGhost(props: {
   data: SubscriptionSummary;
   compact: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   return (
     <View
       style={{
@@ -217,10 +219,10 @@ function Segment(props: {
   compact: boolean;
   phone: boolean;
   open: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const data = (): SubscriptionSummary => props.data;
-  const title = () =>
+  const title = (): string =>
     [
       subscriptionDisplayName(data().reading),
       data().label,
@@ -265,19 +267,19 @@ function OverviewHostCard(props: {
   current: boolean;
   first: boolean;
   onSelect: (machineId: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const entry = () => props.entry;
-  const selectable = () => entry().summaries.length > 0;
-  const statusLabel = () =>
+  const entry = (): SubscriptionHostEntry => props.entry;
+  const selectable = (): boolean => entry().summaries.length > 0;
+  const statusLabel = (): string =>
     entry().online
       ? uiText("machineOnline")
       : entry().pending
         ? uiText("machinePending")
         : uiText("machineOffline");
-  const statusColor = () =>
+  const statusColor = (): string =>
     entry().online ? c().green : entry().pending ? c().blue : c().faint;
-  const body = () => (
+  const body = (): JSX.Element => (
     <>
       <View style={{ ...row, gap: space[8] }}>
         <StatusDot color={statusColor()} running={entry().pending} />
@@ -369,7 +371,9 @@ function OverviewHostCard(props: {
           statusLabel(),
         ].join(" · ")}
         accessibilityState={{ selected: props.current }}
-        onPress={() => props.onSelect(entry().machine.id)}
+        onPress={() => {
+          props.onSelect(entry().machine.id);
+        }}
         hoverStyle={
           canHover ? { backgroundColor: c().selectedSoft } : undefined
         }
@@ -392,10 +396,10 @@ function AllHostsOverview(props: {
   currentMachineId: string | undefined;
   onSelect: (machineId: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   createDismissable({ onDismiss: props.onClose });
-  const onlineCount = () =>
+  const onlineCount = (): number =>
     props.entries.filter((entry) => entry.online).length;
   return (
     <Compact>
@@ -451,38 +455,37 @@ function AllHostsOverview(props: {
   );
 }
 
-function shortReset(at: number, now: number) {
+function shortReset(at: number, now: number): string {
   const date = new Date(at);
   const day =
     date.toDateString() === new Date(now).toDateString()
       ? uiText("usageToday")
       : [date.getMonth() + 1, date.getDate()].join("/");
-  return (
-    day +
-    " " +
-    [date.getHours(), date.getMinutes()]
-      .map((n) => String(n).padStart(2, "0"))
-      .join(":")
-  );
+  return `${day} ${[date.getHours(), date.getMinutes()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":")}`;
 }
 
 function WindowRow(props: {
   label: string;
   window: SubscriptionWindow;
   now: number;
-}) {
+}): JSX.Element {
   const c = colors();
   const expanded = signal(false);
-  const used = () => windowUsedRatio(props.window, props.now);
-  const at = () => props.window.resetsAt;
-  const reset = () => {
+  const used = (): number | undefined =>
+    windowUsedRatio(props.window, props.now);
+  const at = (): number | undefined => props.window.resetsAt;
+  const reset = (): string => {
     const time = at();
-    if (time === undefined) return unknown;
+    if (time === undefined) {
+      return unknown;
+    }
     return time <= props.now
       ? uiText("subExpired")
       : shortReset(time, props.now);
   };
-  const full = () =>
+  const full = (): string =>
     at() === undefined
       ? ""
       : uiText("subReset", { time: localTime(new Date(at()!).toISOString()) });
@@ -494,7 +497,13 @@ function WindowRow(props: {
         .join(" · ")}
       accessibilityState={{ expanded: expanded() }}
       tooltip={hint(full(), c)}
-      onPress={at() === undefined ? undefined : () => expanded.set(!expanded())}
+      onPress={
+        at() === undefined
+          ? undefined
+          : (): void => {
+              expanded.set(!expanded());
+            }
+      }
       focusVisibleStyle={focusRing(c(), "inset")}
       hoverStyle={
         at() === undefined ? undefined : { backgroundColor: c().selectedSoft }
@@ -543,19 +552,22 @@ function WindowRow(props: {
   );
 }
 
-function Details(props: { reading: SubscriptionReading; now: number }) {
+function Details(props: {
+  reading: SubscriptionReading;
+  now: number;
+}): JSX.Element {
   const c = colors();
-  const reading = () => props.reading;
-  const sample = () => reading().sampledAt;
-  const stamp = () =>
+  const reading = (): SubscriptionReading => props.reading;
+  const sample = (): number | undefined => reading().sampledAt;
+  const stamp = (): string =>
     [
-      reading().viaMagpie ? "Magpie" : "",
+      reading().viaMagpie === true ? "Magpie" : "",
       reading().pools.length > 0 &&
       (subscriptionIsStale(reading(), props.now) ||
         reading().status === "error")
         ? uiText("subStale")
         : "",
-      sample()
+      Boolean(sample())
         ? uiText("subSample", {
             time: localTime(new Date(sample()!).toISOString()),
           })
@@ -657,18 +669,19 @@ export function SubscriptionBar(props: {
   settingsSelected?: boolean;
   /** Whether an update is waiting behind Settings. */
   settingsUpdateAvailable?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const subscriptionEnabled = () => props.subscriptionEnabled !== false;
-  const hasSettings = () => Boolean(props.onSettings) && !props.phone;
+  const subscriptionEnabled = (): boolean =>
+    props.subscriptionEnabled !== false;
+  const hasSettings = (): boolean => Boolean(props.onSettings) && !props.phone;
   follow(() => (subscriptionEnabled() ? "subscription" : undefined));
 
   const now = signal(Date.now());
   const barHovered = signal(false);
   const overviewOpen = signal(false);
-  const displayedMachineId = signal<string | undefined>(undefined);
+  const displayedMachineId = signal<string | undefined>();
   const selected = signal<SubscriptionTarget | null>(null);
   const busy = signal<string[]>([]);
   const failed = signal<string | null>(null);
@@ -676,7 +689,7 @@ export function SubscriptionBar(props: {
   const leavingMotion = passing();
   const leaving = signal<SubscriptionSummary[] | null>(null);
 
-  const hostOpen = () => host.state().status === "open";
+  const hostOpen = (): boolean => host.state().status === "open";
   const allHosts = computed(() =>
     subscriptionEnabled()
       ? orderSubscriptionHosts(
@@ -712,13 +725,14 @@ export function SubscriptionBar(props: {
 
   const displayedEntry = computed(() => {
     const id = displayedMachineId();
-    return id
+    return id !== undefined && id !== ""
       ? carouselHosts().find((entry) => entry.machine.id === id)
       : undefined;
   });
-  const machine = () => displayedEntry()?.machine;
-  const online = () => displayedEntry()?.online ?? false;
-  const visible = () => displayedEntry()?.summaries ?? [];
+  const machine = (): MachineView | undefined => displayedEntry()?.machine;
+  const online = (): boolean => displayedEntry()?.online ?? false;
+  const visible = (): SubscriptionSummary[] =>
+    displayedEntry()?.summaries ?? [];
   const detail = computed(() => {
     const sel = selected();
     return sel
@@ -729,8 +743,9 @@ export function SubscriptionBar(props: {
   // Track per-machine generation counters so late forced-refresh errors never bleed across
   // host switches or post-login invalidations.
   const generations = new Map<string, number>();
-  const generationOf = (machineId: string) => generations.get(machineId) ?? 0;
-  const bumpGeneration = (machineId: string) => {
+  const generationOf = (machineId: string): number =>
+    generations.get(machineId) ?? 0;
+  const bumpGeneration = (machineId: string): void => {
     generations.set(machineId, generationOf(machineId) + 1);
   };
 
@@ -744,10 +759,18 @@ export function SubscriptionBar(props: {
     nextId: string | undefined,
     animate: boolean,
     direction: 1 | -1 = 1,
-  ) {
+  ): void {
     const prevId = untracked(displayedMachineId);
-    if (nextId === prevId) return;
-    const shouldAnimate = animate && !!nextId && !!prevId && !reduceMotion();
+    if (nextId === prevId) {
+      return;
+    }
+    const shouldAnimate =
+      animate &&
+      nextId !== undefined &&
+      nextId !== "" &&
+      prevId !== undefined &&
+      prevId !== "" &&
+      !reduceMotion();
     const prevSummaries = shouldAnimate ? untracked(visible) : [];
     const run = ++transitionRun;
     displayedMachineId.set(nextId);
@@ -767,7 +790,9 @@ export function SubscriptionBar(props: {
             true,
           )
           .then(() => {
-            if (run === transitionRun) leaving.set(null);
+            if (run === transitionRun) {
+              leaving.set(null);
+            }
           });
       } else {
         leaving.set(null);
@@ -805,30 +830,41 @@ export function SubscriptionBar(props: {
     if (
       !alignedPreferred &&
       !manualChoice &&
-      preferred &&
+      preferred !== undefined &&
+      preferred !== "" &&
       ids.includes(preferred)
     ) {
       alignedPreferred = true;
       switchDisplayed(preferred, false);
       return;
     }
-    if (!currentId || !ids.includes(currentId)) {
+    if (
+      currentId === undefined ||
+      currentId === "" ||
+      !ids.includes(currentId)
+    ) {
       const primary = host.primaryId();
       const fallback =
-        preferred && ids.includes(preferred)
+        preferred !== undefined && preferred !== "" && ids.includes(preferred)
           ? preferred
-          : primary && ids.includes(primary)
+          : primary !== undefined && primary !== "" && ids.includes(primary)
             ? primary
             : ids[0];
-      if (fallback === preferred) alignedPreferred = true;
+      if (fallback === preferred) {
+        alignedPreferred = true;
+      }
       switchDisplayed(fallback, false);
     }
   });
 
   effect(() => {
     const id = displayedMachineId();
-    if (id === previousDisplayedId) return;
-    if (previousDisplayedId) bumpGeneration(previousDisplayedId);
+    if (id === previousDisplayedId) {
+      return;
+    }
+    if (previousDisplayedId !== undefined && previousDisplayedId !== "") {
+      bumpGeneration(previousDisplayedId);
+    }
     previousDisplayedId = id;
     selected.set(null);
     busy.set([]);
@@ -853,15 +889,21 @@ export function SubscriptionBar(props: {
     }
   });
 
-  const compact = () => windowSize().width < fullWidth;
-  const tick = setInterval(() => now.set(Date.now()), 30_000);
-  cleanup(() => clearInterval(tick));
+  const compact = (): boolean => windowSize().width < fullWidth;
+  const tick = setInterval(() => {
+    now.set(Date.now());
+  }, 30_000);
+  cleanup(() => {
+    clearInterval(tick);
+  });
 
   async function refreshMachine(machineId: string): Promise<void> {
     const machineRow = host
       .list<MachineView>("machines")
       .find((m) => m.id === machineId);
-    if (!hostOpen() || machineRow?.status !== "online") return;
+    if (!hostOpen() || machineRow?.status !== "online") {
+      return;
+    }
     const request = generationOf(machineId);
     try {
       await host.call(
@@ -870,7 +912,9 @@ export function SubscriptionBar(props: {
         { machineId, force: false },
         { timeoutMs },
       );
-      if (request !== generationOf(machineId)) return;
+      if (request !== generationOf(machineId)) {
+        return;
+      }
       if (untracked(displayedMachineId) === machineId) {
         failed.set(null);
       }
@@ -882,14 +926,23 @@ export function SubscriptionBar(props: {
 
   async function refreshSource(target: SubscriptionTarget): Promise<void> {
     const machineId = displayedMachineId();
-    if (!machineId || !online() || busy().includes(target.key)) return;
+    if (
+      machineId === undefined ||
+      machineId === "" ||
+      !online() ||
+      busy().includes(target.key)
+    ) {
+      return;
+    }
     const request = generationOf(machineId);
     const sub = displayedEntry()?.subscription;
-    const before = target.profileId
-      ? sub?.profileReadings?.find(
-          (r) => r.source === target.source && r.profileId === target.profileId,
-        )
-      : sub?.readings.find((r) => r.source === target.source);
+    const before =
+      target.profileId !== undefined && target.profileId !== ""
+        ? sub?.profileReadings?.find(
+            (r) =>
+              r.source === target.source && r.profileId === target.profileId,
+          )
+        : sub?.readings.find((r) => r.source === target.source);
     busy.update((keys) => [...keys, target.key]);
     try {
       const result = await host.call(
@@ -898,7 +951,9 @@ export function SubscriptionBar(props: {
         {
           machineId,
           source: target.source,
-          ...(target.profileId ? { profileId: target.profileId } : {}),
+          ...(target.profileId !== undefined && target.profileId !== ""
+            ? { profileId: target.profileId }
+            : {}),
           force: true,
         },
         { timeoutMs },
@@ -909,14 +964,17 @@ export function SubscriptionBar(props: {
       ) {
         return;
       }
-      if (failed() === target.key) failed.set(null);
+      if (failed() === target.key) {
+        failed.set(null);
+      }
       now.set(Date.now());
-      const after = target.profileId
-        ? result.profileReadings?.find(
-            (r) =>
-              r.source === target.source && r.profileId === target.profileId,
-          )
-        : result.readings.find((r) => r.source === target.source);
+      const after =
+        target.profileId !== undefined && target.profileId !== ""
+          ? result.profileReadings?.find(
+              (r) =>
+                r.source === target.source && r.profileId === target.profileId,
+            )
+          : result.readings.find((r) => r.source === target.source);
       if (
         selected()?.key === target.key &&
         before &&
@@ -944,7 +1002,9 @@ export function SubscriptionBar(props: {
   // Poll every online machine tracked by the host's subscription target independently of
   // carousel rotation, so rotating hosts or switching projects/chats never spams RPCs.
   const pollTargets = computed(() => {
-    if (!subscriptionEnabled() || !hostOpen()) return [];
+    if (!subscriptionEnabled() || !hostOpen()) {
+      return [];
+    }
     const onlineIds = new Set(
       host
         .list<MachineView>("machines")
@@ -959,9 +1019,13 @@ export function SubscriptionBar(props: {
 
   const pollers = new Map<string, ReturnType<typeof setInterval>>();
   cleanup(() => {
-    for (const timer of pollers.values()) clearInterval(timer);
+    for (const timer of pollers.values()) {
+      clearInterval(timer);
+    }
     pollers.clear();
-    for (const id of generations.keys()) bumpGeneration(id);
+    for (const id of generations.keys()) {
+      bumpGeneration(id);
+    }
   });
 
   effect(() => {
@@ -973,7 +1037,9 @@ export function SubscriptionBar(props: {
       }
     }
     for (const id of targets) {
-      if (pollers.has(id)) continue;
+      if (pollers.has(id)) {
+        continue;
+      }
       untracked(() => void refreshMachine(id));
       const timer = setInterval(() => {
         void refreshMachine(id);
@@ -993,7 +1059,9 @@ export function SubscriptionBar(props: {
       seen.add(next.machineId);
       const old = previousSubs.get(next.machineId);
       previousSubs.set(next.machineId, next);
-      if (!old || !onlineTargets.has(next.machineId)) continue;
+      if (!old || !onlineTargets.has(next.machineId)) {
+        continue;
+      }
       const allNext = [...next.readings, ...(next.profileReadings ?? [])];
       const allOld = [...old.readings, ...(old.profileReadings ?? [])];
       if (
@@ -1015,7 +1083,9 @@ export function SubscriptionBar(props: {
       }
     }
     for (const id of previousSubs.keys()) {
-      if (!seen.has(id)) previousSubs.delete(id);
+      if (!seen.has(id)) {
+        previousSubs.delete(id);
+      }
     }
   });
 
@@ -1035,14 +1105,20 @@ export function SubscriptionBar(props: {
     const timer = setInterval(() => {
       const ids = untracked(carouselHosts).map((entry) => entry.machine.id);
       const nextId = nextCarouselMachineId(ids, untracked(displayedMachineId));
-      if (nextId) switchDisplayed(nextId, true, 1);
+      if (nextId !== undefined && nextId !== "") {
+        switchDisplayed(nextId, true, 1);
+      }
     }, carouselIntervalMs);
-    cleanup(() => clearInterval(timer));
+    cleanup(() => {
+      clearInterval(timer);
+    });
   });
 
-  function selectHostFromOverview(machineId: string) {
+  function selectHostFromOverview(machineId: string): void {
     const ids = carouselHosts().map((entry) => entry.machine.id);
-    if (!ids.includes(machineId)) return;
+    if (!ids.includes(machineId)) {
+      return;
+    }
     const prevIdx = ids.indexOf(displayedMachineId() ?? "");
     const nextIdx = ids.indexOf(machineId);
     const direction: 1 | -1 = prevIdx >= 0 && nextIdx < prevIdx ? -1 : 1;
@@ -1062,11 +1138,11 @@ export function SubscriptionBar(props: {
   };
 
   const rise = () => overviewMotion(reduceMotion());
-  const showBar = () =>
+  const showBar = (): boolean =>
     !props.hidden && (visible().length > 0 || hasSettings());
   const settingsTitle = () => text("settings");
-  const settingsAccessibilityLabel = () =>
-    props.settingsUpdateAvailable
+  const settingsAccessibilityLabel = (): string =>
+    props.settingsUpdateAvailable === true
       ? `${settingsTitle()}, ${uiText("updateAvailable")}`
       : settingsTitle();
 
@@ -1075,8 +1151,12 @@ export function SubscriptionBar(props: {
       <If when={showBar()}>
         <View
           testID="subscription-bar"
-          onMouseEnter={() => barHovered.set(true)}
-          onMouseLeave={() => barHovered.set(false)}
+          onMouseEnter={() => {
+            barHovered.set(true);
+          }}
+          onMouseLeave={() => {
+            barHovered.set(false);
+          }}
           style={{
             ...row,
             height: props.phone ? control.touch : control.lg,
@@ -1104,7 +1184,7 @@ export function SubscriptionBar(props: {
                 tone="ghost"
                 size={control.sm}
                 selected={props.settingsSelected}
-                labelTone={props.settingsSelected ? "ink" : "muted"}
+                labelTone={props.settingsSelected === true ? "ink" : "muted"}
                 hoverTone="ink"
                 focusRingKind="inset"
                 onPress={() => {
@@ -1122,9 +1202,10 @@ export function SubscriptionBar(props: {
                     width: dotSize,
                     height: dotSize,
                     borderRadius: radius.pill,
-                    backgroundColor: props.settingsSelected
-                      ? c().selected
-                      : c().canvas,
+                    backgroundColor:
+                      props.settingsSelected === true
+                        ? c().selected
+                        : c().canvas,
                     alignItems: "center",
                     justifyContent: "center",
                     pointerEvents: "none",
@@ -1168,8 +1249,12 @@ export function SubscriptionBar(props: {
               popupStartingStyle={rise().starting}
               popupEndingStyle={rise().ending}
               onOpenChange={(event) => {
-                if (event.reason === "triggerPress") return;
-                if (event.open && selected() !== null) return;
+                if (event.reason === "triggerPress") {
+                  return;
+                }
+                if (event.open && selected() !== null) {
+                  return;
+                }
                 overviewOpen.set(event.open);
               }}
               trigger={
@@ -1197,7 +1282,7 @@ export function SubscriptionBar(props: {
                               overviewOpen.set(false);
                               selected.set({
                                 source: r().reading.source,
-                                ...(r().reading.profileId
+                                ...((r().reading.profileId ?? "") !== ""
                                   ? { profileId: r().reading.profileId }
                                   : {}),
                                 key: r().key,
@@ -1239,7 +1324,9 @@ export function SubscriptionBar(props: {
                 entries={allHosts()}
                 currentMachineId={displayedMachineId()}
                 onSelect={selectHostFromOverview}
-                onClose={() => overviewOpen.set(false)}
+                onClose={() => {
+                  overviewOpen.set(false);
+                }}
               />
             </HoverCard>
           </If>
@@ -1267,7 +1354,9 @@ export function SubscriptionBar(props: {
               />
             }
             modalFocus
-            onClose={() => selected.set(null)}
+            onClose={() => {
+              selected.set(null);
+            }}
           >
             <SmoothScroll
               style={{ flexShrink: 1, maxHeight: windowSize().height * 0.72 }}
@@ -1283,12 +1372,12 @@ export function SubscriptionBar(props: {
   );
 }
 
-export function MagpieSetting(props: { machineId?: string } = {}) {
+export function MagpieSetting(props: { machineId?: string } = {}): JSX.Element {
   const host = useHost();
   follow(() => "subscription");
   const pending = signal(false);
   holdHostWhile(pending);
-  async function change(machineId: string, enabled: boolean) {
+  async function change(machineId: string, enabled: boolean): Promise<void> {
     pending.set(true);
     try {
       await host.call(
@@ -1309,19 +1398,23 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
         .list<SubscriptionMachine>("subscription")
         .filter(
           (m) =>
-            (!props.machineId || props.machineId === m.machineId) &&
-            (m.magpieDetected || m.useMagpie || m.magpieUnread === true),
+            (props.machineId === undefined ||
+              props.machineId === "" ||
+              props.machineId === m.machineId) &&
+            ((m.magpieDetected ?? false) ||
+              (m.useMagpie ?? false) ||
+              m.magpieUnread === true),
         )}
       key={(m) => m.machineId}
     >
       {(m) => {
-        const machine = () =>
+        const machine = (): MachineView | undefined =>
           host
             .list<MachineView>("machines")
             .find((one) => one.id === m().machineId);
         // The saved quotas are there and could not be read: said so, in place of what the
         // switch does.
-        const unread = () => m().magpieUnread === true;
+        const unread = (): boolean => m().magpieUnread === true;
         return (
           <SettingGroup title={uiText("subTitle")}>
             <SettingRow
@@ -1338,7 +1431,9 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
                   machine()?.status !== "online" ||
                   host.state().status !== "open" ||
                   // Never found to be there: nothing to turn on until it can be read.
-                  (unread() && !m().magpieDetected && m().useMagpie !== true)
+                  (unread() &&
+                    m().magpieDetected !== true &&
+                    m().useMagpie !== true)
                 }
                 onChange={(on) => void change(m().machineId, on)}
               />

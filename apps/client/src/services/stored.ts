@@ -62,12 +62,16 @@ export function createStoredSignal<T>(options: {
   }
 
   const hydrate = (): void => {
-    if (requested) return;
+    if (requested) {
+      return;
+    }
     requested = true;
     void load();
   };
 
-  if (options.eager) hydrate();
+  if (options.eager === true) {
+    hydrate();
+  }
 
   const serialize =
     options.serialize ??

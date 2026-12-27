@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
   extractArtifactCitations,
@@ -37,7 +38,11 @@ test("fences HTML anchor metadata as untrusted data, preserving feedback and the
   expect(result).toContain("untrusted page data");
   expect(result).not.toContain("unused");
   expect(result.split("```").length).toBe(3);
-  expect(JSON.parse(result.split("```json\n")[1]!.split("\n")[0]!)).toEqual({
+  expect(
+    JSON.parse(
+      expectPresent(expectPresent(result.split("```json\n")[1]).split("\n")[0]),
+    ),
+  ).toEqual({
     title,
     ...anchor,
   });
@@ -109,13 +114,17 @@ for (const scenario of ["chat", "worker", "legacy"]) {
       await app.press("label:Send feedback");
       await app.waitUntil(() => calls().includes("artifacts.comments "));
       const log = calls().split("\n");
-      const sent = log.find((line) => line.startsWith("conversations.send "))!;
+      const sent = expectPresent(
+        log.find((line) => line.startsWith("conversations.send ")),
+      );
       expect(sent).toContain(
         `"conversationId":"${scenario === "worker" ? "execution" : "chat"}"`,
       );
       expect(sent).toContain("expected_version=2");
       expect(sent).toContain("Try blue");
-      const saved = log.find((line) => line.startsWith("artifacts.comments "))!;
+      const saved = expectPresent(
+        log.find((line) => line.startsWith("artifacts.comments ")),
+      );
       expect(log.indexOf(saved) > log.indexOf(sent)).toBe(true);
       expect(saved).toContain('"version":2');
       expect(saved).toContain('"selector":"#save"');

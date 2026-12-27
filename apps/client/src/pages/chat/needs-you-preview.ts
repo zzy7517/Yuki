@@ -19,38 +19,48 @@ export const needKindIcon: Record<Need["kind"], IconName> = {
 };
 
 const TABLE_DELIMITER_ROW =
-  /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
-const HORIZONTAL_RULE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+  /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/u;
+const HORIZONTAL_RULE = /^\s*([-*_])(?:\s*\1){2,}\s*$/u;
 
 /**
  * Strip Markdown syntax into clean single-paragraph plain text for compact
  * 1-line and 3-line previews in the Needs You rail.
  */
 export function stripMarkdownPreview(text: string): string {
-  if (!text) return "";
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  if (!text) {
+    return "";
+  }
+  const lines = text.replaceAll(/\r\n?/gu, "\n").split("\n");
   const cleaned: string[] = [];
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      continue;
+    }
     // Skip fenced code delimiters (```lang / ~~~), table separator rows, and thematic breaks.
-    if (/^(?:`{3,}|~{3,})/.test(trimmed)) continue;
-    if (TABLE_DELIMITER_ROW.test(trimmed)) continue;
-    if (HORIZONTAL_RULE.test(trimmed)) continue;
+    if (/^(?:`{3,}|~{3,})/u.test(trimmed)) {
+      continue;
+    }
+    if (TABLE_DELIMITER_ROW.test(trimmed)) {
+      continue;
+    }
+    if (HORIZONTAL_RULE.test(trimmed)) {
+      continue;
+    }
 
     let line = trimmed;
     // Strip leading blockquote markers (> > ...).
-    line = line.replace(/^(?:>\s*)+/, "");
+    line = line.replace(/^(?:>\s*)+/u, "");
     // Strip ATX heading markers (# ... ######) and optional closing hashes.
-    line = line.replace(/^#{1,6}\s+/, "").replace(/\s+#{1,6}$/, "");
+    line = line.replace(/^#{1,6}\s+/u, "").replace(/\s+#{1,6}$/u, "");
     // Strip unordered/ordered list bullets and task-list checkboxes.
-    line = line.replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "");
+    line = line.replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/u, "");
     // Flatten Markdown table pipes into clean separators.
     if (line.includes("|") && (line.startsWith("|") || line.endsWith("|"))) {
       line = line
-        .replace(/^\|/, "")
-        .replace(/\|$/, "")
+        .replace(/^\|/u, "")
+        .replace(/\|$/u, "")
         .split("|")
         .map((cell) => cell.trim())
         .filter(Boolean)
@@ -58,35 +68,37 @@ export function stripMarkdownPreview(text: string): string {
     }
 
     // Images: ![alt](url) -> alt
-    line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    line = line.replaceAll(/!\[([^\]]*)\]\([^)]*\)/gu, "$1");
     // Links: [label](url) -> label, [label][ref] -> label
-    line = line.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-    line = line.replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1");
+    line = line.replaceAll(/\[([^\]]+)\]\([^)]*\)/gu, "$1");
+    line = line.replaceAll(/\[([^\]]+)\]\[[^\]]*\]/gu, "$1");
     // Autolinks: <https://example.com> -> https://example.com
-    line = line.replace(/<(https?:\/\/[^>]+)>/g, "$1");
+    line = line.replaceAll(/<(https?:\/\/[^>]+)>/gu, "$1");
     // Inline code: `code` -> code
-    line = line.replace(/(?<!\\)`+([^`]+)(?<!\\)`+/g, "$1");
+    line = line.replaceAll(/(?<!\\)`+([^`]+)(?<!\\)`+/gu, "$1");
     // Bold / italic / strikethrough while preserving escaped punctuation and snake_case identifiers.
-    line = line.replace(/(?<!\\)\*\*\*([^*]+)(?<!\\)\*\*\*/g, "$1");
-    line = line.replace(/(?<!\\)\*\*([^*]+)(?<!\\)\*\*/g, "$1");
-    line = line.replace(/(?<!\\)~~([^~]+)(?<!\\)~~/g, "$1");
-    line = line.replace(
-      /(^|[\s([{"'「（])__([^_]+)__(?=[\s)\]}"'」），。,.!?;:]|$)/g,
+    line = line.replaceAll(/(?<!\\)\*\*\*([^*]+)(?<!\\)\*\*\*/gu, "$1");
+    line = line.replaceAll(/(?<!\\)\*\*([^*]+)(?<!\\)\*\*/gu, "$1");
+    line = line.replaceAll(/(?<!\\)~~([^~]+)(?<!\\)~~/gu, "$1");
+    line = line.replaceAll(
+      /(^|[\s([{"'「（])__([^_]+)__(?=[\s)\]}"'」），。,.!?;:]|$)/gu,
       "$1$2",
     );
-    line = line.replace(/(?<!\\)\*([^*\n]+)(?<!\\)\*/g, "$1");
-    line = line.replace(
-      /(^|[\s([{"'「（])_([^_\n]+)_(?=[\s)\]}"'」），。,.!?;:]|$)/g,
+    line = line.replaceAll(/(?<!\\)\*([^*\n]+)(?<!\\)\*/gu, "$1");
+    line = line.replaceAll(
+      /(^|[\s([{"'「（])_([^_\n]+)_(?=[\s)\]}"'」），。,.!?;:]|$)/gu,
       "$1$2",
     );
     // Unescape common backslash-escaped punctuation.
-    line = line.replace(/\\([\\`*_{}[\]()#+\-.!~|>])/g, "$1");
+    line = line.replaceAll(/\\([\\`*_{}[\]()#+\-.!~|>])/gu, "$1");
 
-    const normalized = line.replace(/\s+/g, " ").trim();
-    if (normalized) cleaned.push(normalized);
+    const normalized = line.replaceAll(/\s+/gu, " ").trim();
+    if (normalized) {
+      cleaned.push(normalized);
+    }
   }
 
-  return cleaned.join(" ").replace(/\s+/g, " ").trim();
+  return cleaned.join(" ").replaceAll(/\s+/gu, " ").trim();
 }
 
 /**
@@ -98,7 +110,9 @@ export function splitNeedOrigin(origin: string): {
   subject: string;
 } {
   const sep = origin.indexOf(" · ");
-  if (sep < 0) return { source: origin, subject: "" };
+  if (sep < 0) {
+    return { source: origin, subject: "" };
+  }
   return {
     source: origin.slice(0, sep),
     subject: origin.slice(sep + 3),
@@ -115,10 +129,14 @@ export function resolveNeedSelection(
   selectedId: string | undefined,
   fallbackIndex: number,
 ): { id: string | undefined; index: number } {
-  if (ids.length === 0) return { id: undefined, index: -1 };
+  if (ids.length === 0) {
+    return { id: undefined, index: -1 };
+  }
   if (selectedId !== undefined) {
     const found = ids.indexOf(selectedId);
-    if (found >= 0) return { id: selectedId, index: found };
+    if (found >= 0) {
+      return { id: selectedId, index: found };
+    }
   }
   const index = Math.max(0, Math.min(fallbackIndex, ids.length - 1));
   return { id: ids[index], index };

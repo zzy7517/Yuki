@@ -1,5 +1,5 @@
-import type { Layout } from "../../src/components";
-import { Screen } from "../../src/components";
+import { type Layout, Screen } from "../../src/ui";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { mount, Text, UrlScheme, View, windowSize } from "nsh";
 import { LogsSettings } from "../../src/pages/settings/logs";

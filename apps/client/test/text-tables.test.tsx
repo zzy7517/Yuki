@@ -1,7 +1,5 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
-import { light } from "../src/components/theme";
-import { weight } from "../src/components/tokens";
+import { light, weight } from "../src/ui";
+import { type App, expect, open, test } from "nsh/test";
 
 // A table in Markdown is shown as a table wherever a text system shows text: its cells are cells,
 // and none of its pipes or its delimiter row are left as text. So are the other GFM blocks around
@@ -15,7 +13,7 @@ const start = () =>
   });
 
 /** Texts on screen that show Markdown's own syntax: a table's pipes, its delimiter row. */
-const raw = (app: App) => app.texts().filter((text) => /\||---/.test(text));
+const raw = (app: App) => app.texts().filter((text) => /\||---/u.test(text));
 /** A palette token as a span reports it: `#rrggbbaa`. */
 const rgba = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
 /** `label`'s text shows `text` as a text of its own (a cell, a paragraph). */
@@ -36,7 +34,9 @@ test("a table distinguishes its header by fill and rule while keeping the same t
 /** `label`'s text shows its table as cells, and nothing on screen is a table left as text. */
 function showsTable(app: App, label: string, cells: string[]) {
   expect(raw(app)).toEqual([]);
-  for (const cell of cells) expect(shows(app, label, cell)).toBe(true);
+  for (const cell of cells) {
+    expect(shows(app, label, cell)).toBe(true);
+  }
 }
 
 test("a table shows as a table, after a blank line or right under a line of text", async () => {
@@ -83,8 +83,9 @@ test("the GFM blocks around a table keep their kind", async () => {
     "Watch out.",
     "const before = 1;",
     "echo after",
-  ])
+  ]) {
     expect(shows(app, "Blocks", text)).toBe(true);
+  }
   expect(app.texts().some((text) => text.includes("[!NOTE]"))).toBe(false);
   showsTable(app, "Blocks", ["Kind", "Count", "fence", "2"]);
 });

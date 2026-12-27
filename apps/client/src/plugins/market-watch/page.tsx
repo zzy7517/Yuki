@@ -1,11 +1,4 @@
 import {
-  MARKET_INTERVALS,
-  MARKET_WATCH_LIMIT,
-  type MarketCandle,
-  type MarketInterval,
-} from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, View, type ScrollRef } from "nsh";
-import {
   Button,
   colors,
   grow,
@@ -14,15 +7,36 @@ import {
   type Layout,
   row,
   SmoothScroll,
-} from "../../components";
-import { border, control, icon, space, weight } from "../../components/tokens";
+  border,
+  control,
+  icon,
+  space,
+  weight,
+  Empty,
+  ToggleSwitch,
+  Segmented,
+} from "../../ui";
+import {
+  MARKET_INTERVALS,
+  MARKET_WATCH_LIMIT,
+  type MarketCandle,
+  type MarketInterval,
+} from "@yuki/client-contracts";
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  View,
+  type ScrollRef,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { clock24 } from "../../services/time-format";
 import { createPressable } from "../../ui/behaviors";
-import { Empty } from "../../ui/empty";
-import { ToggleSwitch } from "../../ui/selection-controls";
-import { Segmented } from "../../ui/tabs";
+
 import { MarketChart } from "./chart";
 import { useMarketWatch } from "./feed";
 import { changeTone, marketChange, marketPrice } from "./format";
@@ -51,13 +65,19 @@ function useCandles() {
     const symbol = selected();
     const period = interval();
     bars.set([]);
-    if (!symbol || !market.online() || !available()) return;
+    if (!symbol || !market.online() || !available()) {
+      return;
+    }
     read.start(
       () => host.call("marketWatch", "candles", { symbol, interval: period }),
-      ({ candles }) => bars.set(candles),
+      ({ candles }) => {
+        bars.set(candles);
+      },
     );
     const timer = setInterval(read.refresh, chartRefreshMs);
-    cleanup(() => clearInterval(timer));
+    cleanup(() => {
+      clearInterval(timer);
+    });
   });
   return { bars, ...read };
 }
@@ -67,16 +87,18 @@ function SymbolRow(props: {
   touch: boolean;
   onSelect: () => void;
   onRemove?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const market = useMarketWatch();
   const quote = computed(() => market.reading(props.symbol));
-  const selected = () => market.prefs().selected === props.symbol;
-  const stale = () => market.stale(props.symbol);
+  const selected = (): boolean => market.prefs().selected === props.symbol;
+  const stale = (): boolean => market.stale(props.symbol);
   const press = createPressable({
     label: () => props.symbol,
     selected,
-    onPress: () => props.onSelect(),
+    onPress: () => {
+      props.onSelect();
+    },
     focusRingKind: "inset",
   });
   return (
@@ -153,25 +175,30 @@ function SymbolRow(props: {
   );
 }
 
-function QuoteHeader() {
+function QuoteHeader(): JSX.Element {
   const market = useMarketWatch();
-  const symbol = () => market.prefs().selected;
+  const symbol = (): string => market.prefs().selected;
   const item = computed(() => market.reading(symbol()));
-  const stale = () => market.stale(symbol());
-  const status = () => {
+  const stale = (): boolean => market.stale(symbol());
+  const status = (): string => {
     const current = item();
-    if (!market.online()) return uiText("marketOffline");
-    if (stale()) return uiText("marketStale");
-    if (!current)
+    if (!market.online()) {
+      return uiText("marketOffline");
+    }
+    if (stale()) {
+      return uiText("marketStale");
+    }
+    if (!current) {
       return uiText(
         market.refreshing() ? "marketLoading" : "marketUnavailable",
       );
+    }
     const time = new Date(current.asOf);
     return uiText(current.streamed ? "marketUpdated" : "marketSnapshot", {
-      time:
-        clock24(current.asOf) +
-        ":" +
-        String(time.getSeconds()).padStart(2, "0"),
+      time: `${clock24(current.asOf)}:${String(time.getSeconds()).padStart(
+        2,
+        "0",
+      )}`,
     });
   };
   return (
@@ -246,25 +273,27 @@ function QuoteHeader() {
 export function MarketWatchPage(props: {
   layout: Layout;
   onBack?: () => void;
-}) {
+}): JSX.Element {
   const market = useMarketWatch();
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const touch = () => props.layout !== "desktop";
+  const phone = (): boolean => props.layout === "phone";
+  const touch = (): boolean => props.layout !== "desktop";
   const prefs = market.prefs;
   const picker = signal(false);
-  const editable = () => host.can("marketWatch.symbols");
-  const full = () => prefs().symbols.length >= MARKET_WATCH_LIMIT;
+  const editable = (): boolean => host.can("marketWatch.symbols");
+  const full = (): boolean => prefs().symbols.length >= MARKET_WATCH_LIMIT;
   const width = signal(0);
-  const split = () => width() >= splitWidth;
+  const split = (): boolean => width() >= splitWidth;
   const candles = useCandles();
   let scroll: ScrollRef | undefined;
 
-  function select(symbol: string) {
+  function select(symbol: string): void {
     const current = prefs();
     const existing = current.symbols.includes(symbol);
-    if (!existing && full()) return;
+    if (!existing && full()) {
+      return;
+    }
     market.save({
       ...current,
       selected: symbol,
@@ -272,7 +301,7 @@ export function MarketWatchPage(props: {
     });
     scroll?.scrollTo({ y: 0, animated: false });
   }
-  function remove(symbol: string) {
+  function remove(symbol: string): void {
     const current = prefs();
     const symbols = current.symbols.filter((s) => s !== symbol);
     market.save({
@@ -287,7 +316,9 @@ export function MarketWatchPage(props: {
     <View
       testID="market-watch-page"
       style={{ ...grow, backgroundColor: c().canvas }}
-      onLayout={({ bounds }) => width.set(bounds.size.width)}
+      onLayout={({ bounds }) => {
+        width.set(bounds.size.width);
+      }}
     >
       <Header
         title={uiText("marketWatch")}
@@ -316,7 +347,9 @@ export function MarketWatchPage(props: {
             tone="plain"
             disabled={!market.ready() || !market.online() || full()}
             size={touch() ? control.touch : control.md}
-            onPress={() => picker.set(true)}
+            onPress={() => {
+              picker.set(true);
+            }}
           />
         </If>
       </Header>
@@ -366,7 +399,9 @@ export function MarketWatchPage(props: {
                   options={options}
                   height={touch() ? control.touch : control.md}
                   value={prefs().interval}
-                  onChange={(interval) => market.save({ ...prefs(), interval })}
+                  onChange={(interval) => {
+                    market.save({ ...prefs(), interval });
+                  }}
                 />
                 <If
                   when={candles.bars().length > 0}
@@ -437,8 +472,16 @@ export function MarketWatchPage(props: {
                     <SymbolRow
                       symbol={symbol()}
                       touch={touch()}
-                      onSelect={() => select(symbol())}
-                      onRemove={editable() ? () => remove(symbol()) : undefined}
+                      onSelect={() => {
+                        select(symbol());
+                      }}
+                      onRemove={
+                        editable()
+                          ? (): void => {
+                              remove(symbol());
+                            }
+                          : undefined
+                      }
                     />
                   )}
                 </Each>
@@ -467,7 +510,9 @@ export function MarketWatchPage(props: {
               checked={prefs().sidebar}
               disabled={!market.ready()}
               testID="market-sidebar-toggle"
-              onChange={(sidebar) => market.save({ ...prefs(), sidebar })}
+              onChange={(sidebar) => {
+                market.save({ ...prefs(), sidebar });
+              }}
             />
           </View>
         </View>
@@ -476,7 +521,9 @@ export function MarketWatchPage(props: {
         <SymbolPicker
           phone={phone()}
           onSelect={select}
-          onClose={() => picker.set(false)}
+          onClose={() => {
+            picker.set(false);
+          }}
         />
       </If>
     </View>

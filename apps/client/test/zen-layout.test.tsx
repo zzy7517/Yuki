@@ -26,7 +26,9 @@ test("Zen toggle hides visible sidebars and restores persisted state without ove
   zen.registerRightPanel({
     available: () => true,
     open: () => rightOpen.open(),
-    reveal: () => rightOpen.set(true),
+    reveal: () => {
+      rightOpen.set(true);
+    },
   });
 
   // Both sidebars open -> enter Zen without writing either preference.
@@ -54,7 +56,9 @@ test("Zen toggle preserves one-sided layouts across hide/restore cycles", () => 
   zen.registerRightPanel({
     available: () => true,
     open: () => rightOpen.open(),
-    reveal: () => rightOpen.set(true),
+    reveal: () => {
+      rightOpen.set(true);
+    },
   });
 
   zen.toggle();
@@ -92,7 +96,9 @@ test("Zen toggle reveals available sidebars and updates preferences when both ar
   zen.registerRightPanel({
     available: () => true,
     open: () => rightOpen.open(),
-    reveal: () => rightOpen.set(true),
+    reveal: () => {
+      rightOpen.set(true);
+    },
   });
 
   zen.toggle();
@@ -120,7 +126,9 @@ test("Manually opening either sidebar exits Zen and reveals that sidebar", () =>
   zen.registerRightPanel({
     available: () => true,
     open: () => rightOpen.open(),
-    reveal: () => rightOpen.set(true),
+    reveal: () => {
+      rightOpen.set(true);
+    },
   });
 
   // Enter Zen while left is open and right is closed.
@@ -128,7 +136,9 @@ test("Manually opening either sidebar exits Zen and reveals that sidebar", () =>
   expect(zen.zenMode()).toBe(true);
 
   // Manually toggling right panel exits Zen and opens right panel.
-  zen.toggleRightPanel(rightOpen.open(), (open) => rightOpen.set(open));
+  zen.toggleRightPanel(rightOpen.open(), (open) => {
+    rightOpen.set(open);
+  });
   expect(zen.zenMode()).toBe(false);
   expect(rightOpen.open()).toBe(true);
 
@@ -164,12 +174,16 @@ test("Unregistering a superseded right panel does not clear the newer surface's 
   const unregisterFirst = zen.registerRightPanel({
     available: () => true,
     open: () => false,
-    reveal: () => firstReveals.push(true),
+    reveal: () => {
+      firstReveals.push(true);
+    },
   });
   const unregisterSecond = zen.registerRightPanel({
     available: () => true,
     open: () => false,
-    reveal: () => secondReveals.push(true),
+    reveal: () => {
+      secondReveals.push(true);
+    },
   });
 
   unregisterFirst();

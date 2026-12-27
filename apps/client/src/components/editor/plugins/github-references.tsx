@@ -1,21 +1,21 @@
+import { Icon, icon } from "../../../ui";
 import type {
   TextViewCustomNode,
   TextViewDocument,
   TextViewInline,
 } from "nsh/base";
 import type { TextPlugin } from "../plugin";
-import { View } from "nsh";
+import { View, type JSX } from "nsh";
 import { uiText } from "../../../i18n";
-import { Icon } from "../../../ui/text";
-import { icon } from "../../tokens";
+
 import { swapInline } from "../view-source";
 
 export const githubMarker = "githubReferenceIcon";
 
 const target =
-  /^https?:\/\/github\.com\/([a-z\d][a-z\d-]*)\/([a-z\d_.-]+)\/(pull|issues)\/([1-9]\d*)\/?(?:[?#][^\s]*)?$/i;
-export const mayHaveReference = (markdown: string) =>
-  /https?:\/\/github\.com\/[\w-]+\/[\w.-]+\/(?:pull|issues)\/\d/i.test(
+  /^https?:\/\/github\.com\/([a-z\d][a-z\d-]*)\/([a-z\d_.-]+)\/(pull|issues)\/([1-9]\d*)\/?(?:[?#][^\s]*)?$/iu;
+export const mayHaveReference = (markdown: string): boolean =>
+  /https?:\/\/github\.com\/[\w-]+\/[\w.-]+\/(?:pull|issues)\/\d/iu.test(
     markdown,
   );
 
@@ -25,13 +25,21 @@ function reference(
   node: TextViewInline,
   fill: string,
 ): TextViewInline[] | undefined {
-  if (node.type !== "link" || node.content.length !== 1) return;
+  if (node.type !== "link" || node.content.length !== 1) {
+    return;
+  }
   const label = node.content[0];
-  if (label.type !== "text") return;
+  if (label.type !== "text") {
+    return;
+  }
   const match = target.exec(node.url);
-  if (!match) return;
+  if (!match) {
+    return;
+  }
   const [, owner, repo, route, number] = match;
-  if (repo === "." || repo === "..") return;
+  if (repo === "." || repo === "..") {
+    return;
+  }
   const pull = route.toLowerCase() === "pull";
   const id = `#${number}`;
   const text = label.text.trim().toLowerCase();
@@ -43,8 +51,9 @@ function reference(
       `${owner}/${repo}${id}`,
       `${pull ? "PR" : "Issue"} ${id}`,
     ].some((alias) => alias.toLowerCase() === text)
-  )
+  ) {
     return;
+  }
 
   // Keep the link itself so keyboard, URL handling and selection stay with TextView.
   return [
@@ -68,11 +77,14 @@ function reference(
   ];
 }
 
-export function referenceDocument(document: TextViewDocument, fill: string) {
+export function referenceDocument(
+  document: TextViewDocument,
+  fill: string,
+): TextViewDocument {
   return swapInline(document, (node) => reference(node, fill));
 }
 
-export function referenceIcon(node: TextViewCustomNode) {
+export function referenceIcon(node: TextViewCustomNode): JSX.Element {
   const pull = node.attributes?.kind === "pull";
   return (
     <View style={{ pointerEvents: "none" }}>
@@ -91,8 +103,8 @@ export function githubReferences(): TextPlugin {
     name: "githubReferences",
     view: {
       shown: (view) => {
-        const enabled = (markdown: string) =>
-          !view.streaming && mayHaveReference(markdown);
+        const enabled = (markdown: string): boolean =>
+          view.streaming !== true && mayHaveReference(markdown);
         return {
           touches: ({ markdown }) => enabled(markdown),
           document: (doc, source) =>

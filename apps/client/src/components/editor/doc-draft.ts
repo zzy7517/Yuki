@@ -1,5 +1,5 @@
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import { isBlankDoc } from "@yuki/client-contracts/composer-doc";
+import { type DocNode, isBlankDoc } from "@yuki/client-contracts/composer-doc";
+
 import { signal, Storage } from "nsh";
 import { readStored } from "../../services/stored";
 
@@ -11,14 +11,18 @@ function createDocDraft(key: string) {
   let writes = Promise.resolve();
   void readStored(key)
     .then((raw) => {
-      if (raw) doc = JSON.parse(raw) as DocNode;
+      if (raw !== null && raw !== "") {
+        doc = JSON.parse(raw) as DocNode;
+      }
     })
     .catch(() => {})
-    .finally(() => ready.set(true));
+    .finally(() => {
+      ready.set(true);
+    });
   return {
     ready,
     doc: () => doc,
-    save(next: DocNode) {
+    save(next: DocNode): void {
       doc = next;
       writes = writes
         .then(() =>

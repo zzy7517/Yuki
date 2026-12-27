@@ -1,6 +1,6 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
-import { opacity } from "../src/components/tokens";
+import { opacity } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
+import { type App, expect, open, test } from "nsh/test";
 
 // The project tree and its folded summaries, the archived section, and
 // archiving from the menu (at once with a toast to take it back, or asked about first while a
@@ -30,8 +30,12 @@ async function sidebar(
 /** Whether the list reads down the screen in this order. */
 function reads(app: App, names: string[]): boolean {
   const at = names.map((name) => app.texts().indexOf(name));
-  if (at.some((place) => place < 0)) return false;
-  return at.every((place, index) => index === 0 || place > at[index - 1]!);
+  if (at.some((place) => place < 0)) {
+    return false;
+  }
+  return at.every(
+    (place, index) => index === 0 || place > expectPresent(at[index - 1]),
+  );
 }
 
 /** Where a text stands down the screen, -1 when it is not there. A caption is drawn in caps. */
@@ -71,7 +75,9 @@ test("the archived fold at the foot, and open by their heading", async () => {
   expect(app.shows("label:Restore chat")).toBe(true);
   expect(top(app, "Archived")).toBeLessThan(top(app, "Gone"));
   // The choice is kept on the device, and comes back.
-  expect(JSON.parse(app.storage()[foldKey]!)).toEqual({ archived: false });
+  expect(JSON.parse(expectPresent(app.storage()[foldKey]))).toEqual({
+    archived: false,
+  });
   const again = await sidebar({
     [foldKey]: JSON.stringify({ archived: false }),
   });
@@ -89,18 +95,18 @@ test("folders remember folds, summarize unread and running chats, and reveal a s
   expect(app.shows("text:2 running")).toBe(true);
   expect(app.shows("label:site >> text:4")).toBe(true);
   const key = "yuki.sidebar.folded-projects.v1";
-  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-site"]);
+  expect(JSON.parse(expectPresent(app.storage()[key]))).toEqual(["p-site"]);
   const again = await open(fixture, {
     platform: "linux",
     locale: "en-US",
     width: 1024,
     height: 700,
-    storage: { [key]: app.storage()[key]! },
+    storage: { [key]: expectPresent(app.storage()[key]) },
   });
   await again.waitFor("label:Launch");
   await again.waitUntil(() => !again.shows("label:Busy"));
   const selected = await sidebar({
-    [key]: app.storage()[key]!,
+    [key]: expectPresent(app.storage()[key]),
     selected: "busy",
   });
   await selected.waitUntil(() => selected.storage()[key] === "[]");
@@ -122,7 +128,10 @@ test("drag saves manual order and recent can override it without losing it", asy
   await app.drag("label:api", { y: -300 });
   expect(reads(app, ["api", "Launch", "site", "Sketch", "Docs"])).toBe(true);
   const key = "yuki.sidebar.project-order.v1";
-  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-api", "p-site"]);
+  expect(JSON.parse(expectPresent(app.storage()[key]))).toEqual([
+    "p-api",
+    "p-site",
+  ]);
   expect(app.storage()["yuki.groups-sort.v1"]).toBe("manual");
   const again = await sidebar(app.storage());
   await again.waitUntil(() => reads(again, ["api", "site"]));
@@ -164,7 +173,7 @@ test("a group with no reply running is archived at once, with five seconds to ta
   expect(app.shows("label:Other 2")).toBe(false);
   expect(app.shows("label:Archived 2")).toBe(true);
   // Well within the five seconds it can be taken back in, it is offered, to where it stood.
-  await app.clock!.runFor(3000);
+  await expectPresent(app.clock).runFor(3000);
   await app.press("id:toast >> label:Undo");
   expect(app.shows("id:toast")).toBe(false);
   await app.waitUntil(() => reads(app, ["Pricing page", "Docs", "Launch"]));
@@ -174,7 +183,7 @@ test("a group with no reply running is archived at once, with five seconds to ta
   await app.rightClick("label:Docs");
   await app.press("label:Archive");
   await app.waitUntil(() => !app.shows("label:Docs"));
-  await app.clock!.runFor(6000);
+  await expectPresent(app.clock).runFor(6000);
   expect(app.shows("id:toast")).toBe(false);
   expect(app.shows("label:Docs")).toBe(false);
   expect(app.shows("label:Archived 2")).toBe(true);
@@ -274,7 +283,7 @@ test("a chat of one and a chat of several read in one list: there is no chat-or-
   expect(app.shows("label:Chats")).toBe(false);
   expect(app.shows("label:Group chats")).toBe(false);
   expect(
-    app.texts().some((text) => /pick members|group chat/i.test(text ?? "")),
+    app.texts().some((text) => /pick members|group chat/iu.test(text ?? "")),
   ).toBe(false);
 });
 
@@ -285,7 +294,7 @@ test("creating from a project's row makes a topic of it at once, with no menu to
   await app.waitUntil(() => app.storage().created === "topic:p-api");
   expect(app.shows("label:New group chat")).toBe(false);
   expect(app.shows("label:New direct chat")).toBe(false);
-  await app.clock!.runFor(500);
+  await expectPresent(app.clock).runFor(500);
   await app.press("label:New topic in site");
   await app.waitUntil(() => app.storage().created === "topic:p-site");
 });

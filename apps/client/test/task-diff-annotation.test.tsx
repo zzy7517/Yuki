@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/task-diff-annotation.tsx";
@@ -146,7 +147,7 @@ test("narrow phone screen supports diff annotation inside the workspace sheet an
 
   await app.press("id:workspace-annotate-current");
   await app.waitFor("id:workspace-annotation-box");
-  const box = app.layout("id:workspace-annotation-box")!;
+  const box = expectPresent(app.layout("id:workspace-annotation-box"));
   expect(box.width).toBeLessThanOrEqual(390);
 
   // Escape closes the annotation box without closing the workspace modal underneath.

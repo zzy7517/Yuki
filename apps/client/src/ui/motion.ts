@@ -1,5 +1,14 @@
-import type { Easing, KeyframeValue, MotionSpec, ViewStyle } from "nsh";
-import { createMotion, LayoutAnimation, reduceMotion, signal } from "nsh";
+import {
+  type Easing,
+  type KeyframeValue,
+  type MotionSpec,
+  type ViewStyle,
+  createMotion,
+  LayoutAnimation,
+  reduceMotion,
+  signal,
+} from "nsh";
+
 import { space } from "./tokens";
 
 // The app's motion, said once (#378, #379 and #380 share this file): every duration, curve and
@@ -106,7 +115,9 @@ export const motion = {
 export type MotionFrom = "below" | "end" | "start";
 
 /** The channel `from` moves along and where it starts on it. */
-function away(from: MotionFrom) {
+function away(
+  from: MotionFrom,
+): readonly ["translateY" | "translateX", number] {
   const channel = from === "below" ? "translateY" : "translateX";
   return [channel, from === "start" ? -motion.shift : motion.shift] as const;
 }
@@ -138,7 +149,9 @@ export function fadeOut(from: MotionFrom, duration: number): MotionSpec {
  * and goes at once, as before.
  */
 export function menuMotion(align: "start" | "end", reduced: boolean) {
-  if (reduced) return { style: {}, starting: undefined, ending: undefined };
+  if (reduced) {
+    return { style: {}, starting: undefined, ending: undefined };
+  }
   const away: ViewStyle = {
     opacity: 0,
     transform: [{ translateY: -space[4] }, { scale: motion.menuScale }],
@@ -160,7 +173,7 @@ export function menuMotion(align: "start" | "end", reduced: boolean) {
 }
 
 /** A curve as a style's `cubic-bezier()`. */
-export function curve(points: Easing) {
+export function curve(points: Easing): `cubic-bezier(${string})` {
   return `cubic-bezier(${(points as number[]).join(", ")})` as const;
 }
 
@@ -174,7 +187,9 @@ const feedback = "background-color, border-color, outline-color";
  * the state is the state at once. A view with neither a hover nor a pressed style needs it not.
  */
 export function hoverFade(): ViewStyle {
-  if (reduceMotion()) return {};
+  if (reduceMotion()) {
+    return {};
+  }
   return {
     transitionProperty: feedback,
     transitionDuration: motion.hover,
@@ -190,7 +205,9 @@ export function hoverFade(): ViewStyle {
  * `motion.crossIn`. With less motion asked for the mark is on the other one at once.
  */
 export function chosenFade(chosen: boolean): ViewStyle {
-  if (reduceMotion()) return {};
+  if (reduceMotion()) {
+    return {};
+  }
   return {
     transitionProperty: "background-color, border-color, color, outline-color",
     transitionDuration: chosen ? motion.crossIn : motion.crossOut,
@@ -203,7 +220,9 @@ export function chosenFade(chosen: boolean): ViewStyle {
  * view whose own style has no fade) still fades nothing else.
  */
 export function pressFade(style: ViewStyle): ViewStyle {
-  if (reduceMotion()) return style;
+  if (reduceMotion()) {
+    return style;
+  }
   return {
     ...style,
     transitionProperty: feedback,
@@ -218,8 +237,10 @@ export function pressFade(style: ViewStyle): ViewStyle {
  * moved, and the ones that go fade out first. The engine lands every motion at once when less
  * motion is asked for, so the change is the change with no frames of its own.
  */
-function makingWay(duration: number) {
-  if (reduceMotion()) return;
+function makingWay(duration: number): void {
+  if (reduceMotion()) {
+    return;
+  }
   LayoutAnimation.configureNext({
     duration,
     update: { type: "easeInEaseOut" },
@@ -241,7 +262,7 @@ function makingWay(duration: number) {
  * Call just before folding or unfolding a group or a parent: the height, the content and the
  * arrow move together (`Disclosure`).
  */
-export function foldNext() {
+export function foldNext(): void {
   makingWay(motion.fold);
 }
 
@@ -251,7 +272,7 @@ export function foldNext() {
  * inbox, a table of members or settings rows. Not a conversation's timeline: it keeps what is
  * being read where it is (§12), and never moves it for a change of its own.
  */
-export function reflow() {
+export function reflow(): void {
   makingWay(motion.reflow);
 }
 
@@ -263,10 +284,12 @@ export function reflow() {
 export async function reflowSteps(
   count: number,
   step: (index: number) => void,
-) {
+): Promise<void> {
   if (reduceMotion() || count <= 1) {
     reflow();
-    for (let index = 0; index < count; index++) step(index);
+    for (let index = 0; index < count; index++) {
+      step(index);
+    }
     return;
   }
   const gap = Math.min(
@@ -276,7 +299,11 @@ export async function reflowSteps(
   for (let index = 0; index < count; index++) {
     reflow();
     step(index);
-    if (index < count - 1) await new Promise((done) => setTimeout(done, gap));
+    if (index < count - 1) {
+      await new Promise((done) => {
+        setTimeout(done, gap);
+      });
+    }
   }
 }
 
@@ -302,7 +329,10 @@ export function passing() {
   let runs = 0;
   return {
     style: (): ViewStyle => (playing() ? moving.style : {}),
-    async play(spec: MotionSpec, afterMount = false) {
+    async play(
+      spec: MotionSpec,
+      afterMount = false,
+    ): Promise<{ finished: boolean }> {
       const run = ++runs;
       if (afterMount && !reduceMotion()) {
         // What comes in with a page that mounts (a conversation, a task) waits at its first
@@ -310,21 +340,94 @@ export function passing() {
         // the motion before a frame of it is drawn.
         for (const [channel, frames] of Object.entries(spec.keyframes)) {
           const first = (frames as KeyframeValue[])[0];
-          if (typeof first === "number")
+          if (typeof first === "number") {
             moving[channel as "opacity"].set(first);
+          }
         }
         playing.set(true);
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        if (run !== runs) return { finished: false };
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+        if (run !== runs) {
+          return { finished: false };
+        }
       }
       playing.set(true);
       const result = await moving.play(spec);
-      if (run === runs) playing.set(false);
+      if (run === runs) {
+        playing.set(false);
+      }
       return result;
     },
     /** How far in it is (its opacity): 1 at rest. */
-    async shown() {
+    async shown(): Promise<number> {
       return playing() ? moving.opacity.getValue() : 1;
+    },
+  };
+}
+
+/**
+ * A page pushed over another on a phone (a conversation over the chat list, a task over the page
+ * it opened from, Settings): it comes in over the page under it and goes back off it, so the
+ * page under is drawn through the move instead of a blank frame. Its owner draws the page under
+ * while `under()` (as it comes in) and itself while `leaving()` (as it goes, taking no presses
+ * then), and spreads `style()` into the pushed page's layer, which is opaque.
+ *
+ * Going back mid-way starts from where it got to; `settle()` drops what is moving (a tab change
+ * changes at once). With less motion asked for NSH lands each move at once, so the page under is
+ * there for no frame longer.
+ */
+export function pushed() {
+  const moving = passing();
+  const under = signal(false);
+  const leaving = signal(false);
+  let runs = 0;
+  return {
+    style: moving.style,
+    under: () => under(),
+    leaving: () => leaving(),
+    /** It came in over the page under it. */
+    async enter(): Promise<void> {
+      const run = ++runs;
+      leaving.set(false);
+      under.set(true);
+      await moving.play(fadeIn("end", motion.pageIn), true);
+      if (run === runs) {
+        under.set(false);
+      }
+    },
+    /** It goes back off the page under it. */
+    async leave(): Promise<void> {
+      const run = ++runs;
+      under.set(false);
+      leaving.set(true);
+      const from = await moving.shown();
+      if (run !== runs) {
+        return;
+      }
+      await moving.play({
+        keyframes: {
+          opacity: [from, 0],
+          translateX: [motion.shift * (1 - from), motion.shift],
+        },
+        duration: motion.pageOut * from,
+        easing: motion.close,
+      });
+      if (run === runs) {
+        leaving.set(false);
+      }
+    },
+    /** Another page took its place within it: that one comes in from `from`. */
+    swap(from: MotionFrom): void {
+      ++runs;
+      under.set(false);
+      leaving.set(false);
+      void moving.play(fadeIn(from, motion.pageIn), true);
+    },
+    settle(): void {
+      ++runs;
+      under.set(false);
+      leaving.set(false);
     },
   };
 }

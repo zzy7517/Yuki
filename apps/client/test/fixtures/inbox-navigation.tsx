@@ -1,19 +1,15 @@
+import { type Layout, Button, Fonts, Palette, SafeArea } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   BoardTaskDetail,
   ConversationSummary,
   InboxItemView,
   MessageView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import {
-  Button,
-  Fonts,
-  Palette,
-  SafeArea,
-  palette,
-} from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { resumeComposerOutbox } from "../../src/pages/chat/composer-draft";
 import { Workspace } from "../../src/app/workspace";
@@ -107,10 +103,14 @@ void Promise.all([
   Storage.getItem("draftCases"),
   Storage.getItem("suggestion"),
   Storage.getItem("failReadOnce").then((target) => {
-    if (!target) return;
+    if (target === null || target === "") {
+      return;
+    }
     const read = Storage.getItem.bind(Storage);
     Storage.getItem = async (key) => {
-      if (key !== target) return read(key);
+      if (key !== target) {
+        return read(key);
+      }
       Storage.getItem = read;
       throw new Error("Transient read failure");
     };
@@ -118,7 +118,9 @@ void Promise.all([
   // This app has its own test engine. Hold reads only for the two synthetic
   // tasks, so waiting on an unnecessary read cannot pass by timing luck.
   Storage.getItem("slowDraft").then((slow) => {
-    if (!slow) return;
+    if (slow === null || slow === "") {
+      return;
+    }
     const read = Storage.getItem.bind(Storage);
     Storage.getItem = (key) =>
       key.startsWith("yuki.composer.") && key.includes("chat-task-")
@@ -139,28 +141,28 @@ void Promise.all([
     const draftCases = draftCasesFlag === "true";
     const layer = transcript === "layer";
     const messages: MessageView[] = JSON.parse(
-      layer ? "[]" : transcript || "[]",
+      layer ? "[]" : (transcript ?? "") || "[]",
     );
     const held = messages.filter((message) => message.data.held === true);
-    const board = transcript
-      ? [
-          detail("avatars", 83, "Change avatars"),
-          detail("other", 68, "Other task"),
-        ]
-      : details;
+    const board =
+      transcript !== null && transcript !== ""
+        ? [
+            detail("avatars", 83, "Change avatars"),
+            detail("other", 68, "Other task"),
+          ]
+        : details;
 
-    if (layer)
-      board.push({
-        ...detail("install-37", 37, "Install LayerFS"),
-        projectId: "site",
-        conversationId: null,
-        originConversationId: null,
-      });
-    const archived = transcript ? [detail("archived", 77, "Past task")] : [];
-    for (const task of board)
+    const archived =
+      transcript !== null && transcript !== ""
+        ? [detail("archived", 77, "Past task")]
+        : [];
+    for (const task of board) {
       task.executionConversationId =
         task.id === "avatars" ? "execution" : "chat-" + task.id;
-    if (archived[0]) archived[0].archivedAt = start;
+    }
+    if (archived[0]) {
+      archived[0].archivedAt = start;
+    }
     const paletteId = signal(storedPalette(storedSkin));
     const fonts = signal({ interface: "", mono: "" });
     const initialUnread = unread === "true";
@@ -306,12 +308,12 @@ void Promise.all([
         ops: layer
           ? [
               "layerfs.status",
-              "layerfs.installTask",
+              "layerfs.installChat",
               "tasks.create",
               "projects.add",
               "conversations.send",
             ]
-          : legacyPRs
+          : legacyPRs !== null && legacyPRs !== ""
             ? ["pullRequests.scan", "pullRequests.scanTask"]
             : held.length
               ? [
@@ -329,12 +331,14 @@ void Promise.all([
                     "tasks.confirmDraft",
                     "tasks.discardDraft",
                   ]
-                : suggestion
+                : suggestion !== null && suggestion !== ""
                   ? ["conversations.send", "conversations.suggestReply"]
                   : state.ops,
         missing: {
           ...state.missing,
-          ...(transcript ? { "tasks.other": true } : {}),
+          ...(transcript !== null && transcript !== ""
+            ? { "tasks.other": true }
+            : {}),
           ...(draftCases ? { "conversations.gone-chat": true } : {}),
         },
         targets: {
@@ -379,7 +383,7 @@ void Promise.all([
             : {}),
           conversations: target({
             list: draftCases ? [tempChat, group, wsFreeChat] : [group],
-            replySuggestions: !!suggestion,
+            replySuggestions: suggestion !== null && suggestion !== "",
           }),
           ...(draftCases
             ? {
@@ -448,20 +452,21 @@ void Promise.all([
                 }),
               }
             : {}),
-          ...(transcript
+          ...(transcript !== null && transcript !== ""
             ? {
                 "conversations.group": target({
-                  members: direct
-                    ? group.participants
-                    : [
-                        ...group.participants,
-                        {
-                          agentId: "ben",
-                          sessionId: null,
-                          lastSeq: 1,
-                          status: "idle",
-                        },
-                      ],
+                  members:
+                    direct !== null && direct !== ""
+                      ? group.participants
+                      : [
+                          ...group.participants,
+                          {
+                            agentId: "ben",
+                            sessionId: null,
+                            lastSeq: 1,
+                            status: "idle",
+                          },
+                        ],
                   timeline: {
                     messages: messages.filter((message) => !message.data.held),
                     hasMore: false,
@@ -482,13 +487,15 @@ void Promise.all([
                 members: group.participants,
                 timeline: {
                   messages:
-                    task.id === "avatars" && execution
+                    task.id === "avatars" &&
+                    execution !== null &&
+                    execution !== ""
                       ? JSON.parse(execution)
                       : draftCases && task.id === "task-a"
                         ? [
                             draftMessage(
                               "msg-exec",
-                              task.executionConversationId!,
+                              expectPresent(task.executionConversationId),
                               "Draft in task exec",
                             ),
                           ]
@@ -499,7 +506,7 @@ void Promise.all([
               }),
             ]),
           ),
-          tasks: target({ list: layer ? board.slice(0, -1) : board, archived }),
+          tasks: target({ list: board, archived }),
           ...Object.fromEntries(
             [...board, ...archived]
               .filter((task) => task.id !== "other")
@@ -508,7 +515,8 @@ void Promise.all([
                 target({
                   task,
                   activity: [],
-                  ...(task.executionConversationId
+                  ...(task.executionConversationId !== undefined &&
+                  task.executionConversationId !== ""
                     ? {}
                     : {
                         timeline: {
@@ -532,27 +540,28 @@ void Promise.all([
               ]),
           ),
           inbox: target({
-            items: transcript
-              ? []
-              : draftCases
-                ? draftInboxItems
-                : details.map((task, index) => ({
-                    ...inboxRow(index, task),
-                    unread: initialUnread && index === 0,
-                  })),
+            items:
+              transcript !== null && transcript !== ""
+                ? []
+                : draftCases
+                  ? draftInboxItems
+                  : details.map((task, index) => ({
+                      ...inboxRow(index, task),
+                      unread: initialUnread && index === 0,
+                    })),
           }),
         },
       }));
       host.address.set({ origin: "http://example.invalid" });
       resumeComposerOutbox(host);
-      if (transcript) {
+      if (transcript !== null && transcript !== "") {
         let finishUpload: (() => void) | undefined;
         host.call = async <T,>(
           _target: string,
           action: string,
           args?: unknown,
         ) => {
-          if (layer && _target === "taskWorkspace" && action === "status")
+          if (layer && _target === "taskWorkspace" && action === "status") {
             return {
               isGit: false,
               path: "/installation",
@@ -562,27 +571,46 @@ void Promise.all([
               minus: 0,
               truncated: false,
             } as T;
+          }
           if (_target === "layerfs") {
-            if (action === "installTask") {
-              // The board push can arrive before the reply to the create operation.
+            if (action === "installChat") {
+              const chat: ConversationSummary = {
+                ...tempChat,
+                id: "install",
+                name: "Install LayerFS",
+              };
+              // The host can publish the chat before the call returns.
               host.state.update((state) => ({
                 ...state,
                 targets: {
                   ...state.targets,
-                  tasks: target({ list: [...board], archived }),
+                  conversations: target({ list: [chat, group] }),
+                  "conversations.install": target({
+                    info: chat,
+                    members: group.participants,
+                    timeline: { messages: [], hasMore: false, held: [] },
+                  }),
                 },
               }));
               await Storage.setItem("install", JSON.stringify(args));
-              return { kind: "task", created: true, taskId: "install-37" } as T;
+              return {
+                kind: "chat",
+                created: true,
+                conversationId: "install",
+              } as T;
             }
             return "noPackage" as T;
           }
-          if (action === "ensureGlobalLeader")
+          if (action === "ensureGlobalLeader") {
             await Storage.setItem("ensured", "true");
-          if (_target === "pullRequests")
+          }
+          if (_target === "pullRequests") {
             await Storage.setItem("prCall", action);
+          }
           if (action === "editQueuedLock") {
-            await new Promise<void>((resolve) => grantLock.set(resolve));
+            await new Promise<void>((resolve) => {
+              grantLock.set(resolve);
+            });
             grantLock.set(undefined);
             return { conversationId: "group", locked: true } as T;
           }
@@ -595,7 +623,9 @@ void Promise.all([
               uploadId: string;
               name: string;
             };
-            if (await Storage.getItem("holdUploadUntilRewind")) {
+            if (
+              ((await Storage.getItem("holdUploadUntilRewind")) ?? "") !== ""
+            ) {
               const pending = new Promise<void>((resolve) => {
                 finishUpload = resolve;
               });
@@ -613,8 +643,10 @@ void Promise.all([
           }
           if (_target === "conversations" && action === "suggestReply") {
             await Storage.setItem("suggestedFor", JSON.stringify(args));
-            if (await Storage.getItem("delaySuggestion")) {
-              await new Promise<void>((done) => showSuggestion.set(done));
+            if (((await Storage.getItem("delaySuggestion")) ?? "") !== "") {
+              await new Promise<void>((done) => {
+                showSuggestion.set(done);
+              });
               showSuggestion.set(undefined);
             }
             return { text: suggestion } as T;
@@ -631,13 +663,15 @@ void Promise.all([
               replies: [],
             } as T;
           }
-          if (_target === "conversations" && action === "read")
+          if (_target === "conversations" && action === "read") {
             await Storage.setItem("readChat", JSON.stringify(args));
-          if (action === "retry")
+          }
+          if (action === "retry") {
             await Storage.setItem("retry", JSON.stringify(args));
+          }
           if (action === "rewind") {
             finishUpload?.();
-            if (await Storage.getItem("rejectFirstRewind")) {
+            if (((await Storage.getItem("rejectFirstRewind")) ?? "") !== "") {
               await Storage.removeItem("rejectFirstRewind");
               await Storage.setItem("refusedRewind", JSON.stringify(args));
               throw new Error("Rewind refused");
@@ -646,7 +680,9 @@ void Promise.all([
           }
           return undefined as T;
         };
-      } else answerInbox(host);
+      } else {
+        answerInbox(host);
+      }
       // The sidebar section's fold state and trail are kept outside the page: each window starts new.
       inboxSectionFolded.set(false);
       inboxTrail.set(null);

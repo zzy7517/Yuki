@@ -1,19 +1,20 @@
-import type {
-  BoardTaskDetail,
-  BoardTaskView,
-  ConversationSummary,
-  MemberView,
-  NativeChildView,
-  ProjectView,
-  ViewCore,
-} from "@yuki/client-contracts";
 import {
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type ConversationSummary,
+  type MemberView,
+  type NativeChildView,
+  type ProjectView,
+  type ViewCore,
   executorOf,
   isExecutingRunStatus,
   isTaskPinnable,
 } from "@yuki/client-contracts";
-import type { MotionSpec, Point, ViewRef } from "nsh";
+
 import {
+  type MotionSpec,
+  type Point,
+  type ViewRef,
   cleanup,
   computed,
   createMotion,
@@ -22,37 +23,20 @@ import {
   reduceMotion,
   signal,
   View,
+  type JSX,
 } from "nsh";
-import {
-  ActionItem,
-  Button,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  row,
-  sizes,
-} from "../components";
+
 import { AgentFace } from "../components/agent-face";
 import { MenuFrame } from "../ui/menu-frame";
 import { canHover, touchScreen } from "../ui/pointer";
-import { hoverFade, motion } from "../components/motion";
+
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import {
   sidebarStatusColor,
   LinearStatusIcon,
-  StatusDot,
+  type LinearStatusKind,
 } from "../components/status-dot";
-import {
-  avatar,
-  border,
-  control,
-  icon,
-  opacity,
-  radius,
-  space,
-  weight,
-} from "../components/tokens";
+
 import { uiText } from "../i18n";
 import type { TaskLinks } from "./task-links";
 import {
@@ -66,13 +50,35 @@ import { TaskPinMark, TaskGlyph } from "../components/task-marks";
 import { runStateText } from "../services/task-run-state";
 import { followSession, useHost } from "../services/host";
 import { projectsOf } from "../services/bindings";
-import { hint, UnreadPill } from "../ui";
+import {
+  hint,
+  UnreadPill,
+  ActionItem,
+  Button,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  sizes,
+  hoverFade,
+  motion,
+  StatusDot,
+  avatar,
+  border,
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../ui";
 import { memberWorking } from "./group-sections";
 import { activityOf } from "./group-sort";
 import { RailEntry } from "./rail-controls";
 import { problem, running, type TaskBranch } from "./task-tree";
 
-function AlertMark(props: { label: string; testID: string }) {
+function AlertMark(props: { label: string; testID: string }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -102,12 +108,12 @@ export function ProjectWorkSummary(props: {
   folded: boolean;
   runningChats: number;
   tasks: BoardTaskView[];
-}) {
+}): JSX.Element {
   const c = colors();
   const active = computed(() => props.tasks.filter(running).length);
   const problems = computed(() => props.tasks.filter(problem).length);
   // A folded project may have a chat replying even with no tasks executing.
-  const summary = () =>
+  const summary = (): string =>
     active()
       ? uiText("taskCountRunning", { count: active() })
       : uiText("chatRunningCount", { count: props.runningChats });
@@ -162,7 +168,7 @@ function TaskStreamingRing(props: {
   size: number;
   color: string;
   testID: string;
-}) {
+}): JSX.Element {
   const spin = createMotion();
   effect(() => {
     if (reduceMotion()) {
@@ -172,8 +178,10 @@ function TaskStreamingRing(props: {
     }
     void spin.play({ ...outputRingTurn, iterations: "infinite" });
   });
-  cleanup(() => spin.stop());
-  const src = () => {
+  cleanup(() => {
+    spin.stop();
+  });
+  const src = (): string => {
     const color = props.color;
     const svg = reduceMotion()
       ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="${color}" stroke-opacity="0.3" stroke-width="1.5"/><path d="M8 1.75A6.25 6.25 0 0 1 14.25 8" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="8" r="2.2" fill="${color}"/></svg>`
@@ -219,26 +227,36 @@ export function TaskL2Children(props: {
   hideChats?: boolean;
   taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const taskSessionId = () => {
+  const taskSessionId = (): string | undefined => {
     const live = props.task.usage?.liveSessionId;
-    if (live) return live;
+    if (live !== undefined && live !== null && live !== "") {
+      return live;
+    }
     const detail = host.section<BoardTaskDetail>(
       `tasks.${props.task.id}`,
       "task",
     );
     const fromRuns = detail?.runs.findLast((run) => run.sessionId)?.sessionId;
-    if (fromRuns) return fromRuns;
+    if (fromRuns !== undefined && fromRuns !== null && fromRuns !== "") {
+      return fromRuns;
+    }
     const execId = detail?.executionConversationId;
-    if (execId) {
+    if (execId !== undefined && execId !== "") {
       const members = host.section<MemberView[]>(
         `conversations.${execId}`,
         "members",
       );
       const fromMember = members?.find((member) => member.sessionId)?.sessionId;
-      if (fromMember) return fromMember;
+      if (
+        fromMember !== undefined &&
+        fromMember !== null &&
+        fromMember !== ""
+      ) {
+        return fromMember;
+      }
     }
     return undefined;
   };
@@ -246,7 +264,7 @@ export function TaskL2Children(props: {
     host.can("sessions.nativeChildDetail") ? taskSessionId() : undefined,
   );
   const freeChats = computed(() =>
-    props.hideChats
+    props.hideChats === true
       ? []
       : host
           .conversations()
@@ -259,12 +277,17 @@ export function TaskL2Children(props: {
           .sort((a, b) => activityOf(b) - activityOf(a)),
   );
   const parentRunning = computed(() => {
-    if (running(props.task)) return true;
+    if (running(props.task)) {
+      return true;
+    }
     const id = taskSessionId();
-    const core = id
-      ? host.section<ViewCore>(`sessions.${id}`, "core")
-      : undefined;
-    if (core !== undefined) return core.running;
+    const core =
+      id !== undefined && id !== ""
+        ? host.section<ViewCore>(`sessions.${id}`, "core")
+        : undefined;
+    if (core !== undefined) {
+      return core.running;
+    }
     return false;
   });
   const settledFallback = (): "completed" | "stopped" =>
@@ -275,14 +298,18 @@ export function TaskL2Children(props: {
       : "completed";
   const subagents = computed<NativeChildView[]>(() => {
     const id = taskSessionId();
-    if (!id) return [];
+    if (id === undefined || id === "") {
+      return [];
+    }
     return (
       host.section<NativeChildView[]>(`sessions.${id}`, "nativeChildren") ?? []
     );
   });
-  const hasAny = () => freeChats().length > 0 || subagents().length > 0;
-  const leftMargin = () => props.indent ?? space[48] + space[4];
-  const rowHeight = () => (props.phone ? control.touch : control.md);
+  const hasAny = (): boolean =>
+    freeChats().length > 0 || subagents().length > 0;
+  const leftMargin = (): number => props.indent ?? space[48] + space[4];
+  const rowHeight = (): 28 | 44 =>
+    props.phone === true ? control.touch : control.md;
   return (
     <If when={hasAny()}>
       <View
@@ -299,15 +326,15 @@ export function TaskL2Children(props: {
       >
         <Each of={freeChats()} key={(chat) => chat.id}>
           {(chat) => {
-            const agentId = () =>
+            const agentId = (): string =>
               chat().stewardId ??
               chat().leaderId ??
               chat().participants[0]?.agentId;
-            const busy = () =>
+            const busy = (): boolean =>
               chat().participants.some((person) =>
                 memberWorking(person.status),
               );
-            const selected = () =>
+            const selected = (): boolean =>
               props.selectedTask === props.task.id &&
               props.taskLinks?.active(props.task.id, {
                 kind: "session",
@@ -319,7 +346,9 @@ export function TaskL2Children(props: {
                 role="button"
                 accessibilityLabel={chat().name}
                 accessibilityState={{ selected: selected() }}
-                tooltip={props.phone ? undefined : hint(chat().name, c)}
+                tooltip={
+                  props.phone === true ? undefined : hint(chat().name, c)
+                }
                 onPress={() => {
                   props.taskLinks?.open(props.task.id, {
                     kind: "session",
@@ -331,7 +360,7 @@ export function TaskL2Children(props: {
                 }
                 onLongPress={
                   touchScreen
-                    ? (event: { position: Point }) =>
+                    ? (event: { position: Point }): void =>
                         props.onChatMenu?.(chat().id, event.position)
                     : undefined
                 }
@@ -388,7 +417,7 @@ export function TaskL2Children(props: {
         </Each>
         <Each of={subagents()} key={(child) => child.id}>
           {(child) => {
-            const selected = () => {
+            const selected = (): boolean => {
               const id = taskSessionId();
               return (
                 id !== undefined &&
@@ -401,17 +430,25 @@ export function TaskL2Children(props: {
                 }) === true
               );
             };
-            const status = () =>
+            const status = ():
+              | "pending"
+              | "running"
+              | "completed"
+              | "failed"
+              | "paused"
+              | "stopped" =>
               effectiveNativeChildStatus(
                 child(),
                 parentRunning(),
                 settledFallback(),
               );
-            const statusKind = () => nativeChildStatusKind(status());
-            const statusTone = () => nativeChildStatusTone(status());
-            const statusLabel = () => nativeChildStatusLabel(status());
-            const showStatusTag = () => status() !== "completed";
-            const description = () =>
+            const statusKind = (): LinearStatusKind =>
+              nativeChildStatusKind(status());
+            const statusTone = (): "muted" | "blue" | "green" | "red" =>
+              nativeChildStatusTone(status());
+            const statusLabel = (): string => nativeChildStatusLabel(status());
+            const showStatusTag = (): boolean => status() !== "completed";
+            const description = (): string =>
               `${child().name} · ${uiText("subagentTag")} · ${statusLabel()}`;
             return (
               <View
@@ -419,7 +456,9 @@ export function TaskL2Children(props: {
                 role="button"
                 accessibilityLabel={description()}
                 accessibilityState={{ selected: selected() }}
-                tooltip={props.phone ? undefined : hint(description(), c)}
+                tooltip={
+                  props.phone === true ? undefined : hint(description(), c)
+                }
                 onPress={() => {
                   const sessionId = taskSessionId();
                   if (sessionId !== undefined && sessionId !== "") {
@@ -501,51 +540,63 @@ function ProjectTask(props: {
   selectedTask?: string;
   taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const selected = () =>
+  const selected = (): boolean =>
     props.selectedTask === props.task.id &&
     props.taskLinks?.active(props.task.id, "main") === true;
-  const menu = signal<Point | undefined>(undefined);
-  const canPin = () => isTaskPinnable(props.task) && host.can("tasks.update");
+  const menu = signal<Point | undefined>();
+  const canPin = (): boolean =>
+    isTaskPinnable(props.task) && host.can("tasks.update");
   const hovered = signal(false);
   const focused = signal(false);
   // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
   // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
-  const quietLater = () =>
+  const quietLater = (): boolean =>
     props.task.status === "later" && !running(props.task);
-  const receded = () =>
+  const receded = (): boolean =>
     quietLater() &&
     props.selectedTask !== props.task.id &&
     !(canHover && hovered()) &&
     !focused();
-  const recededOpacity = () => (receded() ? opacity.muted : undefined);
-  const setHovered = (next: boolean) => {
-    if (next ? canHover && quietLater() : hovered()) hovered.set(next);
+  const recededOpacity = (): 0.7 | undefined =>
+    receded() ? opacity.muted : undefined;
+  const setHovered = (next: boolean): void => {
+    if (next ? canHover && quietLater() : hovered()) {
+      hovered.set(next);
+    }
   };
-  const setFocused = (next: boolean) => {
-    if (next ? quietLater() : focused()) focused.set(next);
+  const setFocused = (next: boolean): void => {
+    if (next ? quietLater() : focused()) {
+      focused.set(next);
+    }
   };
   let target: ViewRef | undefined;
   let wasSelected = false;
   effect(() => {
     const here = props.selectedTask === props.task.id;
-    if (here && !wasSelected)
+    if (here && !wasSelected) {
       queueMicrotask(() =>
         target?.reveal({ vertical: "nearest", animated: false }),
       );
+    }
     wasSelected = here;
   });
-  const branch = () => props.layout?.nodes.get(props.task.id);
-  const parent = () => branch()?.parent;
-  const folded = () => props.layout?.folded.has(props.task.id);
-  const count = () => branch()?.children.length ?? 0;
-  const project = () => props.layout?.labels.get(props.task.projectId ?? "");
-  const title = () => `#${props.task.number} ${props.task.title}`;
-  const runtime = () => taskExecutorRuntime(props.task, host.agentDisplay);
-  const streaming = () => running(props.task) && host.taskStreaming(props.task);
-  const state = () => {
+  const branch = (): TaskBranch | undefined =>
+    props.layout?.nodes.get(props.task.id);
+  const parent = (): TaskBranch | undefined => branch()?.parent;
+  const folded = (): boolean | undefined =>
+    props.layout?.folded.has(props.task.id);
+  const count = (): number => branch()?.children.length ?? 0;
+  const project = (): string | undefined =>
+    props.layout?.labels.get(props.task.projectId ?? "");
+  const title = (): string => `#${props.task.number} ${props.task.title}`;
+  const runtime = (): string | undefined =>
+    taskExecutorRuntime(props.task, host.agentDisplay);
+  const streaming = (): boolean =>
+    running(props.task) && host.taskStreaming(props.task);
+  const state = (): string => {
     const { status, runStatus } = props.task;
     return (status === "in_progress" ||
       (status === "later" && isExecutingRunStatus(runStatus))) &&
@@ -553,12 +604,17 @@ function ProjectTask(props: {
       ? runStateText(runStatus, "log")
       : statusName(status);
   };
-  const metadata = () => {
-    if (!props.layout) return "";
+  const metadata = (): string => {
+    if (!props.layout) {
+      return "";
+    }
     const above = parent();
     const showProject = !above || above.task.projectId !== props.task.projectId;
     return [
-      above && !props.task.parentId
+      above &&
+      (props.task.parentId === undefined ||
+        props.task.parentId === null ||
+        props.task.parentId === "")
         ? uiText("sidebarFromConversation", { number: above.task.number })
         : above?.parent
           ? `#${above.task.number}`
@@ -572,8 +628,9 @@ function ProjectTask(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const hintText = () => [project(), state()].filter(Boolean).join(" · ");
-  const indent = () =>
+  const hintText = (): string =>
+    [project(), state()].filter(Boolean).join(" · ");
+  const indent = (): 8 | 24 | 40 =>
     props.layout ? (parent() ? space[24] : space[8]) : space[40];
   return (
     <>
@@ -590,10 +647,10 @@ function ProjectTask(props: {
             <If when={count()}>
               <Button
                 label={uiText(
-                  folded() ? "sidebarExpandTask" : "sidebarFoldTask",
+                  folded() === true ? "sidebarExpandTask" : "sidebarFoldTask",
                   { number: props.task.number },
                 )}
-                icon={folded() ? "right" : "down"}
+                icon={folded() === true ? "right" : "down"}
                 iconOnly
                 tone="ghost"
                 size={control.sm}
@@ -618,19 +675,31 @@ function ProjectTask(props: {
               props.taskLinks?.open(props.task.id, "main");
             }}
             onContextMenu={(event: { position: Point }) => {
-              if (canPin()) menu.set(event.position);
+              if (canPin()) {
+                menu.set(event.position);
+              }
             }}
             onLongPress={
               touchScreen
-                ? (event: { position: Point }) => {
-                    if (canPin()) menu.set(event.position);
+                ? (event: { position: Point }): void => {
+                    if (canPin()) {
+                      menu.set(event.position);
+                    }
                   }
                 : undefined
             }
-            onMouseEnter={() => setHovered(true)}
-            onMouseLeave={() => setHovered(false)}
-            onFocusIn={() => setFocused(true)}
-            onFocusOut={() => setFocused(false)}
+            onMouseEnter={() => {
+              setHovered(true);
+            }}
+            onMouseLeave={() => {
+              setHovered(false);
+            }}
+            onFocusIn={() => {
+              setFocused(true);
+            }}
+            onFocusOut={() => {
+              setFocused(false);
+            }}
             focusVisibleStyle={focusRing(c(), "inset")}
             hoverStyle={{
               backgroundColor: selected() ? c().selected : c().selectedSoft,
@@ -738,7 +807,12 @@ function ProjectTask(props: {
               <View
                 style={{ ...row, gap: space[4], flexShrink: 0 }}
                 accessibilityLabel={uiText(
-                  branch()?.children.some((child) => !child.task.parentId)
+                  branch()?.children.some(
+                    (child) =>
+                      child.task.parentId === undefined ||
+                      child.task.parentId === null ||
+                      child.task.parentId === "",
+                  )
                     ? "sidebarRelatedTasks"
                     : "sidebarChildren",
                   { count: count() },
@@ -758,7 +832,7 @@ function ProjectTask(props: {
                     testID={`child-alert-${props.task.id}`}
                   />
                 </If>
-                <If when={!folded() || !branch()?.active}>
+                <If when={folded() !== true || !Boolean(branch()?.active)}>
                   <Label variant="caption" tone="muted">
                     {count()}
                   </Label>
@@ -811,7 +885,9 @@ function ProjectTask(props: {
                   open
                   offset={0}
                   onOpenChange={(open) => {
-                    if (!open) menu.set(undefined);
+                    if (!open) {
+                      menu.set(undefined);
+                    }
                   }}
                   popupStyle={{
                     width: taskMenuWidth,
@@ -839,7 +915,7 @@ function ProjectTask(props: {
                 >
                   <ActionItem
                     label={uiText(
-                      props.task.pinned
+                      props.task.pinned === true
                         ? "taskPriorityUnpin"
                         : "taskPriorityPin",
                     )}
@@ -877,7 +953,7 @@ export function ProjectWork(props: {
   selectedTask?: string;
   taskLinks: TaskLinks | undefined;
   onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
-}) {
+}): JSX.Element {
   return (
     <Each of={props.tasks} key={(item) => item.id}>
       {(task) => (
@@ -914,26 +990,37 @@ export function WorkingAgents(props: {
   selectedTask?: string;
   onOpenTask?: (id: string) => void;
   onConversation: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const workers = computed(() => {
     const byAgent = new Map<string, WorkingAgent>();
     const agents = new Map(host.agents().map((agent) => [agent.id, agent]));
     const names = new Map<string, number>();
-    for (const project of props.projects.values())
+    for (const project of props.projects.values()) {
       if (!project.archived && project.kind !== "agent_home")
         names.set(project.name, (names.get(project.name) ?? 0) + 1);
+    }
 
     const add = (
       projectId: string,
       id: string | null,
       runtime: string | undefined,
       target: WorkTarget,
-    ) => {
+    ): void => {
       const project = props.projects.get(projectId);
-      if (!project || project.archived || project.kind === "agent_home") return;
-      if (!id || !runtime || !runtimeHasMark(runtime)) return;
+      if (!project || project.archived || project.kind === "agent_home") {
+        return;
+      }
+      if (
+        id === null ||
+        id === "" ||
+        runtime === undefined ||
+        runtime === "" ||
+        !runtimeHasMark(runtime)
+      ) {
+        return;
+      }
       const worker: WorkingAgent = byAgent.get(id) ?? {
         id,
         name: agents.get(id)?.name ?? runtime,
@@ -950,8 +1037,15 @@ export function WorkingAgents(props: {
 
     if (props.onOpenTask) {
       for (const task of host.tasks()) {
-        if (!task.projectId || task.archivedAt != null || !running(task))
+        if (
+          task.projectId === undefined ||
+          task.projectId === null ||
+          task.projectId === "" ||
+          task.archivedAt != null ||
+          !running(task)
+        ) {
           continue;
+        }
         add(
           task.projectId,
           executorOf(task),
@@ -966,9 +1060,13 @@ export function WorkingAgents(props: {
     }
     for (const chat of props.chats) {
       const project = projectsOf(chat)[0];
-      if (!project || chat.type === "free") continue;
+      if (!project || chat.type === "free") {
+        continue;
+      }
       for (const member of chat.participants) {
-        if (member.status !== "working") continue;
+        if (member.status !== "working") {
+          continue;
+        }
         add(project, member.agentId, agents.get(member.agentId)?.runtime, {
           kind: "chat",
           id: chat.id,
@@ -978,19 +1076,24 @@ export function WorkingAgents(props: {
     }
     return [...byAgent.values()];
   });
-  const open = (target: WorkTarget | undefined) => {
-    if (!target) return;
-    if (target.kind === "task") props.onOpenTask?.(target.id);
-    else props.onConversation(target.id);
+  const open = (target: WorkTarget | undefined): void => {
+    if (!target) {
+      return;
+    }
+    if (target.kind === "task") {
+      props.onOpenTask?.(target.id);
+    } else {
+      props.onConversation(target.id);
+    }
   };
-  const selected = (target: WorkTarget) =>
+  const selected = (target: WorkTarget): boolean =>
     target.id ===
     (target.kind === "task" ? props.selectedTask : props.selected);
   return (
     <Each of={workers()} key={(worker) => worker.id}>
       {(worker) => {
-        const targets = () => worker().targets;
-        const button = (onPress?: () => void) => (
+        const targets = (): WorkTarget[] => worker().targets;
+        const button = (onPress?: () => void): JSX.Element => (
           <RailEntry
             testID={`rail-worker-${worker().id}`}
             label={[
@@ -1009,7 +1112,9 @@ export function WorkingAgents(props: {
         return (
           <If
             when={targets().length > 1}
-            else={button(() => open(targets()[0]))}
+            else={button(() => {
+              open(targets()[0]);
+            })}
           >
             <MenuFrame
               sideMenu
@@ -1023,7 +1128,9 @@ export function WorkingAgents(props: {
                 {(item) => (
                   <ActionItem
                     label={item().label}
-                    onSelect={() => open(item())}
+                    onSelect={() => {
+                      open(item());
+                    }}
                   />
                 )}
               </Each>

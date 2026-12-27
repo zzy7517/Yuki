@@ -1,21 +1,5 @@
-import type { LocalTheme } from "../../components/local-themes";
-import type { PaletteId } from "../../components/palettes";
-import type { JSX } from "nsh";
-import { colorScheme, effect, signal, View } from "nsh";
 import {
-  ActionItem,
-  ActionMenu,
-  Button,
-  Field,
-  Fonts,
-  grow,
-  Label,
-  palette,
-  row,
-  SmoothScroll,
-} from "../../components";
-import { ElementPicking } from "../../ui/element-picker";
-import {
+  type LocalTheme,
   addLocalTheme,
   localId,
   localTheme,
@@ -23,10 +7,14 @@ import {
   removeLocalTheme,
   themeFile,
 } from "../../components/local-themes";
-import { onlyMode } from "../../components/palettes";
+import { type PaletteId, onlyMode } from "../../components/palettes";
+import { type JSX, colorScheme, effect, signal, View } from "nsh";
+
+import { palette } from "../../components";
+import { ElementPicking } from "../../ui/element-picker";
+
 import { showToast, undoMs } from "../../components/toast";
-import { ToggleSwitch } from "../../ui/selection-controls";
-import { control, icon, space } from "../../components/tokens";
+
 import { languageChoices, LanguageSettings, uiText, useText } from "../../i18n";
 import { pictureModes, PictureModes } from "../../services/picture-mode";
 import {
@@ -39,6 +27,19 @@ import {
   SettingRow,
   settingTriggerStyle,
   SettingTitle,
+  ActionItem,
+  ActionMenu,
+  Button,
+  Field,
+  Fonts,
+  grow,
+  Label,
+  row,
+  SmoothScroll,
+  ToggleSwitch,
+  control,
+  icon,
+  space,
 } from "../../ui";
 import { chatWidths, type ChatWidth } from "../tasks/reading-column";
 import { SettingsPageContainer } from "./layout";
@@ -84,7 +85,7 @@ function ChoiceRow<T extends string>(props: {
   name: (choice: T) => string;
   displayValue?: string;
   set: (choice: T) => void;
-}) {
+}): JSX.Element {
   return (
     <SettingRow name={props.title} hint={props.hint} wide>
       <ActionMenu
@@ -97,7 +98,9 @@ function ChoiceRow<T extends string>(props: {
             <ActionItem
               label={props.name(option())}
               checked={option() === props.value}
-              onSelect={() => props.set(option())}
+              onSelect={() => {
+                props.set(option());
+              }}
             />
           )}
         </Each>
@@ -111,18 +114,20 @@ function ChoiceRow<T extends string>(props: {
 function FontRow(props: {
   kind: "interface" | "mono";
   onFonts: AppearanceProps["onFonts"];
-}) {
+}): JSX.Element {
   const text = useText();
   const fonts = Fonts();
 
-  const name = () => fonts()[props.kind];
+  const name = (): string => fonts()[props.kind];
   const draft = signal(name());
   const invalid = signal(false);
-  const mono = () => props.kind === "mono";
+  const mono = (): boolean => props.kind === "mono";
   const title = () => text(mono() ? "monoFont" : "interfaceFont");
-  effect(() => draft.set(name()));
+  effect(() => {
+    draft.set(name());
+  });
 
-  function commit() {
+  function commit(): void {
     const value = draft().trim();
     if (!/^[\p{L}\p{N}\p{M} ._-]{0,64}$/u.test(value)) {
       invalid.set(true);
@@ -130,7 +135,9 @@ function FontRow(props: {
     }
     invalid.set(false);
     draft.set(value);
-    if (value !== name()) props.onFonts({ ...fonts(), [props.kind]: value });
+    if (value !== name()) {
+      props.onFonts({ ...fonts(), [props.kind]: value });
+    }
   }
 
   return (
@@ -163,7 +170,7 @@ function ToggleRow(props: {
   hint?: string;
   checked: boolean;
   set: (checked: boolean) => void;
-}) {
+}): JSX.Element {
   return (
     <SettingRow name={props.title} hint={props.hint}>
       <ToggleSwitch
@@ -176,27 +183,28 @@ function ToggleRow(props: {
 }
 
 /** `message` with its `{{name}}` places filled. */
-function say(message: string, values: Record<string, string>) {
-  return message.replace(
-    /\{\{(\w+)\}\}/g,
+function say(message: string, values: Record<string, string>): string {
+  return message.replaceAll(
+    /\{\{(\w+)\}\}/gu,
     (_, name: string) => values[name] ?? "",
   );
 }
 
 export function Appearance(
   props: AppearanceProps & { phone: boolean; header?: JSX.Element },
-) {
+): JSX.Element {
   const text = useText();
   const language = LanguageSettings();
   const picker = ElementPicking();
   const pictures = PictureModes();
   /** The theme whose file is shown, to copy or send. */
-  const exporting = signal<LocalTheme | undefined>(undefined);
+  const exporting = signal<LocalTheme | undefined>();
   const phone = props.phone;
-  const fixedMode = () => onlyMode(props.paletteId);
+  const fixedMode = (): ("light" | "dark") | undefined =>
+    onlyMode(props.paletteId);
   const modeNote = (mode: "light" | "dark" | undefined) =>
     mode && text(mode === "light" ? "themeLightOnly" : "themeDarkOnly");
-  const builtInName = () => `${text("light")} / ${text("dark")}`;
+  const builtInName = (): string => `${text("light")} / ${text("dark")}`;
   /** Only export color sets the theme actually provides. */
   const chosenFile = (): LocalTheme =>
     localTheme(props.paletteId) ?? {
@@ -205,9 +213,11 @@ export function Appearance(
       light: rolesOf(palette("light", props.paletteId)),
       dark: rolesOf(palette("dark", props.paletteId)),
     };
-  async function importTheme() {
+  async function importTheme(): Promise<void> {
     const read = await pickThemeFile();
-    if (read === undefined) return;
+    if (read === undefined) {
+      return;
+    }
     if ("problem" in read) {
       showToast({
         title: text("themeImportNotTheme"),
@@ -226,19 +236,27 @@ export function Appearance(
       ),
     );
   }
-  function removeTheme(theme: LocalTheme) {
+  function removeTheme(theme: LocalTheme): void {
     removeLocalTheme(theme.id);
-    if (props.paletteId === localId(theme)) props.onPalette("default");
+    if (props.paletteId === localId(theme)) {
+      props.onPalette("default");
+    }
     // Taken back until the toast goes: the theme is only a few colors, but they are the user's.
     showToast({
       title: say(text("themeRemovedToast"), { name: theme.name }),
       duration: undoMs,
-      action: { label: uiText("undo"), onPress: () => addLocalTheme(theme) },
+      action: {
+        label: uiText("undo"),
+        onPress: () => {
+          addLocalTheme(theme);
+        },
+      },
     });
   }
-  const mode = () => (props.theme === "system" ? colorScheme() : props.theme);
-  const hasLocalThemes = () => localThemes().length > 0;
-  const tiles = () => {
+  const mode = (): "light" | "dark" =>
+    props.theme === "system" ? colorScheme() : props.theme;
+  const hasLocalThemes = (): boolean => localThemes().length > 0;
+  const tiles = (): JSX.Element[] => {
     // With only the built-in pair, the previews directly choose a mode.
     if (!hasLocalThemes()) {
       return (["light", "dark"] as const).map((choice) => (
@@ -248,7 +266,9 @@ export function Appearance(
           mode={choice}
           selected={mode() === choice}
           phone={phone}
-          onPress={() => props.onTheme(choice)}
+          onPress={() => {
+            props.onTheme(choice);
+          }}
         />
       ));
     }
@@ -259,7 +279,9 @@ export function Appearance(
         mode={mode()}
         selected={props.paletteId === "default"}
         phone={phone}
-        onPress={() => props.onPalette("default")}
+        onPress={() => {
+          props.onPalette("default");
+        }}
       />
     );
     const own = localThemes().map((theme) => (
@@ -270,8 +292,12 @@ export function Appearance(
         selected={props.paletteId === localId(theme)}
         phone={phone}
         note={modeNote(onlyMode(localId(theme)))}
-        onPress={() => props.onPalette(localId(theme))}
-        onRemove={() => removeTheme(theme)}
+        onPress={() => {
+          props.onPalette(localId(theme));
+        }}
+        onRemove={() => {
+          removeTheme(theme);
+        }}
       />
     ));
     return [built, ...own];
@@ -287,9 +313,9 @@ export function Appearance(
               <ToggleRow
                 title={text("system")}
                 checked={props.theme === "system"}
-                set={(follow) =>
-                  props.onTheme(follow ? "system" : colorScheme())
-                }
+                set={(follow) => {
+                  props.onTheme(follow ? "system" : colorScheme());
+                }}
               />
             }
           >
@@ -336,7 +362,9 @@ export function Appearance(
                 tone="ghost"
                 size={control.sm}
                 iconSize={icon.sm}
-                onPress={() => exporting.set(chosenFile())}
+                onPress={() => {
+                  exporting.set(chosenFile());
+                }}
               />
             </View>
           }
@@ -435,7 +463,9 @@ export function Appearance(
             sheet={phone}
             compact={!phone}
             dismissible
-            onClose={() => exporting.set(undefined)}
+            onClose={() => {
+              exporting.set(undefined);
+            }}
           >
             <View style={{ gap: space[8], paddingTop: space[8] }}>
               <Label variant="small" tone="muted">

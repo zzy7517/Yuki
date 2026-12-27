@@ -1,7 +1,9 @@
-import { control } from "../src/components/tokens";
-import type { App } from "nsh/test";
+import { control } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
+
+import { type App, expect, open, test } from "nsh/test";
 import type { PaletteId } from "../src/components/palettes";
-import { expect, open, test } from "nsh/test";
+
 import { testThemes, themeStorage } from "./theme-storage";
 import { buttons, onLine } from "./fixtures/inbox-actions";
 
@@ -43,7 +45,7 @@ async function window(
   return app;
 }
 
-for (const width of [1440, 900, 390])
+for (const width of [1440, 900, 390]) {
   test(`old PR links fall back to chat with an older host (${width}px)`, async () => {
     const app = await open(fixture, {
       platform: "web",
@@ -69,6 +71,7 @@ for (const width of [1440, 900, 390])
     }
     expect(app.storage().prCall).toBe(undefined);
   });
+}
 
 test("on a tablet the inbox list stays beside the same task page", async () => {
   const app = await window(900, 800);
@@ -236,7 +239,7 @@ async function inboxByPalette(app: App) {
 /** The expanded sidebar's width (`sizes.sidebar`) on a desktop. */
 const sidebarWidth = 288;
 
-for (const skin of testThemes)
+for (const skin of testThemes) {
   for (const [layout, width, height] of [
     ["desktop", 1440, 900],
     ["tablet", 1024, 800],
@@ -258,7 +261,7 @@ for (const skin of testThemes)
         await app.waitUntil(() => onInbox(app));
       }
       // Nothing follows the count in the header: the "…" sat at its right end.
-      const count = app.layout("label:1 waiting for you")!;
+      const count = expectPresent(app.layout("label:1 waiting for you"));
       const after = buttons(app).filter(
         (one) => one.x >= count.x + count.width && onLine(one, count),
       );
@@ -267,9 +270,11 @@ for (const skin of testThemes)
       expect(app.count("label:Inbox")).toBe(1);
 
       if (layout === "desktop") {
-        const sidebar = app.layout("id:desktop-sidebar")!;
-        const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
-        const fold = app.layout("label:Collapse")!;
+        const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
+        const title = expectPresent(
+          app.layout("id:desktop-sidebar >> label:Inbox"),
+        );
+        const fold = expectPresent(app.layout("label:Collapse"));
         // The title and its fold are the row's two buttons, next to each other.
         const row = buttons(app).filter(
           (one) => one.x < sidebarWidth && onLine(one, title),
@@ -284,11 +289,12 @@ for (const skin of testThemes)
         ).toBeLessThanOrEqual(9);
       }
     });
+}
 
 for (const [layout, width, height] of [
   ["desktop", 1440, 900],
   ["tablet", 1024, 800],
-] as const)
+] as const) {
   test(`right-clicking the bell still says Mark all as read, with its undo (${layout})`, async () => {
     const app = await window(width, height, "default", "web", true);
     // A desktop's bell is its collapsed sidebar's; a tablet's is its rail's.
@@ -302,6 +308,7 @@ for (const [layout, width, height] of [
     await app.press("id:toast >> label:Undo");
     await app.waitFor("label:1 waiting for you");
   });
+}
 
 test("unread tasks leave the phone list and the task's status control clear", async () => {
   const app = await window(360, 820, "default", "ios", true);
@@ -309,18 +316,20 @@ test("unread tasks leave the phone list and the task's status control clear", as
   await app.waitUntil(() => taskList(app));
   const above = (selector: string) => {
     expect(app.count("id:island-capsule")).toBe(1);
-    const pill = app.layout("id:island-capsule")!;
-    expect(pill.y + pill.height).toBeLessThanOrEqual(app.layout(selector)!.y);
+    const pill = expectPresent(app.layout("id:island-capsule"));
+    expect(pill.y + pill.height).toBeLessThanOrEqual(
+      expectPresent(app.layout(selector)).y,
+    );
   };
   above("text:Needs you");
   await app.press("text:Row B");
   await app.waitFor("id:task-chat-context");
   await app.wait(300);
-  const unread = app.layout("id:island-capsule")!;
+  const unread = expectPresent(app.layout("id:island-capsule"));
   expect(unread.x + unread.width).toBeLessThanOrEqual(
-    app.layout("label:Change status")!.x,
+    expectPresent(app.layout("label:Change status")).x,
   );
-  const status = app.layout("label:Change status")!;
+  const status = expectPresent(app.layout("label:Change status"));
   expect(status.height).toBeGreaterThanOrEqual(control.touch);
   expect(status.clipped).toBe(false);
   expect(status.x + status.width).toBeLessThanOrEqual(360);
@@ -363,11 +372,15 @@ test("opening and revisiting desktop tasks takes keys even with storage reads he
     [rowA, "de", "abcde"],
   ] as const) {
     await app.press(`id:desktop-sidebar >> ${row}`);
-    for (const key of keys) await app.keyboard.press(key);
+    for (const key of keys) {
+      await app.keyboard.press(key);
+    }
     expect(app.texts()).toContain(expected);
   }
   await app.keyboard.press("enter");
-  for (const key of "abc") await app.keyboard.press(key);
+  for (const key of "abc") {
+    await app.keyboard.press(key);
+  }
   const key = 'yuki.composer.v2.["http://example.invalid","chat-task-a"]';
   await app.waitUntil(
     () => app.storage()[key]?.includes('"text":"abc"') === true,

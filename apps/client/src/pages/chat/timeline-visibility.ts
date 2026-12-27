@@ -31,11 +31,15 @@ export function computeNearViewportIds(input: {
 }): ReadonlySet<string> | null {
   const { rowIds, visibleIds, fallbackAll, anchorId } = input;
   if (visibleIds !== undefined) {
-    if (visibleIds.size === 0) return visibleIds;
+    if (visibleIds.size === 0) {
+      return visibleIds;
+    }
     const near = new Set<string>();
     for (let i = 0; i < rowIds.length; i += 1) {
       const id = rowIds[i]!;
-      if (!visibleIds.has(id)) continue;
+      if (!visibleIds.has(id)) {
+        continue;
+      }
       const from = Math.max(0, i - VIEWPORT_PREWARM_BUFFER);
       const to = Math.min(rowIds.length - 1, i + VIEWPORT_PREWARM_BUFFER);
       for (let j = from; j <= to; j += 1) {
@@ -44,9 +48,11 @@ export function computeNearViewportIds(input: {
     }
     return near;
   }
-  if (fallbackAll) return null;
+  if (fallbackAll) {
+    return null;
+  }
   const near = new Set<string>();
-  if (anchorId) {
+  if (anchorId !== undefined && anchorId !== "") {
     const anchorIdx = rowIds.indexOf(anchorId);
     if (anchorIdx >= 0) {
       const from = Math.max(0, anchorIdx - INITIAL_ANCHOR_RADIUS);

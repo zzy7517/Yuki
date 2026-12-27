@@ -1,4 +1,3 @@
-import { signal, View } from "nsh";
 import {
   Button,
   Caption,
@@ -7,10 +6,17 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import { signal, View, type JSX } from "nsh";
+
 import { inSheet, MenuFrame, MenuRow } from "../../ui/menu-frame";
 import { canHover } from "../../ui/pointer";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { setUsageShown, usageShown } from "./usage";
 
@@ -22,13 +28,16 @@ import { setUsageShown, usageShown } from "./usage";
 /** The View menu off phones. */
 const menuWidth = 260;
 
-export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
+export function ViewMenu(props: {
+  phone?: boolean;
+  tablet?: boolean;
+}): JSX.Element {
   const c = colors();
   const open = signal(false);
-  const on = () => usageShown();
+  const on = (): boolean => usageShown();
   return (
     <MenuFrame
-      label={props.phone ? uiText("usageView") : undefined}
+      label={props.phone === true ? uiText("usageView") : undefined}
       align="end"
       margin={8}
       open={open()}
@@ -59,7 +68,9 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
             iconSize={icon.md}
             tone="ghost"
             size={control.lg}
-            onPress={() => open.set(false)}
+            onPress={() => {
+              open.set(false);
+            }}
           />
         </View>
       }
@@ -113,7 +124,7 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
         </If>
       }
     >
-      <If when={!props.phone}>
+      <If when={props.phone !== true}>
         <View
           style={{
             paddingTop: space[8],
@@ -130,16 +141,18 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
 }
 
 /** The one row: what it does, under its name, and a switch that says whether it is on. */
-function UsageRow(props: { phone?: boolean; on: boolean }) {
+function UsageRow(props: { phone?: boolean; on: boolean }): JSX.Element {
   const c = colors();
-  const sheet = () => inSheet() || !!props.phone;
+  const sheet = (): boolean => inSheet() || props.phone === true;
   return (
     <MenuRow
       role="menuitemradio"
       checked={props.on}
       label={uiText("usageShowTokens")}
       description={uiText(
-        props.phone ? "usageShowTokensPhoneHint" : "usageShowTokensHint",
+        props.phone === true
+          ? "usageShowTokensPhoneHint"
+          : "usageShowTokensHint",
       )}
       style={{
         ...row,
@@ -148,7 +161,9 @@ function UsageRow(props: { phone?: boolean; on: boolean }) {
         paddingHorizontal: sheet() ? space[16] : space[12],
         gap: space[12],
       }}
-      onSelect={() => setUsageShown(!props.on)}
+      onSelect={() => {
+        setUsageShown(!props.on);
+      }}
     >
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
         <Label variant={sheet() ? "body" : "small"}>
@@ -156,7 +171,9 @@ function UsageRow(props: { phone?: boolean; on: boolean }) {
         </Label>
         <Label variant={sheet() ? "small" : "caption"} tone="muted">
           {uiText(
-            props.phone ? "usageShowTokensPhoneHint" : "usageShowTokensHint",
+            props.phone === true
+              ? "usageShowTokensPhoneHint"
+              : "usageShowTokensHint",
           )}
         </Label>
       </View>

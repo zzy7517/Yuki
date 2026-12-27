@@ -1,10 +1,11 @@
+import { Button, Palette } from "../../src/ui";
 import type {
   AgentMessage,
   MessageView,
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
-import { Button, Palette, palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { MemberRun } from "../../src/pages/chat/run/member-run";
 import { RunPanel } from "../../src/pages/chat/run/run-panel";
 import { createHost, Host } from "../../src/services/host";
@@ -119,19 +120,28 @@ function Fixture() {
     <Palette.Provider value={() => palette(colorScheme())}>
       <Host.Provider value={host}>
         <View>
-          <Button label="View process" onPress={() => open.set(true)} />
+          <Button
+            label="View process"
+            onPress={() => {
+              open.set(true);
+            }}
+          />
           <If when={open()}>
             <RunPanel
               title="Bo"
               phone={layout() === "phone"}
-              onClose={() => open.set(false)}
+              onClose={() => {
+                open.set(false);
+              }}
             >
               <MemberRun
                 session="s-task"
                 agentId="bo"
                 reply={reply}
                 phone={layout() === "phone"}
-                onClose={() => open.set(false)}
+                onClose={() => {
+                  open.set(false);
+                }}
               />
             </RunPanel>
           </If>

@@ -1,19 +1,23 @@
-import type {
-  AgentView,
-  ArtifactDbRequest,
-  ArtifactDetail,
-  ArtifactDocument,
-  ArtifactSummary,
-  BoardTaskDetail,
-  BoardTaskView,
-  ConversationSummary,
-  MachineView,
-  MessageView,
-  ProjectView,
-  WorkspaceStatusView,
+import { type Layout, Button, Fonts, Palette, SafeArea } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import {
+  type AgentView,
+  type ArtifactDbRequest,
+  type ArtifactDetail,
+  type ArtifactDocument,
+  type ArtifactSummary,
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type ConversationSummary,
+  type MachineView,
+  type MessageView,
+  type ProjectView,
+  type WorkspaceStatusView,
+  buildArtifactDiffView,
 } from "@yuki/client-contracts";
-import { buildArtifactDiffView } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
+import { palette } from "../../src/components";
 import {
   cleanup,
   colorScheme,
@@ -25,13 +29,7 @@ import {
   windowSize,
 } from "nsh";
 import { Workspace } from "../../src/app/workspace";
-import {
-  Button,
-  Fonts,
-  Palette,
-  SafeArea,
-  palette,
-} from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
@@ -137,9 +135,9 @@ const emptyChat: ConversationSummary = {
   readSeq: 1,
   unread: 0,
   preview: "No deliverables yet.",
-  lastMessageAt: now - 5_000,
+  lastMessageAt: now - 5000,
   createdAt: now - 60_000,
-  updatedAt: now - 5_000,
+  updatedAt: now - 5000,
 };
 
 const taskWorkspaceStatus: WorkspaceStatusView = {
@@ -401,7 +399,7 @@ function makePlanArtifact(currentVersion: number): ArtifactDetail {
       createdAt: now,
     });
   }
-  const latest = versions[versions.length - 1]!;
+  const latest = expectPresent(versions[versions.length - 1]);
   return {
     id: "art-plan",
     title: "Architecture Plan",
@@ -633,11 +631,12 @@ function Fixture() {
   const taskMode = variant.includes("task-artifacts");
   const wireSub = variant.includes("wire-sub");
   const calls = signal<string[]>([]);
-  const record = (name: string, payload: unknown) =>
+  const record = (name: string, payload: unknown) => {
     calls.update((list) => [
       ...list,
       `${name} ${JSON.stringify(payload ?? {})}`,
     ]);
+  };
 
   const artifactsTargetVersion = signal(staleHello ? 0 : 1);
   const artifactsTargetList = signal<ArtifactSummary[] | undefined>(
@@ -680,11 +679,14 @@ function Fixture() {
         openSocket: (_address, events) => {
           let closed = false;
           queueMicrotask(() => {
-            if (closed) return;
+            if (closed) {
+              return;
+            }
             events.open();
             events.message(
               JSON.stringify({
                 type: "hello",
+                protocolVersion: PROTOCOL_VERSION,
                 ops: (legacy
                   ? ["conversations.send", "inbox.read", "projects.add"]
                   : [
@@ -693,7 +695,11 @@ function Fixture() {
                       "projects.add",
                       "artifacts.list",
                     ]
-                ).map((name) => ({ name })),
+                ).map((name) => ({
+                  name,
+                  target: name.slice(0, name.lastIndexOf(".")),
+                  action: name.slice(name.lastIndexOf(".") + 1),
+                })),
                 mounted: [],
                 state: {
                   machines: {
@@ -721,12 +727,18 @@ function Fixture() {
           });
           return {
             send: (raw) => {
-              if (closed) return;
+              if (closed) {
+                return;
+              }
               const frame = JSON.parse(raw) as {
                 op?: string;
                 target?: string;
               };
-              if (frame.op === "subscribe" && frame.target) {
+              if (
+                frame.op === "subscribe" &&
+                frame.target !== undefined &&
+                frame.target !== ""
+              ) {
                 record("wire.subscribe", { target: frame.target });
                 if (frame.target === "artifacts") {
                   events.message(
@@ -855,7 +867,9 @@ function Fixture() {
   };
   if (wireSub) {
     host.start({ origin: "http://example.invalid" });
-    cleanup(() => host.start(null));
+    cleanup(() => {
+      host.start(null);
+    });
   } else {
     syncHost();
     host.address.set({
@@ -871,14 +885,26 @@ function Fixture() {
 
   const textFor = (id: string, version: number): string => {
     if (id === "art-plan") {
-      if (version === 1) return planV1Text;
-      if (version === 3) return planV3Text;
+      if (version === 1) {
+        return planV1Text;
+      }
+      if (version === 3) {
+        return planV3Text;
+      }
       return planV2Text;
     }
-    if (id === "art-dash") return htmlDashText;
-    if (id === "art-svg") return svgLogoText;
-    if (id === "art-task-1") return "# Task Spec\n\nTask deliverable body.\n";
-    if (id === "art-task-2") return "# Rollout Notes\n\nRollout steps.\n";
+    if (id === "art-dash") {
+      return htmlDashText;
+    }
+    if (id === "art-svg") {
+      return svgLogoText;
+    }
+    if (id === "art-task-1") {
+      return "# Task Spec\n\nTask deliverable body.\n";
+    }
+    if (id === "art-task-2") {
+      return "# Rollout Notes\n\nRollout steps.\n";
+    }
     return "saved widget code";
   };
 
@@ -891,7 +917,9 @@ function Fixture() {
     record(`${targetName}.${action}`, payload);
 
     if (targetName === "taskWorkspace") {
-      if (action === "status") return taskWorkspaceStatus as T;
+      if (action === "status") {
+        return taskWorkspaceStatus as T;
+      }
       if (action === "tree") {
         return {
           path: "",
@@ -931,7 +959,9 @@ function Fixture() {
       }
       if (action === "get") {
         const art = detailsMap().get(String(payload.artifactId));
-        if (!art) throw new Error("not_found");
+        if (!art) {
+          throw new Error("not_found");
+        }
         return { artifact: art } as T;
       }
       if (action === "readText") {
@@ -1007,14 +1037,21 @@ function Fixture() {
         return { artifact, version: artifact.versions[0] } as T;
       }
       if (action === "lan") {
-        if (payload.action === "start")
+        if (payload.action === "start") {
           lanUrl = "http://192.168.1.5:8472/share/local-test";
-        if (payload.action === "stop") lanUrl = null;
+        }
+        if (payload.action === "stop") {
+          lanUrl = null;
+        }
         return { url: lanUrl } as T;
       }
-      if (action === "runtime") return { script: "", capabilities: [] } as T;
-      if (action === "comments") return { comments: [] } as T;
-      if (action === "readSource")
+      if (action === "runtime") {
+        return { script: "", capabilities: [] } as T;
+      }
+      if (action === "comments") {
+        return { comments: [] } as T;
+      }
+      if (action === "readSource") {
         return {
           artifactId: payload.artifactId,
           version: 1,
@@ -1026,7 +1063,8 @@ function Fixture() {
           size: 14,
           sha256: "abc",
         } as T;
-      if (action === "storage")
+      }
+      if (action === "storage") {
         return {
           kvBytes: 10,
           dbBytes: 200,
@@ -1034,6 +1072,7 @@ function Fixture() {
           versionBytes: 300,
           documents: 1,
         } as T;
+      }
       if (action === "data") {
         const request = payload.request as ArtifactDbRequest;
         if (request.action === "batch") {
@@ -1102,7 +1141,10 @@ function Fixture() {
           return next;
         });
         syncHost();
-        return { artifact: saved, version: saved.versions[0]! } as T;
+        return {
+          artifact: saved,
+          version: expectPresent(saved.versions[0]),
+        } as T;
       }
       if (action === "createFromMessage") {
         const content = String(payload.content ?? "");
@@ -1152,15 +1194,21 @@ function Fixture() {
           return next;
         });
         syncHost();
-        return { artifact: saved, version: saved.versions[0]! } as T;
+        return {
+          artifact: saved,
+          version: expectPresent(saved.versions[0]),
+        } as T;
       }
       if (action === "kvList") {
         return { entries: Object.fromEntries(kvEntries), kvBytes: 15 } as T;
       }
       if (action === "kvSet" || action === "kvDelete") {
         const key = String(payload.key);
-        if (action === "kvSet") kvEntries.set(key, payload.value);
-        else kvEntries.delete(key);
+        if (action === "kvSet") {
+          kvEntries.set(key, payload.value);
+        } else {
+          kvEntries.delete(key);
+        }
         return { ok: true, kvBytes: kvEntries.size ? 15 : 0 } as T;
       }
       if (action === "kvClear") {
@@ -1170,7 +1218,9 @@ function Fixture() {
       if (action === "updateMeta") {
         const id = String(payload.artifactId);
         const existing = detailsMap().get(id);
-        if (!existing) throw new Error("not_found");
+        if (!existing) {
+          throw new Error("not_found");
+        }
         const updated: ArtifactDetail = {
           ...existing,
           ...(typeof payload.pinned === "boolean"
@@ -1191,7 +1241,9 @@ function Fixture() {
       if (action === "delete") {
         const id = String(payload.artifactId);
         const existing = detailsMap().get(id);
-        if (existing) deletedMap.set(id, existing);
+        if (existing) {
+          deletedMap.set(id, existing);
+        }
         detailsMap.update((prev) => {
           const next = new Map(prev);
           next.delete(id);
@@ -1203,7 +1255,9 @@ function Fixture() {
       if (action === "restore") {
         const id = String(payload.artifactId);
         const restored = deletedMap.get(id);
-        if (!restored) throw new Error("not_found");
+        if (!restored) {
+          throw new Error("not_found");
+        }
         detailsMap.update((prev) => {
           const next = new Map(prev);
           next.set(id, restored);
@@ -1233,7 +1287,9 @@ function Fixture() {
 
   const deletePlanLive = () => {
     const existing = detailsMap().get("art-plan");
-    if (existing) deletedMap.set("art-plan", existing);
+    if (existing) {
+      deletedMap.set("art-plan", existing);
+    }
     detailsMap.update((prev) => {
       const next = new Map(prev);
       next.delete("art-plan");
@@ -1274,7 +1330,7 @@ function Fixture() {
           "art-task-3",
           "Benchmark Summary",
           "benchmark.md",
-          now + 1_000,
+          now + 1000,
         ),
       );
       return next;

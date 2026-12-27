@@ -19,8 +19,26 @@ import type {
   ToolActivity,
   ViewCore,
 } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+import { Spinner } from "../../ui/spinner";
+import { LinearStatusIcon } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { follow, useHost } from "../../services/host";
+import { logProblem, problemText } from "../../services/problem-text";
+import {
+  Badge,
+  Callout,
   Button,
   Caption,
   colors,
@@ -28,15 +46,11 @@ import {
   Label,
   row,
   Screen,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { Spinner } from "../../ui/spinner";
-import { LinearStatusIcon } from "../../components/status-dot";
-import { control, icon, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
-import { logProblem, problemText } from "../../services/problem-text";
-import { Badge, Callout } from "../../ui";
+  control,
+  icon,
+  space,
+  weight,
+} from "../../ui";
 import type {
   CenterSubagentTab,
   CenterTabsController,
@@ -105,11 +119,16 @@ export function projectNativeChildMessages(input: {
   ): MessageView | undefined => {
     const parts: string[] = [];
     const trimmedSummary = child?.summary?.trim();
-    if (!skipSummary && trimmedSummary) parts.push(trimmedSummary);
-    if (child?.output?.trim() && child.output.trim() !== trimmedSummary) {
-      parts.push(child.output.trim());
+    if (!skipSummary && trimmedSummary !== undefined && trimmedSummary !== "") {
+      parts.push(trimmedSummary);
     }
-    if (parts.length === 0) return undefined;
+    const output = child?.output?.trim() ?? "";
+    if (output !== "" && output !== trimmedSummary) {
+      parts.push(output);
+    }
+    if (parts.length === 0) {
+      return undefined;
+    }
     const at = child?.startedAt ?? fallbackAt;
     return {
       id: `${conversationId}:summary`,
@@ -221,22 +240,25 @@ export function projectNativeChildMessages(input: {
           status: step.status as ToolActivity["status"],
           input: step.input,
           ...(step.output === undefined ? {} : { output: step.output }),
-          ...(step.exitCode !== undefined || step.outputTruncated
+          ...(step.exitCode !== undefined || step.outputTruncated === true
             ? {
                 details: {
                   ...(step.exitCode === undefined
                     ? {}
                     : { exitCode: step.exitCode }),
-                  ...(step.outputTruncated ? { outputTruncated: true } : {}),
+                  ...(step.outputTruncated === true
+                    ? { outputTruncated: true }
+                    : {}),
                 },
               }
             : {}),
         });
         process.push({ type: "tool", id });
       } else if (step.kind === "text") {
-        const text = step.truncated
-          ? `${step.text}\n\n${uiText("centerSubagentStepTruncated")}`
-          : step.text;
+        const text =
+          step.truncated === true
+            ? `${step.text}\n\n${uiText("centerSubagentStepTruncated")}`
+            : step.text;
         process.push({ type: "text", text });
       } else {
         statusNotes.push(step);
@@ -290,7 +312,9 @@ export function projectNativeChildMessages(input: {
       const label = [nativeChildStatusLabel(note.status), note.summary]
         .filter(Boolean)
         .join(" · ");
-      if (!label) continue;
+      if (!label) {
+        continue;
+      }
       rows.push({
         id: `${conversationId}:status:${note.round}:${note.seq}`,
         conversationId,
@@ -340,29 +364,31 @@ export function CenterSubagentTabView(props: {
   active: () => boolean;
   onOpenFile?: () => OpenReference | undefined;
   onOpenFileInCenter?: () => OpenReference | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const layout = Screen();
   const outline = createConversationOutline();
   const column = useChatColumn(layout, outline.visible);
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const loading = signal(true);
   const problem = signal("");
-  const snapshot = signal<NativeChildDetail | undefined>(undefined);
-  const streamTarget = signal<string | undefined>(undefined);
+  const snapshot = signal<NativeChildDetail | undefined>();
+  const streamTarget = signal<string | undefined>();
   let requests = 0;
 
-  const online = () => host.state().status === "open";
-  const supported = () => host.can("sessions.nativeChildDetail");
+  const online = (): boolean => host.state().status === "open";
+  const supported = (): boolean => host.can("sessions.nativeChildDetail");
 
-  function load() {
+  function load(): void {
     if (!supported()) {
       loading.set(false);
       return;
     }
     const mine = ++requests;
-    if (!untracked(snapshot)) loading.set(true);
+    if (!untracked(snapshot)) {
+      loading.set(true);
+    }
     problem.set("");
     void host
       .call("sessions", "nativeChildDetail", {
@@ -374,13 +400,17 @@ export function CenterSubagentTabView(props: {
           : { conversationId: props.tab.conversationId }),
       })
       .then((detail) => {
-        if (mine !== requests) return;
+        if (mine !== requests) {
+          return;
+        }
         snapshot.set(detail);
         streamTarget.set(detail.streamTarget);
         loading.set(false);
       })
       .catch((error: unknown) => {
-        if (mine !== requests) return;
+        if (mine !== requests) {
+          return;
+        }
         logProblem(error);
         problem.set(problemText(error));
         loading.set(false);
@@ -393,7 +423,11 @@ export function CenterSubagentTabView(props: {
   let wasReady = false;
   effect(() => {
     const ready = online() && supported();
-    if (ready && !wasReady) untracked(() => load());
+    if (ready && !wasReady) {
+      untracked(() => {
+        load();
+      });
+    }
     wasReady = ready;
   });
 
@@ -411,24 +445,30 @@ export function CenterSubagentTabView(props: {
 
   const liveMeta = computed(() => {
     const target = streamTarget();
-    return target
+    return target !== undefined && target !== ""
       ? host.section<NativeChildDetailMeta>(target, "meta")
       : undefined;
   });
 
   const liveSteps = computed(() => {
     const target = streamTarget();
-    if (!target) return undefined;
+    if (target === undefined || target === "") {
+      return undefined;
+    }
     const committed = host.section<NativeChildStep[]>(target, "committed");
     const tail = host.section<NativeChildStep[]>(target, "tail");
-    if (committed === undefined && tail === undefined) return undefined;
+    if (committed === undefined && tail === undefined) {
+      return undefined;
+    }
     return [...(committed ?? []), ...(tail ?? [])];
   });
 
   const currentMeta = computed(() => {
     const snap = snapshot();
     const streamed = liveMeta();
-    if (streamed && (!snap || streamed.seq >= snap.seq)) return streamed;
+    if (streamed && (!snap || streamed.seq >= snap.seq)) {
+      return streamed;
+    }
     return snap;
   });
 
@@ -438,13 +478,17 @@ export function CenterSubagentTabView(props: {
 
   const rawChild = computed<NativeChildView | undefined>(() => {
     const metaChild = currentMeta()?.child;
-    if (metaChild) return metaChild;
+    if (metaChild) {
+      return metaChild;
+    }
     return sessionChildren().find((item) => item.id === props.tab.childKey);
   });
 
   const child = computed<NativeChildView | undefined>(() => {
     const item = rawChild();
-    if (!item) return undefined;
+    if (!item) {
+      return undefined;
+    }
     const parentRunning =
       currentMeta()?.live === false ? false : sessionCore()?.running;
     const status = effectiveNativeChildStatus(item, parentRunning);
@@ -471,16 +515,20 @@ export function CenterSubagentTabView(props: {
     }),
   );
 
-  const isLive = () => currentMeta()?.live === true;
+  const isLive = (): boolean => currentMeta()?.live === true;
   const reasons = computed<NativeChildTruncationReason[]>(() => {
     const metaReasons = currentMeta()?.truncationReasons;
-    if (metaReasons && metaReasons.length > 0) return metaReasons;
+    if (metaReasons && metaReasons.length > 0) {
+      return metaReasons;
+    }
     return child()?.truncationReasons ?? [];
   });
 
   const parentChild = computed(() => {
     const parentId = child()?.parentId;
-    if (!parentId) return undefined;
+    if (parentId === undefined || parentId === "") {
+      return undefined;
+    }
     return sessionChildren().find((item) => item.id === parentId);
   });
 
@@ -490,10 +538,12 @@ export function CenterSubagentTabView(props: {
 
   const metaLine = computed(() => {
     const item = child();
-    if (!item) return "";
+    if (!item) {
+      return "";
+    }
     const parts = [
       nativeChildStatusLabel(item.status),
-      item.background ? uiText("centerSubagentBackground") : "",
+      item.background === true ? uiText("centerSubagentBackground") : "",
       item.model ?? "",
       item.runtime ?? "",
       (item.rounds ?? 1) > 1
@@ -505,8 +555,12 @@ export function CenterSubagentTabView(props: {
 
   const capabilityNotice = computed(() => {
     const item = child();
-    if (!item) return "";
-    if (item.noTerminalEvent) return uiText("centerSubagentNoTerminalEvent");
+    if (!item) {
+      return "";
+    }
+    if (item.noTerminalEvent === true) {
+      return uiText("centerSubagentNoTerminalEvent");
+    }
     if (item.capability === "summary_only") {
       return uiText("centerSubagentSummaryOnly");
     }
@@ -519,7 +573,9 @@ export function CenterSubagentTabView(props: {
       list.push({ tone: "warning", title: uiText("centerSubagentOffline") });
     }
     const cap = capabilityNotice();
-    if (cap) list.push({ tone: "info", title: cap });
+    if (cap) {
+      list.push({ tone: "info", title: cap });
+    }
     for (const msg of truncationMessages(reasons())) {
       list.push({ tone: "warning", title: msg });
     }
@@ -614,15 +670,15 @@ export function CenterSubagentTabView(props: {
                   tone="ghost"
                   size={control.sm}
                   labelVariant="caption"
-                  onPress={() =>
+                  onPress={() => {
                     props.controller.openSubagent({
                       sessionId: props.tab.sessionId,
                       childKey: parent().id,
                       name: parent().name,
                       taskId: props.tab.taskId,
                       conversationId: props.tab.conversationId,
-                    })
-                  }
+                    });
+                  }}
                 />
               )}
             </If>
@@ -687,7 +743,9 @@ export function CenterSubagentTabView(props: {
                   error={{
                     title: uiText("centerSubagentFailed"),
                     description: problem(),
-                    retry: () => load(),
+                    retry: () => {
+                      load();
+                    },
                   }}
                   empty={{ title: uiText("centerSubagentEmpty") }}
                 />
@@ -748,15 +806,15 @@ export function CenterSubagentTabView(props: {
                       tone="plain"
                       size={control.sm}
                       labelVariant="caption"
-                      onPress={() =>
+                      onPress={() => {
                         props.controller.openSubagent({
                           sessionId: props.tab.sessionId,
                           childKey: item().id,
                           name: item().name,
                           taskId: props.tab.taskId,
                           conversationId: props.tab.conversationId,
-                        })
-                      }
+                        });
+                      }}
                     />
                   )}
                 </Each>

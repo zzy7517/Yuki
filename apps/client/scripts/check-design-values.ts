@@ -46,7 +46,9 @@ function run(args: string[]): ReturnType<typeof spawnSync> {
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
   });
-  if (result.error) throw result.error;
+  if (result.error) {
+    throw result.error;
+  }
   return result;
 }
 
@@ -72,7 +74,7 @@ function scan(): Match[] {
     .map((line) => JSON.parse(line) as Match);
 }
 
-const allowance = /(?:\/\/|\/\*|\{\/\*)\s*design-value:(.*)$/;
+const allowance = /(?:\/\/|\/\*|\{\/\*)\s*design-value:(.*)$/u;
 
 /** Only rules in this set accept a `// design-value: <reason>` exception. */
 const DESIGN_VALUE_RULES = new Set([
@@ -96,11 +98,15 @@ function allowed(
   // A comment alone on the line above (dprint moves a long trailing comment nowhere, but a
   // multi-line value reads better with it above).
   const above = lines[first - 1] ?? "";
-  if (/^\s*(?:\/\/|\/\*|\{\/\*)/.test(above)) candidates.push(above);
+  if (/^\s*(?:\/\/|\/\*|\{\/\*)/u.test(above)) {
+    candidates.push(above);
+  }
   for (const line of candidates) {
     const found = allowance.exec(line);
-    if (!found) continue;
-    const reason = found[1]!.replace(/\*\/\}?\s*$/, "").trim();
+    if (!found) {
+      continue;
+    }
+    const reason = found[1]!.replace(/\*\/\}?\s*$/u, "").trim();
     if (!reason) {
       return {
         ok: false,
@@ -133,7 +139,9 @@ const found: Match[] = [];
 const unreasoned: string[] = [];
 for (const match of scan()) {
   const verdict = allowed(match, linesOf(match.file));
-  if (verdict.ok) continue;
+  if (verdict.ok) {
+    continue;
+  }
   if (verdict.reason) {
     unreasoned.push(
       `${match.file}:${match.range.start.line + 1}: ${verdict.reason}`,

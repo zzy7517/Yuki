@@ -13,17 +13,25 @@ import type {
   MachineResourcesView,
   MachineSessionResourceView,
 } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, View } from "nsh";
-import { colors, focusRing, Label, row } from "../../../components";
+import { cleanup, computed, effect, signal, View, type JSX } from "nsh";
+
 import { canHover } from "../../../ui/pointer";
-import { hoverFade } from "../../../components/motion";
-import { StatusDot } from "../../../components/status-dot";
-import type { light } from "../../../components/theme";
-import { space, weight } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { formatBytes } from "../../../services/format-bytes";
 import { useHost } from "../../../services/host";
-import { Meter } from "../../../ui";
+import {
+  Meter,
+  colors,
+  focusRing,
+  Label,
+  row,
+  hoverFade,
+  StatusDot,
+  type light,
+  space,
+  weight,
+} from "../../../ui";
 
 const GIB = 1024 ** 3;
 const LOW_DISK_WARNING_BYTES = 10 * GIB;
@@ -33,7 +41,7 @@ const MEMORY_WARNING_PERCENT = 85;
 const MEMORY_CRITICAL_PERCENT = 95;
 const DISK_WARNING_PERCENT = 85;
 const DISK_CRITICAL_PERCENT = 95;
-const LIVE_REFRESH_MS = 5_000;
+const LIVE_REFRESH_MS = 5000;
 
 export type ResourceAlertLevel = "normal" | "warning" | "critical";
 
@@ -44,7 +52,9 @@ export function cpuAlertLevel(
   resources: MachineResourcesView,
 ): ResourceAlertLevel {
   const pct = resources.cpu.percent;
-  if (pct !== null && pct >= CPU_WARNING_PERCENT) return "warning";
+  if (pct !== null && pct >= CPU_WARNING_PERCENT) {
+    return "warning";
+  }
   return "normal";
 }
 
@@ -70,7 +80,9 @@ export function diskAlertLevel(
   resources: MachineResourcesView,
 ): ResourceAlertLevel {
   const disk = resources.disk;
-  if (!disk) return "normal";
+  if (!disk) {
+    return "normal";
+  }
   if (
     disk.usedPercent >= DISK_CRITICAL_PERCENT ||
     disk.freeBytes < LOW_DISK_CRITICAL_BYTES
@@ -87,20 +99,32 @@ export function diskAlertLevel(
 }
 
 function summaryTextTone(level: ResourceAlertLevel): keyof typeof light {
-  if (level === "critical") return "red";
-  if (level === "warning") return "warningInk";
+  if (level === "critical") {
+    return "red";
+  }
+  if (level === "warning") {
+    return "warningInk";
+  }
   return "muted";
 }
 
 function detailTextTone(level: ResourceAlertLevel): keyof typeof light {
-  if (level === "critical") return "red";
-  if (level === "warning") return "warningInk";
+  if (level === "critical") {
+    return "red";
+  }
+  if (level === "warning") {
+    return "warningInk";
+  }
   return "ink";
 }
 
 function meterTone(level: ResourceAlertLevel): keyof typeof light {
-  if (level === "critical") return "red";
-  if (level === "warning") return "warning";
+  if (level === "critical") {
+    return "red";
+  }
+  if (level === "warning") {
+    return "warning";
+  }
   return "mutedInk";
 }
 
@@ -143,7 +167,10 @@ function alertNotice(resources: MachineResourcesView): {
   return null;
 }
 
-function MetricChip(props: { text: string; level: ResourceAlertLevel }) {
+function MetricChip(props: {
+  text: string;
+  level: ResourceAlertLevel;
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
@@ -172,8 +199,8 @@ function MetricChip(props: { text: string; level: ResourceAlertLevel }) {
 export function MachineResourceSummary(props: {
   resources: MachineResourcesView;
   testID?: string;
-}) {
-  const cpuText = () =>
+}): JSX.Element {
+  const cpuText = (): string =>
     props.resources.cpu.percent !== null
       ? uiText("machineResourceCpuShort", {
           percent: props.resources.cpu.percent,
@@ -181,12 +208,12 @@ export function MachineResourceSummary(props: {
       : uiText("machineResourceCpuCores", {
           cores: props.resources.cpu.logicalCores,
         });
-  const memText = () =>
+  const memText = (): string =>
     uiText("machineResourceMemShort", {
       used: compactBytes(props.resources.memory.usedBytes),
       total: compactBytes(props.resources.memory.totalBytes),
     });
-  const diskText = () =>
+  const diskText = (): string | null =>
     props.resources.disk
       ? uiText("machineResourceDiskShort", {
           free: compactBytes(props.resources.disk.freeBytes),
@@ -219,7 +246,7 @@ function ResourceMeterRow(props: {
   valueText: string;
   percent: number | null;
   level: ResourceAlertLevel;
-}) {
+}): JSX.Element {
   return (
     <View style={{ gap: space[4] }}>
       <View
@@ -261,8 +288,20 @@ function sessionDisplayTitle(session: MachineSessionResourceView): string {
       title: session.taskTitle ?? session.runtimeId,
     });
   }
-  if (session.conversationTitle) return session.conversationTitle;
-  if (session.agentName) return session.agentName;
+  if (
+    session.conversationTitle !== undefined &&
+    session.conversationTitle !== null &&
+    session.conversationTitle !== ""
+  ) {
+    return session.conversationTitle;
+  }
+  if (
+    session.agentName !== undefined &&
+    session.agentName !== null &&
+    session.agentName !== ""
+  ) {
+    return session.agentName;
+  }
   return session.runtimeId;
 }
 
@@ -270,20 +309,25 @@ function SessionResourceRow(props: {
   session: MachineSessionResourceView;
   maxMemoryBytes: number;
   onTask?: (id: string, returnToPage?: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const title = () => sessionDisplayTitle(props.session);
-  const subline = () => {
+  const title = (): string => sessionDisplayTitle(props.session);
+  const subline = (): string => {
     const parts: string[] = [props.session.runtimeId];
-    if (props.session.agentName && props.session.agentName !== title()) {
+    if (
+      props.session.agentName !== undefined &&
+      props.session.agentName !== null &&
+      props.session.agentName !== "" &&
+      props.session.agentName !== title()
+    ) {
       parts.push(props.session.agentName);
     }
-    if (props.session.shared) {
+    if (props.session.shared === true) {
       parts.push(uiText("machineResourceSessionShared"));
     }
     return parts.join(" · ");
   };
-  const metrics = () => {
+  const metrics = (): string => {
     const parts: string[] = [];
     if (props.session.memoryBytes !== null) {
       parts.push(compactBytes(props.session.memoryBytes));
@@ -304,14 +348,20 @@ function SessionResourceRow(props: {
     }
     return parts.join(" · ");
   };
-  const clickable = () => Boolean(props.session.taskId && props.onTask);
-  const openTask = () => {
-    if (props.session.taskId && props.onTask) {
+  const clickable = (): boolean =>
+    Boolean(props.session.taskId && props.onTask);
+  const openTask = (): void => {
+    if (
+      props.session.taskId !== undefined &&
+      props.session.taskId !== null &&
+      props.session.taskId !== "" &&
+      props.onTask
+    ) {
       props.onTask(props.session.taskId);
     }
   };
 
-  const inner = () => (
+  const inner = (): JSX.Element => (
     <View style={{ gap: space[4] }}>
       <View
         style={{
@@ -416,7 +466,7 @@ export function MachineResourcePanel(props: {
   /** Hairline divider placement: `"top"` (default, after borderless `Descriptions`) or `"bottom"` (between bordered rows). */
   border?: "top" | "bottom";
   onTask?: (id: string, returnToPage?: boolean) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const snapshot = signal<MachineResourcesResult | null>(null);
@@ -434,14 +484,18 @@ export function MachineResourcePanel(props: {
     }
     let current = true;
     let inFlight = false;
-    const fetchOnce = () => {
-      if (inFlight || !current || !alive) return;
+    const fetchOnce = (): void => {
+      if (inFlight || !current || !alive) {
+        return;
+      }
       inFlight = true;
       void host
         .call<MachineResourcesResult>("machines", "resources", { machineId })
         .then(
           (result) => {
-            if (current && alive) snapshot.set(result);
+            if (current && alive) {
+              snapshot.set(result);
+            }
           },
           () => {
             // Keep last known reading on transient error; never disrupt details view.
@@ -462,9 +516,9 @@ export function MachineResourcePanel(props: {
   const machine = computed(() =>
     props.online ? (snapshot()?.machine ?? props.initial ?? null) : null,
   );
-  const sessionsSupported = () =>
+  const sessionsSupported = (): boolean =>
     props.online && snapshot()?.sessionsSupported === true;
-  const sessions = () =>
+  const sessions = (): MachineSessionResourceView[] =>
     props.online ? [...(snapshot()?.sessions ?? [])] : [];
   const maxSessionMemory = computed(() =>
     sessions().reduce((max, entry) => Math.max(max, entry.memoryBytes ?? 0), 0),
@@ -474,25 +528,25 @@ export function MachineResourcePanel(props: {
     return current ? alertNotice(current) : null;
   });
 
-  const cpuValueText = (res: MachineResourcesView) =>
+  const cpuValueText = (res: MachineResourcesView): string =>
     res.cpu.percent !== null && res.cpu.usedCores !== null
       ? uiText("machineResourceCpuDetail", {
           percent: res.cpu.percent,
-          used: res.cpu.usedCores.toFixed(1).replace(/\.0$/, ""),
+          used: res.cpu.usedCores.toFixed(1).replace(/\.0$/u, ""),
           cores: res.cpu.logicalCores,
         })
       : uiText("machineResourceCpuCores", {
           cores: res.cpu.logicalCores,
         });
 
-  const memValueText = (res: MachineResourcesView) =>
+  const memValueText = (res: MachineResourcesView): string =>
     uiText("machineResourceMemDetail", {
       used: compactBytes(res.memory.usedBytes),
       total: compactBytes(res.memory.totalBytes),
       percent: res.memory.usedPercent,
     });
 
-  const diskValueText = (res: MachineResourcesView) =>
+  const diskValueText = (res: MachineResourcesView): string =>
     res.disk
       ? uiText("machineResourceDiskDetail", {
           free: compactBytes(res.disk.freeBytes),

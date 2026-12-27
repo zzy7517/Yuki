@@ -4,24 +4,22 @@ import type {
   ConversationInfo,
   InboxItemView,
   MemberView,
+  InteractionView,
 } from "@yuki/client-contracts";
-import type { JSX, Signal, ViewRef } from "nsh";
-import type { Layout } from "../../components";
-import { computed, effect, signal, View } from "nsh";
-import { useFocusArea } from "../../app/focus-areas";
 import {
-  Button,
-  Caption,
-  colors,
-  Compact,
-  grow,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
+  type JSX,
+  type Signal,
+  type ViewRef,
+  computed,
+  effect,
+  signal,
+  View,
+} from "nsh";
+
+import { useFocusArea } from "../../app/focus-areas";
+
 import { ModelSelect } from "../../components/host-model-picker";
-import { CloseButton } from "../../ui/button";
-import { border, control, icon, space } from "../../components/tokens";
+
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -32,7 +30,23 @@ import { MemoryPanel, memoryScope } from "./memory-panel";
 import { GroupStatus, LeaderStatusStrip } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
-import { Tabs } from "../../ui";
+import {
+  Tabs,
+  type Layout,
+  Button,
+  Caption,
+  colors,
+  Compact,
+  grow,
+  Label,
+  row,
+  SmoothScroll,
+  CloseButton,
+  border,
+  control,
+  icon,
+  space,
+} from "../../ui";
 import { NeedsYou, useNeedsYou } from "./needs-you";
 import { LeaderTasks } from "./leader-tasks";
 import { sourceQuestions } from "./question-row";
@@ -58,9 +72,11 @@ export function panelWaitingCount(
     pendingEnabled: boolean;
   },
 ): number {
-  if (options.global && host.can("inbox.review")) return 0;
+  if (options.global === true && host.can("inbox.review")) {
+    return 0;
+  }
   const asks =
-    options.captain || !options.pendingEnabled
+    options.captain === true || !options.pendingEnabled
       ? 0
       : sourceQuestions(host, id).length;
   return asks + waitingProposals(host, id).length;
@@ -88,7 +104,7 @@ export function panelAttention(
   host: ReturnType<typeof useHost>,
   id: string,
   _leaderProjectId?: string,
-) {
+): number {
   return sourceQuestions(host, id).length + waitingProposals(host, id).length;
 }
 
@@ -134,9 +150,10 @@ export function ConversationPanel(props: {
   onCloseTask: () => void;
   onCloseDrawer: () => void;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const memory = () => memoryScope(host, props.id, props.info);
+  const memory = (): "project" | "personal" | undefined =>
+    memoryScope(host, props.id, props.info);
   const c = colors();
   const features = useFeatures();
   const byItem = (): boolean =>
@@ -147,7 +164,7 @@ export function ConversationPanel(props: {
   // Once empty, stay on Tasks even if new work arrives while the user is reading it.
   effect(() => {
     if (
-      props.global &&
+      props.global === true &&
       props.tab() === "NeedsYou" &&
       host.state().status === "open" &&
       !hasNeeds()
@@ -156,7 +173,7 @@ export function ConversationPanel(props: {
     }
   });
   const leaderPartitions = computed(() =>
-    props.global
+    props.global === true
       ? partitionLeaderTasks({
           tasks: host.tasks(),
           archived: host.list<BoardTaskView>("tasks", "archived"),
@@ -167,16 +184,18 @@ export function ConversationPanel(props: {
         })
       : undefined,
   );
-  const hasArtifacts = () =>
-    !props.global && !props.captain && host.can("artifacts.list");
+  const hasArtifacts = (): boolean =>
+    props.global !== true &&
+    props.captain !== true &&
+    host.can("artifacts.list");
   const artifactCount = computed(() =>
     hasArtifacts()
       ? countScopedArtifacts(host, { conversationId: props.id })
       : 0,
   );
-  const tabs = () => {
+  const tabs = (): { value: PanelTab; label: string; count?: number }[] => {
     const base: { value: PanelTab; label: string; count?: number }[] = [];
-    if (props.global) {
+    if (props.global === true) {
       if (hasNeeds()) {
         const count = items().actions.length;
         base.push({
@@ -193,8 +212,8 @@ export function ConversationPanel(props: {
         },
         { value: "Files", label: uiText("workspaceFilesTab") },
       );
-    } else if (!props.captain) {
-      if (props.chatFiles) {
+    } else if (props.captain !== true) {
+      if (props.chatFiles === true) {
         base.push({
           value: "Files",
           label: uiText("workspaceFilesTab"),
@@ -211,44 +230,62 @@ export function ConversationPanel(props: {
     }
     return base;
   };
-  const showTabs = () => tabs().length > 1;
+  const showTabs = (): boolean => tabs().length > 1;
   const currentTab = (): PanelTab | undefined => {
     const val = props.tab();
-    if (props.global) {
-      if (val === "NeedsYou" && hasNeeds()) return val;
+    if (props.global === true) {
+      if (val === "NeedsYou" && hasNeeds()) {
+        return val;
+      }
       return val === "Files" ? val : "Tasks";
     }
-    if (props.captain) return undefined;
-    if (val === "Files" && props.chatFiles) return "Files";
-    if (val === "Artifacts" && hasArtifacts()) return "Artifacts";
-    if (props.chatFiles) return "Files";
-    if (hasArtifacts()) return "Artifacts";
+    if (props.captain === true) {
+      return undefined;
+    }
+    if (val === "Files" && props.chatFiles === true) {
+      return "Files";
+    }
+    if (val === "Artifacts" && hasArtifacts()) {
+      return "Artifacts";
+    }
+    if (props.chatFiles === true) {
+      return "Files";
+    }
+    if (hasArtifacts()) {
+      return "Artifacts";
+    }
     return undefined;
   };
-  const hasMiddle = () =>
-    Boolean(props.global || props.captain || currentTab() !== undefined);
+  const hasMiddle = (): boolean =>
+    Boolean(
+      (props.global ?? false) ||
+        (props.captain ?? false) ||
+        currentTab() !== undefined,
+    );
   const showTaskTools = (): boolean => !byItem() || currentTab() === "Tasks";
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** On small screens the close button sits beside the tabs. */
-  const docked = () => props.drawer;
+  const docked = (): boolean => props.drawer;
   /** The questions waiting in this conversation, oldest first: the first one takes the keys. */
-  const questions = () =>
+  const questions = (): InteractionView[] =>
     sourceQuestions(host, props.id).toSorted(
       (a, b) => a.createdAt - b.createdAt,
     );
-  const proposals = () => waitingProposals(host, props.id);
+  const proposals = (): CaptainOperationView[] =>
+    waitingProposals(host, props.id);
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
-  const asks = () =>
-    props.captain ? [] : features.pending() ? questions() : [];
+  const asks = (): InteractionView[] =>
+    props.captain === true ? [] : features.pending() ? questions() : [];
   /** What waits for the user here, as the status line counts it and the bottom lists it. */
-  const waiting = () => (byItem() ? 0 : asks().length + proposals().length);
+  const waiting = (): number =>
+    byItem() ? 0 : asks().length + proposals().length;
   return <PanelTabs />;
 
-  function PanelTabs() {
+  function PanelTabs(): JSX.Element {
     let panelNode: ViewRef | undefined;
     const holdsFocus = signal(false);
     // F6 stops here too (DESIGN §12): the region takes the keys without a tab
@@ -268,8 +305,12 @@ export function ConversationPanel(props: {
           ref={(node) => {
             panelNode = node;
           }}
-          onFocusIn={() => holdsFocus.set(true)}
-          onFocusOut={() => holdsFocus.set(false)}
+          onFocusIn={() => {
+            holdsFocus.set(true);
+          }}
+          onFocusOut={() => {
+            holdsFocus.set(false);
+          }}
           style={{
             ...grow,
             backgroundColor: chromeSurface(c(), !props.drawer),
@@ -280,14 +321,16 @@ export function ConversationPanel(props: {
           </If>
           <If when={docked() || showTabs()}>
             <View
-              testID={props.global ? "leader-panel-tabs" : undefined}
+              testID={props.global === true ? "leader-panel-tabs" : undefined}
               style={{
                 ...row,
                 justifyContent:
-                  props.global || docked() ? "space-between" : "center",
+                  props.global === true || docked()
+                    ? "space-between"
+                    : "center",
                 gap: space[4],
-                paddingLeft: props.global || docked() ? space[12] : 0,
-                paddingRight: props.global || docked() ? space[8] : 0,
+                paddingLeft: props.global === true || docked() ? space[12] : 0,
+                paddingRight: props.global === true || docked() ? space[8] : 0,
                 height: space[40],
                 flexShrink: 0,
                 borderBottomWidth: border.hair,
@@ -298,13 +341,13 @@ export function ConversationPanel(props: {
                 <Tabs<PanelTab>
                   options={tabs()}
                   value={currentTab()!}
-                  stretch={!props.global}
+                  stretch={props.global !== true}
                   labelVariant="small"
                   style={{
                     flex: 1,
                     minWidth: 0,
                     borderBottomWidth: 0,
-                    ...(props.global ? { paddingHorizontal: 0 } : {}),
+                    ...(props.global === true ? { paddingHorizontal: 0 } : {}),
                   }}
                   onChange={panel.set}
                 />
@@ -385,7 +428,7 @@ export function ConversationPanel(props: {
           <If when={currentTab() === "Files"}>{() => props.files?.()}</If>
           <If when={currentTab() === "Artifacts"}>
             <ArtifactListPanel
-              conversationId={props.global ? undefined : props.id}
+              conversationId={props.global === true ? undefined : props.id}
               onOpen={props.onOpenArtifact}
             />
           </If>
@@ -427,7 +470,7 @@ export function ConversationPanel(props: {
                   <View style={{ ...row, gap: space[8] }}>
                     <View style={{ flex: 1 }}>
                       <ModelSelect
-                        value={model() || host.captain()?.model || ""}
+                        value={model() || (host.captain()?.model ?? "") || ""}
                         onChange={model.set}
                       />
                     </View>
@@ -437,7 +480,9 @@ export function ConversationPanel(props: {
                       disabled={!model()}
                       busy={savingModel()}
                       onPress={() => {
-                        if (savingModel() || !model()) return;
+                        if (savingModel() || !model()) {
+                          return;
+                        }
                         savingModel.set(true);
                         void host
                           .action(async () => {
@@ -446,7 +491,9 @@ export function ConversationPanel(props: {
                             });
                             model.set("");
                           })
-                          .finally(() => savingModel.set(false));
+                          .finally(() => {
+                            savingModel.set(false);
+                          });
                       }}
                     />
                   </View>
@@ -457,7 +504,11 @@ export function ConversationPanel(props: {
               </If>
             </SmoothScroll>
           </If>
-          <If when={props.global && !props.covered && features.marketWatch()}>
+          <If
+            when={
+              props.global && props.covered !== true && features.marketWatch()
+            }
+          >
             <LeaderMarket layout={props.layout} />
           </If>
           {/* At most half the panel, so the middle keeps its room however much waits. */}

@@ -1,5 +1,6 @@
-import type { KeyEvent } from "nsh";
-import { mount, signal, Text, View } from "nsh";
+import { SearchField } from "../../src/ui";
+import { type KeyEvent, mount, signal, Text, View } from "nsh";
+
 import {
   bindListKeys,
   createAdjustable,
@@ -13,7 +14,6 @@ import {
   dismissStackSize,
   dismissTop,
 } from "../../src/ui/behaviors";
-import { SearchField } from "../../src/ui/search-field";
 
 const DemoPrimitive = definePrimitive({
   name: "DemoDisclosure",
@@ -71,14 +71,18 @@ function App() {
     label: () => "Action",
     disabled: disabledPress,
     busy: busyPress,
-    onPress: () => pressCount.update((n) => n + 1),
+    onPress: () => {
+      pressCount.update((n) => n + 1);
+    },
   });
 
   const dismissLog = signal<string[]>([]);
   const topEnabled = signal(true);
   const showSecond = signal(true);
   createDismissable({
-    onDismiss: () => dismissLog.update((all) => [...all, "first"]),
+    onDismiss: () => {
+      dismissLog.update((all) => [...all, "first"]);
+    },
   });
 
   const items = [
@@ -141,10 +145,18 @@ function App() {
       <View {...pressable.viewProps()} testID="pressable">
         <Text>{`press:${pressCount()}`}</Text>
       </View>
-      <View onPress={() => disabledPress.set(!disabledPress())}>
+      <View
+        onPress={() => {
+          disabledPress.set(!disabledPress());
+        }}
+      >
         <Text>Toggle disabled</Text>
       </View>
-      <View onPress={() => busyPress.set(!busyPress())}>
+      <View
+        onPress={() => {
+          busyPress.set(!busyPress());
+        }}
+      >
         <Text>Toggle busy</Text>
       </View>
 
@@ -157,40 +169,80 @@ function App() {
           }}
         />
       </If>
-      <View onPress={() => dismissTop()}>
+      <View
+        onPress={() => {
+          dismissTop();
+        }}
+      >
         <Text>Dismiss top</Text>
       </View>
-      <View onPress={() => topEnabled.set(!topEnabled())}>
+      <View
+        onPress={() => {
+          topEnabled.set(!topEnabled());
+        }}
+      >
         <Text>Toggle top enabled</Text>
       </View>
       <Text testID="dismiss-state">{`stack:${dismissStackSize()} log:${dismissLog().join(",")}`}</Text>
 
-      <View onPress={() => roving.onKeyDown(keyEvent("ArrowRight"))}>
+      <View
+        onPress={() => {
+          roving.onKeyDown(keyEvent("ArrowRight"));
+        }}
+      >
         <Text>Rove right</Text>
       </View>
-      <View onPress={() => roving.onKeyDown(keyEvent("End"))}>
+      <View
+        onPress={() => {
+          roving.onKeyDown(keyEvent("End"));
+        }}
+      >
         <Text>Rove end</Text>
       </View>
-      <View onPress={() => typeahead.onKeyDown(keyEvent("d"))}>
+      <View
+        onPress={() => {
+          typeahead.onKeyDown(keyEvent("d"));
+        }}
+      >
         <Text>Type d</Text>
       </View>
       <Text testID="roving-state">{`active:${roving.activeId()} match:${matched()}`}</Text>
 
-      <View onPress={() => selection.toggle("gamma")}>
+      <View
+        onPress={() => {
+          selection.toggle("gamma");
+        }}
+      >
         <Text>Toggle gamma</Text>
       </View>
-      <View onPress={() => selection.clear()}>
+      <View
+        onPress={() => {
+          selection.clear();
+        }}
+      >
         <Text>Clear selection</Text>
       </View>
       <Text testID="selection-state">{`sel:${selection.selected().join(",")}`}</Text>
 
-      <View onPress={() => adjustable.onKeyDown(keyEvent("ArrowRight"))}>
+      <View
+        onPress={() => {
+          adjustable.onKeyDown(keyEvent("ArrowRight"));
+        }}
+      >
         <Text>Step up</Text>
       </View>
-      <View onPress={() => adjustable.onKeyDown(keyEvent("ArrowRight", true))}>
+      <View
+        onPress={() => {
+          adjustable.onKeyDown(keyEvent("ArrowRight", true));
+        }}
+      >
         <Text>Large up</Text>
       </View>
-      <View onPress={() => adjustable.onKeyDown(keyEvent("Home"))}>
+      <View
+        onPress={() => {
+          adjustable.onKeyDown(keyEvent("Home"));
+        }}
+      >
         <Text>Adj min</Text>
       </View>
       <Text testID="adj-state">{`width:${width()}`}</Text>
@@ -201,10 +253,18 @@ function App() {
         onChange={listQuery.set}
       />
       <Text testID="list-state">{`list:${listPick() ?? "none"}`}</Text>
-      <View onPress={() => listPaused.set(true)}>
+      <View
+        onPress={() => {
+          listPaused.set(true);
+        }}
+      >
         <Text>Pause list</Text>
       </View>
-      <View onPress={() => listPaused.set(false)}>
+      <View
+        onPress={() => {
+          listPaused.set(false);
+        }}
+      >
         <Text>Resume list</Text>
       </View>
 

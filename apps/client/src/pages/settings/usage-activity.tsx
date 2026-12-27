@@ -7,19 +7,26 @@
  * - Bottom Metrics Band pairs two 6px horizontal composition bars (By Model & By Agent) with
  *   summary stats (Peak, Active, Average, Cache hit rate, Cache savings).
  */
-import { Image, View } from "nsh";
-import { colors, focusRing, grow, Label, row } from "../../components";
-import { hoverFade } from "../../components/motion";
+import type { UsageActivityStats } from "../../usage/model";
+import { Image, View, type JSX } from "nsh";
+
+import { formatLocale, uiText } from "../../i18n";
 import {
+  Caption,
+  Segmented,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  hoverFade,
   border,
   control,
   opacity,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
-import { Caption, Segmented } from "../../ui";
+} from "../../ui";
 import { HintBox } from "../../ui/hint-box";
 import {
   exactTokens,
@@ -101,21 +108,23 @@ function UsageDonutRing(props: {
   summary: UsageSummaryMetrics;
   metric: UsageMetricKey;
   includeCacheReads: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const locale = () => formatLocale();
-  const slices = () =>
+  const slices = (): TokenMixSlice[] =>
     buildTokenMix(props.summary, props.includeCacheReads, c());
-  const svg = () => buildDonutSvg(slices(), c().heatEmpty);
-  const centerValue = () => {
+  const svg = (): string => buildDonutSvg(slices(), c().heatEmpty);
+  const centerValue = (): string => {
     const s = props.summary;
-    if (s.noData) return "—";
+    if (s.noData) {
+      return "—";
+    }
     if (props.metric === "cost") {
       return formatCost(s.cost, s.unpriced, locale());
     }
     return tokens(s.displayTokens);
   };
-  const ariaLabel = () =>
+  const ariaLabel = (): string =>
     `${uiText("usageCompositionTitle")}: ${slices()
       .map((s) => `${s.label} ${formatSharePct(s.share)}`)
       .join(", ")}`;
@@ -215,7 +224,7 @@ function UsageDonutRing(props: {
   );
 }
 
-function HeatLegend() {
+function HeatLegend(): JSX.Element {
   const c = colors();
   const levels: readonly UsageHeatLevel[] = [0, 1, 2, 3, 4];
   return (
@@ -244,7 +253,7 @@ function HeatLegend() {
   );
 }
 
-function HourAxis() {
+function HourAxis(): JSX.Element {
   const hours = Array.from({ length: 24 }, (_, h) => h);
   return (
     <View style={{ ...row, gap: space[2], marginTop: space[4] }}>
@@ -267,7 +276,9 @@ function hourTooltipLines(
 ): string[] {
   const locale = formatLocale();
   const time = `${cell.day} ${String(cell.hour).padStart(2, "0")}:00`;
-  if (cell.metrics.requests === 0) return [time, uiText("usageDayNoActivity")];
+  if (cell.metrics.requests === 0) {
+    return [time, uiText("usageDayNoActivity")];
+  }
   const rawMetric =
     metric === "cost" ? cell.metrics.cost : cell.metrics.displayTokens;
   return [
@@ -285,9 +296,9 @@ function UsageDayMatrix(props: {
   metric: UsageMetricKey;
   selectedCellKey: string | null;
   onSelectCell: (day: string, cellKey: string, ratio: number) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const maxVal = () =>
+  const maxVal = (): number =>
     props.cells.reduce((peak, cell) => Math.max(peak, cell.value), 0);
 
   return (
@@ -302,17 +313,20 @@ function UsageDayMatrix(props: {
       >
         <Each of={[...props.cells]} key={(cell) => cell.key}>
           {(cell) => {
-            const barHeight = () => {
+            const barHeight = (): number => {
               const v = cell().value;
               const peak = maxVal();
-              if (v <= 0 || peak <= 0) return 0;
+              if (v <= 0 || peak <= 0) {
+                return 0;
+              }
               return Math.max(
                 barMinVisibleHeight,
                 Math.round((v / peak) * dayTrackHeight),
               );
             };
-            const selected = () => props.selectedCellKey === cell().key;
-            const aria = () =>
+            const selected = (): boolean =>
+              props.selectedCellKey === cell().key;
+            const aria = (): string =>
               hourTooltipLines(cell(), props.metric).join(" · ");
             return (
               <View
@@ -324,13 +338,13 @@ function UsageDayMatrix(props: {
                 tooltip={
                   <HintBox lines={hourTooltipLines(cell(), props.metric)} />
                 }
-                onPress={() =>
+                onPress={() => {
                   props.onSelectCell(
                     cell().day,
                     cell().key,
                     (cell().hour + 0.5) / 24,
-                  )
-                }
+                  );
+                }}
                 style={{
                   flex: 1,
                   height: dayTrackHeight,
@@ -376,7 +390,7 @@ function UsageWeekMatrix(props: {
   metric: UsageMetricKey;
   selectedCellKey: string | null;
   onSelectCell: (day: string, cellKey: string, ratio: number) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ ...row, alignItems: "flex-start", gap: space[8] }}>
@@ -409,7 +423,7 @@ function UsageWeekMatrix(props: {
               <View style={{ ...row, height: weekRowHeight, gap: space[2] }}>
                 <Each of={[...r().hours]} key={(cell) => cell.key}>
                   {(cell) => {
-                    const dotSize = () =>
+                    const dotSize = (): number =>
                       cell().intensity > 0
                         ? Math.round(
                             weekDotMinSize +
@@ -417,8 +431,9 @@ function UsageWeekMatrix(props: {
                                 cell().intensity,
                           )
                         : weekDotMinSize;
-                    const selected = () => props.selectedCellKey === cell().key;
-                    const aria = () =>
+                    const selected = (): boolean =>
+                      props.selectedCellKey === cell().key;
+                    const aria = (): string =>
                       hourTooltipLines(cell(), props.metric).join(" · ");
                     return (
                       <View
@@ -432,13 +447,13 @@ function UsageWeekMatrix(props: {
                             lines={hourTooltipLines(cell(), props.metric)}
                           />
                         }
-                        onPress={() =>
+                        onPress={() => {
                           props.onSelectCell(
                             cell().day,
                             cell().key,
                             (cell().hour + 0.5) / 24,
-                          )
-                        }
+                          );
+                        }}
                         style={{
                           flex: 1,
                           height: weekRowHeight,
@@ -484,8 +499,12 @@ function calendarTooltipLines(
 ): string[] {
   const locale = formatLocale();
   const head = `${cell.day} · ${weekdayLabel(cell.weekday)}`;
-  if (cell.isFuture) return [head, uiText("usageFutureDay")];
-  if (cell.metrics.requests === 0) return [head, uiText("usageDayNoActivity")];
+  if (cell.isFuture) {
+    return [head, uiText("usageFutureDay")];
+  }
+  if (cell.metrics.requests === 0) {
+    return [head, uiText("usageDayNoActivity")];
+  }
   const rawMetric =
     metric === "cost" ? cell.metrics.cost : cell.metrics.displayTokens;
   return [
@@ -502,12 +521,12 @@ function UsageCalendarHeatmap(props: {
   compact: boolean;
   selectedDay: string | null;
   onSelectDay: (day: string, ratio: number) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const cellHeight = () =>
+  const cellHeight = (): 20 | 24 =>
     props.compact ? heatmapCellPhoneHeight : heatmapCellDesktopHeight;
-  const weekCount = () => Math.max(1, props.calendar.weeks.length);
-  const monthByCol = () => {
+  const weekCount = (): number => Math.max(1, props.calendar.weeks.length);
+  const monthByCol = (): Map<number, string> => {
     const map = new Map<number, string>();
     for (const label of props.calendar.monthLabels) {
       map.set(label.column, monthShortLabel(label.year, label.month));
@@ -563,9 +582,10 @@ function UsageCalendarHeatmap(props: {
                     key={(week) => week[dow()]!.day}
                   >
                     {(week, col) => {
-                      const cell = () => week()[dow()]!;
-                      const selected = () => props.selectedDay === cell().day;
-                      const aria = () =>
+                      const cell = (): UsageCalendarCell => week()[dow()]!;
+                      const selected = (): boolean =>
+                        props.selectedDay === cell().day;
+                      const aria = (): string =>
                         calendarTooltipLines(cell(), props.metric).join(" · ");
                       return (
                         <View
@@ -591,11 +611,12 @@ function UsageCalendarHeatmap(props: {
                           onPress={
                             cell().isFuture
                               ? undefined
-                              : () =>
+                              : (): void => {
                                   props.onSelectDay(
                                     cell().day,
                                     (col() + 0.5) / weekCount(),
-                                  )
+                                  );
+                                }
                           }
                           style={{
                             flex: 1,
@@ -655,7 +676,7 @@ function UsageCompositionBar(props: {
   segments: readonly UsageCompositionSegment[];
   resolveLabel: (seg: UsageCompositionSegment) => string;
   onSelectSegment?: (seg: UsageCompositionSegment) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ flex: 1, minWidth: 0, gap: space[8] }}>
@@ -699,9 +720,9 @@ function UsageCompositionBar(props: {
       >
         <Each of={[...props.segments]} key={(s) => s.id}>
           {(seg, idx) => {
-            const clickable = () =>
+            const clickable = (): boolean =>
               !seg().isOther && Boolean(props.onSelectSegment);
-            const displayName = () => props.resolveLabel(seg());
+            const displayName = (): string => props.resolveLabel(seg());
             return (
               <View
                 role={clickable() ? "button" : undefined}
@@ -719,7 +740,9 @@ function UsageCompositionBar(props: {
                     : undefined
                 }
                 onPress={
-                  clickable() ? () => props.onSelectSegment?.(seg()) : undefined
+                  clickable()
+                    ? (): void => props.onSelectSegment?.(seg())
+                    : undefined
                 }
                 style={{
                   ...row,
@@ -757,7 +780,7 @@ function MetricStatCell(props: {
   label: string;
   value: string;
   detail?: string | undefined;
-}) {
+}): JSX.Element {
   return (
     <View style={{ minWidth: space[64] + space[32], flex: 1, gap: space[2] }}>
       <Label variant="caption" tone="muted" lines={1}>
@@ -794,18 +817,19 @@ export function UsageActivityCard(props: {
   onCloseDayDetail: () => void;
   onToggleModel: (provider: string, model: string) => void;
   onToggleAgent: (agentId: string | null) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const locale = () => formatLocale();
-  const isHourlyRange = () => props.range === "today" || props.range === "7d";
-  const ringSideBySide = () => props.width >= ringLayoutBreakpoint;
-  const compSideBySide = () => props.width >= metricsColsBreakpoint;
-  const narrowHeader = () =>
+  const isHourlyRange = (): boolean =>
+    props.range === "today" || props.range === "7d";
+  const ringSideBySide = (): boolean => props.width >= ringLayoutBreakpoint;
+  const compSideBySide = (): boolean => props.width >= metricsColsBreakpoint;
+  const narrowHeader = (): boolean =>
     props.width > 0 && props.width < headerStackBreakpoint;
 
   // Map a matrix/heatmap-local column ratio [0..1] into the full card-body width
   // so the Day Detail caret sits directly below the clicked bar, dot, or day cell.
-  const alignedCaretRatio = () => {
+  const alignedCaretRatio = (): number => {
     const innerWidth = Math.max(320, props.width - space[64]);
     let leftOffset = 0;
     if (isHourlyRange() && ringSideBySide()) {
@@ -820,10 +844,16 @@ export function UsageActivityCard(props: {
     return leftFraction + props.caretRatio * (1 - leftFraction);
   };
 
-  const subtitle = () => {
-    if (!props.dashboard.usingHourly) return uiText("usageActivityLegacySub");
-    if (props.range === "today") return uiText("usageActivityHourlySub");
-    if (props.range === "7d") return uiText("usageActivityWeekSub");
+  const subtitle = (): string => {
+    if (!props.dashboard.usingHourly) {
+      return uiText("usageActivityLegacySub");
+    }
+    if (props.range === "today") {
+      return uiText("usageActivityHourlySub");
+    }
+    if (props.range === "7d") {
+      return uiText("usageActivityWeekSub");
+    }
     return uiText("usageActivityHeatmapSub");
   };
 
@@ -833,9 +863,10 @@ export function UsageActivityCard(props: {
       { value: "cost" as const, label: uiText("usageCostMetric") },
     ] as const;
 
-  const stats = () => props.dashboard.activityStats;
-  const summary = () => props.dashboard.summary;
-  const noCost = () => props.metric === "cost" && summary().cost === null;
+  const stats = (): UsageActivityStats => props.dashboard.activityStats;
+  const summary = (): UsageSummaryMetrics => props.dashboard.summary;
+  const noCost = (): boolean =>
+    props.metric === "cost" && summary().cost === null;
 
   return (
     <View
@@ -1051,7 +1082,9 @@ export function UsageActivityCard(props: {
                   : props.agentName(seg.agentId ?? null)
               }
               onSelectSegment={(seg) => {
-                if (!seg.isOther) props.onToggleAgent(seg.agentId ?? null);
+                if (!seg.isOther) {
+                  props.onToggleAgent(seg.agentId ?? null);
+                }
               }}
             />
           </View>
@@ -1085,9 +1118,11 @@ export function UsageActivityCard(props: {
                 ? formatMetricValue(stats().peakValue, props.metric, locale())
                 : "—"
             }
-            detail={(() => {
+            detail={((): string => {
               const peak = stats().peakLabel;
-              if (noCost() || !peak) return uiText("usageNoDataShort");
+              if (noCost() || peak === null || peak === "") {
+                return uiText("usageNoDataShort");
+              }
               return isHourlyRange() ? peak : shortDayLabel(peak);
             })()}
           />

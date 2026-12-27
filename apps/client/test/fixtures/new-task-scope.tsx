@@ -63,7 +63,7 @@ function Fixture() {
     ops: ["tasks.create", ...(review === true ? ["tasks.skipBugReview"] : [])],
     targets: {
       ...state.targets,
-      ...(review
+      ...(review === true
         ? {
             machines: {
               version: 1,
@@ -87,7 +87,7 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            ...(multi
+            ...(multi === true
               ? [
                   {
                     id: "proj-1",
@@ -96,7 +96,7 @@ function Fixture() {
                     directories: ["web", "sdk", "ops"].map((id) => ({
                       id,
                       name: id,
-                      display: "~/" + id,
+                      display: `~/${id}`,
                       git: id === "sdk",
                     })),
                   },
@@ -107,7 +107,7 @@ function Fixture() {
               id: "repo",
               name: "Code",
               kind: "project",
-              machineId: review ? "here" : undefined,
+              machineId: review === true ? "here" : undefined,
             },
           ],
         },
@@ -117,7 +117,7 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            multi
+            multi === true
               ? { ...designGroup, directoryIds: ["web", "sdk"] }
               : designGroup,
             soloChat,
@@ -156,14 +156,14 @@ function Fixture() {
         <NewTask
           phone={UrlScheme.url()?.includes("phone") ?? false}
           conversation={
-            UrlScheme.url()?.includes("from-solo")
+            UrlScheme.url()?.includes("from-solo") === true
               ? "solo"
-              : UrlScheme.url()?.includes("free")
+              : UrlScheme.url()?.includes("free") === true
                 ? "dm"
                 : undefined
           }
           projectId={
-            UrlScheme.url()?.includes("project") ? "proj-1" : undefined
+            UrlScheme.url()?.includes("project") === true ? "proj-1" : undefined
           }
           onOpen={() => {}}
           onClose={() => {}}

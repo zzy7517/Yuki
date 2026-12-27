@@ -1,10 +1,3 @@
-import type {
-  TaskBugReviewView,
-  TimelineSection,
-  HistoryResult,
-  MessageView,
-} from "@yuki/client-contracts";
-import { View, signal } from "nsh";
 import {
   Button,
   Label,
@@ -13,23 +6,35 @@ import {
   dialogWidth,
   grow,
   row,
-} from "../../components";
-import { control, space } from "../../components/tokens";
+  control,
+  space,
+} from "../../ui";
+import type {
+  TaskBugReviewView,
+  TimelineSection,
+  HistoryResult,
+  MessageView,
+} from "@yuki/client-contracts";
+import { View, signal, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ConversationTimeline } from "../chat/conversation-timeline";
 
-function ReviewTimeline(props: { id: string; phone: boolean }) {
+function ReviewTimeline(props: { id: string; phone: boolean }): JSX.Element {
   const host = useHost();
-  const target = () => "conversations." + props.id;
+  const target = (): string => `conversations.${props.id}`;
   follow(target);
-  const tail = () => host.section<TimelineSection>(target(), "timeline");
+  const tail = (): TimelineSection | undefined =>
+    host.section<TimelineSection>(target(), "timeline");
   const older = signal<MessageView[]>([]);
-  const more = signal<boolean | undefined>(undefined);
+  const more = signal<boolean | undefined>();
   const busy = signal(false);
-  const rows = () => [...older(), ...(tail()?.messages ?? [])];
-  async function history() {
-    if (busy()) return;
+  const rows = (): MessageView[] => [...older(), ...(tail()?.messages ?? [])];
+  async function history(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     try {
       const page = await host.action(() =>
@@ -72,11 +77,11 @@ export function BugReviewBadge(props: {
   taskId: string;
   review: TaskBugReviewView;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const open = signal(false);
   const busy = signal(false);
-  const status = () => {
+  const status = (): string => {
     const review = props.review;
     switch (review.phase) {
       case "idle":
@@ -93,14 +98,14 @@ export function BugReviewBadge(props: {
       case "passed":
         return uiText("bugReviewPassed", { count: review.fixedCount });
       case "escalated":
-        return review.warning
+        return review.warning !== null && review.warning !== ""
           ? uiText("bugReviewCheck")
           : uiText("bugReviewEscalated", {
               count: review.findings.filter((f) => f.severity !== "nit").length,
             });
     }
   };
-  async function skip() {
+  async function skip(): Promise<void> {
     busy.set(true);
     try {
       await host.action(() =>
@@ -119,14 +124,17 @@ export function BugReviewBadge(props: {
         size={props.phone ? control.touch : control.md}
         label={status()}
         labelTone={
-          props.review.warning || props.review.phase === "escalated"
+          (props.review.warning !== null && props.review.warning !== "") ||
+          props.review.phase === "escalated"
             ? "warning"
             : props.review.phase === "passed"
               ? "green"
               : "mutedInk"
         }
         expanded={open()}
-        onPress={() => open.set(true)}
+        onPress={() => {
+          open.set(true);
+        }}
       />
       <If when={open()}>
         <Modal
@@ -134,7 +142,9 @@ export function BugReviewBadge(props: {
           width={dialogWidth.lg}
           height={props.phone ? "100%" : dialogHeight}
           phone={props.phone}
-          onClose={() => open.set(false)}
+          onClose={() => {
+            open.set(false);
+          }}
         >
           <View style={{ ...grow, gap: space[8], padding: space[12] }}>
             <View
@@ -178,7 +188,7 @@ export function BugReviewBadge(props: {
                       >
                         {[
                           f().severity,
-                          f().file + (f().line ? ":" + f().line : ""),
+                          f().file + (Boolean(f().line) ? ":" + f().line : ""),
                           f().title,
                         ].join(" · ")}
                       </Label>

@@ -2,31 +2,38 @@ import type {
   DocNode,
   SerializedDraft,
 } from "@yuki/client-contracts/composer-doc";
-import type { JSX, ViewStyle } from "nsh";
-import type {
-  TextViewDocument,
-  TextViewSelectionEvent,
-  TextViewStyles,
-} from "nsh/base";
-import type { EditorHandle } from "./editor";
-import type { TextTheme } from "./look";
-import type { StoredText } from "./markdown";
-import type { TextPlugin, ViewContext, ViewPart } from "./plugin";
-import type { ShownText } from "./view-source";
-import { computed, Text, untracked, View } from "nsh";
-import { TextView } from "nsh/base";
-import { createEditor as makeEditor, Editor as EditorView } from "./editor";
-import { baseText, partsOf, useTextTheme, viewLook } from "./look";
-import { docToStoredMarkdown, markdownToDoc } from "./markdown";
-import { selectedText } from "./selected-text";
-import { selectShown, takeShownCopies } from "../../ui/shown-selection";
+import { type JSX, type ViewStyle, computed, Text, untracked, View } from "nsh";
 import {
+  type TextViewDocument,
+  type TextViewSelectionEvent,
+  type TextViewStyles,
+  TextView,
+} from "nsh/base";
+import { createEditor as makeEditor, Editor as EditorView } from "./editor";
+import {
+  type TextTheme,
+  baseText,
+  partsOf,
+  useTextTheme,
+  viewLook,
+} from "./look";
+import {
+  type StoredText,
+  docToStoredMarkdown,
+  markdownToDoc,
+} from "./markdown";
+import type { TextPlugin, ViewContext, ViewPart, EditorHandle } from "./plugin";
+import {
+  type ShownText,
   neededExtensions,
   readsDirectly,
   standNode,
   viewDocument,
   viewSource,
 } from "./view-source";
+
+import { selectedText } from "./selected-text";
+import { selectShown, takeShownCopies } from "../../ui/shown-selection";
 
 const EMPTY: TextViewDocument = { blocks: [] };
 
@@ -82,8 +89,9 @@ export interface TextSystem {
 function viewOf(plugins: TextPlugin[]) {
   const extensions = plugins.flatMap((plugin) => plugin.view?.extensions ?? []);
   const renderers: NonNullable<ViewPart["renderCustom"]> = {};
-  for (const plugin of plugins)
+  for (const plugin of plugins) {
     Object.assign(renderers, plugin.view?.renderCustom);
+  }
   const actions = plugins.find((plugin) => plugin.view?.codeBlockActions)?.view;
   return {
     plugins,
@@ -172,8 +180,9 @@ export function readSelectionFrom(
 export function createTextSystem(plugins: TextPlugin[]): TextSystem {
   const names = new Set<string>();
   for (const plugin of plugins) {
-    if (names.has(plugin.name))
+    if (names.has(plugin.name)) {
       throw new Error(`text plugin ${plugin.name} is given twice`);
+    }
     names.add(plugin.name);
   }
   const read = (text: StoredText) => markdownToDoc(text);
@@ -212,13 +221,16 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       });
       const onLinkPress = shown.find((part) => part.onLinkPress)?.onLinkPress;
       const renderers = { ...own.renderers };
-      for (const part of shown)
+      for (const part of shown) {
         for (const [name, draw] of Object.entries(part.renderCustom ?? {}))
-          renderers[name] = (node) => draw(node);
+          renderers[name] = (node): JSX.Element => draw(node);
+      }
       /** The text as the view reads it: its Markdown, and what its blocks stand for. */
       const source = computed(() => {
         let text = props.text;
-        for (const part of shown) if (part.source) text = part.source(text);
+        for (const part of shown) {
+          if (part.source) text = part.source(text);
+        }
         return viewSource(text);
       });
       /** Whether the view reads the Markdown itself (as it does fastest), its blocks taken back
@@ -236,7 +248,9 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       });
       /** The document as read: its blocks with their attributes, before plugins arrange it. */
       const read = computed(() => {
-        if (direct()) return EMPTY;
+        if (direct()) {
+          return EMPTY;
+        }
         const { markdown, stands } = source();
         return viewDocument(
           TextView.parse(
@@ -252,14 +266,17 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         );
       });
       const document = computed(() => {
-        if (direct()) return undefined;
+        if (direct()) {
+          return undefined;
+        }
         let doc = read();
         const current = source();
-        for (const part of shown)
+        for (const part of shown) {
           if (part.document) doc = part.document(doc, current);
+        }
         return doc;
       });
-      function readSelection(text: string) {
+      function readSelection(text: string): string {
         const { markdown, stands } = source();
         return readSelectionFrom(text, direct(), document(), () =>
           direct()
@@ -298,7 +315,8 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
             }}
             selectable={props.selectable ?? true}
             onSelectionChange={(event) => {
-              const read = () => untracked(() => readSelection(event.text));
+              const read = (): string =>
+                untracked(() => readSelection(event.text));
               selectShown(self, event.text, read);
               props.onSelectionChange?.({ ...event, read });
             }}

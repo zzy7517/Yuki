@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/unread-badge.tsx";
@@ -24,10 +25,10 @@ for (const scheme of ["light", "dark"] as const) {
     test(`unread counts sit beside the name (${layout}, ${scheme})`, async () => {
       const app = await openList(layout, scheme);
       const width = layout === "phone" ? 390 : 1100;
-      const badge = app.layout("id:unread-c2")!;
-      const capped = app.layout("id:unread-c100")!;
-      const title = app.layout(`text:${longName}`)!;
-      const row = app.layout(`label:${longName}`)!;
+      const badge = expectPresent(app.layout("id:unread-c2"));
+      const capped = expectPresent(app.layout("id:unread-c100"));
+      const title = expectPresent(app.layout(`text:${longName}`));
+      const row = expectPresent(app.layout(`label:${longName}`));
       expect(badge).not.toBeNull();
       expect(capped).not.toBeNull();
       expect(app.texts()).toContain("2");
@@ -40,14 +41,18 @@ for (const scheme of ["light", "dark"] as const) {
       expect(badge.x + badge.width).toBeLessThanOrEqual(row.x + row.width + 1);
       expect(badge.x + badge.width).toBeLessThanOrEqual(width);
       // A finger's row stays at least 44 tall on a phone.
-      if (layout === "phone") expect(row.height).toBeGreaterThanOrEqual(44);
+      if (layout === "phone") {
+        expect(row.height).toBeGreaterThanOrEqual(44);
+      }
       // The desktop tree reserves the trailing edge for unread counts.
-      const time = app.layout(`label:${longName} >> text:1h`)!;
+      const time = expectPresent(app.layout(`label:${longName} >> text:1h`));
       expect(time).not.toBeNull();
       expect(time.clipped).toBe(false);
-      if (layout === "phone")
+      if (layout === "phone") {
         expect(time.x).toBeGreaterThanOrEqual(badge.x + badge.width - 1);
-      else expect(time.x + time.width).toBeLessThanOrEqual(badge.x + 1);
+      } else {
+        expect(time.x + time.width).toBeLessThanOrEqual(badge.x + 1);
+      }
       expect(time.x + time.width).toBeLessThanOrEqual(width);
     });
   }
@@ -59,7 +64,7 @@ test("the chat entry shows the total, and an archived chat adds nothing", async 
   expect(app.texts()).toContain("102");
   expect(app.texts()).toContain("99+");
   expect(app.shows("label:Old chat")).toBe(false);
-  const tab = app.layout("label:Chat")!;
+  const tab = expectPresent(app.layout("label:Chat"));
   expect(tab).not.toBeNull();
   expect(tab.clipped).toBe(false);
 });

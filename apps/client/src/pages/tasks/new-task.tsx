@@ -5,11 +5,10 @@ import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
 import { GitCheckoutDialog } from "../projects/git-checkout-dialog";
 import { useHostChoices } from "../hosts/host-choices";
-import { Callout } from "../../ui";
-import type { TaskResults } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { signal, View } from "nsh";
 import {
+  Callout,
+  createFieldValidation,
+  FormField,
   ActionItem,
   ActionMenu,
   Button,
@@ -22,11 +21,21 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../components";
-import { createFieldValidation, FormField } from "../../ui";
+  control,
+  space,
+} from "../../ui";
+import type {
+  TaskResults,
+  ProjectView,
+  ConversationSummary,
+  BoardTaskView,
+  AgentView,
+} from "@yuki/client-contracts";
+import { type JSX, signal, View } from "nsh";
+
 import { shortcuts } from "../../ui/behaviors";
 import { showToast } from "../../components/toast";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   agentAllowedOnMachine,
@@ -54,7 +63,7 @@ export function NewTask(props: {
   projectId?: string;
   onOpen: (id: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
@@ -62,9 +71,11 @@ export function NewTask(props: {
   const agent = signal("");
   const review = signal<
     import("@yuki/client-contracts").TaskBugReviewSpec | undefined
-  >(undefined);
+  >();
   const conversation = signal(
-    props.projectId ? "" : (props.conversation ?? ""),
+    props.projectId !== undefined && props.projectId !== ""
+      ? ""
+      : (props.conversation ?? ""),
   );
   const pickedProject = signal(props.projectId ?? "");
   const pickedMachine = signal("");
@@ -74,29 +85,29 @@ export function NewTask(props: {
   const waitsFor = signal<string[]>([]);
   const start = signal<"ready" | "backlog">("ready");
   const busy = signal(false);
-  const projects = () =>
+  const projects = (): ProjectView[] =>
     host
       .projects()
       .filter((item) => item.kind === "project" && !item.archived)
       .sort(compareByName);
   // A free chat may own a task without supplying its execution directory.
-  const isFree = (id: string) =>
+  const isFree = (id: string): boolean =>
     host.projects().some((p) => p.id === id && p.kind === "agent_home");
-  const groups = () => [
+  const groups = (): ConversationSummary[] => [
     ...taskGroups(host.conversations(), pickedProject() || undefined),
     ...taskFreeChats(host.conversations(), isFree),
   ];
-  const chosenConversation = () =>
+  const chosenConversation = (): string =>
     groups().some((entry) => entry.id === conversation()) ? conversation() : "";
-  const selectedParent = () =>
+  const selectedParent = (): BoardTaskView | undefined =>
     parent() ? host.tasks().find((task) => task.id === parent()) : undefined;
-  const effectiveGroup = () => {
+  const effectiveGroup = (): ConversationSummary | undefined => {
     const chosenId = chosenConversation() || selectedParent()?.conversationId;
-    return chosenId
+    return chosenId !== undefined && chosenId !== null && chosenId !== ""
       ? host.conversations().find((entry) => entry.id === chosenId)
       : undefined;
   };
-  const shownProjectId = () => {
+  const shownProjectId = (): string => {
     const conv = host
       .conversations()
       .find((entry) => entry.id === chosenConversation());
@@ -104,26 +115,30 @@ export function NewTask(props: {
       const found = host
         .projects()
         .find((entry) => entry.id === conv.projectId);
-      if (found && found.kind !== "agent_home") return found.id;
+      if (found && found.kind !== "agent_home") {
+        return found.id;
+      }
     }
     return pickedProject();
   };
-  const free = () => isFree(effectiveGroup()?.projectId ?? "");
+  const free = (): boolean => isFree(effectiveGroup()?.projectId ?? "");
   const directories = createDirectoryChoice(
     () => host.projects().find((p) => p.id === shownProjectId()),
     () => (free() ? undefined : effectiveGroup()?.directoryIds),
   );
-  const activeProject = () => {
+  const activeProject = (): ProjectView | undefined => {
     const projectId =
       selectedParent()?.projectId ??
       (free()
         ? shownProjectId()
         : (effectiveGroup()?.projectId ?? shownProjectId()));
-    if (!projectId) return undefined;
+    if (!projectId) {
+      return undefined;
+    }
     const found = host.projects().find((entry) => entry.id === projectId);
     return found && found.kind !== "agent_home" ? found : undefined;
   };
-  const isGitProject = () => activeProject()?.mode === "git";
+  const isGitProject = (): boolean => activeProject()?.mode === "git";
   const branch = createBranchName(
     () =>
       host.can("tasks.create") &&
@@ -132,15 +147,21 @@ export function NewTask(props: {
         selectedParent()?.directoryIds ?? directories.ids(),
       ),
   );
-  const boundMachinesOfActive = () =>
+  const boundMachinesOfActive = (): Set<string> =>
     new Set((activeProject()?.checkouts ?? []).map((one) => one.machineId));
-  const projectMachineId = () => {
+  const projectMachineId = (): string | undefined => {
     const proj = activeProject();
-    if (!proj) return undefined;
+    if (!proj) {
+      return undefined;
+    }
     if (proj.mode === "git") {
-      if (selectedParent()?.machineId) return selectedParent()!.machineId!;
+      if ((selectedParent()?.machineId ?? "") !== "") {
+        return selectedParent()!.machineId!;
+      }
       const online = hostChoices().flatMap((choice) =>
-        choice.up && choice.machineId ? [choice.machineId] : [],
+        choice.up && choice.machineId !== undefined && choice.machineId !== ""
+          ? [choice.machineId]
+          : [],
       );
       return (
         pickedMachine() ||
@@ -150,25 +171,31 @@ export function NewTask(props: {
     }
     return proj.machineId ?? undefined;
   };
-  const gitMachineBound = () => {
+  const gitMachineBound = (): boolean => {
     const proj = activeProject();
     const mid = projectMachineId();
-    if (!proj || proj.mode !== "git" || !mid) return true;
+    if (!proj || proj.mode !== "git" || mid === undefined || mid === "") {
+      return true;
+    }
     const primaryRepoId = proj.repos?.[0]?.id;
-    if (!primaryRepoId) return false;
+    if (primaryRepoId === undefined || primaryRepoId === "") {
+      return false;
+    }
     return (proj.checkouts ?? []).some(
       (one) => one.machineId === mid && one.repoId === primaryRepoId,
     );
   };
-  const machineLabel = (machineId: string | undefined) => {
-    if (!machineId) return "";
+  const machineLabel = (machineId: string | undefined): string => {
+    if (machineId === undefined || machineId === "") {
+      return "";
+    }
     return (
       hostChoices().find((one) => one.machineId === machineId)?.name ??
       host.names.machine?.(machineId) ??
       machineId
     );
   };
-  const eligiblePeople = () => {
+  const eligiblePeople = (): AgentView[] => {
     const machineId = projectMachineId();
     // The bot's own agent does not limit who does the task: anyone on that machine.
     return host
@@ -177,34 +204,40 @@ export function NewTask(props: {
         agentAllowedOnMachine(entry, machineId, host.primaryId()),
       );
   };
-  const executor = () => {
+  const executor = (): string => {
     const candidates = eligiblePeople();
     const picked = agent();
-    if (picked && candidates.some((entry) => entry.id === picked))
+    if (picked && candidates.some((entry) => entry.id === picked)) {
       return picked;
-    if (picked && host.can("agents.resolveRuntime")) return "";
+    }
+    if (picked && host.can("agents.resolveRuntime")) {
+      return "";
+    }
     if (host.can("agents.resolveRuntime")) {
       const proj = activeProject();
       const mid = projectMachineId();
       const preferred =
-        proj?.mode === "git" && mid
+        proj?.mode === "git" && mid !== undefined && mid !== ""
           ? proj.machineConfigs?.find((c) => c.machineId === mid)
               ?.defaultAgentId
           : undefined;
-      return preferred
+      return preferred !== undefined && preferred !== null && preferred !== ""
         ? (candidates.find((entry) => entry.id === preferred)?.id ?? "")
         : "";
     }
     if (free()) {
       const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
-      return !picked && bound && candidates.some((one) => one.id === bound)
+      return !picked &&
+        bound !== null &&
+        bound !== "" &&
+        candidates.some((one) => one.id === bound)
         ? bound
         : "";
     }
     return candidates[0]?.id || "";
   };
   /** What a task can wait for or belong to: the project's own, when it is made for a project. */
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     host
       .tasks()
       .filter(
@@ -212,7 +245,7 @@ export function NewTask(props: {
           task.status !== "cancelled" &&
           (!pickedProject() || task.projectId === pickedProject()),
       );
-  const titleOf = (id: string) =>
+  const titleOf = (id: string): string =>
     host.tasks().find((task) => task.id === id)?.title ?? "";
   const titleField = createFieldValidation(() =>
     title().trim() ? undefined : uiText("newTaskTitlePlaceholder"),
@@ -225,13 +258,18 @@ export function NewTask(props: {
    * A property's box: one line for its value, filling the row so every box lines up under the
    * last, as the title and the description do.
    */
-  const box = () => ({
+  const box = (): {
+    height: 32 | 44;
+    flexGrow: number;
+    flexShrink: number;
+    minWidth: number;
+  } => ({
     height: props.phone ? control.touch : control.lg,
     flexGrow: 1,
     flexShrink: 1,
     minWidth: 0,
   });
-  const ready = () =>
+  const ready = (): boolean =>
     (!!parent() ||
       (isGitProject() ? gitMachineBound() : directories.valid())) &&
     (!free() || !!parent() || !!shownProjectId()) &&
@@ -240,35 +278,49 @@ export function NewTask(props: {
     branch.valid() &&
     !busy() &&
     !description.tooLong();
-  function selectConversation(id: string) {
+  function selectConversation(id: string): void {
     conversation.set(id);
     if (free()) {
       agent.set("");
     }
-    if (!id) return;
+    if (!id) {
+      return;
+    }
     const item = host.conversations().find((entry) => entry.id === id);
-    if (!item) return;
+    if (!item) {
+      return;
+    }
     const found = host.projects().find((entry) => entry.id === item.projectId);
-    if (found && found.kind !== "agent_home") pickedProject.set(found.id);
+    if (found && found.kind !== "agent_home") {
+      pickedProject.set(found.id);
+    }
   }
-  function selectProject(id: string) {
+  function selectProject(id: string): void {
     pickedProject.set(id);
     pickedMachine.set("");
     agent.set("");
     const current = chosenConversation();
-    if (!current) return;
+    if (!current) {
+      return;
+    }
     const conv = host.conversations().find((entry) => entry.id === current);
-    if (conv && !free() && conv.projectId !== id) conversation.set("");
+    if (conv && !free() && conv.projectId !== id) {
+      conversation.set("");
+    }
   }
-  function clearProject() {
+  function clearProject(): void {
     pickedProject.set("");
     pickedMachine.set("");
-    if (!free()) conversation.set("");
+    if (!free()) {
+      conversation.set("");
+    }
   }
-  async function save() {
+  async function save(): Promise<void> {
     titleField.reveal();
     branch.reveal();
-    if (!ready()) return;
+    if (!ready()) {
+      return;
+    }
     busy.set(true);
     const text = description.read();
     const requested = start() === "backlog" ? "backlog" : "todo";
@@ -298,7 +350,9 @@ export function NewTask(props: {
         ],
         status: submission.initialStatus,
         ...(projId ? { projectId: projId } : {}),
-        ...(gitMachine ? { machineId: gitMachine } : {}),
+        ...(gitMachine !== undefined && gitMachine !== ""
+          ? { machineId: gitMachine }
+          : {}),
         ...(!parent() && !isGitProject() ? directories.args() : {}),
         conversationId: convId || undefined,
       }),
@@ -309,7 +363,7 @@ export function NewTask(props: {
     if (made) {
       props.onClose();
       props.onOpen(made.id);
-      if (missing > 0)
+      if (missing > 0) {
         showToast({
           title: uiText(
             missing === 1 ? "taskPictureNotSent" : "taskPicturesNotSent",
@@ -317,11 +371,12 @@ export function NewTask(props: {
           ),
           tone: "warning",
         });
+      }
     }
   }
-  const projectName = () =>
+  const projectName = (): string =>
     projects().find((entry) => entry.id === shownProjectId())?.name ?? "";
-  const groupName = () =>
+  const groupName = (): string =>
     groups().find((entry) => entry.id === chosenConversation())?.name ?? "";
   return (
     <Modal
@@ -379,12 +434,16 @@ export function NewTask(props: {
               <ActionItem
                 label={uiText("whenReady")}
                 checked={start() === "ready"}
-                onSelect={() => start.set("ready")}
+                onSelect={() => {
+                  start.set("ready");
+                }}
               />
               <ActionItem
                 label={uiText("backlogFirst")}
                 checked={start() === "backlog"}
-                onSelect={() => start.set("backlog")}
+                onSelect={() => {
+                  start.set("backlog");
+                }}
               />
             </ActionMenu>
           </NewTaskRow>
@@ -410,7 +469,9 @@ export function NewTask(props: {
                       <ActionItem
                         label={entry().name}
                         checked={executor() === entry().id}
-                        onSelect={() => agent.set(entry().id)}
+                        onSelect={() => {
+                          agent.set(entry().id);
+                        }}
                       />
                     )}
                   </Each>
@@ -421,7 +482,7 @@ export function NewTask(props: {
                 purpose="worker"
                 current={executor()}
                 machineId={projectMachineId()}
-                disabled={!projectMachineId() || busy()}
+                disabled={(projectMachineId() ?? "") === "" || busy()}
                 phone={props.phone}
                 onSelect={agent.set}
               />
@@ -465,7 +526,9 @@ export function NewTask(props: {
                   <ActionItem
                     label={entry().name}
                     checked={shownProjectId() === entry().id}
-                    onSelect={() => selectProject(entry().id)}
+                    onSelect={() => {
+                      selectProject(entry().id);
+                    }}
                   />
                 )}
               </Each>
@@ -478,7 +541,9 @@ export function NewTask(props: {
                 value={
                   machineLabel(projectMachineId()) || uiText("taskMachinePick")
                 }
-                valueTone={projectMachineId() ? undefined : "muted"}
+                valueTone={
+                  (projectMachineId() ?? "") !== "" ? undefined : "muted"
+                }
                 truncateValue
                 popupWidth={propertyMenuWidth}
                 triggerStyle={box()}
@@ -490,8 +555,8 @@ export function NewTask(props: {
                   key={(entry) => entry.machineId!}
                 >
                   {(entry) => {
-                    const bound = () =>
-                      entry().machineId
+                    const bound = (): boolean =>
+                      (entry().machineId ?? "") !== ""
                         ? boundMachinesOfActive().has(entry().machineId!)
                         : false;
                     return (
@@ -506,7 +571,9 @@ export function NewTask(props: {
                         }
                         checked={projectMachineId() === entry().machineId}
                         onSelect={() => {
-                          if (!entry().machineId) return;
+                          if ((entry().machineId ?? "") === "") {
+                            return;
+                          }
                           pickedMachine.set(entry().machineId!);
                           agent.set("");
                         }}
@@ -537,7 +604,9 @@ export function NewTask(props: {
                   })}
                   tone="primary"
                   size={props.phone ? control.touch : control.sm}
-                  onPress={() => preparingCheckout.set(true)}
+                  onPress={() => {
+                    preparingCheckout.set(true);
+                  }}
                 />
               }
             />
@@ -560,8 +629,12 @@ export function NewTask(props: {
               repo={activeProject()!.repos![0]!}
               machineId={projectMachineId()!}
               phone={props.phone}
-              onBound={() => preparingCheckout.set(false)}
-              onClose={() => preparingCheckout.set(false)}
+              onBound={() => {
+                preparingCheckout.set(false);
+              }}
+              onClose={() => {
+                preparingCheckout.set(false);
+              }}
             />
           </If>
           <NewTaskRow label={uiText("newTaskIn")}>
@@ -576,14 +649,18 @@ export function NewTask(props: {
               <ActionItem
                 label={uiText("none")}
                 checked={!chosenConversation()}
-                onSelect={() => conversation.set("")}
+                onSelect={() => {
+                  conversation.set("");
+                }}
               />
               <Each of={groups()} key={(entry) => entry.id}>
                 {(entry) => (
                   <ActionItem
                     label={entry().name}
                     checked={chosenConversation() === entry().id}
-                    onSelect={() => selectConversation(entry().id)}
+                    onSelect={() => {
+                      selectConversation(entry().id);
+                    }}
                   />
                 )}
               </Each>
@@ -608,13 +685,13 @@ export function NewTask(props: {
                   <ActionItem
                     label={`#${task().number} ${task().title}`}
                     checked={waitsFor().includes(task().id)}
-                    onSelect={() =>
+                    onSelect={() => {
                       waitsFor.update((ids) =>
                         ids.includes(task().id)
                           ? ids.filter((id) => id !== task().id)
                           : [...ids, task().id],
-                      )
-                    }
+                      );
+                    }}
                   />
                 )}
               </Each>
@@ -632,14 +709,18 @@ export function NewTask(props: {
               <ActionItem
                 label={uiText("none")}
                 checked={!parent()}
-                onSelect={() => parent.set("")}
+                onSelect={() => {
+                  parent.set("");
+                }}
               />
               <Each of={tasks()} key={(task) => task.id}>
                 {(task) => (
                   <ActionItem
                     label={`#${task().number} ${task().title}`}
                     checked={parent() === task().id}
-                    onSelect={() => parent.set(task().id)}
+                    onSelect={() => {
+                      parent.set(task().id);
+                    }}
                   />
                 )}
               </Each>
@@ -670,7 +751,10 @@ export function NewTask(props: {
 }
 
 /** A property: its name, then the box that opens its menu on the value. */
-function NewTaskRow(props: { label: string; children: JSX.Element }) {
+function NewTaskRow(props: {
+  label: string;
+  children: JSX.Element;
+}): JSX.Element {
   return (
     <View
       style={{ ...row, alignItems: "center", gap: space[12], width: "100%" }}

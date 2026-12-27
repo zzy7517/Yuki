@@ -1,4 +1,11 @@
-import { computed, signal, View } from "nsh";
+import {
+  computed,
+  signal,
+  View,
+  type Accessor,
+  type Signal,
+  type JSX,
+} from "nsh";
 import { row } from "./theme";
 import { control, space } from "./tokens";
 import { uiText } from "../i18n";
@@ -14,24 +21,26 @@ export function createDataTable<T>(options: {
   fields: (item: T) => readonly string[];
   compare: (a: T, b: T) => number;
   sortByDefault?: boolean;
-}) {
+}): { rows: Accessor<T[]>; order: Signal<Order>; cycleOrder: () => void } {
   const order = signal<Order>("source");
   const rows = computed(() => {
     const words = options
       .query()
       .trim()
       .toLowerCase()
-      .split(/\s+/)
+      .split(/\s+/u)
       .filter(Boolean);
     const found = options.source().filter((item) => {
-      if (!words.length) return true;
+      if (!words.length) {
+        return true;
+      }
       const fields = options.fields(item).map((value) => value.toLowerCase());
       return words.every((word) =>
         fields.some((field) => field.includes(word)),
       );
     });
     const direction = order();
-    if (direction !== "source" || options.sortByDefault) {
+    if (direction !== "source" || options.sortByDefault === true) {
       found.sort(
         (a, b) => (direction === "desc" ? -1 : 1) * options.compare(a, b),
       );
@@ -41,10 +50,11 @@ export function createDataTable<T>(options: {
   return {
     rows,
     order,
-    cycleOrder: () =>
+    cycleOrder: () => {
       order.set(
         order() === "source" ? "asc" : order() === "asc" ? "desc" : "source",
-      ),
+      );
+    },
   };
 }
 
@@ -55,8 +65,8 @@ export function DataTableToolbar(props: {
   clear?: () => void;
   order?: Order;
   onSort?: () => void;
-}) {
-  const label = () =>
+}): JSX.Element {
+  const label = (): string =>
     uiText(
       props.order === "asc"
         ? "tableAscending"

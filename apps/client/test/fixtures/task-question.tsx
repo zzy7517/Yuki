@@ -204,7 +204,7 @@ function Fixture() {
     }
     return [];
   };
-  const seed = (status: InteractionView["status"]) =>
+  const seed = (status: InteractionView["status"]) => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -270,13 +270,16 @@ function Fixture() {
         },
       },
     }));
+  };
   seed(readOnly ? "answered" : "pending");
   async function call(
     target: string,
     op: string,
     input?: unknown,
   ): Promise<unknown> {
-    if (target === "conversations" && op === "commands") sent.set("commands");
+    if (target === "conversations" && op === "commands") {
+      sent.set("commands");
+    }
     if (
       (target === "inbox" && op === "answer") ||
       (target === "conversations" && op === "answerAsk")

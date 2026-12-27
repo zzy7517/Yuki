@@ -8,25 +8,27 @@ interface ShownSelection {
   read: () => string;
 }
 
-const current = signal<ShownSelection | undefined>(undefined);
+const current = signal<ShownSelection | undefined>();
 let made = 0;
 let unbindCopy: (() => void) | undefined;
 
 /** A number for a selection made now, larger than every earlier one's. */
-export const selectionMade = () => ++made;
+export const selectionMade = (): number => ++made;
 
 /** On macOS a focused RichEditor receives ⌘C even after text is selected elsewhere.
  * Its copy handler compares selection order to choose which text to copy (#385). */
-export const shownSelection = () => current();
+export const shownSelection = (): ShownSelection | undefined => current();
 
-function syncCopyBinding() {
+function syncCopyBinding(): void {
   if (current()) {
     if (!unbindCopy) {
       unbindCopy = keymap.bind(
         "mod+c",
         () => {
           const shown = current();
-          if (shown) void Clipboard.writeText(shown.read()).catch(() => {});
+          if (shown) {
+            void Clipboard.writeText(shown.read()).catch(() => {});
+          }
         },
         { passThrough: true },
       );
@@ -41,7 +43,11 @@ function syncCopyBinding() {
 }
 
 /** Called by a shown text when its selection changes; `text` empty means it has none now. */
-export function selectShown(owner: object, text: string, read: () => string) {
+export function selectShown(
+  owner: object,
+  text: string,
+  read: () => string,
+): void {
   if (text) {
     current.set({ owner, made: selectionMade(), read });
     syncCopyBinding();
@@ -51,8 +57,10 @@ export function selectShown(owner: object, text: string, read: () => string) {
 }
 
 /** The shown text `owner` has no selection any more (it changed or it is gone). */
-function forgetShown(owner: object) {
-  if (current()?.owner !== owner) return;
+function forgetShown(owner: object): void {
+  if (current()?.owner !== owner) {
+    return;
+  }
   current.set(undefined);
   syncCopyBinding();
 }
@@ -66,6 +74,8 @@ function forgetShown(owner: object) {
  * platform as well (whose copy this one replaces once it is written). Its selection is forgotten
  * when the text goes.
  */
-export function takeShownCopies(owner: object) {
-  cleanup(() => forgetShown(owner));
+export function takeShownCopies(owner: object): void {
+  cleanup(() => {
+    forgetShown(owner);
+  });
 }

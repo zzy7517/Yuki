@@ -3,21 +3,24 @@ import {
   type BoardTaskStatus,
   type BoardTaskView,
 } from "@yuki/client-contracts";
-import type { Signal } from "nsh";
-import type { Layout } from "../../components";
-import { computed, View } from "nsh";
+import { type Signal, computed, View, type JSX } from "nsh";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
 import {
+  Disclosure,
+  type Layout,
   colors,
   focusRing,
   grow,
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { control, icon, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { Disclosure } from "../../ui";
+  control,
+  icon,
+  space,
+  weight,
+} from "../../ui";
 import { TaskTableRow } from "./list";
 import { TaskPinMark } from "./priority-badge";
 import { progressColor, statusName, TaskGlyph } from "./status";
@@ -48,11 +51,11 @@ export function TaskWorkspaceList(props: {
   expanded: string[];
   onFoldStatus: (status: string) => void;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const tablet = () => props.layout === "tablet";
-  const column = (status: BoardTaskStatus) =>
+  const tablet = (): boolean => props.layout === "tablet";
+  const column = (status: BoardTaskStatus): BoardTaskView[] =>
     props.items
       .filter((task) => task.status === status)
       .sort(compareTaskPinned);
@@ -70,23 +73,30 @@ export function TaskWorkspaceList(props: {
     const shown = new Set(props.items.map((task) => task.id));
     const children = new Map<string, BoardTaskView[]>();
     for (const task of props.items) {
-      if (task.parentId === null || task.parentId === undefined) continue;
-      if (!shown.has(task.parentId)) continue;
+      if (task.parentId === null || task.parentId === undefined) {
+        continue;
+      }
+      if (!shown.has(task.parentId)) {
+        continue;
+      }
       const entries = children.get(task.parentId) ?? [];
       entries.push(task);
       children.set(task.parentId, entries);
     }
-    for (const list of children.values())
+    for (const list of children.values()) {
       list.sort((a, b) => a.number - b.number);
+    }
     /** A task with no parent on the page: the top of a tree of its own. */
-    const atTop = (task: BoardTaskView) =>
+    const atTop = (task: BoardTaskView): boolean =>
       task.parentId === null ||
       task.parentId === undefined ||
       !shown.has(task.parentId);
     /** Every task under one parent, nearest first, each with how far under it sits. */
-    const under = (parent: BoardTaskView) => {
+    const under = (
+      parent: BoardTaskView,
+    ): { task: BoardTaskView; depth: number }[] => {
       const found: { task: BoardTaskView; depth: number }[] = [];
-      const walk = (id: string, depth: number) => {
+      const walk = (id: string, depth: number): void => {
         for (const child of children.get(id) ?? []) {
           found.push({ task: child, depth });
           walk(child.id, depth + 1);
@@ -97,7 +107,10 @@ export function TaskWorkspaceList(props: {
     };
     const roots = props.items.filter(
       (task) =>
-        (!!task.subtasks?.total || children.has(task.id)) && atTop(task),
+        ((task.subtasks?.total !== undefined &&
+          Boolean(task.subtasks?.total)) ||
+          children.has(task.id)) &&
+        atTop(task),
     );
     const groups = roots
       .map((parent) => {
@@ -131,20 +144,20 @@ export function TaskWorkspaceList(props: {
         <If when={props.groupByParent}>
           <Each of={byParent().groups} key={(group) => group.parent.id}>
             {(group) => {
-              const isFolded = () =>
+              const isFolded = (): boolean =>
                 props.foldedParents().includes(group().parent.id);
               return (
                 <View>
                   <Disclosure.Root
                     open={() => !isFolded()}
                     animated
-                    onOpenChange={(next) =>
+                    onOpenChange={(next) => {
                       props.foldedParents.update((ids) =>
                         next
                           ? ids.filter((id) => id !== group().parent.id)
                           : [...ids, group().parent.id],
-                      )
-                    }
+                      );
+                    }}
                   >
                     {/* The group's head folds its subtasks: a disclosure, arrow first; the
                         title still opens the parent task. */}
@@ -161,7 +174,9 @@ export function TaskWorkspaceList(props: {
                       <View
                         role="link"
                         accessibilityLabel={group().parent.title}
-                        onPress={() => props.onOpen(group().parent.id)}
+                        onPress={() => {
+                          props.onOpen(group().parent.id);
+                        }}
                         focusVisibleStyle={focusRing(c())}
                         style={{
                           ...row,
@@ -254,7 +269,9 @@ export function TaskWorkspaceList(props: {
                             layout={props.layout}
                             depth={one().depth}
                             item={one().task}
-                            onOpen={() => props.onOpen(one().task.id)}
+                            onOpen={() => {
+                              props.onOpen(one().task.id);
+                            }}
                           />
                         )}
                       </Each>
@@ -289,7 +306,9 @@ export function TaskWorkspaceList(props: {
                   <TaskTableRow
                     layout={props.layout}
                     item={task()}
-                    onOpen={() => props.onOpen(task().id)}
+                    onOpen={() => {
+                      props.onOpen(task().id);
+                    }}
                   />
                 )}
               </Each>
@@ -301,7 +320,9 @@ export function TaskWorkspaceList(props: {
             {(status) => (
               <Disclosure.Root
                 open={() => !props.expanded.includes(status())}
-                onOpenChange={() => props.onFoldStatus(status())}
+                onOpenChange={() => {
+                  props.onFoldStatus(status());
+                }}
               >
                 <Disclosure.Trigger
                   label={`${statusName(status())} ${column(status()).length}`}
@@ -313,7 +334,9 @@ export function TaskWorkspaceList(props: {
                       <TaskTableRow
                         layout={props.layout}
                         item={task()}
-                        onOpen={() => props.onOpen(task().id)}
+                        onOpen={() => {
+                          props.onOpen(task().id);
+                        }}
                       />
                     )}
                   </Each>

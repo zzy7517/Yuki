@@ -1,15 +1,20 @@
-import { safeAreaInsets, View } from "nsh";
-import { colors, grow, Label, row } from "../../components";
-import { space } from "../../components/tokens";
+import { colors, grow, Label, row, space } from "../../ui";
+import { safeAreaInsets, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 
-export function PhoneHostSetup(props: { noModel: boolean; hostName?: string }) {
+export function PhoneHostSetup(props: {
+  noModel: boolean;
+  hostName?: string;
+}): JSX.Element {
   const c = colors();
   const insets = safeAreaInsets();
-  const hostname = () => {
-    if (!props.hostName) return "This host";
+  const hostname = (): string => {
+    if (props.hostName === undefined || props.hostName === "") {
+      return "This host";
+    }
     const name = new URL(props.hostName).hostname;
-    return /^\d+\./.test(name) ? name : name.split(".")[0];
+    return /^\d+\./u.test(name) ? name : name.split(".")[0];
   };
   return (
     <View style={grow}>
@@ -66,7 +71,7 @@ function SetupStep(props: {
   title: string;
   detail: string;
   waiting?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -82,13 +87,15 @@ function SetupStep(props: {
     >
       <Label
         variant="small"
-        tone={props.waiting ? "faint" : "ink"}
+        tone={props.waiting === true ? "faint" : "ink"}
         style={{ width: space[16] }}
       >
         {props.number}
       </Label>
       <View style={{ ...grow, gap: space[4] }}>
-        <Label tone={props.waiting ? "muted" : "ink"}>{props.title}</Label>
+        <Label tone={props.waiting === true ? "muted" : "ink"}>
+          {props.title}
+        </Label>
         <Label variant="small" tone="muted">
           {props.detail}
         </Label>

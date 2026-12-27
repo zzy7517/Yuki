@@ -10,7 +10,15 @@ import type {
   MemorySettings,
 } from "@yuki/client-contracts";
 import { type JSX, openUrl, signal, View } from "nsh";
+
+import { uiText } from "../../i18n";
+import { machineOfAgent } from "../../services/agent-machine";
+import { useHost } from "../../services/host";
+import { runtimeName } from "../../services/machine-refusal";
 import {
+  SettingGroup,
+  SettingRow,
+  settingTriggerStyle,
   ActionItem,
   ActionMenu,
   Button,
@@ -20,15 +28,10 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { StatusDot } from "../../components/status-dot";
-import { ToggleSwitch } from "../../ui/selection-controls";
-import { space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { machineOfAgent } from "../../services/agent-machine";
-import { useHost } from "../../services/host";
-import { runtimeName } from "../../services/machine-refusal";
-import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
+  StatusDot,
+  ToggleSwitch,
+  space,
+} from "../../ui";
 import { SettingsPageContainer } from "./layout";
 
 const LONG_TERM_PROVIDERS: readonly MemoryProvider[] = ["mastra", "everos"];
@@ -154,7 +157,9 @@ export function MemoryPage(props: {
       : "";
   };
   const logIndexHint = (): string => {
-    if (!logIndexEnabled()) return uiText("memoryLogIndexPausedHint");
+    if (!logIndexEnabled()) {
+      return uiText("memoryLogIndexPausedHint");
+    }
     return uiText(
       logIndexStatus() === "failed"
         ? "memoryLogIndexFailedHint"
@@ -420,7 +425,7 @@ export function MemoryPage(props: {
                     id={id()}
                     scope="personal"
                     source="long_term"
-                    phone={!!props.phone}
+                    phone={props.phone === true}
                   />
                 </View>
               )}

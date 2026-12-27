@@ -1,5 +1,6 @@
+import { Compact, Label, Modal } from "../../src/ui";
 import { mount, Storage, View } from "nsh";
-import { Compact, Label, Markdown, Modal } from "../../src/components";
+import { Markdown } from "../../src/components";
 
 // One part of the app (storage `region`): "compact" as a side panel declares it, "regular" as the
 // main area is, or "off" (a `Compact when={false}`, a list that is the page on a phone). Inside
@@ -34,7 +35,9 @@ function Part(props: { dialog: boolean }) {
 }
 
 function Fixture(props: { region: string; dialog: boolean }) {
-  if (props.region === "regular") return <Part dialog={props.dialog} />;
+  if (props.region === "regular") {
+    return <Part dialog={props.dialog} />;
+  }
   return (
     <Compact when={props.region === "compact"}>
       <Part dialog={props.dialog} />

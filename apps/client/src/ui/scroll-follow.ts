@@ -1,11 +1,10 @@
-import type { ScrollRef, WheelEvent } from "nsh";
-import { platform, reduceMotion } from "nsh";
+import { type ScrollRef, type WheelEvent, platform, reduceMotion } from "nsh";
 
 // Browsers already smooth wheel input. Only native Windows needs our glide.
 export const onWindows = platform.os === "windows";
 
 /** New messages glide, unless the user asked for less motion. */
-export function animateFollow(reduceMotion: boolean) {
+export function animateFollow(reduceMotion: boolean): boolean {
   return !reduceMotion;
 }
 
@@ -20,7 +19,7 @@ const wheelGlide = 250;
 export function wheelDistance(event: {
   delta: { y: number };
   deltaMode: "points" | "lines";
-}) {
+}): number {
   return event.deltaMode === "lines"
     ? event.delta.y * wheelLine
     : event.delta.y;
@@ -33,7 +32,7 @@ export function wheelDistance(event: {
 export function wheelIsNotch(event: {
   delta: { y: number };
   deltaMode: "points" | "lines";
-}) {
+}): boolean {
   return (
     event.deltaMode === "lines" ||
     (event.delta.y !== 0 && event.delta.y % wheelNotch === 0)
@@ -49,7 +48,7 @@ export function wheelTarget(state: {
   last: number;
   now: number;
   distance: number;
-}) {
+}): number {
   const from =
     state.aim !== undefined && state.now - state.last < wheelGlide
       ? state.aim
@@ -69,20 +68,22 @@ interface ScrollEvent {
  * view and needs a scroll event throttle. */
 export function wheelScroll(
   scrollTo: (offset: number, animated: boolean) => void,
-) {
+): { onScroll(event: ScrollEvent): void; onWheel(event: WheelEvent): void } {
   // No scroll event yet: the end is not known, and the area clamps to it.
   let scrolled = { offset: 0, max: Number.POSITIVE_INFINITY };
   let wheel: { aim?: number; last: number } = { last: 0 };
   return {
-    onScroll(event: ScrollEvent) {
+    onScroll(event: ScrollEvent): void {
       scrolled = {
         offset: event.offset.y,
         max: event.contentSize.height - event.size.height,
       };
     },
-    onWheel(event: WheelEvent) {
+    onWheel(event: WheelEvent): void {
       // The area scrolls along its own axis only.
-      if (Math.abs(event.delta.x) > Math.abs(event.delta.y)) return;
+      if (Math.abs(event.delta.x) > Math.abs(event.delta.y)) {
+        return;
+      }
       const now = Date.now();
       const target = wheelTarget({
         ...scrolled,
@@ -102,7 +103,9 @@ export function wheelScroll(
  * system already scrolls smoothly. `SmoothScroll` is their one user: the
  * wheel handler must sit on a view inside the `Scroll`, not on it. */
 export function glideScroll() {
-  if (!onWindows) return {};
+  if (!onWindows) {
+    return {};
+  }
   let scroll: ScrollRef | undefined;
   const glide = wheelScroll((offset, animated) =>
     scroll?.scrollTo({ y: offset, animated }),

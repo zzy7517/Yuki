@@ -2,14 +2,24 @@
  * Shared artifact list row rendered by both `ArtifactListPanel` and `ArtifactsPage`.
  */
 import type { ArtifactSummary } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../../components";
+import { type JSX, View } from "nsh";
+
 import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { border, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
-import { Badge } from "../../ui";
+import {
+  Badge,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  hoverFade,
+  border,
+  icon,
+  space,
+  weight,
+} from "../../ui";
 
 const defaultRowMinHeight = space[48];
 
@@ -23,7 +33,7 @@ export function ArtifactRow(props: {
   showPinnedBadge?: boolean;
   trailing?: JSX.Element;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

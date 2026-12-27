@@ -1,11 +1,18 @@
+import {
+  colors,
+  Label,
+  textFaces,
+  densityDefaults,
+  radius,
+  space,
+  weight,
+} from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
-import { computed, effect, keymap, signal, View } from "nsh";
+import { computed, effect, keymap, signal, View, type JSX } from "nsh";
 import { defineExtension, RichEditorPlugin, setMeta } from "nsh/base";
-import { colors, Label, textFaces } from "../../components";
-import type { EditorHandle } from "../../components/editor/editor";
-import type { TextPlugin } from "../../components/editor/plugin";
-import { densityDefaults } from "../../components/theme";
-import { radius, space, weight } from "../../components/tokens";
+
+import type { TextPlugin, EditorHandle } from "../../components/editor/plugin";
+
 import type { useHost } from "../../services/host";
 import { shortcuts } from "../../ui/behaviors";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
@@ -15,7 +22,8 @@ function empty(editor: EditorHandle): boolean {
   return (
     blocks?.length === 1 &&
     blocks[0]?.type === "paragraph" &&
-    !blocks[0].content?.length
+    (blocks[0].content?.length === undefined ||
+      !Boolean(blocks[0].content?.length))
   );
 }
 
@@ -31,16 +39,19 @@ export function replySuggestion(
     () => {
       const editor = handle();
       if (
-        !editor?.focused() ||
+        editor?.focused() !== true ||
         !host.can("conversations.suggestReply") ||
         host.section("conversations", "replySuggestions") !== true ||
         host.status() !== "open" ||
         editor.composing() ||
         overlayShowing()
-      )
+      ) {
         return;
+      }
       editor.revision();
-      if (!empty(editor)) return;
+      if (!empty(editor)) {
+        return;
+      }
       const reply = latest();
       if (
         !reply ||
@@ -49,8 +60,9 @@ export function replySuggestion(
         reply.status !== "done" ||
         !reply.text ||
         dismissed() === reply.id
-      )
+      ) {
         return;
+      }
       return {
         conversationId: reply.conversationId,
         messageId: reply.id,
@@ -71,12 +83,14 @@ export function replySuggestion(
       const reply = candidate();
       if (
         !editor ||
-        !value ||
+        value === undefined ||
+        value === "" ||
         !reply ||
         editor.session.composing ||
         !empty(editor)
-      )
+      ) {
         return false;
+      }
       dismissed.set(reply.messageId);
       if (key === shortcuts.acceptSuggestion) {
         editor.session.run(setMeta("closeHistory$", true));
@@ -102,24 +116,28 @@ export function replySuggestion(
         effect(() => {
           const request = candidate();
           text.set(undefined);
-          if (!request) return;
+          if (!request) {
+            return;
+          }
           // Skip transient empty states when switching tabs or starting to type.
           let active = true;
           const timer = setTimeout(() => {
             void host
               .call("conversations", "suggestReply", request)
               .then((result) => {
-                if (active && result.text) text.set(result.text);
+                if (active && result.text !== null && result.text !== "") {
+                  text.set(result.text);
+                }
               })
               .catch(() => {});
           }, 250);
-          return () => {
+          return (): void => {
             clearTimeout(timer);
             active = false;
           };
         });
         effect(() => {
-          keys.capturing = !!text();
+          keys.capturing = (text() ?? "") !== "";
         });
       },
     },
@@ -129,7 +147,7 @@ export function replySuggestion(
 export function ReplySuggestion(props: {
   text: string;
   onHeight: (value: number) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   const density = densityDefaults();
@@ -137,7 +155,9 @@ export function ReplySuggestion(props: {
     <View
       testID="reply-suggestion"
       role="status"
-      onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
+      onLayout={({ bounds }) => {
+        props.onHeight(bounds.size.height);
+      }}
       style={{
         position: "absolute",
         top: 0,

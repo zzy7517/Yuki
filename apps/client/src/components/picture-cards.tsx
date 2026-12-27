@@ -1,12 +1,9 @@
-import type { ViewedPicture } from "./picture-viewer";
-import { effect, Image, signal, View } from "nsh";
+import { Label, colors, focusRing, row, space } from "../ui";
+import { type ViewedPicture, picturePreview } from "./picture-viewer";
+import { effect, Image, signal, View, type JSX } from "nsh";
 import { uiText } from "../i18n";
 import { Chip } from "./editor/chip";
 import { SkeletonBar } from "./loading-skeleton";
-import { picturePreview } from "./picture-viewer";
-import { Label } from "../ui/text";
-import { colors, focusRing, row } from "./theme";
-import { space } from "./tokens";
 
 // Pictures in shown text (a message, a reply, a step's screenshots), as Settings › Appearance ›
 // Images in messages says: compact, a chip with the picture's name under the text, its thumbnail
@@ -30,7 +27,7 @@ const CARD_WIDTH = 180;
 const CARD_PICTURE = 96;
 const CARD_GAP = 8;
 
-const openLabel = (picture: ShownPicture) =>
+const openLabel = (picture: ShownPicture): string =>
   uiText("openPictureNamed", { name: picture.caption });
 
 /** Compact: the picture's name in its place; resting on it shows it, a press opens it. */
@@ -40,8 +37,10 @@ export function PictureChip(props: {
   /** What screen readers say (default: "View picture <caption>"). */
   label?: string;
   onOpen: () => void;
-}) {
-  effect(() => props.picture.load());
+}): JSX.Element {
+  effect(() => {
+    props.picture.load();
+  });
   return (
     <Chip
       label={props.picture.name}
@@ -63,27 +62,33 @@ export function PictureChip(props: {
 export function PictureCards(props: {
   pictures: readonly ShownPicture[];
   onOpen: (key: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const room = signal(0);
-  const width = () =>
+  const width = (): number =>
     room() && room() < CARD_WIDTH * 2 + CARD_GAP
       ? Math.max(96, Math.floor((room() - CARD_GAP) / 2))
       : CARD_WIDTH;
   return (
     <View
-      onLayout={({ bounds }) => room.set(bounds.size.width)}
+      onLayout={({ bounds }) => {
+        room.set(bounds.size.width);
+      }}
       style={{ ...row, flexWrap: "wrap", gap: CARD_GAP, paddingTop: space[8] }}
     >
       <Each of={props.pictures} key={(picture) => picture.key}>
         {(picture) => {
-          effect(() => picture().load());
+          effect(() => {
+            picture().load();
+          });
           return (
             <View
               role="button"
               testID="picture-card"
               accessibilityLabel={openLabel(picture())}
-              onPress={() => props.onOpen(picture().key)}
+              onPress={() => {
+                props.onOpen(picture().key);
+              }}
               focusVisibleStyle={focusRing(c())}
               hoverStyle={{ borderColor: c().strong }}
               style={{

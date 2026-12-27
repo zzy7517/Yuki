@@ -1,6 +1,8 @@
+import { border, control, icon, sizes, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { paneLimits } from "../src/app/pane-width";
-import { border, control, icon, sizes, space } from "../src/components/tokens";
+
 import { PRODUCT } from "../src/product";
 
 /** The wordmark the sidebar draws (`src/product.ts`): the name as it is written, alone. */
@@ -19,7 +21,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   await app.waitFor(`text:${WORDMARK}`);
   await app.waitFor("text:Design review");
 
-  const sidebar = app.layout("id:desktop-sidebar")!;
+  const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
   expect(sidebar).not.toBeNull();
   expect(sidebar.width).toBe(sizes.sidebar);
 
@@ -27,19 +29,21 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   const rightGuide = innerRight - space[16];
   const leftGuide = sidebar.x + space[16];
 
-  const name = app.layout(`text:${WORDMARK}`)!;
+  const name = expectPresent(app.layout(`text:${WORDMARK}`));
   expect(app.shows("id:sidebar-mark")).toBe(false);
   expect(app.shows("text:SETSUNA")).toBe(false);
 
-  const collapseIcon = app.layout("id:sidebar-collapse-icon")!;
-  const freeChatsButton = app.layout("id:free-chats-trigger")!;
+  const collapseIcon = expectPresent(app.layout("id:sidebar-collapse-icon"));
+  const freeChatsButton = expectPresent(app.layout("id:free-chats-trigger"));
   expect(app.shows("label:Captain")).toBe(false);
   expect(app.shows("label:Tasks >> text:1")).toBe(false);
   expect(app.shows("id:desktop-sidebar >> text:Free chats")).toBe(false);
-  const paletteIcon = app.layout("id:sidebar-palette-icon")!;
-  const newTopicIcon = app.layout("id:sidebar-new-topic-project")!;
-  const groupTimeNow = app.layout("text:now")!;
-  const groupTimeMinutes = app.layout("text:29m")!;
+  const paletteIcon = expectPresent(app.layout("id:sidebar-palette-icon"));
+  const newTopicIcon = expectPresent(
+    app.layout("id:sidebar-new-topic-project"),
+  );
+  const groupTimeNow = expectPresent(app.layout("text:now"));
+  const groupTimeMinutes = expectPresent(app.layout("text:29m"));
 
   const trailingBoxes = [
     collapseIcon,
@@ -62,8 +66,8 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   );
 
   // Full hit targets stay intact and clear of the sidebar border / PaneHandle grip.
-  const collapseButton = app.layout("label:Collapse sidebar")!;
-  const newTopicButton = app.layout("label:New topic in eta")!;
+  const collapseButton = expectPresent(app.layout("label:Collapse sidebar"));
+  const newTopicButton = expectPresent(app.layout("label:New topic in eta"));
   expect(collapseButton.width).toBe(control.md);
   expect(collapseButton.height).toBe(control.md);
   expect(freeChatsButton.width).toBe(control.md);
@@ -77,7 +81,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   // The name and compact navigation icons start on the same guide; Settings lives in the window bottom bar.
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
-  const inboxIcon = app.layout("id:sidebar-nav-icon-pending")!;
+  const inboxIcon = expectPresent(app.layout("id:sidebar-nav-icon-pending"));
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
@@ -90,7 +94,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   for (const box of [
     name,
-    app.layout("id:sidebar-nav-icon-projects")!,
+    expectPresent(app.layout("id:sidebar-nav-icon-projects")),
     inboxIcon,
   ]) {
     expect(box).not.toBeNull();
@@ -102,8 +106,8 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   await app.press("label:Collapse sidebar");
   await app.waitFor("label:Expand sidebar");
   expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
-  const collapsedSidebar = app.layout("id:desktop-sidebar")!;
-  const expandButton = app.layout("label:Expand sidebar")!;
+  const collapsedSidebar = expectPresent(app.layout("id:desktop-sidebar"));
+  const expandButton = expectPresent(app.layout("label:Expand sidebar"));
   expect(collapsedSidebar.width).toBe(sizes.rail);
   const railCenter =
     collapsedSidebar.x + (collapsedSidebar.width - border.hair) / 2;
@@ -114,7 +118,10 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   await app.press("label:Expand sidebar");
   await app.waitFor("id:sidebar-collapse-icon");
   expect(
-    Math.abs(rightEdge(app.layout("id:sidebar-collapse-icon")!) - rightGuide),
+    Math.abs(
+      rightEdge(expectPresent(app.layout("id:sidebar-collapse-icon"))) -
+        rightGuide,
+    ),
   ).toBeLessThanOrEqual(1);
 });
 
@@ -127,16 +134,16 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   await app.waitFor(`text:${WORDMARK}`);
   await app.waitFor("text:Design review");
 
-  const sidebar = app.layout("id:desktop-sidebar")!;
+  const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
   const rightGuide = sidebar.x + sidebar.width - border.hair - space[16];
   const leftGuide = sidebar.x + space[16];
 
   const trailingBoxes = [
-    app.layout("id:sidebar-collapse-icon")!,
-    app.layout("id:sidebar-palette-icon")!,
-    app.layout("id:sidebar-new-topic-project")!,
-    app.layout("text:刚刚")!,
-    app.layout("text:29 分钟")!,
+    expectPresent(app.layout("id:sidebar-collapse-icon")),
+    expectPresent(app.layout("id:sidebar-palette-icon")),
+    expectPresent(app.layout("id:sidebar-new-topic-project")),
+    expectPresent(app.layout("text:刚刚")),
+    expectPresent(app.layout("text:29 分钟")),
   ];
 
   for (const box of trailingBoxes) {
@@ -149,9 +156,9 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   expect(app.shows("id:sidebar-nav-icon-settings")).toBe(false);
   expect(app.shows("id:desktop-sidebar >> label:设置")).toBe(false);
   for (const box of [
-    app.layout(`text:${WORDMARK}`)!,
-    app.layout("id:sidebar-nav-icon-projects")!,
-    app.layout("id:sidebar-nav-icon-pending")!,
+    expectPresent(app.layout(`text:${WORDMARK}`)),
+    expectPresent(app.layout("id:sidebar-nav-icon-projects")),
+    expectPresent(app.layout("id:sidebar-nav-icon-pending")),
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
@@ -170,24 +177,29 @@ test("sidebar mode switch and inbox action align with row edges and content", as
     });
     await app.waitFor("label:经典");
     const check = (width: number) => {
-      const sidebar = app.layout("id:desktop-sidebar")!;
+      const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
       expect(sidebar.width).toBe(width);
-      const header = app.layout("id:chat-list-head")!;
-      const classic = app.layout("label:经典")!;
-      const tasks = app.layout("id:chat-list-head >> label:任务")!;
-      const search = app.layout("label:搜索和命令")!;
-      const more = app.layout("label:再显示 1 条")!;
-      const preview = app.layout(
-        "id:sidebar-inbox-section >> label:#480 Row 1",
-      )!;
+      const header = expectPresent(app.layout("id:chat-list-head"));
+      const classic = expectPresent(app.layout("label:经典"));
+      const tasks = expectPresent(
+        app.layout("id:chat-list-head >> label:任务"),
+      );
+      const search = expectPresent(app.layout("label:搜索和命令"));
+      const more = expectPresent(app.layout("label:再显示 1 条"));
+      const preview = expectPresent(
+        app.layout("id:sidebar-inbox-section >> label:#480 Row 1"),
+      );
       const left = sidebar.x + space[16];
       expect(preview.x).toBe(sidebar.x + space[8]);
       expect(classic.x).toBe(preview.x);
       expect(more.x).toBe(preview.x);
-      expect(app.layout("text:经典")!.x).toBe(left);
-      expect(app.layout("text:再显示 1 条")!.x).toBe(left);
-      for (const page of ["projects", "artifacts", "schedules", "pending"])
-        expect(app.layout(`id:sidebar-nav-icon-${page}`)!.x).toBe(left);
+      expect(expectPresent(app.layout("text:经典")).x).toBe(left);
+      expect(expectPresent(app.layout("text:再显示 1 条")).x).toBe(left);
+      for (const page of ["projects", "artifacts", "schedules", "pending"]) {
+        expect(expectPresent(app.layout(`id:sidebar-nav-icon-${page}`)).x).toBe(
+          left,
+        );
+      }
       for (const button of [classic, tasks, search]) {
         expect(button.height).toBe(control.sm);
         expect(button.y + button.height / 2).toBe(header.y + header.height / 2);

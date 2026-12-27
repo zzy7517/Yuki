@@ -1,5 +1,6 @@
+import { Screen } from "../../src/ui";
 import { platform, mount, signal, Storage, Text, View, windowSize } from "nsh";
-import { Screen } from "../../src/components/theme";
+
 import { Connection } from "../../src/pages/connection";
 import {
   connectionMode,
@@ -35,9 +36,10 @@ function Fixture(props: FixtureOptions) {
         : "desktop";
   const connected = signal<HostAddress | null>(null);
   const retries = signal(0);
-  const failure = props.localError
-    ? localHostFailure(new LocalHostError("start", props.localError))
-    : undefined;
+  const failure =
+    props.localError !== undefined && props.localError !== ""
+      ? localHostFailure(new LocalHostError("start", props.localError))
+      : undefined;
 
   return (
     <Host.Provider value={host}>
@@ -58,8 +60,12 @@ function Fixture(props: FixtureOptions) {
               layout={layout()}
               resuming={retries() > 0}
               localFailure={retries() ? undefined : failure}
-              onRetryLocal={() => retries.update((count) => count + 1)}
-              onConnect={(address) => connected.set(address)}
+              onRetryLocal={() => {
+                retries.update((count) => count + 1);
+              }}
+              onConnect={(address) => {
+                connected.set(address);
+              }}
             />
           </If>
         </View>
@@ -75,7 +81,10 @@ void Promise.all([
   Storage.getItem("preFailed"),
   Storage.getItem("localError"),
 ]).then(([view, rawInitial, paused, preFailed, localError]) => {
-  const initial = rawInitial ? (JSON.parse(rawInitial) as HostAddress) : null;
+  const initial =
+    rawInitial !== null && rawInitial !== ""
+      ? (JSON.parse(rawInitial) as HostAddress)
+      : null;
   mount(() => (
     <Fixture
       view={view === "banner" ? "banner" : "connection"}

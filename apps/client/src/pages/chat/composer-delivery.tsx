@@ -1,6 +1,6 @@
-import { View } from "nsh";
-import { colors, focusRing, Label, row } from "../../components";
-import { opacity, space } from "../../components/tokens";
+import { colors, focusRing, Label, row, opacity, space } from "../../ui";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 
 /** What can be done with a message the host did not take. */
@@ -24,9 +24,9 @@ export function DeliveryLine(
     /** Where the line sits: under a bubble (end) or a queued block (start). */
     align?: "start" | "end";
   } & DeliveryActions,
-) {
+): JSX.Element {
   const c = colors();
-  const link = (label: string, press: () => void) => (
+  const link = (label: string, press: () => void): JSX.Element => (
     <View
       role="button"
       accessibilityLabel={label}

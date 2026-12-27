@@ -1,32 +1,21 @@
-import type { Point, ViewRef } from "nsh";
-import type { Layout } from "../components";
-import type { ChatListProps } from "./chat-list";
+import {
+  type Point,
+  type ViewRef,
+  signal,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
+import { PaneHandle } from "../components";
+import { type ChatListProps, ChatList } from "./chat-list";
 import type { Destination, Navigation } from "./routes";
-import { signal, View, windowSize } from "nsh";
+
 import { useFocusArea } from "../app/focus-areas";
 import { paneWidth } from "../app/pane-width";
-import {
-  ActionItem,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  PaneHandle,
-  row,
-  sizes,
-} from "../components";
+
 import { pickerTarget } from "../ui/element-picker";
 import { MenuFrame } from "../ui/menu-frame";
-import { hoverFade } from "../components/motion";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../components/tokens";
+
 import { uiText, useText } from "../i18n";
 import { CornerMark } from "../components/corner-mark";
 import { PRODUCT } from "../product";
@@ -37,14 +26,32 @@ import type { InboxItemView } from "@yuki/client-contracts";
 import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
 import { formatUnread, unreadCap } from "../services/unread";
-import { UnreadPill } from "../ui";
+import {
+  UnreadPill,
+  type Layout,
+  ActionItem,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  sizes,
+  hoverFade,
+  border,
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../ui";
 import {
   chromeBackdrop,
   chromeSurface,
   WindowChrome,
 } from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
-import { ChatList } from "./chat-list";
+
 import { FreeChatsControl } from "./free-chats";
 import { RailButton } from "./rail-controls";
 
@@ -91,29 +98,31 @@ export function NavItem(props: {
   /** Something waits behind this destination (an update to bring): a mark on the icon, named for a reader. */
   dot?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const text = useText();
   const picker = pickerTarget(
     "NavItem",
     "apps/client/src/navigation/sidebar.tsx",
   );
-  const wide = () => props.layout === "desktop";
-  const phone = () => props.layout === "phone";
+  const wide = (): boolean => props.layout === "desktop";
+  const phone = (): boolean => props.layout === "phone";
   /** How many are unread behind this destination, past the cap the way the badge writes it
    * (`99+`); the count's digits roll to a new one in place (`RollingNumber`). */
-  const counting = () => props.count ?? 0;
+  const counting = (): number => props.count ?? 0;
   return (
     <View
       {...picker}
       role="button"
       accessibilityLabel={
-        props.dot
+        props.dot === true
           ? `${text(props.item[1])}, ${uiText("updateAvailable")}`
           : text(props.item[1])
       }
       accessibilityState={{ selected: props.selected }}
-      onPress={() => props.onPress()}
+      onPress={() => {
+        props.onPress();
+      }}
       onContextMenu={props.onContextMenu}
       hoverStyle={{
         backgroundColor:
@@ -127,7 +136,7 @@ export function NavItem(props: {
       style={{
         ...(wide() ? row : { alignItems: "center", justifyContent: "center" }),
         height: wide()
-          ? props.compact
+          ? props.compact === true
             ? (props.compactHeight ?? space[32])
             : props.flush
               ? space[32]
@@ -160,7 +169,7 @@ export function NavItem(props: {
             name={props.item[2]}
             size={
               wide()
-                ? props.compact
+                ? props.compact === true
                   ? icon.sm
                   : icon.md
                 : phone()
@@ -180,7 +189,7 @@ export function NavItem(props: {
             name={props.item[2]}
             size={
               wide()
-                ? props.compact
+                ? props.compact === true
                   ? icon.sm
                   : icon.md
                 : phone()
@@ -197,7 +206,9 @@ export function NavItem(props: {
         </View>
       </If>
       <Label
-        variant={wide() ? (props.compact ? "small" : "body") : "caption"}
+        variant={
+          wide() ? (props.compact === true ? "small" : "body") : "caption"
+        }
         tone={props.selected ? "ink" : wide() ? "mutedInk" : "muted"}
         weight={
           props.selected
@@ -271,29 +282,31 @@ export function DesktopSidebar(
       /** Opens a conversation referenced by an inbox row (draft, schedule, or report). */
       onOpenInboxConversation?: (id: string) => void;
     },
-) {
+): JSX.Element {
   const text = useText();
   const c = colors();
   const host = useHost();
   const chrome = WindowChrome();
-  const sidebarWidth = () => paneWidth("sidebar");
-  const leader = () => host.can("conversations.ensureGlobalLeader");
+  const sidebarWidth = (): number => paneWidth("sidebar");
+  const leader = (): boolean => host.can("conversations.ensureGlobalLeader");
   // Keep the pinned chat near the upper third by varying the real controls,
   // never by leaving a blank spacer above it. The native title bar already
   // provides part of that height on macOS.
-  const extra = () => {
-    if (!leader()) return 0;
+  const extra = (): number => {
+    if (!leader()) {
+      return 0;
+    }
     const available = windowSize().height - chrome().topInset;
     return Math.max(
       -space[4],
       Math.min(space[12], Math.round((available - 768) / 32)),
     );
   };
-  const navigationHeight = () => space[32] + extra();
+  const navigationHeight = (): number => space[32] + extra();
   const features = useFeatures();
   // Desktop sidebar never renders Chat or Tasks nav rows: the chat list stands directly below,
   // and the full Tasks list lives in the command palette (phone and tablet keep their own entries).
-  const destinations = () =>
+  const destinations = (): Destination[] =>
     desktopSections.filter(
       ([page]) =>
         (page === "projects" && features.projects()) ||
@@ -301,10 +314,14 @@ export function DesktopSidebar(
         (page === "schedules" && features.schedules()) ||
         (page === "pending" && features.pending()),
     );
-  const locate = signal<{ id: string } | undefined>(undefined);
-  const selectedChat = () => {
-    if (props.selected) return props.selected;
-    if (!props.taskId || !inboxTrail()?.includes(props.taskId)) return "";
+  const locate = signal<{ id: string } | undefined>();
+  const selectedChat = (): string => {
+    if (props.selected) {
+      return props.selected;
+    }
+    if (!props.taskId || inboxTrail()?.includes(props.taskId) !== true) {
+      return "";
+    }
     return (
       host.tasks().find((task) => task.id === props.taskId)?.conversationId ??
       host
@@ -313,11 +330,11 @@ export function DesktopSidebar(
       ""
     );
   };
-  const navCount = (page: string) =>
+  const navCount = (page: string): number =>
     page === "pending"
       ? inboxOpenUnread(host.list<InboxItemView>("inbox", "items"))
       : 0;
-  const inboxMenu = signal<Point | undefined>(undefined);
+  const inboxMenu = signal<Point | undefined>();
   let focusToggle = false;
   let sidebarNode: ViewRef | undefined;
   const holdsFocus = signal(false);
@@ -328,12 +345,14 @@ export function DesktopSidebar(
     focus: () => sidebarNode?.focus(),
     focused: () => holdsFocus(),
   });
-  function toggleSidebar() {
+  function toggleSidebar(): void {
     focusToggle = true;
     props.onToggle();
   }
-  function attachToggle(node: ViewRef | null) {
-    if (!node || !focusToggle) return;
+  function attachToggle(node: ViewRef | null): void {
+    if (!node || !focusToggle) {
+      return;
+    }
     focusToggle = false;
     node.focus();
   }
@@ -347,8 +366,12 @@ export function DesktopSidebar(
       ref={(node) => {
         sidebarNode = node;
       }}
-      onFocusIn={() => holdsFocus.set(true)}
-      onFocusOut={() => holdsFocus.set(false)}
+      onFocusIn={() => {
+        holdsFocus.set(true);
+      }}
+      onFocusOut={() => {
+        holdsFocus.set(false);
+      }}
       style={{
         width: props.collapsed ? sizes.rail : sidebarWidth(),
         height: "100%",
@@ -456,7 +479,9 @@ export function DesktopSidebar(
                       compactHeight={navigationHeight()}
                       selected={props.page === item()[0]}
                       count={navCount(item()[0])}
-                      onPress={() => props.onNavigate(item()[0])}
+                      onPress={() => {
+                        props.onNavigate(item()[0]);
+                      }}
                     />
                   }
                 >
@@ -464,7 +489,9 @@ export function DesktopSidebar(
                     height={navigationHeight()}
                     selected={props.page === "pending"}
                     taskId={props.taskId}
-                    onLocate={(id) => locate.set({ id })}
+                    onLocate={(id) => {
+                      locate.set({ id });
+                    }}
                     onOpenTask={props.onOpenInboxTask}
                     onConversation={
                       props.onOpenInboxConversation ?? props.onConversation
@@ -479,10 +506,14 @@ export function DesktopSidebar(
                 icon={item()[2]}
                 selected={props.page === item()[0]}
                 count={navCount(item()[0])}
-                onPress={() => props.onNavigate(item()[0])}
+                onPress={() => {
+                  props.onNavigate(item()[0]);
+                }}
                 onContextMenu={
                   item()[0] === "pending"
-                    ? (event) => inboxMenu.set(event.position)
+                    ? (event): void => {
+                        inboxMenu.set(event.position);
+                      }
                     : undefined
                 }
               />
@@ -528,13 +559,17 @@ export function DesktopSidebar(
         {(at) => (
           <InboxReadMenu
             at={at()}
-            onClose={() => inboxMenu.set(undefined)}
+            onClose={() => {
+              inboxMenu.set(undefined);
+            }}
             onRead={async () => {
               const result = await host.action(() =>
                 host.call<{ ids: string[] }>("inbox", "markAllRead", {}),
               );
               const ids = result?.ids ?? [];
-              if (ids.length === 0) return;
+              if (ids.length === 0) {
+                return;
+              }
               showToast({
                 title: uiText("inboxReadToast"),
                 duration: undoMs,
@@ -562,7 +597,7 @@ export function InboxReadMenu(props: {
   at: Point;
   onClose: () => void;
   onRead: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -578,7 +613,9 @@ export function InboxReadMenu(props: {
         open
         offset={0}
         onOpenChange={(open) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
         popupStyle={{
           width: inboxMenuWidth,

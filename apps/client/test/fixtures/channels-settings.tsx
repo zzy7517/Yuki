@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { ChannelView, ConversationSummary } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { ChannelsSettings } from "../../src/pages/settings/channels/channels";
 import { createHost, Host } from "../../src/services/host";
 
@@ -82,9 +83,9 @@ function Fixture() {
         <Text>{`Calls: ${calls().join(" | ")}`}</Text>
         <Button
           label="Mark connected"
-          onPress={() =>
-            publish({ ...row(), status: "connected", droppedCount: 3 })
-          }
+          onPress={() => {
+            publish({ ...row(), status: "connected", droppedCount: 3 });
+          }}
         />
         <ChannelsSettings phone={windowSize().width < 600} onBack={() => {}} />
       </View>

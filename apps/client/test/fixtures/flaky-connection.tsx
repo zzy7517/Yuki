@@ -1,7 +1,9 @@
+import { Button } from "../../src/ui";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import type { ConversationSummary } from "@yuki/client-contracts";
-import type { WireSocketEvents } from "@yuki/client-contracts/wire";
+import type { WireSocketEvents } from "@yuki/client-transport";
 import { mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -36,6 +38,7 @@ function Fixture() {
   const host = createHost({
     openSocket: (_address, events) => {
       sockets.push(events);
+      events.open();
       attempts.set(sockets.length);
       return { send: () => {}, close: () => {} };
     },
@@ -44,6 +47,7 @@ function Fixture() {
     sockets.at(-1)?.message(
       JSON.stringify({
         type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
         ops: [],
         mounted: [],
         state: {

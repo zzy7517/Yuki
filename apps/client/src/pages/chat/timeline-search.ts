@@ -34,19 +34,25 @@ export function normalizeSearchQuery(raw: string): string {
  */
 export function findMatchRanges(text: string, rawQuery: string): MatchRange[] {
   const query = normalizeSearchQuery(rawQuery);
-  if (!query || !text) return [];
+  if (!query || !text) {
+    return [];
+  }
   const lower = text.normalize("NFKC").toLowerCase();
   // When NFKC changes code-unit length (rare ligatures), fall back to direct lower-case indexing
   // so highlight slices never go out of bounds against the original string.
   const haystack = lower.length === text.length ? lower : text.toLowerCase();
   const needle =
     lower.length === text.length ? query : rawQuery.trim().toLowerCase();
-  if (!needle) return [];
+  if (!needle) {
+    return [];
+  }
   const ranges: MatchRange[] = [];
   let cursor = 0;
   while (cursor <= haystack.length - needle.length) {
     const found = haystack.indexOf(needle, cursor);
-    if (found === -1) break;
+    if (found === -1) {
+      break;
+    }
     ranges.push({ start: found, end: found + needle.length });
     cursor = found + needle.length;
   }
@@ -68,15 +74,21 @@ export function searchableTextOfRow(
   },
 ): string[] {
   const parts: string[] = [];
-  if (row.text) parts.push(row.text);
+  if (row.text) {
+    parts.push(row.text);
+  }
   for (const list of [
     extras?.additions?.get(row.id),
     extras?.processInserts?.get(row.id),
     extras?.processProgress?.get(row.id),
   ]) {
-    if (!list) continue;
+    if (!list) {
+      continue;
+    }
     for (const child of list) {
-      if (child.text) parts.push(child.text);
+      if (child.text) {
+        parts.push(child.text);
+      }
     }
   }
   return parts;
@@ -93,7 +105,9 @@ export function searchTimelineRows(
   },
 ): TimelineSearchResult {
   const query = normalizeSearchQuery(rawQuery);
-  if (!query) return { query: "", hits: [] };
+  if (!query) {
+    return { query: "", hits: [] };
+  }
   const hits: TimelineSearchHit[] = [];
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex]!;
@@ -118,8 +132,12 @@ export function stepSearchIndex(
   total: number,
   delta: 1 | -1,
 ): number {
-  if (total <= 0) return -1;
-  if (current < 0 || current >= total) return delta > 0 ? 0 : total - 1;
+  if (total <= 0) {
+    return -1;
+  }
+  if (current < 0 || current >= total) {
+    return delta > 0 ? 0 : total - 1;
+  }
   return (current + delta + total) % total;
 }
 
@@ -133,14 +151,20 @@ export function preserveActiveHitIndex(
     | Pick<TimelineSearchHit, "messageId" | "occurrenceInRow">
     | undefined,
 ): number {
-  if (hits.length === 0) return -1;
-  if (!previous) return 0;
+  if (hits.length === 0) {
+    return -1;
+  }
+  if (!previous) {
+    return 0;
+  }
   const exact = hits.findIndex(
     (hit) =>
       hit.messageId === previous.messageId &&
       hit.occurrenceInRow === previous.occurrenceInRow,
   );
-  if (exact >= 0) return exact;
+  if (exact >= 0) {
+    return exact;
+  }
   const sameRow = hits.findIndex((hit) => hit.messageId === previous.messageId);
   return sameRow >= 0 ? sameRow : 0;
 }
@@ -155,11 +179,17 @@ export function highlightTextViewDocument(
   color: string,
 ): TextViewDocument {
   const query = normalizeSearchQuery(rawQuery);
-  if (!query) return document;
+  if (!query) {
+    return document;
+  }
   return swapInline(document, (node) => {
-    if (node.type !== "text") return undefined;
+    if (node.type !== "text") {
+      return undefined;
+    }
     const ranges = findMatchRanges(node.text, query);
-    if (ranges.length === 0) return undefined;
+    if (ranges.length === 0) {
+      return undefined;
+    }
     const pieces: TextViewInline[] = [];
     let cursor = 0;
     for (const range of ranges) {

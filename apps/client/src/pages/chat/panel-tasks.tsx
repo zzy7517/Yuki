@@ -1,16 +1,33 @@
-import { executorOf } from "@yuki/client-contracts";
-import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
-import { computed, signal, View } from "nsh";
-import { colors, Icon, Label, row, Screen } from "../../components";
+import {
+  executorOf,
+  type BoardTaskStatus,
+  type BoardTaskView,
+  type TaskWaitView,
+} from "@yuki/client-contracts";
+
+import { computed, signal, View, type JSX } from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
-import { dotSize, StatusDot } from "../../components/status-dot";
-import { control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { taskInProject } from "../../services/bindings";
-import { Disclosure } from "../../ui";
+import {
+  Disclosure,
+  colors,
+  Icon,
+  Label,
+  row,
+  Screen,
+  dotSize,
+  StatusDot,
+  control,
+  icon,
+  space,
+  weight,
+} from "../../ui";
 import { taskTime } from "../tasks/facts";
 import {
   statusName,
@@ -30,7 +47,7 @@ import {
 } from "./panel-tree";
 import { SectionHeading, ViewAll } from "./section-heading";
 
-const closed = (task: BoardTaskView) =>
+const closed = (task: BoardTaskView): boolean =>
   task.status === "done" || task.status === "cancelled";
 
 /**
@@ -38,7 +55,7 @@ const closed = (task: BoardTaskView) =>
  * folded, and the rank follows `needingYou` whether or not the parent is open, so opening it does
  * not reshuffle the list.
  */
-const waitsOnYou = (task: BoardTaskView, all: BoardTaskView[]) =>
+const waitsOnYou = (task: BoardTaskView, all: BoardTaskView[]): boolean =>
   task.status === "in_review" ||
   task.status === "blocked" ||
   needingYou(task, all) > 0;
@@ -50,7 +67,7 @@ export function SubtaskToggle(props: {
   onToggle: () => void;
   /** The side of its square: bigger on a phone, for a thumb. */
   size?: number;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -84,7 +101,7 @@ export function SubtaskToggle(props: {
 export function SubtaskProgress(props: {
   task: BoardTaskView;
   width?: number;
-}) {
+}): JSX.Element {
   const host = useHost();
   return (
     <>
@@ -104,7 +121,9 @@ const contextRowHeight = 32;
 
 /** Whose tasks a panel lists, on this host's version: a project's (its main chat) or one chat's. */
 export type TaskScope = "project" | "chat";
-const taskScopeLabel = (scope: TaskScope | undefined) =>
+const taskScopeLabel = (
+  scope: TaskScope | undefined,
+): "projectTasksLabel" | "chatTasksLabel" | "tasks2" =>
   scope === "project"
     ? "projectTasksLabel"
     : scope === "chat"
@@ -130,13 +149,21 @@ export function ContextTasks(props: {
   onTask: (id: string) => void;
   /** To the Tasks tab, which also lists the closed ones and those past the first few. */
   onViewAll: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const load = useLoadState({ targets: () => ["tasks"] });
-  const progress = () => props.scope === "project" && hasProjectChats(host);
-  const all = () => (progress() ? props.tasks : host.tasks());
-  const listed = computed(() => props.tasks.filter((task) => !task.archivedAt));
+  const progress = (): boolean =>
+    props.scope === "project" && hasProjectChats(host);
+  const all = (): BoardTaskView[] => (progress() ? props.tasks : host.tasks());
+  const listed = computed(() =>
+    props.tasks.filter(
+      (task) =>
+        task.archivedAt === undefined ||
+        task.archivedAt === null ||
+        !Boolean(task.archivedAt),
+    ),
+  );
   const open = computed(() =>
     taskRoots(
       listed().filter((task) => !closed(task)),
@@ -145,15 +172,19 @@ export function ContextTasks(props: {
   );
   const shown = computed(() => {
     const { roots } = open();
-    if (!progress())
+    if (!progress()) {
       return [...roots].sort((a, b) => a.number - b.number).slice(0, 6);
+    }
     // Keep live work above the backlog even when the project has many older tasks.
     const tasks = all();
     return roots
       .map((task) => ({
         task,
         rank: progressOrder.indexOf(task.status),
-        at: task.subtasks?.total ? latestChange(task, tasks) : task.updatedAt,
+        at:
+          task.subtasks?.total !== undefined && Boolean(task.subtasks?.total)
+            ? latestChange(task, tasks)
+            : task.updatedAt,
       }))
       .sort(
         (a, b) =>
@@ -174,14 +205,16 @@ export function ContextTasks(props: {
         </If>
       </SectionHeading>
       <Each of={rows()} key={(entry) => entry.task.id}>
-        {(entry) => (
+        {(entry): JSX.Element => (
           <If
             when={progress()}
             else={
               <View
                 role="button"
                 accessibilityLabel={entry().task.title}
-                onPress={() => props.onTask(entry().task.id)}
+                onPress={() => {
+                  props.onTask(entry().task.id);
+                }}
                 hoverStyle={{ backgroundColor: c().selected }}
                 style={{
                   ...row,
@@ -227,9 +260,9 @@ export function ContextTasks(props: {
                   <SubtaskToggle
                     task={entry().task}
                     open={entry().open}
-                    onToggle={() =>
-                      setParentOpen(entry().task.id, !entry().open)
-                    }
+                    onToggle={() => {
+                      setParentOpen(entry().task.id, !entry().open);
+                    }}
                   />
                 </If>
               </View>
@@ -243,12 +276,15 @@ export function ContextTasks(props: {
                   entry().parent
                     ? {
                         open: entry().open,
-                        onToggle: () =>
-                          setParentOpen(entry().task.id, !entry().open),
+                        onToggle: () => {
+                          setParentOpen(entry().task.id, !entry().open);
+                        },
                       }
                     : undefined
                 }
-                onPress={() => props.onTask(entry().task.id)}
+                onPress={() => {
+                  props.onTask(entry().task.id);
+                }}
               />
             </View>
           </If>
@@ -306,38 +342,45 @@ export function TasksTab(props: {
   /** As `ContextTasks`'s. */
   scope?: TaskScope | undefined;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const load = useLoadState({ targets: () => ["tasks"] });
   const open = signal<BoardTaskStatus[]>([]);
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     host
       .tasks()
       .filter((task) => {
-        if (task.archivedAt) return false;
-        return props.projectId
+        if (
+          task.archivedAt !== undefined &&
+          task.archivedAt !== null &&
+          Boolean(task.archivedAt)
+        ) {
+          return false;
+        }
+        return props.projectId !== undefined && props.projectId !== ""
           ? taskInProject(task, props.projectId)
           : task.conversationId === props.conversationId;
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
   // Parents with their subtasks under them. Open roots wait on you first; every band is newest
   // first, and a parent's time is its newest subtask's.
-  const tree = () => taskRoots(tasks(), host.tasks());
-  const roots = () => {
+  const tree = (): { roots: BoardTaskView[]; revealed: Set<string> } =>
+    taskRoots(tasks(), host.tasks());
+  const roots = (): BoardTaskView[] => {
     const all = host.tasks();
     return tree()
       .roots.map((task) => ({ task, at: latestChange(task, all) }))
       .sort((a, b) => b.at - a.at)
       .map((entry) => entry.task);
   };
-  const openRoots = () => {
+  const openRoots = (): BoardTaskView[] => {
     const all = host.tasks();
     // `roots` is already newest first. A stable sort keeps that order inside each band.
     return roots()
       .filter((task) => !closed(task))
       .sort((a, b) => Number(waitsOnYou(b, all)) - Number(waitsOnYou(a, all)));
   };
-  const branch = (task: BoardTaskView) => (
+  const branch = (task: BoardTaskView): JSX.Element => (
     <TaskBranch
       task={task}
       depth={0}
@@ -360,21 +403,21 @@ export function TasksTab(props: {
       </Each>
       <Each of={folded}>
         {(group, index) => {
-          const items = () =>
+          const items = (): BoardTaskView[] =>
             roots().filter((task) => task.status === group()[0]);
-          const expanded = () => open().includes(group()[0]);
+          const expanded = (): boolean => open().includes(group()[0]);
           return (
             <If when={items().length}>
               <Disclosure.Root
                 open={expanded}
                 animated
-                onOpenChange={(next) =>
+                onOpenChange={(next) => {
                   open.set(
                     next
                       ? [...open(), group()[0]]
                       : open().filter((status) => status !== group()[0]),
-                  )
-                }
+                  );
+                }}
               >
                 <Disclosure.Trigger
                   label={uiText(group()[1], {
@@ -413,9 +456,10 @@ export function TasksTab(props: {
             retrying: load.retrying(),
           }}
           empty={{
-            title: props.projectId
-              ? uiText("projectNoTasksYet")
-              : uiText("noTasksInThisGroupYet"),
+            title:
+              props.projectId !== undefined && props.projectId !== ""
+                ? uiText("projectNoTasksYet")
+                : uiText("noTasksInThisGroupYet"),
           }}
           style={{ paddingHorizontal: inset, paddingVertical: space[12] }}
         />
@@ -425,7 +469,7 @@ export function TasksTab(props: {
 }
 
 /** The live rate of a task's run going, before its running time. */
-function PanelRate(props: { task: BoardTaskView }) {
+function PanelRate(props: { task: BoardTaskView }): JSX.Element {
   const rate = useLiveRate(() =>
     usageShown() ? props.task.usage?.liveSessionId : undefined,
   );
@@ -446,14 +490,19 @@ function TaskBranch(props: {
   depth: number;
   revealed: Set<string>;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const children = () => subtasksOf(host.tasks(), props.task);
-  const open = () =>
+  const children = (): BoardTaskView[] => subtasksOf(host.tasks(), props.task);
+  const open = (): boolean =>
     parentOpen(props.task.id, props.revealed.has(props.task.id));
-  const toggle = () =>
+  const toggle = (): { open: boolean; onToggle: () => void } | undefined =>
     children().length
-      ? { open: open(), onToggle: () => setParentOpen(props.task.id, !open()) }
+      ? {
+          open: open(),
+          onToggle: () => {
+            setParentOpen(props.task.id, !open());
+          },
+        }
       : undefined;
   return (
     <>
@@ -464,14 +513,18 @@ function TaskBranch(props: {
             task={props.task}
             depth={props.depth}
             toggle={toggle()}
-            onPress={() => props.onTask(props.task.id)}
+            onPress={() => {
+              props.onTask(props.task.id);
+            }}
           />
         }
       >
         <TaskRow
           task={props.task}
           toggle={toggle()}
-          onPress={() => props.onTask(props.task.id)}
+          onPress={() => {
+            props.onTask(props.task.id);
+          }}
         />
       </If>
       <If when={open() && children().length}>
@@ -496,7 +549,7 @@ function SubtaskRow(props: {
   depth: number;
   toggle?: { open: boolean; onToggle: () => void } | undefined;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -550,26 +603,27 @@ function TaskRow(props: {
   /** A parent's fold, beside its progress. */
   toggle?: { open: boolean; onToggle: () => void } | undefined;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const layout = Screen();
   const host = useHost();
   const c = colors();
-  const task = () => props.task;
+  const task = (): BoardTaskView => props.task;
   // A parent's time is its newest subtask's: what moved in it last.
-  const changed = () =>
+  const changed = (): string =>
     taskTime({ ...task(), updatedAt: latestChange(task(), host.tasks()) });
-  const waiting = () =>
-    !props.progress && props.toggle && !props.toggle.open
+  const waiting = (): number =>
+    props.progress !== true && props.toggle && !props.toggle.open
       ? needingYou(task(), host.tasks())
       : 0;
-  const executor = () => host.agentDisplay(executorOf(task()))?.name;
+  const executor = (): string | undefined =>
+    host.agentDisplay(executorOf(task()))?.name;
   // `taskTime`, not the routines' `runAgo`: a task's line says its own words ("Just now", "3 hours
   // ago", the date once it is a day old), and it says them without a relative-time formatter.
-  const meta = () =>
+  const meta = (): string =>
     [`#${task().number}`, executor(), changed()].filter(Boolean).join(" · ");
-  const waitingFor = () =>
+  const waitingFor = (): TaskWaitView | undefined =>
     task().status === "todo" ? task().waitingOn?.[0] : undefined;
-  const minutes = () =>
+  const minutes = (): number =>
     Math.max(0, Math.floor((Date.now() - task().updatedAt) / 60_000));
   return (
     <View
@@ -628,7 +682,9 @@ function TaskRow(props: {
               {uiText("subtasksNeedYou", { count: waiting() })}
             </Label>
           </If>
-          <If when={!props.progress && usageShown() && cardUsage(task())}>
+          <If
+            when={props.progress !== true && usageShown() && cardUsage(task())}
+          >
             <Label
               variant="caption"
               tone="muted"
@@ -646,10 +702,10 @@ function TaskRow(props: {
           </If>
         </View>
       </View>
-      <If when={!props.progress && !task().subtasks?.total}>
+      <If when={props.progress !== true && !Boolean(task().subtasks?.total)}>
         <PanelRate task={task()} />
       </If>
-      <If when={props.progress && !task().subtasks?.total}>
+      <If when={props.progress && !Boolean(task().subtasks?.total)}>
         <TaskStatus task={task()} />
       </If>
       <If when={task().subtasks?.total}>
@@ -664,7 +720,7 @@ function TaskRow(props: {
           />
         )}
       </If>
-      <If when={!props.progress && !task().subtasks?.total}>
+      <If when={props.progress !== true && !Boolean(task().subtasks?.total)}>
         <If when={waitingFor()}>
           {(wait) => (
             <View

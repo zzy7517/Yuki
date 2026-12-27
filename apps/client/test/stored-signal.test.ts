@@ -28,7 +28,9 @@ test("createStoredSignal prevents slow storage reads from overwriting a newer se
   expect(pref.loaded()).toBe(true);
 
   await Promise.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
   expect(pref.get()).toBe("user-choice");
   expect(await Storage.getItem(key)).toBe("user-choice");
 });
@@ -72,7 +74,7 @@ asyncTest(
 
 test("time-format helpers format compact dates and durations consistently", () => {
   expect(elapsedMinutesSeconds(10_000, 75_000)).toBe("1:05");
-  expect(elapsedMinutesSeconds(10_000, 5_000)).toBe("0:00");
+  expect(elapsedMinutesSeconds(10_000, 5000)).toBe("0:00");
   expect(shortDateTime(null)).toBe("");
   expect(shortDateTime("not-a-date")).toBe("");
   expect(shortMonthDay(new Date(2026, 2, 7).getTime())).toBe("03-07");

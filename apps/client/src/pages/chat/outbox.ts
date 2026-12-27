@@ -155,7 +155,10 @@ export function outgoingRow(
       ...(message.attachments.length
         ? { attachments: message.attachments }
         : {}),
-      ...(message.blocks?.length ? { blocks: message.blocks } : {}),
+      ...(message.blocks?.length !== undefined &&
+      Boolean(message.blocks?.length)
+        ? { blocks: message.blocks }
+        : {}),
     },
     createdAt: at,
     updatedAt: at,

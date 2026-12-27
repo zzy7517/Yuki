@@ -1,6 +1,8 @@
-import type { WireSocketEvents } from "@yuki/client-contracts/wire";
+import { Button } from "../../src/ui";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import type { WireSocketEvents } from "@yuki/client-transport";
 import { mount, platform, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { showsWorkspace } from "../../src/app/workspace-gate";
 import { createHost, type HostAddress } from "../../src/services/host";
 
@@ -16,6 +18,7 @@ function Fixture() {
   const host = createHost({
     openSocket: (_address, events) => {
       sockets.push(events);
+      events.open();
       attempts.set(sockets.length);
       return { send: () => {}, close: () => {} };
     },
@@ -43,6 +46,7 @@ function Fixture() {
     sockets.at(-1)?.message(
       JSON.stringify({
         type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
         heartbeat: true,
         ops: [],
         mounted: [],
@@ -59,15 +63,19 @@ function Fixture() {
         <Button label="Drop" onPress={() => sockets.at(-1)?.close()} />
         <Button
           label="Wake"
-          onPress={() => host.start(address, { keepWorkspace: true })}
+          onPress={() => {
+            host.start(address, { keepWorkspace: true });
+          }}
         />
         <Button
           label="Switch host"
-          onPress={() => host.start({ origin: "http://other.invalid" })}
+          onPress={() => {
+            host.start({ origin: "http://other.invalid" });
+          }}
         />
       </View>
-      <Text>{"Attempts " + attempts()}</Text>
-      <Text>{"Paused " + (host.paused() ? "yes" : "no")}</Text>
+      <Text>{`Attempts ${attempts()}`}</Text>
+      <Text>{`Paused ${host.paused() ? "yes" : "no"}`}</Text>
       <Text>
         {host.hasTarget("conversations") ? "List retained" : "No list"}
       </Text>

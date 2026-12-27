@@ -55,9 +55,13 @@ function sameBlocks(
 ): boolean {
   const a = left ?? [];
   const b = right ?? [];
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length) {
+    return false;
+  }
   for (let i = 0; i < a.length; i++) {
-    if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) return false;
+    if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) {
+      return false;
+    }
   }
   return true;
 }
@@ -78,7 +82,9 @@ export function resolveQueuedEditSaveDecision(
     hasAttachments: boolean;
   },
 ): QueuedEditSaveDecision {
-  if (next.text.trim() === "" && !next.hasAttachments) return "empty";
+  if (next.text.trim() === "" && !next.hasAttachments) {
+    return "empty";
+  }
   if (
     next.text === session.originalText &&
     sameBlocks(next.blocks, session.originalBlocks)

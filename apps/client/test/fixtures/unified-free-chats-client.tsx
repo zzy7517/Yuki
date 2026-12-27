@@ -8,6 +8,7 @@
  * - CommandPalette (`Cmd+K`) and Settings -> Archived integration
  * - Desktop (1440), Tablet (940), and Phone (390) layouts
  */
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   BoardTaskDetail,
@@ -21,12 +22,12 @@ import type {
   NativeChildView,
   ProjectView,
 } from "@yuki/client-contracts";
-import { initialWireState, type Wire } from "@yuki/client-contracts/wire";
+import { initialWireState, type Wire } from "@yuki/client-transport";
 import { colorScheme, mount, signal, Text, View, windowSize } from "nsh";
 import { Workspace } from "../../src/app/workspace";
-import { palette, Palette, Screen, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import { Button, Palette, Screen, type Layout } from "../../src/ui";
 
 const now = Date.UTC(2026, 11, 23, 10, 0);
 
@@ -670,7 +671,9 @@ function Fixture() {
     kind: entry.info.kind,
     name: entry.info.name,
     archived: entry.info.archived,
-    ...(entry.archivedAt ? { archivedAt: entry.archivedAt } : {}),
+    ...(entry.archivedAt !== undefined && Boolean(entry.archivedAt)
+      ? { archivedAt: entry.archivedAt }
+      : {}),
     type: entry.info.type,
     ...(entry.info.workspaceTask
       ? { workspaceTask: entry.info.workspaceTask }
@@ -742,35 +745,42 @@ function Fixture() {
       inbox: { sections: { items: [] } },
       tasks: {
         sections: {
-          list: t101.archivedAt
-            ? []
-            : related()
-              ? ([
-                  { ...t101, parentId: "t331" },
-                  {
-                    ...t101,
-                    id: "t331",
-                    number: 331,
-                    title: "调研",
-                    status: "done",
-                    runStatus: "completed",
-                    projectId: "p2",
-                    usage: undefined,
-                  },
-                  {
-                    ...t101,
-                    id: "t346",
-                    number: 346,
-                    title: "切会话",
-                    status: "backlog",
-                    runStatus: null,
-                    originTaskId: "t331",
-                    usage: undefined,
-                  },
-                ] as unknown as BoardTaskView[])
-              : [t101 as unknown as BoardTaskView],
+          list:
+            t101.archivedAt !== undefined &&
+            t101.archivedAt !== null &&
+            Boolean(t101.archivedAt)
+              ? []
+              : related()
+                ? ([
+                    { ...t101, parentId: "t331" },
+                    {
+                      ...t101,
+                      id: "t331",
+                      number: 331,
+                      title: "调研",
+                      status: "done",
+                      runStatus: "completed",
+                      projectId: "p2",
+                      usage: undefined,
+                    },
+                    {
+                      ...t101,
+                      id: "t346",
+                      number: 346,
+                      title: "切会话",
+                      status: "backlog",
+                      runStatus: null,
+                      originTaskId: "t331",
+                      usage: undefined,
+                    },
+                  ] as unknown as BoardTaskView[])
+                : [t101 as unknown as BoardTaskView],
           archived: [
-            ...(t101.archivedAt ? [t101 as unknown as BoardTaskView] : []),
+            ...(t101.archivedAt !== undefined &&
+            t101.archivedAt !== null &&
+            Boolean(t101.archivedAt)
+              ? [t101 as unknown as BoardTaskView]
+              : []),
             task102Archived as unknown as BoardTaskView,
           ],
         },
@@ -810,9 +820,14 @@ function Fixture() {
           timeline: { messages: entry.messages, hasMore: false, held: [] },
         },
       };
-      if (id === "exec-101" || entry.draft) continue;
-      if (entry.info.archived) archivedList.push(summaryOf(entry));
-      else liveList.push(summaryOf(entry));
+      if (id === "exec-101" || entry.draft === true) {
+        continue;
+      }
+      if (entry.info.archived) {
+        archivedList.push(summaryOf(entry));
+      } else {
+        liveList.push(summaryOf(entry));
+      }
     }
     targets.conversations = {
       sections: {
@@ -842,8 +857,12 @@ function Fixture() {
   ) => {
     record(`${target}.${action} ${JSON.stringify(args)}`);
     if (target === "sessions") {
-      if (action === "resync") return { ok: true };
-      if (action === "nativeChildDetail") return subagentDetail;
+      if (action === "resync") {
+        return { ok: true };
+      }
+      if (action === "nativeChildDetail") {
+        return subagentDetail;
+      }
       if (action === "fork") {
         seqCounter += 1;
         const id = `fork-${seqCounter}`;
@@ -908,7 +927,9 @@ function Fixture() {
           truncated: false,
         };
       }
-      if (action === "tree") return { entries: [] };
+      if (action === "tree") {
+        return { entries: [] };
+      }
       if (action === "file") {
         return {
           path: String(args.path ?? "src/search.ts"),
@@ -921,7 +942,9 @@ function Fixture() {
       }
     }
     if (target === "conversations") {
-      if (action === "read") return { ok: true };
+      if (action === "read") {
+        return { ok: true };
+      }
       if (action === "create") {
         seqCounter += 1;
         const id = `draft-free-${seqCounter}`;
@@ -1010,7 +1033,9 @@ function Fixture() {
       if (action === "discardDraft") {
         const id = String(args.conversationId);
         const entry = chats.get(id);
-        if (!entry?.draft) return { discarded: false };
+        if (entry?.draft !== true) {
+          return { discarded: false };
+        }
         chats.delete(id);
         sync();
         return { discarded: true };
@@ -1058,8 +1083,12 @@ function Fixture() {
         }
         return { ok: true };
       }
-      if (action === "regenerateName") return { ok: true };
-      if (action === "resetContext") return { ok: true };
+      if (action === "regenerateName") {
+        return { ok: true };
+      }
+      if (action === "resetContext") {
+        return { ok: true };
+      }
       if (
         action === "setSteward" ||
         action === "switchProjectAgent" ||
@@ -1074,7 +1103,10 @@ function Fixture() {
             ...entry.info,
             stewardId: agentId,
             leaderId: agentId,
-            ...(entry.info.directAgentId ? { directAgentId: agentId } : {}),
+            ...(entry.info.directAgentId !== undefined &&
+            entry.info.directAgentId !== ""
+              ? { directAgentId: agentId }
+              : {}),
           };
           entry.members = [
             {
@@ -1118,12 +1150,14 @@ function Fixture() {
               <Button
                 label="Remote checkout"
                 onPress={() => {
-                  const project = projects[0]!;
-                  agents[1] = { ...agents[1]!, machineId: "m2" };
+                  const project = expectPresent(projects[0]);
+                  agents[1] = { ...expectPresent(agents[1]), machineId: "m2" };
                   const checkout = {
                     machineId: "m2",
                     repoId: "r1",
-                    directory: project.directories![0]!,
+                    directory: expectPresent(
+                      expectPresent(project.directories)[0],
+                    ),
                     remoteName: "origin",
                     preferredRemoteUrl: null,
                     createdAt: now,
@@ -1150,7 +1184,11 @@ function Fixture() {
               <Button
                 label="Add related"
                 onPress={() => {
-                  projects.push({ ...projects[0]!, id: "p2", name: "hahaha" });
+                  projects.push({
+                    ...expectPresent(projects[0]),
+                    id: "p2",
+                    name: "hahaha",
+                  });
                   related.set(true);
                   sync();
                 }}

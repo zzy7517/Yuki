@@ -14,7 +14,9 @@ function App() {
         title="Appearance"
         detail="Theme and layout"
         leading={<Icon name="settings" />}
-        onPress={() => opened.set("appearance")}
+        onPress={() => {
+          opened.set("appearance");
+        }}
       />
       <Text>{`opened:${opened()}`}</Text>
     </View>

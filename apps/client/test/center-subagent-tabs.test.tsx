@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { NativeChildStep } from "@yuki/client-contracts";
 import { expect, open, test } from "nsh/test";
 import {
@@ -27,7 +28,7 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.waitFor("text:Main task conversation message.");
   expect(app.shows("id:center-tab-bar")).toBe(false);
 
-  const mainWidth = app.layout("id:conversation-messages")!.width;
+  const mainWidth = expectPresent(app.layout("id:conversation-messages")).width;
   // Open the subagents tray from Composer status bar.
   await app.waitFor("role:button[子智能体 · 3 · 2 个运行中]");
   await app.press("role:button[子智能体 · 3 · 2 个运行中]");
@@ -38,7 +39,9 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.waitFor("id:center-tab-bar");
   await app.waitFor("text:Inspecting authentication handlers.");
   expect(app.shows("text:只读")).toBe(true);
-  expect(app.layout("id:center-subagent-timeline")!.width).toBe(mainWidth);
+  expect(expectPresent(app.layout("id:center-subagent-timeline")).width).toBe(
+    mainWidth,
+  );
   expect(app.shows("role:tab[Explore]")).toBe(true);
 
   // Strictly read-only redlines: no composer input, no stop button, no sessionCreate or send!
@@ -98,7 +101,7 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
 
   // Close subagent 1 tab -> unsubscribes its streamTarget without calling stopTask or conversations.stop!
   await app.press(
-    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-1\\"]"]',
+    String.raw`id:center-tab-close-subagent:["sess-208","[\"native-208\",\"child-1\"]"]`,
   );
   await app.waitUntil(() => !app.shows("role:tab[Explore #1]"));
   expect(subs(app)).not.toContain("child-1");
@@ -107,7 +110,7 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
 
   // Close subagent 2 (last extra tab) -> returns to main conversation and hides center-tab-bar!
   await app.press(
-    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-2\\"]"]',
+    String.raw`id:center-tab-close-subagent:["sess-208","[\"native-208\",\"child-2\"]"]`,
   );
   await app.waitUntil(() => !app.shows("id:center-tab-bar"));
   await app.waitFor("text:Main task conversation message.");
@@ -162,16 +165,18 @@ test("projectNativeChildMessages projects rounds and steps into standard read-on
     "system",
     "message",
   ]);
-  expect(rows[0]!.data.nativeChildRound).toBe(1);
-  expect(rows[1]!.text).toBe("Found `src/auth.ts`.");
-  expect(rows[1]!.data.senderName).toBe("Explore");
-  expect(Array.isArray(rows[1]!.data.process)).toBe(true);
-  expect(Array.isArray(rows[1]!.data.activity)).toBe(true);
-  expect((rows[1]!.data.activity as { status: string }[])[0]!.status).toBe(
-    "running",
-  );
-  expect(rows[2]!.data.nativeChildRound).toBe(2);
-  expect(rows[3]!.text).toBe("Round 2 verified.");
+  expect(expectPresent(rows[0]).data.nativeChildRound).toBe(1);
+  expect(expectPresent(rows[1]).text).toBe("Found `src/auth.ts`.");
+  expect(expectPresent(rows[1]).data.senderName).toBe("Explore");
+  expect(Array.isArray(expectPresent(rows[1]).data.process)).toBe(true);
+  expect(Array.isArray(expectPresent(rows[1]).data.activity)).toBe(true);
+  expect(
+    expectPresent(
+      (expectPresent(rows[1]).data.activity as { status: string }[])[0],
+    ).status,
+  ).toBe("running");
+  expect(expectPresent(rows[2]).data.nativeChildRound).toBe(2);
+  expect(expectPresent(rows[3]).text).toBe("Round 2 verified.");
 });
 
 test("keyedNativeChildSteps keeps text step keys stable when streaming deltas advance step.seq", () => {
@@ -189,8 +194,8 @@ test("keyedNativeChildSteps keeps text step keys stable when streaming deltas ad
     { seq: 3, round: 1, at: 102, kind: "text", text: "Part " },
   ];
   const frame2: NativeChildStep[] = [
-    frame1[0]!,
-    frame1[1]!,
+    expectPresent(frame1[0]),
+    expectPresent(frame1[1]),
     { seq: 8, round: 1, at: 102, kind: "text", text: "Part two streamed" },
     { seq: 9, round: 2, at: 200, kind: "status", status: "running" },
     { seq: 10, round: 2, at: 201, kind: "text", text: "Round two" },
@@ -222,7 +227,7 @@ test("shows summary_only / noTerminalEvent limitation for Mistral Vibe and respe
 
   // Close tab, disable host capability (`sessions.nativeChildDetail` absent) -> no tab button rendered!
   await app.press(
-    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-vibe\\"]"]',
+    String.raw`id:center-tab-close-subagent:["sess-208","[\"native-208\",\"child-vibe\"]"]`,
   );
   await app.waitUntil(() => !app.shows("id:center-tab-bar"));
   await app.press("label:Toggle cap");
@@ -257,8 +262,10 @@ test("projects Antigravity summary_only subagent summary alongside terminal stat
     fallbackName: "Tasks LayerFS Auditor",
   });
   expect(rows.map((r) => r.kind)).toEqual(["message", "system"]);
-  expect(rows[0]!.text).toBe("[self] Audit LayerFS snapshot invariants");
-  expect(rows[1]!.data.nativeChildStatus).toBe("stopped");
+  expect(expectPresent(rows[0]).text).toBe(
+    "[self] Audit LayerFS snapshot invariants",
+  );
+  expect(expectPresent(rows[1]).data.nativeChildStatus).toBe("stopped");
 
   // End-to-end UI check: Composer pill, tray, and read-only center tab for Antigravity subagents.
   const app = await openAt(1440, "zh-CN");
@@ -282,7 +289,7 @@ test("projects Antigravity summary_only subagent summary alongside terminal stat
   // while live_stream Claude background child1 keeps its running status.
   await app.press("label:Set in_review");
   await app.press(
-    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"call_agy_2\\"]"]',
+    String.raw`id:center-tab-close-subagent:["sess-208","[\"native-208\",\"call_agy_2\"]"]`,
   );
   await app.waitUntil(() => !app.shows("id:center-tab-bar"));
   await app.waitFor("role:button[子智能体 · 5 · 1 个运行中]");
@@ -348,7 +355,7 @@ test("preserves read-only subagent history entry when parent task is done, cance
     await desktop.waitFor("text:Round two follow-up checks passed.");
     expect(desktop.shows("id:editor")).toBe(false);
     await desktop.press(
-      'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-2\\"]"]',
+      String.raw`id:center-tab-close-subagent:["sess-208","[\"native-208\",\"child-2\"]"]`,
     );
     await desktop.waitUntil(() => !desktop.shows("id:center-tab-bar"));
   }
@@ -363,7 +370,7 @@ test("preserves read-only subagent history entry when parent task is done, cance
   // Header stays within viewport width and its controls are visible without overlap.
   const headerBox = phone.layout("id:task-chat-context");
   expect(headerBox).not.toBeNull();
-  expect(headerBox!.width).toBeLessThanOrEqual(390);
+  expect(expectPresent(headerBox).width).toBeLessThanOrEqual(390);
 
   await phone.press("id:readonly-subagents-pill >> role:button");
   await phone.waitFor("id:readonly-subagents-tray");

@@ -1,13 +1,7 @@
-import type { ViewStyle } from "nsh";
-import type { SelectItem } from "nsh/base";
-import { safeArea, View } from "nsh";
-import { Select } from "nsh/base";
-import { uiText } from "../i18n";
-import { useModels } from "../services/models";
-import { Icon, Label } from "../ui/text";
-import { canHover, touchRow, touchScreen } from "../ui/pointer";
-import { screenInsets } from "../ui/safe-area";
 import {
+  Icon,
+  Label,
+  screenInsets,
   colors,
   focusRing,
   fontFamily,
@@ -17,8 +11,20 @@ import {
   Screen,
   textFaces,
   textStyle,
-} from "./theme";
-import { control, icon, opacity, radius, shadow, space } from "./tokens";
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+} from "../ui";
+import { type ViewStyle, safeArea, View, type JSX } from "nsh";
+import { type SelectItem, Select } from "nsh/base";
+
+import { uiText } from "../i18n";
+import { useModels } from "../services/models";
+
+import { canHover, touchRow, touchScreen } from "../ui/pointer";
 
 const sheetRowHeight = 52;
 const sheetMaxHeight = "80%";
@@ -37,14 +43,15 @@ export function ModelSelect(props: {
   items?: readonly SelectItem[];
   /** It does not open, while a choice is being kept. */
   disabled?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const models = useModels();
   const items = () => {
     const given = props.items;
@@ -56,12 +63,13 @@ export function ModelSelect(props: {
           group: model.provider,
         }));
     // A model no list names any more stays choosable, by its id, until another is chosen.
-    if (props.value && !all.some((item) => item.value === props.value))
+    if (props.value && !all.some((item) => item.value === props.value)) {
       all.unshift(
         given
           ? { value: props.value, title: props.value }
           : { value: props.value, title: props.value, group: "Current model" },
       );
+    }
     return all;
   };
   return (
@@ -185,8 +193,8 @@ export function ModelSelect(props: {
             borderColor: c().border,
             borderRadius: radius.md,
             backgroundColor: c().input,
-            cursor: props.disabled ? "default" : "pointer",
-            opacity: props.disabled ? opacity.disabled : undefined,
+            cursor: props.disabled === true ? "default" : "pointer",
+            opacity: props.disabled === true ? opacity.disabled : undefined,
             ...props.triggerStyle,
           }}
         >
@@ -198,7 +206,9 @@ export function ModelSelect(props: {
           <Icon name="down" size={icon.sm} tone="muted" />
         </View>
       }
-      onChange={({ value }) => props.onChange(value ?? "")}
+      onChange={({ value }) => {
+        props.onChange(value ?? "");
+      }}
     />
   );
 }

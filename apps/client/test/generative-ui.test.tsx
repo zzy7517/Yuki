@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
   diffInlineTokens,
@@ -59,16 +60,18 @@ test("openUiFrom extracts streaming and completed render_ui blocks and parses un
   expect(plus).toBe(2);
   expect(minus).toBe(1);
   expect(hunks).toHaveLength(1);
-  const rows = diffRowsOfHunk(hunks[0]!);
+  const rows = diffRowsOfHunk(expectPresent(hunks[0]));
   expect(rows[1]?.sign).toBe("-");
   expect(rows[2]?.sign).toBe("+");
   expect(rows[2]?.compare).toBe("const b = 2;");
 
   const md = openUiToMarkdown(
     "Test",
-    evaluateOpenUiProgram(parseOpenUiLang(completed!.code), YUKI_OPENUI_LIBRARY)
-      .root,
-    completed!.code,
+    evaluateOpenUiProgram(
+      parseOpenUiLang(expectPresent(completed).code),
+      YUKI_OPENUI_LIBRARY,
+    ).root,
+    expectPresent(completed).code,
   );
   expect(md).toContain("# Full Walkthrough");
   expect(md).toContain("hello");
@@ -153,7 +156,7 @@ test("computeNearViewportIds gates offscreen history and widgetDocument inlines 
   expect(doc).toContain('sandbox="allow-scripts"');
   expect(doc).not.toContain("allow-same-origin");
   expect(doc).not.toContain("<script>alert(1)</script>");
-  expect(doc).toContain("\\u003c/script\\u003e");
+  expect(doc).toContain(String.raw`\u003c/script\u003e`);
   expect(doc).toContain('port.postMessage({ kind: "theme"');
   expect(doc).toContain('port.postMessage({ kind: "content"');
 });
@@ -235,15 +238,15 @@ test("offscreen Widget does not arm startup timeout until scrolled near the view
   });
 
   // Even past the 8s startup timeout, the offscreen widget never mounts or fails.
-  await app.clock!.runFor(9_000);
+  await expectPresent(app.clock).runFor(9000);
   expect(app.shows("text:Deferred Chart unavailable")).toBe(false);
   expect(app.shows("label:Drawing Deferred Chart…")).toBe(false);
 
   // Once revealed near the viewport, it mounts, shows drawing state, and arms timeout normally.
   await app.press("label:Reveal offscreen row");
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   expect(app.shows("label:Drawing Deferred Chart…")).toBe(true);
-  await app.clock!.runFor(8_000);
+  await expectPresent(app.clock).runFor(8000);
   expect(app.shows("text:Deferred Chart unavailable")).toBe(true);
 
   app.dispose();

@@ -1,6 +1,7 @@
+import { icon } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
-import { icon } from "../src/components/tokens";
 
 const fixture = "./fixtures/leader-tasks-rail.tsx";
 const rail = "id:leader-tasks >> ";
@@ -22,7 +23,7 @@ const openRail = (
     colorScheme: options.colorScheme ?? "dark",
     locale: options.locale ?? "zh-CN",
     reducedMotion: true,
-    urlScheme: `yuki://fixture/?scenario=${options.scenario ?? "mixed"}&controls=${options.controls ? "1" : "0"}&scheme=${options.colorScheme ?? "dark"}`,
+    urlScheme: `yuki://fixture/?scenario=${options.scenario ?? "mixed"}&controls=${options.controls === true ? "1" : "0"}&scheme=${options.colorScheme ?? "dark"}`,
   });
 
 test("slims topbar, unifies live status strip, groups tasks into inset containers, and merges collapsed footer", async () => {
@@ -64,7 +65,9 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   for (const id of ["attention", "running", "queued"] as const) {
     const boxStyle = app.viewStyle(`id:leader-tasks-box-${id}`);
     expect(boxStyle?.backgroundColor).toBe(`${dark.surface}ff`);
-    expect(app.layout(`id:leader-tasks-box-${id}`)!.width).toBeGreaterThan(200);
+    expect(
+      expectPresent(app.layout(`id:leader-tasks-box-${id}`)).width,
+    ).toBeGreaterThan(200);
   }
   expect(
     app.spanStyle(
@@ -76,20 +79,24 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   ).toBe(`${dark.muted}ff`);
 
   // Group vertical ordering: attention -> running -> queued.
-  const runHeadY = app.layout("id:leader-tasks-group-running")!.y;
-  const queuedHeadY = app.layout("id:leader-tasks-group-queued")!.y;
+  const runHeadY = expectPresent(app.layout("id:leader-tasks-group-running")).y;
+  const queuedHeadY = expectPresent(
+    app.layout("id:leader-tasks-group-queued"),
+  ).y;
   for (const id of ["t-195", "t-197", "t-196", "t-192", "t-191"]) {
-    expect(app.layout(`id:leader-task-row-${id}`)!.y).toBeLessThan(runHeadY);
+    expect(
+      expectPresent(app.layout(`id:leader-task-row-${id}`)).y,
+    ).toBeLessThan(runHeadY);
   }
   for (const id of ["t-198", "t-190"]) {
-    const y = app.layout(`id:leader-task-row-${id}`)!.y;
+    const y = expectPresent(app.layout(`id:leader-task-row-${id}`)).y;
     expect(y).toBeGreaterThan(runHeadY);
     expect(y).toBeLessThan(queuedHeadY);
   }
   for (const id of ["t-189", "t-186", "t-188", "t-187", "t-185"]) {
-    expect(app.layout(`id:leader-task-row-${id}`)!.y).toBeGreaterThan(
-      queuedHeadY,
-    );
+    expect(
+      expectPresent(app.layout(`id:leader-task-row-${id}`)).y,
+    ).toBeGreaterThan(queuedHeadY);
   }
 
   // Left 16px linear status icons match exact task semantics.
@@ -124,16 +131,22 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   expect(app.shows("id:leader-task-time-t-187 >> text:53m")).toBe(true);
 
   // Rows with and without a runtime mark share the exact same title left edge (16px left slot).
-  const markedTitleX = app.layout(
-    "id:leader-task-row-t-187 >> text:整理设计系统颜色 token 对比度校验基线",
-  )!.x;
-  const unmarkedTitleX = app.layout(
-    "id:leader-task-row-t-185 >> text:补充跨平台无头回归截图对照文档",
-  )!.x;
+  const markedTitleX = expectPresent(
+    app.layout(
+      "id:leader-task-row-t-187 >> text:整理设计系统颜色 token 对比度校验基线",
+    ),
+  ).x;
+  const unmarkedTitleX = expectPresent(
+    app.layout(
+      "id:leader-task-row-t-185 >> text:补充跨平台无头回归截图对照文档",
+    ),
+  ).x;
   expect(unmarkedTitleX).toBe(markedTitleX);
 
   // Runtime marks sit at 12px on the secondary line, not on the left edge.
-  const claudeMark = app.layout("id:leader-task-runtime-t-197-claude")!;
+  const claudeMark = expectPresent(
+    app.layout("id:leader-task-runtime-t-197-claude"),
+  );
   expect(claudeMark.width).toBe(icon.sm);
   expect(claudeMark.height).toBe(icon.sm);
   expect(claudeMark.x).toBeGreaterThan(markedTitleX);
@@ -181,16 +194,20 @@ test("desktop hover reveals in-place micro-actions without layout jitter and dis
   expect(app.shows("id:leader-task-action-t-197")).toBe(false);
   expect(app.shows("id:leader-task-action-t-191")).toBe(false);
 
-  const rowBefore = app.layout("id:leader-task-row-t-198")!;
-  const timeBefore = app.layout("id:leader-task-time-t-198")!;
+  const rowBefore = expectPresent(app.layout("id:leader-task-row-t-198"));
+  const timeBefore = expectPresent(app.layout("id:leader-task-time-t-198"));
 
   // Hovering running #198 fades its time and reveals "停止" without changing row height or time box.
   await app.hover("id:leader-task-row-t-198");
   await app.waitFor("id:leader-task-action-t-198");
   expect(app.shows("id:leader-task-action-t-198 >> text:停止")).toBe(true);
   expect(app.viewStyle("id:leader-task-time-t-198")?.opacity).toBe(0);
-  expect(app.layout("id:leader-task-row-t-198")!.height).toBe(rowBefore.height);
-  expect(app.layout("id:leader-task-time-t-198")!.x).toBe(timeBefore.x);
+  expect(expectPresent(app.layout("id:leader-task-row-t-198")).height).toBe(
+    rowBefore.height,
+  );
+  expect(expectPresent(app.layout("id:leader-task-time-t-198")).x).toBe(
+    timeBefore.x,
+  );
 
   // Clicking "停止" calls tasks.interrupt without opening the task row.
   await app.press("id:leader-task-action-t-198");
@@ -293,8 +310,8 @@ test("handles real-time state transitions across groups and updates tab count + 
   expect(app.shows("id:leader-status-attention >> text:6 待处理")).toBe(true);
   expect(app.shows("id:leader-tasks-group-attention >> text:6")).toBe(true);
   expect(app.shows("id:leader-tasks-group-running >> text:1")).toBe(true);
-  expect(app.layout("id:leader-task-row-t-198")!.y).toBeLessThan(
-    app.layout("id:leader-tasks-group-running")!.y,
+  expect(expectPresent(app.layout("id:leader-task-row-t-198")).y).toBeLessThan(
+    expectPresent(app.layout("id:leader-tasks-group-running")).y,
   );
 
   // Complete #197 (in_review -> done): moves Needs you -> collapsed footer; active tab count drops 12 -> 11.
@@ -320,8 +337,10 @@ test("handles real-time state transitions across groups and updates tab count + 
   expect(app.count("id:leader-task-row-t-195")).toBe(1);
   expect(app.shows("id:leader-status-attention >> text:5 待处理")).toBe(true);
   expect(app.shows("id:leader-tasks-group-queued >> text:6")).toBe(true);
-  expect(app.layout("id:leader-task-row-t-195")!.y).toBeGreaterThan(
-    app.layout("id:leader-tasks-group-queued")!.y,
+  expect(
+    expectPresent(app.layout("id:leader-task-row-t-195")).y,
+  ).toBeGreaterThan(
+    expectPresent(app.layout("id:leader-tasks-group-queued")).y,
   );
 
   // Reopen #194 (done -> running): moves footer -> Running group; active count rises 11 -> 12.
@@ -350,7 +369,7 @@ test("handles history-only and empty states cleanly while hiding empty groups", 
   expect(historyOnly.shows("id:leader-tasks-group-attention")).toBe(false);
   expect(historyOnly.shows("id:leader-tasks-group-running")).toBe(false);
   expect(historyOnly.shows("id:leader-tasks-group-queued")).toBe(false);
-  expect(historyOnly.shows(rail + "text:暂无未结束任务")).toBe(true);
+  expect(historyOnly.shows(`${rail}text:暂无未结束任务`)).toBe(true);
   expect(
     historyOnly.shows("id:leader-tasks-footer >> label:已完成 3 · 已归档 1"),
   ).toBe(true);
@@ -370,7 +389,7 @@ test("handles history-only and empty states cleanly while hiding empty groups", 
   expect(empty.shows("id:leader-tasks-group-running")).toBe(false);
   expect(empty.shows("id:leader-tasks-group-queued")).toBe(false);
   expect(empty.shows("id:leader-tasks-footer")).toBe(false);
-  expect(empty.shows(rail + "text:这个聊天还没有任务")).toBe(true);
+  expect(empty.shows(`${rail}text:这个聊天还没有任务`)).toBe(true);
   empty.dispose();
 });
 
@@ -381,8 +400,8 @@ for (const width of [390, 310, 280] as const) {
       await app.waitFor("id:leader-task-row-t-188");
 
       for (const id of ["t-197", "t-198", "t-188", "t-185"]) {
-        const rowBox = app.layout(`id:leader-task-row-${id}`)!;
-        const timeBox = app.layout(`id:leader-task-time-${id}`)!;
+        const rowBox = expectPresent(app.layout(`id:leader-task-row-${id}`));
+        const timeBox = expectPresent(app.layout(`id:leader-task-time-${id}`));
         expect(rowBox.clipped).toBe(false);
         expect(timeBox.clipped).toBe(false);
         expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(
@@ -391,22 +410,32 @@ for (const width of [390, 310, 280] as const) {
       }
 
       // Long Chinese title on #197 stays strictly single-line (no orphan-character wrap).
-      const longTitle = app.layout(
-        "id:leader-task-row-t-197 >> text:修复工作区差异视图在超长中文文件名、深层嵌套目录路径与多端窄屏侧栏下的换行裁剪和滚动定位问题",
-      )!;
+      const longTitle = expectPresent(
+        app.layout(
+          "id:leader-task-row-t-197 >> text:修复工作区差异视图在超长中文文件名、深层嵌套目录路径与多端窄屏侧栏下的换行裁剪和滚动定位问题",
+        ),
+      );
       expect(longTitle.height).toBeLessThanOrEqual(20);
 
       // Monochrome 12px RuntimeMark on secondary line never clips.
-      const logo = app.layout("id:leader-task-runtime-t-197-claude")!;
+      const logo = expectPresent(
+        app.layout("id:leader-task-runtime-t-197-claude"),
+      );
       expect(logo.clipped).toBe(false);
       expect(logo.width).toBe(icon.sm);
 
       // Long project name on #188 never collides with status word or 12px RuntimeMark.
-      const metaLeft = app.layout(
-        "id:leader-task-row-t-188 >> text:#188 · yuki-mobile-companion-workspace",
-      )!;
-      const statusBox = app.layout("id:leader-task-status-t-188")!;
-      const cursorMark = app.layout("id:leader-task-runtime-t-188-cursor")!;
+      const metaLeft = expectPresent(
+        app.layout(
+          "id:leader-task-row-t-188 >> text:#188 · yuki-mobile-companion-workspace",
+        ),
+      );
+      const statusBox = expectPresent(
+        app.layout("id:leader-task-status-t-188"),
+      );
+      const cursorMark = expectPresent(
+        app.layout("id:leader-task-runtime-t-188-cursor"),
+      );
       expect(statusBox.clipped).toBe(false);
       expect(metaLeft.x + metaLeft.width).toBeLessThanOrEqual(statusBox.x);
       expect(statusBox.x + statusBox.width).toBeLessThanOrEqual(cursorMark.x);
@@ -441,17 +470,25 @@ for (const locale of ["zh-CN", "en-US"] as const) {
         { id: "a-inline", kind: "stopped" },
       ] as const;
 
-      const leftAnchor = app.layout("id:leader-task-state-review-a-rev-now")!;
-      const rightAnchor = app.layout("id:leader-task-time-a-rev-now")!;
+      const leftAnchor = expectPresent(
+        app.layout("id:leader-task-state-review-a-rev-now"),
+      );
+      const rightAnchor = expectPresent(
+        app.layout("id:leader-task-time-a-rev-now"),
+      );
       expect(leftAnchor.width).toBe(icon.md);
 
       // Every left 16px status icon shares the exact same left x column, and every right time shares the exact right edge.
       for (const spec of rowSpecs) {
-        const rowBox = app.layout(`id:leader-task-row-${spec.id}`)!;
-        const iconBox = app.layout(
-          `id:leader-task-state-${spec.kind}-${spec.id}`,
-        )!;
-        const timeBox = app.layout(`id:leader-task-time-${spec.id}`)!;
+        const rowBox = expectPresent(
+          app.layout(`id:leader-task-row-${spec.id}`),
+        );
+        const iconBox = expectPresent(
+          app.layout(`id:leader-task-state-${spec.kind}-${spec.id}`),
+        );
+        const timeBox = expectPresent(
+          app.layout(`id:leader-task-time-${spec.id}`),
+        );
 
         expect(iconBox.clipped).toBe(false);
         expect(iconBox.x).toBe(leftAnchor.x);
@@ -545,10 +582,12 @@ test("handles cross-project delivery, decision and independent reports via spotl
 
   // Continuous review: drawer stays open and advances to the remaining decision item.
   await app.waitFor("text:推荐增量更新，避免中断搜索服务。");
-  const dialog = app.layout("role:dialog")!;
-  const longOption = app.layout(
-    "label:全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
-  )!;
+  const dialog = expectPresent(app.layout("role:dialog"));
+  const longOption = expectPresent(
+    app.layout(
+      "label:全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
+    ),
+  );
   expect(longOption.clipped).toBe(false);
   expect(longOption.x + longOption.width).toBeLessThanOrEqual(
     dialog.x + dialog.width,
@@ -787,7 +826,7 @@ for (const scheme of ["light", "dark"] as const) {
     // Open 640px right-edge drawer and verify geometry + stepper navigation.
     await app.press("id:needs-hero-open");
     await app.waitFor("id:needs-drawer-body");
-    const dialog = app.layout("role:dialog")!;
+    const dialog = expectPresent(app.layout("role:dialog"));
     expect(dialog.width).toBe(640);
     expect(dialog.height).toBe(900);
     expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
@@ -815,7 +854,7 @@ test("renders reading drawer as bottom sheet on phone layout", async () => {
   await app.press("id:needs-hero-open");
   await app.waitFor("id:needs-drawer-body");
 
-  const dialog = app.layout("role:dialog")!;
+  const dialog = expectPresent(app.layout("role:dialog"));
   expect(dialog.width).toBe(390);
   expect(dialog.height).toBeLessThan(844);
   expect(dialog.y).toBeGreaterThan(0);
@@ -933,13 +972,13 @@ test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback sub
   await app.waitFor("id:needs-you");
 
   // 1-line queue hover tooltip reveals full title + kind · project · full relative time without height growth.
-  const queueRowBefore = app.layout("id:needs-queue-row-rev")!;
+  const queueRowBefore = expectPresent(app.layout("id:needs-queue-row-rev"));
   await app.hover("id:needs-queue-row-rev");
   await app.wait(400);
   expect(app.texts().some((line) => line.includes("验收交付 · orca · "))).toBe(
     true,
   );
-  expect(app.layout("id:needs-queue-row-rev")!.height).toBe(
+  expect(expectPresent(app.layout("id:needs-queue-row-rev")).height).toBe(
     queueRowBefore.height,
   );
 

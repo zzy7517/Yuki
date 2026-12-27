@@ -1,3 +1,4 @@
+import { Fonts, Palette, Screen, type Layout } from "../../src/ui";
 import type {
   AgentView,
   ConversationSummary,
@@ -8,7 +9,7 @@ import type {
   McpUnreadFile,
   ProjectView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import {
   colorScheme,
   mount,
@@ -21,8 +22,8 @@ import {
 } from "nsh";
 import { Workspace } from "../../src/app/workspace";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Fonts, Palette, Screen } from "../../src/components";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { McpSettings } from "../../src/pages/settings/mcp/server-list";
 import { createHost, Host } from "../../src/services/host";
@@ -134,22 +135,26 @@ function server(
 }
 
 function initialServers(variant: string): McpServerView[] {
-  if (variant === "empty") return [];
-  if (variant === "many")
+  if (variant === "empty") {
+    return [];
+  }
+  if (variant === "many") {
     return Array.from({ length: 12 }, (_, at) =>
       server(`s-${at}`, `server-${at + 1}`, {
         agents: [],
         health: well(1 + at, `server-${at + 1}`),
       }),
     );
-  if (variant === "long")
+  }
+  if (variant === "long") {
     return Array.from({ length: 25 }, (_, at) =>
       server(`s-${at}`, `server-${at + 1}`, {
         agents: at % 2 === 0 ? ["ada"] : [],
         health: well(1 + at, `server-${at + 1}`),
       }),
     );
-  if (variant === "burst-check" || variant === "fail-check")
+  }
+  if (variant === "burst-check" || variant === "fail-check") {
     return Array.from({ length: 5 }, (_, at) =>
       server(`s-u${at}`, `unchecked-${at + 1}`, {
         agents: ["ada"],
@@ -157,7 +162,8 @@ function initialServers(variant: string): McpServerView[] {
         updatedAt: 20 + at,
       }),
     );
-  if (variant === "diff")
+  }
+  if (variant === "diff") {
     return [
       server("native:k-pg", "postgres-core", {
         command: "npx",
@@ -195,6 +201,7 @@ function initialServers(variant: string): McpServerView[] {
         updatedAt: 0,
       }),
     ];
+  }
   return [
     server("s-context7", "context7", {
       command: "npx",
@@ -340,7 +347,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       revisions: {},
       version: 0,
     });
-    const draw = () =>
+    const draw = () => {
       host.state.update((state) => ({
         ...state,
         targets: {
@@ -352,6 +359,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           },
         },
       }));
+    };
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -436,7 +444,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       missing: variant === "missing" ? { mcp: true } : state.missing,
     }));
     if (variant === "machines-drop") {
-      const change = (status: "connected" | "disconnected") =>
+      const change = (status: "connected" | "disconnected") => {
         host.state.update((state) => ({
           ...state,
           targets: {
@@ -451,8 +459,13 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             ]),
           },
         }));
-      setTimeout(() => change("disconnected"), 1000);
-      setTimeout(() => change("connected"), 2000);
+      };
+      setTimeout(() => {
+        change("disconnected");
+      }, 1000);
+      setTimeout(() => {
+        change("connected");
+      }, 2000);
     }
     host.everConnected.set(true);
     host.address.set({ origin: "http://example.invalid" });
@@ -467,7 +480,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       const input = (args ?? {}) as Record<string, unknown>;
       if (target === "agents" && action === "runtimes") {
         if (variant === "installed-filter") {
-          if (input.machineId === "m2")
+          if (input.machineId === "m2") {
             return {
               runtimes: [
                 {
@@ -485,7 +498,8 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 { id: "pi", label: "Pi", status: "missing", models: [] },
               ],
             } as T;
-          if (input.machineId === "m3")
+          }
+          if (input.machineId === "m3") {
             return {
               runtimes: [
                 {
@@ -497,6 +511,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 { id: "codex", label: "Codex", status: "missing", models: [] },
               ],
             } as T;
+          }
           return {
             runtimes: [
               {
@@ -530,7 +545,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           })),
         } as T;
       }
-      if (target === "agents" && action === "library")
+      if (target === "agents" && action === "library") {
         return {
           sequence: 1,
           sections: {
@@ -551,12 +566,18 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           },
           result: { servers: [] },
         } as T;
-      if (target !== "mcp") return {} as T;
+      }
+      if (target !== "mcp") {
+        return {} as T;
+      }
       if (
         variant === "machines-slow" &&
         (action === "login" || action === "remove")
-      )
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+      ) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1000);
+        });
+      }
       const id = input.id as string;
       const one = (): McpServerView => {
         const found0 = servers.find((item) => item.id === id);
@@ -569,8 +590,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       };
       switch (action) {
         case "check": {
-          if (variant === "fail-check")
+          if (variant === "fail-check") {
             return refuse("unavailable", "mcp check temporarily unavailable");
+          }
           const ids =
             (input.ids as string[] | undefined) ??
             servers
@@ -601,14 +623,16 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "reconnect":
           return { health: one().health } as T;
         case "update": {
-          if (variant === "fail-write")
+          if (variant === "fail-write") {
             return refuse("unavailable", "the catalog could not be written");
+          }
           const cur = one();
-          if (variant === "stubborn" && cur.id === "native:k-browser")
+          if (variant === "stubborn" && cur.id === "native:k-browser") {
             return refuse(
               "unavailable",
               "the browser's server could not be synced",
             );
+          }
           const nextAgents =
             input.agents === undefined
               ? cur.agents
@@ -686,8 +710,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           } as T;
         }
         case "completeLogin": {
-          if (input.callback !== "http://127.0.0.1:51515/callback?code=ok")
+          if (input.callback !== "http://127.0.0.1:51515/callback?code=ok") {
             refuse("oauth", "that address is not the one the provider sent");
+          }
           return put(id, { ...one(), auth: "signed_in", signIn: null });
         }
         case "logout":

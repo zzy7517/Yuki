@@ -1,14 +1,20 @@
-import type { MermaidRenderer } from "./renderer";
-import type { SequenceLayout } from "./sequence-layout";
-import { Image, View } from "nsh";
-import { Selectable } from "../../ui/selectable";
-import { Label } from "../../ui/text";
-import { colors } from "../theme";
-import { border, radius, space, weight } from "../tokens";
 import {
+  Selectable,
+  Label,
+  colors,
+  border,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import type { MermaidRenderer } from "./renderer";
+import {
+  type SequenceLayout,
   buildSequenceVectorSvg,
   layoutSequenceDiagram,
 } from "./sequence-layout";
+import { Image, View, type JSX } from "nsh";
+
 import { parseMermaid } from "./sequence-parser";
 
 /**
@@ -16,9 +22,9 @@ import { parseMermaid } from "./sequence-parser";
  * Mermaid sequence diagram. Using native labels guarantees crisp CJK glyphs,
  * theme contrast, and full accessibility across web, desktop, and mobile.
  */
-function SequenceDiagramStage(props: { layout: SequenceLayout }) {
+function SequenceDiagramStage(props: { layout: SequenceLayout }): JSX.Element {
   const c = colors();
-  const svgSrc = () => {
+  const svgSrc = (): string => {
     const theme = c();
     const svg = buildSequenceVectorSvg(props.layout, {
       lifeline: theme.strong,
@@ -269,7 +275,9 @@ export const sequenceDiagramRenderer: MermaidRenderer = {
   name: "sequence",
   prepare(code) {
     const result = parseMermaid(code);
-    if (!result.ok) return undefined;
+    if (!result.ok) {
+      return undefined;
+    }
     const layout = layoutSequenceDiagram(result.diagram);
     return {
       kind: "sequence",

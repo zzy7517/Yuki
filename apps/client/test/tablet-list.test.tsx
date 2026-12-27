@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // On a tablet the group list can be folded away so the conversation takes the width: a button in
@@ -36,9 +37,9 @@ test("tablet: the list is folded by its button and comes back by the conversatio
 
 test("tablet: the conversation takes the width the list gave up", async () => {
   const app = await start(834, 1112);
-  const before = app.layout(composer)!;
+  const before = expectPresent(app.layout(composer));
   await app.press(fold);
-  const after = app.layout(composer)!;
+  const after = expectPresent(app.layout(composer));
   expect(after.width).toBeGreaterThan(before.width);
 });
 
@@ -61,7 +62,9 @@ test("desktop keeps its own sidebar toggle and has no list button of its own", a
   expect(app.count(unfold)).toBe(1);
   expect(app.shows(fold)).toBe(false);
   // The expand button replaces the wordmark in the sidebar's top row.
-  expect(app.layout(unfold)!.y).toBeLessThan(app.layout("label:Projects")!.y);
+  expect(expectPresent(app.layout(unfold)).y).toBeLessThan(
+    expectPresent(app.layout("label:Projects")).y,
+  );
 });
 
 test("phone has neither button", async () => {

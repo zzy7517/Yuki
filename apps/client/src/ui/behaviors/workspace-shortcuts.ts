@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import { cleanup, keymap, signal, Storage } from "nsh";
 import { uiText } from "../../i18n";
 import { createStoredSignal } from "../../services/stored";
@@ -117,10 +118,6 @@ function conflict(
       other !== action &&
       keysFor(other, values).some((key) => labels.has(keymap.label(key))),
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const storageKey = "yuki.workspace.shortcuts.v1";

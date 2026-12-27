@@ -1,18 +1,24 @@
-import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { colors, grow, Icon, Label, row, SmoothScroll } from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { EmptyState } from "../../components/empty-state";
-import { CloseButton } from "../../ui/button";
 import {
+  colors,
+  grow,
+  Icon,
+  Label,
+  row,
+  SmoothScroll,
+  CloseButton,
   avatar,
   control,
   icon,
   opacity,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
+import { type JSX, View } from "nsh";
+
+import { AgentFace } from "../../components/agent-face";
+import { EmptyState } from "../../components/empty-state";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { MemoryPanel, memoryScope } from "./memory-panel";
@@ -39,9 +45,10 @@ export function PhoneConversationInfo(props: {
   onClose: () => void;
   onInspect: (value: { id: string; session: string }) => void;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const memory = () => memoryScope(host, props.id, props.info);
+  const memory = (): "project" | "personal" | undefined =>
+    memoryScope(host, props.id, props.info);
   const c = colors();
   return (
     <View style={grow}>
@@ -107,7 +114,7 @@ function InfoRow(props: {
   children: JSX.Element;
   onPress?: () => void;
   testID?: string;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -151,10 +158,11 @@ export function PhoneSession(props: {
   leaderId?: string | null;
   onInspect: (value: { id: string; session: string }) => void;
   showEmpty?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const activeAgentId = () => props.leaderId ?? props.members[0]?.agentId;
-  const activeMember = () => {
+  const activeAgentId = (): string =>
+    props.leaderId ?? props.members[0]?.agentId;
+  const activeMember = (): MemberView | undefined => {
     const id = activeAgentId();
     return id
       ? props.members.find((member) => member.agentId === id)
@@ -162,7 +170,9 @@ export function PhoneSession(props: {
   };
   return (
     <If
-      when={activeMember()?.sessionId ? activeMember() : undefined}
+      when={
+        (activeMember()?.sessionId ?? "") !== "" ? activeMember() : undefined
+      }
       else={
         <If when={props.showEmpty}>
           <EmptyState
@@ -185,12 +195,12 @@ export function PhoneSession(props: {
           height={rowHeight}
           title={host.agentDisplay(member().agentId)?.name ?? uiText("agent")}
           detail={uiText("composerInspectAgent")}
-          onPress={() =>
+          onPress={() => {
             props.onInspect({
               id: member().agentId,
               session: member().sessionId!,
-            })
-          }
+            });
+          }}
         >
           <View
             style={{

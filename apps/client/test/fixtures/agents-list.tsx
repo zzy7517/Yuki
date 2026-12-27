@@ -1,3 +1,5 @@
+import { Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRuntimeInfo,
   AgentView,
@@ -5,7 +7,7 @@ import type {
 } from "@yuki/client-contracts";
 import { mount, signal, Storage, Text, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
-import { Screen } from "../../src/components/theme";
+
 import { AgentSetting } from "../../src/pages/settings/setting-row";
 import { createRuntimeListing } from "../../src/pages/settings/runtimes/listing";
 import { createHost, Host } from "../../src/services/host";
@@ -128,7 +130,9 @@ function Rows(props: {
                 agent={item()}
                 phone={props.phone}
                 listing={listing}
-                onPress={() => props.opened.set(item().id)}
+                onPress={() => {
+                  props.opened.set(item().id);
+                }}
               />
             )}
           </Each>
@@ -153,10 +157,13 @@ function Fixture(props: { phone: boolean }) {
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target === "agents" && action === "runtimes") return { runtimes } as T;
-    if (target === "agents" && action === "update")
+    if (target === "agents" && action === "runtimes") {
+      return { runtimes } as T;
+    }
+    if (target === "agents" && action === "update") {
       sent.set([...sent(), `agents.update ${JSON.stringify(args)}`]);
-    return { agent: agents[0]! } as T;
+    }
+    return { agent: expectPresent(agents[0]) } as T;
   };
   return (
     <Host.Provider value={host}>

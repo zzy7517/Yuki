@@ -1,6 +1,6 @@
 import { mount, View, windowSize } from "nsh";
-import { Screen } from "../../src/components/theme";
-import { CodeBlock, Descriptions } from "../../src/ui";
+
+import { CodeBlock, Descriptions, Screen } from "../../src/ui";
 
 mount(() => (
   <Screen.Provider

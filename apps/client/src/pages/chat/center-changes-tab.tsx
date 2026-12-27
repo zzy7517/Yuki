@@ -3,12 +3,33 @@
  * Uncommitted or Committed changes group. Loads file diffs with bounded concurrency and flattens
  * all file cards and diff lines into one virtualized list so large change sets stay responsive.
  */
+import {
+  ActionItem,
+  ActionMenu,
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+  Selectable,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+  Chip,
+  Segmented,
+  hint,
+} from "../../ui";
 import type {
   WorkspaceChangeView,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { ActionItem, ActionMenu } from "../../components";
+
 import {
   PluginActionSlot,
   cachedReviewReport,
@@ -31,33 +52,16 @@ import {
   signal,
   untracked,
   View,
+  type JSX,
 } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  grow,
-  Icon,
-  Label,
-  row,
-  Selectable,
-} from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
 import { hostIdentity } from "../../services/host-storage-key";
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Chip } from "../../ui/chip";
-import { Segmented } from "../../ui/tabs";
-import { hint } from "../../ui/tooltip";
+
 import type {
   CenterChangesTab,
   CenterTabsController,
@@ -73,7 +77,7 @@ import {
   fileKeyOf,
   type WaterfallRow,
 } from "./workspace-change-rows";
-import { diffDrawingOf, splitAt } from "./workspace-diff-model";
+import { diffDrawingOf, splitAt, type DiffPair } from "./workspace-diff-model";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { codeOf, openedFailure } from "./workspace-policy";
 import {
@@ -119,11 +123,15 @@ function sameChangeList(
   a: readonly WorkspaceChangeView[],
   b: readonly WorkspaceChangeView[],
 ): boolean {
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length) {
+    return false;
+  }
   for (let i = 0; i < a.length; i++) {
     const left = a[i];
     const right = b[i];
-    if (!left || !right || !sameChangeItem(left, right)) return false;
+    if (!left || !right || !sameChangeItem(left, right)) {
+      return false;
+    }
   }
   return true;
 }
@@ -151,8 +159,9 @@ function changeList(
   tab: CenterChangesTab,
 ): ChangeList {
   const { path, comparison } = status;
-  if (!tab.committed)
+  if (tab.committed === undefined || tab.committed === "") {
     return { path, items: status.changes, truncated: status.truncated };
+  }
   const committed = comparison?.committed;
   return {
     path,
@@ -167,14 +176,14 @@ export function CenterChangesTabView(props: {
   tab: CenterChangesTab;
   controller: CenterTabsController;
   active: () => boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const address = hostIdentity(host.address());
   const c = colors();
-  const listing = signal<ChangeList | undefined>(undefined);
-  const statusFailure = signal<unknown>(undefined);
+  const listing = signal<ChangeList | undefined>();
+  const statusFailure = signal<unknown>();
   const readingStatus = signal(false);
-  const allItems = () => listing()?.items ?? [];
+  const allItems = (): WorkspaceChangeView[] => listing()?.items ?? [];
   const filter = signal(allChanges);
   const query = computed(() => filter().query);
   const groups = computed(() =>
@@ -182,12 +191,14 @@ export function CenterChangesTabView(props: {
   );
   const items = computed(() => groups()[filter().category]);
   const visible = computed(() => new Set(items()));
-  const truncated = () => Boolean(listing()?.truncated);
+  const truncated = (): boolean => Boolean(listing()?.truncated);
   const options = computed(() =>
     categoryOptions([groups()], filter().category, truncated()),
   );
-  const snapshot = () => listing()?.snapshot ?? props.tab.committed;
-  const baseline = () => listing()?.baseline ?? props.tab.baseline;
+  const snapshot = (): string | undefined =>
+    listing()?.snapshot ?? props.tab.committed;
+  const baseline = (): string | undefined =>
+    listing()?.baseline ?? props.tab.baseline;
   const diffs = signal<Map<string, WorkspaceDiffView>>(new Map());
   const diffErrors = signal<Map<string, unknown>>(new Map());
   const collapsed = signal<Set<string>>(new Set());
@@ -195,19 +206,25 @@ export function CenterChangesTabView(props: {
   const expandedFolds = signal<Set<string>>(new Set());
   const width = signal(0);
   const preferSplit = signal(true);
-  const activeFileKey = signal<string | undefined>(undefined);
+  const activeFileKey = signal<string | undefined>();
 
-  const taskId = () => taskIdOfTarget(props.tab.target);
-  const directoryId = () => directoryIdOfTarget(props.tab.target);
+  const taskId = (): string | undefined => taskIdOfTarget(props.tab.target);
+  const directoryId = (): string | undefined =>
+    directoryIdOfTarget(props.tab.target);
   const selectedReviewCount = computed(() => {
     const id = taskId();
-    const report = id ? cachedReviewReport(host, id, directoryId()) : undefined;
-    if (!report) return 0;
+    const report =
+      id !== undefined && id !== ""
+        ? cachedReviewReport(host, id, directoryId())
+        : undefined;
+    if (!report) {
+      return 0;
+    }
     return report.findings.filter(
       (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     ).length;
   });
-  const canFinish = () => {
+  const canFinish = (): boolean => {
     const id = taskId();
     return id !== undefined && resolveReviewTaskAccess(host, id).writable;
   };
@@ -230,18 +247,22 @@ export function CenterChangesTabView(props: {
     pendingQueue.length = 0;
   });
 
-  const isCommitted = () => Boolean(props.tab.committed);
-  const wide = () => width() >= splitAt;
-  const split = () => wide() && preferSplit();
-  const resolvedRoot = () => listing()?.path ?? props.tab.rootPath;
+  const isCommitted = (): boolean => Boolean(props.tab.committed);
+  const wide = (): boolean => width() >= splitAt;
+  const split = (): boolean => wide() && preferSplit();
+  const resolvedRoot = (): string | undefined =>
+    listing()?.path ?? props.tab.rootPath;
 
   function selectFilter(next: ChangeFilter, reloading = false): void {
-    if (next.category === filter().category && next.query === filter().query)
+    if (next.category === filter().category && next.query === filter().query) {
       return;
+    }
     filter.set(next);
     activeFileKey.set(undefined);
     listNode?.scrollToOffset({ offset: 0, animated: false });
-    if (!reloading && !readingStatus()) loadVisibleDiffs();
+    if (!reloading && !readingStatus()) {
+      loadVisibleDiffs();
+    }
   }
 
   // A running request can fill the cache. Check the next file again before sending it.
@@ -272,11 +293,13 @@ export function CenterChangesTabView(props: {
     ) {
       void loadItemsBatch(missing, generation, snapshot(), resolvedRoot());
     } else {
-      for (const item of missing) enqueueDiff(item, generation, snapshot());
+      for (const item of missing) {
+        enqueueDiff(item, generation, snapshot());
+      }
     }
   }
 
-  function pump(gen: number, committedSnapshot: string | undefined) {
+  function pump(gen: number, committedSnapshot: string | undefined): void {
     while (
       activeWorkers < MAX_CONCURRENT_DIFFS &&
       pendingQueue.length > 0 &&
@@ -294,11 +317,17 @@ export function CenterChangesTabView(props: {
         .call("taskWorkspace", "diff", {
           ...props.tab.target,
           path: item.path,
-          ...(committedSnapshot ? { committed: committedSnapshot } : {}),
-          ...(item.from ? { from: item.from } : {}),
+          ...(committedSnapshot !== undefined && committedSnapshot !== ""
+            ? { committed: committedSnapshot }
+            : {}),
+          ...(item.from !== null && item.from !== ""
+            ? { from: item.from }
+            : {}),
         })
         .then((view) => {
-          if (gen !== generation || !alive) return;
+          if (gen !== generation || !alive) {
+            return;
+          }
           rememberWorkspaceDiff(
             host,
             address,
@@ -311,18 +340,24 @@ export function CenterChangesTabView(props: {
           );
           diffs.update((map) => new Map(map).set(key, view));
           diffErrors.update((map) => {
-            if (!map.has(key)) return map;
+            if (!map.has(key)) {
+              return map;
+            }
             const next = new Map(map);
             next.delete(key);
             return next;
           });
         })
         .catch((error) => {
-          if (gen !== generation || !alive) return;
+          if (gen !== generation || !alive) {
+            return;
+          }
           diffErrors.update((map) => new Map(map).set(key, error));
         })
         .finally(() => {
-          if (gen !== generation) return;
+          if (gen !== generation) {
+            return;
+          }
           inFlight.delete(key);
           activeWorkers--;
           pump(gen, committedSnapshot);
@@ -334,19 +369,24 @@ export function CenterChangesTabView(props: {
     item: WorkspaceChangeView,
     gen: number,
     committedSnapshot: string | undefined,
-  ) {
+  ): void {
     if (
       gen !== generation ||
       !alive ||
       !wantsDiff(item) ||
       !host.can("taskWorkspace.diff")
-    )
+    ) {
       return;
+    }
     const key = fileKeyOf(item);
-    if (diffs().has(key) || inFlight.has(key)) return;
+    if (diffs().has(key) || inFlight.has(key)) {
+      return;
+    }
     inFlight.add(key);
     diffErrors.update((map) => {
-      if (!map.has(key)) return map;
+      if (!map.has(key)) {
+        return map;
+      }
       const next = new Map(map);
       next.delete(key);
       return next;
@@ -360,25 +400,39 @@ export function CenterChangesTabView(props: {
     gen: number,
     committedSnapshot: string | undefined,
     rootDir: string | undefined,
-  ) {
-    if (list.length === 0 || gen !== generation || !alive) return;
+  ): Promise<void> {
+    if (list.length === 0 || gen !== generation || !alive) {
+      return;
+    }
     for (let at = 0; at < list.length; at += DIFF_BATCH_SIZE) {
-      if (gen !== generation || !alive) return;
+      if (gen !== generation || !alive) {
+        return;
+      }
       // Another filter may already have requested a later chunk while this batch waited.
       const chunk = list.slice(at, at + DIFF_BATCH_SIZE).filter(needsDiff);
-      if (!chunk.length) continue;
+      if (!chunk.length) {
+        continue;
+      }
       const keys = chunk.map(fileKeyOf);
-      for (const key of keys) inFlight.add(key);
+      for (const key of keys) {
+        inFlight.add(key);
+      }
       try {
         const reply = await host.call("taskWorkspace", "diffBatch", {
           ...props.tab.target,
           items: chunk.map((item) => ({
             path: item.path,
-            ...(item.from ? { from: item.from } : {}),
+            ...(item.from !== null && item.from !== ""
+              ? { from: item.from }
+              : {}),
           })),
-          ...(committedSnapshot ? { committed: committedSnapshot } : {}),
+          ...(committedSnapshot !== undefined && committedSnapshot !== ""
+            ? { committed: committedSnapshot }
+            : {}),
         });
-        if (gen !== generation || !alive) return;
+        if (gen !== generation || !alive) {
+          return;
+        }
         const returned = reply.results ?? {};
         const nextDiffs = new Map(diffs());
         const nextErrors = new Map(diffErrors());
@@ -415,16 +469,26 @@ export function CenterChangesTabView(props: {
         }
         diffs.set(nextDiffs);
         diffErrors.set(nextErrors);
-        for (const key of keys) inFlight.delete(key);
-        for (const item of omitted) enqueueDiff(item, gen, committedSnapshot);
+        for (const key of keys) {
+          inFlight.delete(key);
+        }
+        for (const item of omitted) {
+          enqueueDiff(item, gen, committedSnapshot);
+        }
       } catch (error) {
-        if (gen !== generation || !alive) return;
-        for (const key of keys) inFlight.delete(key);
+        if (gen !== generation || !alive) {
+          return;
+        }
+        for (const key of keys) {
+          inFlight.delete(key);
+        }
         if (isBatchTerminalWorkspaceError(error)) {
           statusFailure.set(error);
           return;
         }
-        for (const item of chunk) enqueueDiff(item, gen, committedSnapshot);
+        for (const item of chunk) {
+          enqueueDiff(item, gen, committedSnapshot);
+        }
       }
     }
   }
@@ -462,11 +526,13 @@ export function CenterChangesTabView(props: {
         "status",
         props.tab.target,
       );
-      if (gen !== generation || !alive || !Array.isArray(fresh?.changes))
+      if (gen !== generation || !alive || !Array.isArray(fresh?.changes)) {
         return;
+      }
       setWorkspaceStatusSnapshot(host, address, props.tab.target, fresh);
-      if (fresh.path)
+      if (fresh.path) {
         props.controller.rememberRootPath(props.tab.target, fresh.path);
+      }
       const next = changeList(fresh, props.tab);
       const sameContext =
         next.path === previous.path && next.snapshot === previous.snapshot;
@@ -475,8 +541,9 @@ export function CenterChangesTabView(props: {
         next.truncated === previous.truncated &&
         next.baseline === previous.baseline &&
         sameChangeList(previous.items, next.items)
-      )
+      ) {
         return;
+      }
 
       resetRequests();
       const retained = new Map<string, WorkspaceDiffView>();
@@ -487,10 +554,13 @@ export function CenterChangesTabView(props: {
         for (const item of next.items) {
           const key = fileKeyOf(item);
           const old = oldItems.get(key);
-          if (!old || collapsed().has(key) || !sameChangeItem(old, item))
+          if (!old || collapsed().has(key) || !sameChangeItem(old, item)) {
             continue;
+          }
           const known = diffs().get(key) ?? cachedDiff(next, item);
-          if (known) retained.set(key, known);
+          if (known) {
+            retained.set(key, known);
+          }
         }
       } else {
         expandedFolds.set(new Set());
@@ -513,26 +583,37 @@ export function CenterChangesTabView(props: {
       cached !== undefined &&
       (!isCommitted() ||
         cached.comparison?.committed?.snapshot === props.tab.committed);
-    if (!canUseCached) readingStatus.set(true);
+    if (!canUseCached) {
+      readingStatus.set(true);
+    }
     try {
       const answer = canUseCached
         ? cached
         : await host.call("taskWorkspace", "status", props.tab.target);
-      if (gen !== generation || !alive) return;
-      if (!Array.isArray(answer?.changes))
+      if (gen !== generation || !alive) {
+        return;
+      }
+      if (!Array.isArray(answer?.changes)) {
         throw new Error(uiText("workspaceFailed"));
-      if (!canUseCached)
+      }
+      if (!canUseCached) {
         setWorkspaceStatusSnapshot(host, address, props.tab.target, answer);
-      if (answer.path)
+      }
+      if (answer.path) {
         props.controller.rememberRootPath(props.tab.target, answer.path);
+      }
       const next = changeList(answer, props.tab);
       const seededDiffs = new Map<string, WorkspaceDiffView>();
       if (!forceRefresh) {
         for (const item of next.items) {
           const key = fileKeyOf(item);
-          if (collapsed().has(key)) continue;
+          if (collapsed().has(key)) {
+            continue;
+          }
           const known = cachedDiff(next, item);
-          if (known) seededDiffs.set(key, known);
+          if (known) {
+            seededDiffs.set(key, known);
+          }
         }
       }
       listing.set(next);
@@ -540,21 +621,31 @@ export function CenterChangesTabView(props: {
       diffErrors.set(new Map());
       expandedFolds.set(new Set());
       loadVisibleDiffs();
-      if (canUseCached) void revalidateStatus(gen, next);
+      if (canUseCached) {
+        void revalidateStatus(gen, next);
+      }
     } catch (error) {
-      if (gen !== generation || !alive) return;
+      if (gen !== generation || !alive) {
+        return;
+      }
       statusFailure.set(error);
       // A failed refresh leaves the previous snapshot on screen, possibly with a new filter.
-      if (listing()) loadVisibleDiffs();
+      if (listing()) {
+        loadVisibleDiffs();
+      }
     } finally {
-      if (gen === generation && alive) readingStatus.set(false);
+      if (gen === generation && alive) {
+        readingStatus.set(false);
+      }
     }
   }
 
   let lastRefreshSeq = 0;
   effect(() => {
     const seq = props.tab.refreshSeq;
-    if (seq === lastRefreshSeq) return;
+    if (seq === lastRefreshSeq) {
+      return;
+    }
     const isInitial = lastRefreshSeq === 0;
     lastRefreshSeq = seq;
     untracked(() => {
@@ -574,33 +665,45 @@ export function CenterChangesTabView(props: {
   // When an update happens while this tab is in the background, mark it stale and reload on focus.
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
   let staleWhileInactive = false;
-  const cancelAuto = () => {
+  const cancelAuto = (): void => {
     if (autoTimer !== undefined) {
       clearTimeout(autoTimer);
       autoTimer = undefined;
     }
   };
   cleanup(cancelAuto);
-  const scheduleReload = (immediate = false) => {
-    if (!alive || host.state().status !== "open") return;
+  const scheduleReload = (immediate = false): void => {
+    if (!alive || host.state().status !== "open") {
+      return;
+    }
     staleWhileInactive = false;
     cancelAuto();
-    const run = () => {
+    const run = (): void => {
       autoTimer = undefined;
-      if (!alive || host.state().status !== "open") return;
+      if (!alive || host.state().status !== "open") {
+        return;
+      }
       void loadAll(true);
     };
-    if (immediate) run();
-    else autoTimer = setTimeout(run, 200);
+    if (immediate) {
+      run();
+    } else {
+      autoTimer = setTimeout(run, 200);
+    }
   };
-  const markOrReload = (immediate = false) => {
-    if (props.active()) scheduleReload(immediate);
-    else staleWhileInactive = true;
+  const markOrReload = (immediate = false): void => {
+    if (props.active()) {
+      scheduleReload(immediate);
+    } else {
+      staleWhileInactive = true;
+    }
   };
 
   effect(() => {
     if (props.active() && staleWhileInactive) {
-      untracked(() => scheduleReload(true));
+      untracked(() => {
+        scheduleReload(true);
+      });
     }
   });
 
@@ -608,7 +711,9 @@ export function CenterChangesTabView(props: {
   effect(() => {
     const now = lifecycle() === "active";
     if (now && !wasActive) {
-      untracked(() => markOrReload());
+      untracked(() => {
+        markOrReload();
+      });
     }
     wasActive = now;
   });
@@ -617,7 +722,9 @@ export function CenterChangesTabView(props: {
   effect(() => {
     const nowOpen = host.state().status === "open";
     if (nowOpen && !wasOpen) {
-      untracked(() => markOrReload());
+      untracked(() => {
+        markOrReload();
+      });
     }
     wasOpen = nowOpen;
   });
@@ -627,10 +734,16 @@ export function CenterChangesTabView(props: {
   let lastMutationSeq = untracked(mutationSig).seq;
   effect(() => {
     const event = mutationSig();
-    if (event.seq === lastMutationSeq) return;
+    if (event.seq === lastMutationSeq) {
+      return;
+    }
     lastMutationSeq = event.seq;
-    if (event.targetKey !== targetKey) return;
-    untracked(() => scheduleReload(true));
+    if (event.targetKey !== targetKey) {
+      return;
+    }
+    untracked(() => {
+      scheduleReload(true);
+    });
   });
 
   let lastActivity: string | undefined;
@@ -640,17 +753,25 @@ export function CenterChangesTabView(props: {
       lastActivity = sig;
       return;
     }
-    if (sig === lastActivity) return;
+    if (sig === lastActivity) {
+      return;
+    }
     lastActivity = sig;
-    untracked(() => markOrReload());
+    untracked(() => {
+      markOrReload();
+    });
   });
 
   const totals = computed(() => {
     let plus = 0;
     let minus = 0;
     for (const item of items()) {
-      if (item.plus > 0) plus += item.plus;
-      if (item.minus > 0) minus += item.minus;
+      if (item.plus > 0) {
+        plus += item.plus;
+      }
+      if (item.minus > 0) {
+        minus += item.minus;
+      }
     }
     return { plus, minus };
   });
@@ -665,41 +786,53 @@ export function CenterChangesTabView(props: {
     const isSplit = split();
     for (const item of items()) {
       const view = diffs().get(fileKeyOf(item));
-      if (view && diffDrawingOf(view, isSplit).folds.size > 0) return true;
+      if (view && diffDrawingOf(view, isSplit).folds.size > 0) {
+        return true;
+      }
     }
     return false;
   });
 
-  function toggleFile(item: WorkspaceChangeView) {
+  function toggleFile(item: WorkspaceChangeView): void {
     const key = fileKeyOf(item);
     const wasCollapsed = collapsed().has(key);
     collapsed.update((set) => {
       const next = new Set(set);
-      if (wasCollapsed) next.delete(key);
-      else next.add(key);
+      if (wasCollapsed) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
       return next;
     });
-    if (wasCollapsed) enqueueDiff(item, generation, snapshot());
+    if (wasCollapsed) {
+      enqueueDiff(item, generation, snapshot());
+    }
   }
 
-  function toggleAllFiles() {
+  function toggleAllFiles(): void {
     const expand = allCollapsed();
     const next = new Set(collapsed());
     for (const item of items()) {
-      if (expand) next.delete(fileKeyOf(item));
-      else next.add(fileKeyOf(item));
+      if (expand) {
+        next.delete(fileKeyOf(item));
+      } else {
+        next.add(fileKeyOf(item));
+      }
     }
     collapsed.set(next);
     if (expand) {
-      for (const item of items()) enqueueDiff(item, generation, snapshot());
+      for (const item of items()) {
+        enqueueDiff(item, generation, snapshot());
+      }
     }
   }
 
-  function retryFile(item: WorkspaceChangeView) {
+  function retryFile(item: WorkspaceChangeView): void {
     enqueueDiff(item, generation, snapshot());
   }
 
-  function openInFileTab(item: WorkspaceChangeView, line?: number) {
+  function openInFileTab(item: WorkspaceChangeView, line?: number): void {
     props.controller.openFile({
       target: props.tab.target,
       path: item.path,
@@ -709,7 +842,7 @@ export function CenterChangesTabView(props: {
     });
   }
 
-  function openInDiffTab(item: WorkspaceChangeView) {
+  function openInDiffTab(item: WorkspaceChangeView): void {
     props.controller.openFile({
       target: props.tab.target,
       path: item.path,
@@ -735,7 +868,7 @@ export function CenterChangesTabView(props: {
     }),
   );
 
-  function jumpToFile(item: WorkspaceChangeView) {
+  function jumpToFile(item: WorkspaceChangeView): void {
     const key = fileKeyOf(item);
     activeFileKey.set(key);
     if (collapsed().has(key)) {
@@ -754,19 +887,21 @@ export function CenterChangesTabView(props: {
     }
   }
 
-  const headerTitle = () => {
+  const headerTitle = (): string => {
     const base = uiText(
       isCommitted() ? "workspaceBranchChanges" : "workspaceWorking",
     );
     const parts = [
-      ...(props.tab.repoLabel ? [props.tab.repoLabel] : []),
+      ...(props.tab.repoLabel !== undefined && props.tab.repoLabel !== ""
+        ? [props.tab.repoLabel]
+        : []),
       base,
-      ...(isCommitted() && baseline() ? [baseline()!] : []),
+      ...(isCommitted() && (baseline() ?? "") !== "" ? [baseline()!] : []),
     ];
     return parts.join(" · ");
   };
 
-  const navLabel = (item: WorkspaceChangeView) => {
+  const navLabel = (item: WorkspaceChangeView): string => {
     const short = baseName(item.path);
     const dup = items().some(
       (other) => other !== item && baseName(other.path) === short,
@@ -777,7 +912,9 @@ export function CenterChangesTabView(props: {
   return (
     <View
       testID="center-changes-view"
-      onLayout={(event) => width.set(event.bounds.size.width)}
+      onLayout={(event) => {
+        width.set(event.bounds.size.width);
+      }}
       style={{ ...grow, minHeight: 0, backgroundColor: c().canvas }}
     >
       <View
@@ -838,9 +975,11 @@ export function CenterChangesTabView(props: {
             compact
             tone="plain"
             context={() => ({
-              ...(taskId() ? { taskId: taskId()! } : {}),
-              ...(directoryId() ? { directoryId: directoryId()! } : {}),
-              ...(snapshot() ? { committed: snapshot()! } : {}),
+              ...((taskId() ?? "") !== "" ? { taskId: taskId()! } : {}),
+              ...((directoryId() ?? "") !== ""
+                ? { directoryId: directoryId()! }
+                : {}),
+              ...((snapshot() ?? "") !== "" ? { committed: snapshot()! } : {}),
             })}
             onResult={(result) => {
               if (isCodeReviewReport(result.data)) {
@@ -861,7 +1000,7 @@ export function CenterChangesTabView(props: {
                 })}
                 onSelect={() => {
                   const id = taskId();
-                  if (id) {
+                  if (id !== undefined && id !== "") {
                     void sendFinishingTouch(host, {
                       taskId: id,
                       target: props.tab.target,
@@ -875,7 +1014,7 @@ export function CenterChangesTabView(props: {
               label={uiText("finishingAddTests")}
               onSelect={() => {
                 const id = taskId();
-                if (id) {
+                if (id !== undefined && id !== "") {
                   void sendFinishingTouch(host, {
                     taskId: id,
                     target: props.tab.target,
@@ -888,7 +1027,7 @@ export function CenterChangesTabView(props: {
               label={uiText("finishingSyncConflicts")}
               onSelect={() => {
                 const id = taskId();
-                if (id) {
+                if (id !== undefined && id !== "") {
                   void sendFinishingTouch(host, {
                     taskId: id,
                     target: props.tab.target,
@@ -901,7 +1040,7 @@ export function CenterChangesTabView(props: {
               label={uiText("finishingSimplify")}
               onSelect={() => {
                 const id = taskId();
-                if (id) {
+                if (id !== undefined && id !== "") {
                   void sendFinishingTouch(host, {
                     taskId: id,
                     target: props.tab.target,
@@ -943,7 +1082,9 @@ export function CenterChangesTabView(props: {
             icon={folded() ? "expandAll" : "collapseAll"}
             tone="ghost"
             size={control.sm}
-            onPress={() => folded.set(!folded())}
+            onPress={() => {
+              folded.set(!folded());
+            }}
           />
         </If>
         <If when={wide() && items().length > 0}>
@@ -953,7 +1094,9 @@ export function CenterChangesTabView(props: {
               { value: "split", label: uiText("workspaceSplit") },
             ]}
             value={split() ? "split" : "unified"}
-            onChange={(value) => preferSplit.set(value === "split")}
+            onChange={(value) => {
+              preferSplit.set(value === "split");
+            }}
             height={control.md}
             labelVariant="caption"
             subtle
@@ -980,7 +1123,9 @@ export function CenterChangesTabView(props: {
             <ChangeCategories
               options={options()}
               value={filter().category}
-              onChange={(category) => selectFilter({ ...filter(), category })}
+              onChange={(category) => {
+                selectFilter({ ...filter(), category });
+              }}
             />
           </If>
           <If when={query()}>
@@ -988,7 +1133,9 @@ export function CenterChangesTabView(props: {
               label={query()}
               icon="search"
               style={{ maxWidth: "100%" }}
-              onRemove={() => selectFilter({ ...filter(), query: "" })}
+              onRemove={() => {
+                selectFilter({ ...filter(), query: "" });
+              }}
             />
           </If>
         </View>
@@ -1017,20 +1164,24 @@ export function CenterChangesTabView(props: {
           >
             <Each of={items()} key={(item) => fileKeyOf(item)}>
               {(item) => {
-                const key = () => fileKeyOf(item());
-                const selected = () => activeFileKey() === key();
-                const counts = () => countsOf(item());
-                const mark = () => changeLetter(item().change);
+                const key = (): string => fileKeyOf(item());
+                const selected = (): boolean => activeFileKey() === key();
+                const counts = (): { plus: string; minus: string } =>
+                  countsOf(item());
+                const mark = (): string => changeLetter(item().change);
                 return (
                   <View
                     role="button"
                     testID={`center-changes-jump-${item().path}`}
                     accessibilityLabel={item().path}
                     tooltip={hint(
-                      (item().from ? `${item().from} → ` : "") + item().path,
+                      ((item().from ?? "") !== "" ? `${item().from} → ` : "") +
+                        item().path,
                       c,
                     )}
-                    onPress={() => jumpToFile(item())}
+                    onPress={() => {
+                      jumpToFile(item());
+                    }}
                     hoverStyle={{ backgroundColor: c().selectedSoft }}
                     focusVisibleStyle={focusRing(c(), "inset")}
                     style={{
@@ -1127,7 +1278,9 @@ export function CenterChangesTabView(props: {
           <NoMatchingChanges
             size="page"
             truncated={truncated()}
-            clear={() => selectFilter(allChanges)}
+            clear={() => {
+              selectFilter(allChanges);
+            }}
           />
         </If>
       </If>
@@ -1157,12 +1310,15 @@ export function CenterChangesTabView(props: {
                           WaterfallRow,
                           { kind: "file-header" }
                         >;
-                      const item = () => header().item;
-                      const isClosed = () => collapsed().has(header().fileKey);
-                      const counts = () => countsOf(item());
-                      const mark = () => changeLetter(item().change);
-                      const isDeleted = () => item().change === "deleted";
-                      const stage = () =>
+                      const item = (): WorkspaceChangeView => header().item;
+                      const isClosed = (): boolean =>
+                        collapsed().has(header().fileKey);
+                      const counts = (): { plus: string; minus: string } =>
+                        countsOf(item());
+                      const mark = (): string => changeLetter(item().change);
+                      const isDeleted = (): boolean =>
+                        item().change === "deleted";
+                      const stage = (): string =>
                         uiText(changeStageKey(item(), isCommitted()));
                       return (
                         <View
@@ -1186,7 +1342,9 @@ export function CenterChangesTabView(props: {
                             testID={`center-changes-toggle-${item().path}`}
                             accessibilityLabel={item().path}
                             accessibilityState={{ expanded: !isClosed() }}
-                            onPress={() => toggleFile(item())}
+                            onPress={() => {
+                              toggleFile(item());
+                            }}
                             hoverStyle={{ backgroundColor: c().selectedSoft }}
                             focusVisibleStyle={focusRing(c(), "inset")}
                             style={{
@@ -1226,8 +1384,9 @@ export function CenterChangesTabView(props: {
                               lines={1}
                               style={{ flex: 1, minWidth: 0 }}
                             >
-                              {(item().from ? `${item().from} → ` : "") +
-                                item().path}
+                              {((item().from ?? "") !== ""
+                                ? `${item().from} → `
+                                : "") + item().path}
                             </Label>
                             <If when={item().staged}>
                               <Label variant="caption" tone="muted">
@@ -1261,7 +1420,9 @@ export function CenterChangesTabView(props: {
                             label={uiText("workspaceReview")}
                             tone="ghost"
                             size={control.sm}
-                            onPress={() => openInDiffTab(item())}
+                            onPress={() => {
+                              openInDiffTab(item());
+                            }}
                           />
                           <If when={!isDeleted()}>
                             <Button
@@ -1269,7 +1430,9 @@ export function CenterChangesTabView(props: {
                               icon="file"
                               tone="ghost"
                               size={control.sm}
-                              onPress={() => openInFileTab(item())}
+                              onPress={() => {
+                                openInFileTab(item());
+                              }}
                             />
                           </If>
                         </View>
@@ -1298,14 +1461,21 @@ export function CenterChangesTabView(props: {
                       return (
                         <FailureLine
                           text={openedFailure(failed().error)}
-                          retry={() => retryFile(failed().item)}
+                          retry={() => {
+                            retryFile(failed().item);
+                          }}
                         />
                       );
                     }}
                   </If>
                   <If when={entry().kind === "file-notice"}>
                     {() => {
-                      const notice = () =>
+                      const notice = (): {
+                        key: string;
+                        kind: "file-notice";
+                        fileKey: string;
+                        text: string;
+                      } =>
                         entry() as Extract<
                           WaterfallRow,
                           { kind: "file-notice" }
@@ -1326,7 +1496,12 @@ export function CenterChangesTabView(props: {
                   </If>
                   <If when={entry().kind === "diff-heading"}>
                     {() => {
-                      const heading = () =>
+                      const heading = (): {
+                        key: string;
+                        kind: "diff-heading";
+                        fileKey: string;
+                        heading: string;
+                      } =>
                         entry() as Extract<
                           WaterfallRow,
                           { kind: "diff-heading" }
@@ -1369,11 +1544,11 @@ export function CenterChangesTabView(props: {
                           size={control.md}
                           tone="ghost"
                           labelVariant="caption"
-                          onPress={() =>
+                          onPress={() => {
                             expandedFolds.update((set) =>
                               new Set(set).add(fold().foldKey),
-                            )
-                          }
+                            );
+                          }}
                         />
                       );
                     }}
@@ -1382,11 +1557,13 @@ export function CenterChangesTabView(props: {
                     {() => {
                       const current = () =>
                         entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
-                      const canEdit = () =>
+                      const canEdit = (): boolean =>
                         !current().deleted && !current().binary;
-                      const pair = () => current().pair;
-                      const openAt = (lineNumber: number) => {
-                        if (!canEdit()) return;
+                      const pair = (): DiffPair => current().pair;
+                      const openAt = (lineNumber: number): void => {
+                        if (!canEdit()) {
+                          return;
+                        }
                         openInFileTab(current().item, lineNumber);
                       };
                       return (
@@ -1408,7 +1585,9 @@ export function CenterChangesTabView(props: {
                                     testID={`center-changes-line-${current().item.path}-${pair().index}`}
                                     onEdit={
                                       canEdit()
-                                        ? () => openAt(pair().target)
+                                        ? (): void => {
+                                            openAt(pair().target);
+                                          }
                                         : undefined
                                     }
                                   />
@@ -1433,7 +1612,9 @@ export function CenterChangesTabView(props: {
                                     testID={`center-changes-left-${current().item.path}-${pair().index}`}
                                     onEdit={
                                       canEdit()
-                                        ? () => openAt(pair().target)
+                                        ? (): void => {
+                                            openAt(pair().target);
+                                          }
                                         : undefined
                                     }
                                   />
@@ -1450,8 +1631,11 @@ export function CenterChangesTabView(props: {
                                     testID={`center-changes-right-${current().item.path}-${pair().index}`}
                                     onEdit={
                                       canEdit()
-                                        ? () =>
-                                            openAt(right().new ?? pair().target)
+                                        ? (): void => {
+                                            openAt(
+                                              right().new ?? pair().target,
+                                            );
+                                          }
                                         : undefined
                                     }
                                   />

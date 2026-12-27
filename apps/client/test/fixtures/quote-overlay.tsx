@@ -1,7 +1,7 @@
+import { Button } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
-import type { ViewRef } from "nsh";
-import { cleanup, List, mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+import { type ViewRef, cleanup, List, mount, signal, Text, View } from "nsh";
+
 import {
   createQuoteSelection,
   QuoteSelectionOverlay,
@@ -46,7 +46,9 @@ function QuoteOverlayFixture() {
   let replyAnchor: ViewRef | undefined;
   let clearTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
-    if (clearTimer !== undefined) clearTimeout(clearTimer);
+    if (clearTimer !== undefined) {
+      clearTimeout(clearTimer);
+    }
   });
 
   const controller = createQuoteSelection({
@@ -56,7 +58,9 @@ function QuoteOverlayFixture() {
       quoteCount.update((count) => count + 1);
     },
   });
-  cleanup(() => controller.dispose());
+  cleanup(() => {
+    controller.dispose();
+  });
 
   function selectReply() {
     clearScheduled = false;
@@ -78,9 +82,13 @@ function QuoteOverlayFixture() {
 
   let clearScheduled = false;
   function scheduleAsyncClear() {
-    if (!controller.current() || clearScheduled) return;
+    if (!controller.current() || clearScheduled) {
+      return;
+    }
     clearScheduled = true;
-    if (clearTimer !== undefined) clearTimeout(clearTimer);
+    if (clearTimer !== undefined) {
+      clearTimeout(clearTimer);
+    }
     clearTimer = setTimeout(() => {
       clearTimer = undefined;
       clearScheduled = false;
@@ -133,7 +141,9 @@ function QuoteOverlayFixture() {
         style={{ height: 180 }}
         each={scrollItems}
         keyExtractor={(item) => item.id}
-        onScroll={() => controller.dismiss()}
+        onScroll={() => {
+          controller.dismiss();
+        }}
       >
         {(item) => (
           <View style={{ height: 36, justifyContent: "center" }}>

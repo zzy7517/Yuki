@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // Each row of the Tasks tab says, under its title, its number, who runs it and when it last
@@ -37,9 +38,9 @@ for (const [name, width, height] of sizes) {
     });
     await app.waitFor("text:Build the login API");
     for (const [number, titleText, metaText] of openRows) {
-      const glyph = app.layout(`id:panel-task-glyph-${number}`)!;
-      const title = app.layout(`text:${titleText}`)!;
-      const meta = app.layout(`text:${metaText}`)!;
+      const glyph = expectPresent(app.layout(`id:panel-task-glyph-${number}`));
+      const title = expectPresent(app.layout(`text:${titleText}`));
+      const meta = expectPresent(app.layout(`text:${metaText}`));
       expect(glyph).not.toBeNull();
       expect(title).not.toBeNull();
       expect(meta).not.toBeNull();

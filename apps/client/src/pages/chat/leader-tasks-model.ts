@@ -1,13 +1,12 @@
-import type {
-  BoardTaskView,
-  InboxItemView,
-  InteractionView,
-} from "@yuki/client-contracts";
 import {
+  type BoardTaskView,
+  type InboxItemView,
+  type InteractionView,
   compareTaskPinned,
   executorOf,
   isExecutingRunStatus,
 } from "@yuki/client-contracts";
+
 import type { LinearStatusKind } from "../../components/status-dot";
 import { uiText } from "../../i18n";
 import { isWaiting } from "../tasks/facts";
@@ -166,8 +165,9 @@ function hasPendingQuestion(
   task: BoardTaskView,
   questions: LeaderTaskQuestionIndex,
 ): boolean {
-  if (task.nextAction === "answer_question" || questions.taskIds.has(task.id))
+  if (task.nextAction === "answer_question" || questions.taskIds.has(task.id)) {
     return true;
+  }
   const liveSession = task.usage?.liveSessionId;
   return Boolean(liveSession && questions.sessionIds.has(liveSession));
 }
@@ -297,9 +297,10 @@ export function partitionLeaderTasks(params: {
   /** Needs You owns questions and actions. Keep the task’s actual run state here. */
   progressOnly?: boolean;
 }): LeaderTaskPartitions {
-  const questions = params.progressOnly
-    ? undefined
-    : buildQuestionIndex(params.inboxItems, params.pendingInteractions);
+  const questions =
+    params.progressOnly === true
+      ? undefined
+      : buildQuestionIndex(params.inboxItems, params.pendingInteractions);
   const seen = new Set<string>();
   const attention: ClassifiedLeaderTask[] = [];
   const running: ClassifiedLeaderTask[] = [];
@@ -312,10 +313,15 @@ export function partitionLeaderTasks(params: {
     }
     seen.add(task.id);
     const entry = classifyLeaderTask(task, questions);
-    if (entry.group === "attention") attention.push(entry);
-    else if (entry.group === "running") running.push(entry);
-    else if (entry.group === "queued") queued.push(entry);
-    else history.push(entry);
+    if (entry.group === "attention") {
+      attention.push(entry);
+    } else if (entry.group === "running") {
+      running.push(entry);
+    } else if (entry.group === "queued") {
+      queued.push(entry);
+    } else {
+      history.push(entry);
+    }
   }
 
   attention.sort(compareActiveEntries);
@@ -384,9 +390,10 @@ export function describeLeaderTaskState(
         inlineLabel: progress,
         inlineTone: "muted",
         iconTone: "blue",
-        meaning: progress
-          ? `${uiText("taskRunRunning")} · ${progress}`
-          : uiText("taskRunRunning"),
+        meaning:
+          progress !== undefined && progress !== ""
+            ? `${uiText("taskRunRunning")} · ${progress}`
+            : uiText("taskRunRunning"),
       };
     }
     case "starting": {
@@ -423,11 +430,17 @@ export function describeLeaderTaskState(
       let meaning = uiText("taskRunQueued");
       if (task.queueReason === "machine_offline") {
         const executor = executorOf(task);
-        const machineId = executor
-          ? lookup.agent(executor)?.machineId
-          : undefined;
-        const machine = machineId ? lookup.machineName?.(machineId) : undefined;
-        if (machine) meaning = uiText("taskQueuedForMachine", { machine });
+        const machineId =
+          executor !== null && executor !== ""
+            ? lookup.agent(executor)?.machineId
+            : undefined;
+        const machine =
+          machineId !== undefined && machineId !== null && machineId !== ""
+            ? lookup.machineName?.(machineId)
+            : undefined;
+        if (machine !== undefined && machine !== "") {
+          meaning = uiText("taskQueuedForMachine", { machine });
+        }
       }
       return {
         inlineLabel: uiText("taskRunQueued"),
@@ -500,18 +513,20 @@ export function describeLeaderTaskState(
         inlineLabel: statusName("done"),
         inlineTone: "faint",
         iconTone: "faint",
-        meaning: entry.archived
-          ? `${uiText("archivedLabel")} · ${statusName("done")}`
-          : statusName("done"),
+        meaning:
+          entry.archived === true
+            ? `${uiText("archivedLabel")} · ${statusName("done")}`
+            : statusName("done"),
       };
     case "cancelled":
       return {
         inlineLabel: statusName("cancelled"),
         inlineTone: "faint",
         iconTone: "faint",
-        meaning: entry.archived
-          ? `${uiText("archivedLabel")} · ${statusName("cancelled")}`
-          : statusName("cancelled"),
+        meaning:
+          entry.archived === true
+            ? `${uiText("archivedLabel")} · ${statusName("cancelled")}`
+            : statusName("cancelled"),
       };
   }
 }

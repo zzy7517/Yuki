@@ -101,7 +101,9 @@ test("renders the Memory Document Browser with scope switching, notes lifecycle,
 
   await app.waitFor("id:memory-document-browser");
   await app.waitFor("id:memory-browser-storage-bar");
-  await app.waitFor("id:memory-browser-storage-bar >> text:/memory-log\\.db/");
+  await app.waitFor(
+    String.raw`id:memory-browser-storage-bar >> text:/memory-log\.db/`,
+  );
   await app.waitFor("text:2 条记住的事");
   await app.waitFor("text:2 份对话记录");
   await app.waitFor("text:192 KB");

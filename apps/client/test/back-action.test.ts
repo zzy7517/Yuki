@@ -1,6 +1,5 @@
-import type { BackState } from "../src/app/back";
+import { type BackState, backAction } from "../src/app/back";
 import { expect, test } from "nsh/test";
-import { backAction } from "../src/app/back";
 
 /** Everything closed but the chat list on a phone: the starting point each case changes. */
 const quiet: BackState = {

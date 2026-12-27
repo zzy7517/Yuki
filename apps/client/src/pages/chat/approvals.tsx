@@ -9,9 +9,18 @@ import type {
   ChatAsk,
   InboxResponse,
   InteractionView,
+  ConversationSummary,
 } from "@yuki/client-contracts";
 import { effect, type JSX, signal, View } from "nsh";
+import { Markdown } from "../../components";
+
+import { uiText } from "../../i18n";
+import { relativeTime, useHost } from "../../services/host";
 import {
+  Descriptions,
+  Disclosure,
+  Selectable,
+  StatusDot,
   Button,
   Caption,
   colors,
@@ -19,16 +28,15 @@ import {
   focusRing,
   grow,
   Label,
-  Markdown,
   row,
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../components";
-import { control, radius, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { relativeTime, useHost } from "../../services/host";
-import { Descriptions, Disclosure, Selectable, StatusDot } from "../../ui";
+  control,
+  radius,
+  space,
+  weight,
+} from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
 import { AskCard } from "./ask";
 
@@ -89,7 +97,7 @@ export function QuestionForm(props: {
   /** Takes the user to where the question came from; absent when there is no such place. */
   onSource?: () => void;
   sheet?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const selected = signal<string[]>([]);
@@ -99,15 +107,16 @@ export function QuestionForm(props: {
     unavailable,
     answer: sendAnswer,
   } = createInboxAnswer(() => props.item);
-  const conversation = () => host.conversation(props.item.conversationId);
-  async function answer(response: InboxResponse) {
+  const conversation = (): ConversationSummary | undefined =>
+    host.conversation(props.item.conversationId);
+  async function answer(response: InboxResponse): Promise<void> {
     if (
       await sendAnswer(response, response.kind === "none" ? "skip" : "answer")
     ) {
       props.onDone?.();
     }
   }
-  function toggle(option: string) {
+  function toggle(option: string): void {
     selected.update((items) =>
       items.includes(option)
         ? items.filter((item) => item !== option)
@@ -117,8 +126,10 @@ export function QuestionForm(props: {
     );
   }
   const empty = (): boolean => !selected().length && !reply().trim();
-  function submit() {
-    if (empty()) return;
+  function submit(): Promise<void> | undefined {
+    if (empty()) {
+      return;
+    }
     return answer(
       selected().length
         ? {
@@ -132,7 +143,7 @@ export function QuestionForm(props: {
   const body = (
     <View
       style={
-        props.sheet
+        props.sheet === true
           ? {
               paddingTop: space[4],
               paddingHorizontal: space[16],
@@ -166,14 +177,14 @@ export function QuestionForm(props: {
       </View>
       <View
         style={
-          props.sheet
+          props.sheet === true
             ? { gap: space[8] }
             : { ...row, flexWrap: "wrap", gap: space[4] }
         }
       >
         <Each of={props.item.options}>
           {(option) =>
-            props.sheet ? (
+            props.sheet === true ? (
               <Button
                 label={option()}
                 selected={selected().includes(option())}
@@ -186,7 +197,9 @@ export function QuestionForm(props: {
                   justifyContent: "space-between",
                   paddingHorizontal: space[12],
                 }}
-                onPress={() => toggle(option())}
+                onPress={() => {
+                  toggle(option());
+                }}
               />
             ) : (
               <Choice
@@ -194,7 +207,9 @@ export function QuestionForm(props: {
                 label={option()}
                 selected={selected().includes(option())}
                 disabled={busy() !== "" || unavailable()}
-                onPress={() => toggle(option())}
+                onPress={() => {
+                  toggle(option());
+                }}
               />
             )
           }
@@ -204,16 +219,18 @@ export function QuestionForm(props: {
         label={uiText("yourAnswer")}
         value={reply()}
         placeholder={
-          props.sheet
+          props.sheet === true
             ? uiText("orWriteYourOwnAnswer")
             : uiText("yourAnswerProgress")
         }
         onChange={reply.set}
         onSubmit={() => {
-          if (!props.sheet) void submit();
+          if (props.sheet !== true) {
+            void submit();
+          }
         }}
         style={
-          props.sheet
+          props.sheet === true
             ? {
                 height: control.touch,
                 paddingHorizontal: space[12],
@@ -226,7 +243,7 @@ export function QuestionForm(props: {
   return (
     <View
       style={{
-        ...(props.sheet ? grow : {}),
+        ...(props.sheet === true ? grow : {}),
         backgroundColor: c().canvas,
       }}
     >
@@ -240,10 +257,10 @@ export function QuestionForm(props: {
           ...row,
           justifyContent: "flex-end",
           gap: space[8],
-          ...(props.sheet
+          ...(props.sheet === true
             ? { height: space[64], paddingHorizontal: space[16], flexShrink: 0 }
             : { paddingTop: space[8] }),
-          borderTopWidth: props.sheet ? 1 : 0,
+          borderTopWidth: props.sheet === true ? 1 : 0,
           borderColor: c().border,
         }}
       >
@@ -270,7 +287,7 @@ export function QuestionForm(props: {
           </View>
           <Button
             label={uiText("skip")}
-            size={props.sheet ? control.touch : undefined}
+            size={props.sheet === true ? control.touch : undefined}
             disabled={unavailable() || busy() === "answer"}
             busy={busy() === "skip"}
             onPress={() => void answer({ kind: "none" })}
@@ -279,9 +296,11 @@ export function QuestionForm(props: {
         <Button
           label={uiText("sendAnswer")}
           tone="primary"
-          size={props.sheet ? control.touch : undefined}
-          labelWeight={props.sheet ? weight.strong : undefined}
-          style={props.sheet ? { paddingHorizontal: space[16] } : undefined}
+          size={props.sheet === true ? control.touch : undefined}
+          labelWeight={props.sheet === true ? weight.strong : undefined}
+          style={
+            props.sheet === true ? { paddingHorizontal: space[16] } : undefined
+          }
           disabled={unavailable() || busy() !== "" || empty()}
           busy={busy() === "answer"}
           onPress={() => void submit()}
@@ -295,14 +314,14 @@ function SheetProposal(props: {
   operation: CaptainOperationView;
   sheet?: boolean;
   onConversation?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const op = () => props.operation;
+  const op = (): CaptainOperationView => props.operation;
   const { pending, working, decide, shownFields } = createProposal(op, host);
-  const title = () =>
+  const title = (): string =>
     String(op().payload.name ?? op().payload.title ?? kindName(op().kind));
-  const conversation = () =>
+  const conversation = (): ConversationSummary | undefined =>
     host.conversation(op().payload.originConversationId as string | undefined);
   return (
     <View style={grow}>
@@ -335,7 +354,7 @@ function SheetProposal(props: {
                 tone={op().status === "failed" ? "red" : "muted"}
               >
                 {op().status === "failed"
-                  ? op().error?.trim() || uiText("proposalFailed")
+                  ? (op().error?.trim() ?? "") || uiText("proposalFailed")
                   : uiText(proposalStatusBadge(op().status)[0])}
               </Label>
             }
@@ -382,13 +401,16 @@ function createProposal(
   host: ReturnType<typeof useHost>,
 ) {
   const working = signal<false | Decision>(false);
-  const pending = () => op().requiresApproval && op().status === "pending";
-  const shownFields = () =>
+  const pending = (): boolean =>
+    op().requiresApproval && op().status === "pending";
+  const shownFields = (): { label: string; value: string }[] =>
     proposalFields(op(), host)
       .filter(([, value]) => value)
       .map(([label, value]) => ({ label: uiText(label), value }));
-  async function decide(decision: Decision) {
-    if (!pending() || working()) return;
+  async function decide(decision: Decision): Promise<void> {
+    if (!pending() || working()) {
+      return;
+    }
     const operationId = op().id;
     working.set(decision);
     try {
@@ -406,34 +428,42 @@ function ProposalActions(props: {
   sheet?: boolean;
   working: false | Decision;
   decide: (choice: Decision) => void;
-}) {
-  const approve = () => (
+}): JSX.Element {
+  const approve = (): JSX.Element => (
     <Button
       label={uiText("proposalCreate")}
       tone="primary"
-      size={props.sheet ? control.touch : control.sm}
-      labelVariant={props.sheet ? "small" : "caption"}
-      labelWeight={props.sheet ? weight.strong : undefined}
-      style={{ paddingHorizontal: props.sheet ? space[20] : space[12] }}
+      size={props.sheet === true ? control.touch : control.sm}
+      labelVariant={props.sheet === true ? "small" : "caption"}
+      labelWeight={props.sheet === true ? weight.strong : undefined}
+      style={{
+        paddingHorizontal: props.sheet === true ? space[20] : space[12],
+      }}
       disabled={props.working === "reject"}
       busy={props.working === "approve"}
-      onPress={() => props.decide("approve")}
+      onPress={() => {
+        props.decide("approve");
+      }}
     />
   );
-  const reject = () => (
+  const reject = (): JSX.Element => (
     <Button
       label={uiText("reject")}
-      tone={props.sheet ? "plain" : "ghost"}
-      size={props.sheet ? control.touch : control.sm}
-      labelVariant={props.sheet ? "small" : "caption"}
-      labelTone={props.sheet ? "ink" : "muted"}
-      style={{ paddingHorizontal: props.sheet ? space[16] : space[12] }}
+      tone={props.sheet === true ? "plain" : "ghost"}
+      size={props.sheet === true ? control.touch : control.sm}
+      labelVariant={props.sheet === true ? "small" : "caption"}
+      labelTone={props.sheet === true ? "ink" : "muted"}
+      style={{
+        paddingHorizontal: props.sheet === true ? space[16] : space[12],
+      }}
       disabled={props.working === "approve"}
       busy={props.working === "reject"}
-      onPress={() => props.decide("reject")}
+      onPress={() => {
+        props.decide("reject");
+      }}
     />
   );
-  return props.sheet ? (
+  return props.sheet === true ? (
     <>
       {reject()}
       <View style={{ flex: 1 }} />
@@ -453,7 +483,7 @@ const proposalKinds: Record<string, Parameters<typeof uiText>[0]> = {
   create_routine: "proposalNewRoutine",
 };
 
-function kindName(kind: string) {
+function kindName(kind: string): string {
   return proposalKinds[kind]
     ? uiText(proposalKinds[kind]!)
     : kind.replaceAll("_", " ");
@@ -484,9 +514,9 @@ function proposalFields(
   host: ReturnType<typeof useHost>,
 ): [Parameters<typeof uiText>[0], string][] {
   const payload = op.payload;
-  const text = (key: string) =>
+  const text = (key: string): string =>
     typeof payload[key] === "string" ? (payload[key] as string) : "";
-  const names = (ids: unknown) =>
+  const names = (ids: unknown): string =>
     Array.isArray(ids)
       ? ids
           .map((id) => host.agent(String(id))?.name)
@@ -531,7 +561,7 @@ export function Question(props: {
   /** Docked directly in a page column: scrolls its body while keeping header and choices visible. */
   docked?: boolean;
   keys?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const native = ():
     | { ask: ChatAsk; conversationId: string; replyId: string }
@@ -637,34 +667,42 @@ function QuestionCard(props: {
     unavailable,
     answer,
   } = createInboxAnswer(() => props.item);
-  const freeform = () => !props.item.options.length;
+  const freeform = (): boolean => !props.item.options.length;
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
-  const keyed = () =>
+  const keyed = (): boolean =>
     props.keys ?? CardKeys()({ kind: "question", id: props.item.id });
   /** What Send sends, when there is something to; what Enter sends too. */
-  function send() {
-    if (busy()) return;
+  function send(): void {
+    if (busy()) {
+      return;
+    }
     if (freeform()) {
-      if (reply().trim())
+      if (reply().trim()) {
         void answer({ kind: "freeform", text: reply().trim() }, "send");
-    } else if (selected().length)
+      }
+    } else if (selected().length) {
       void answer({ kind: "selection", selections: selected() }, "send");
+    }
   }
   // The window's keys while this is the card that takes them (docs/DESIGN.md §12): Enter sends,
   // Esc answers "No answer", a digit picks that option.
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => !unavailable() && !busy(),
       enter: send,
       escape: () => void answer({ kind: "none" }, "none"),
       digit: (digit) => {
         const option = props.item.options[digit - 1];
-        if (option) choose(option);
+        if (option) {
+          choose(option);
+        }
       },
     });
   });
-  function choose(option: string) {
+  function choose(option: string): void {
     // One choice answers at once; several are sent together.
     if (!props.item.multi) {
       void answer({ kind: "selection", selections: [option] }, `opt:${option}`);
@@ -777,10 +815,10 @@ export function PendingStrip(props: {
   /** How many other questions wait in the conversation. */
   more: number;
   onJump: (item: InteractionView) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const text = () =>
+  const text = (): string =>
     uiText("waitingForYourAnswer", {
       name: host.agent(props.item.agentId)?.name ?? uiText("agent"),
       prompt: props.item.prompt,
@@ -790,7 +828,9 @@ export function PendingStrip(props: {
       role="button"
       accessibilityLabel={uiText("jumpToQuestion")}
       accessibilityHint={text()}
-      onPress={() => props.onJump(props.item)}
+      onPress={() => {
+        props.onJump(props.item);
+      }}
       hoverStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c())}
       style={{
@@ -831,7 +871,7 @@ export function Proposal(props: {
   sheet?: boolean;
   keys?: boolean;
   onConversation?: () => void;
-}) {
+}): JSX.Element {
   return (
     <If
       when={props.sheet}
@@ -845,35 +885,37 @@ export function Proposal(props: {
 function ProposalCard(props: {
   operation: CaptainOperationView;
   keys?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const op = () => props.operation;
+  const op = (): CaptainOperationView => props.operation;
   const { pending, working, decide, shownFields } = createProposal(op, host);
-  const failed = () => op().status === "failed";
-  const open = signal<boolean | undefined>(undefined);
-  const expanded = () => open() ?? (pending() || failed());
-  const payload = () => op().payload;
-  const text = (key: string) =>
+  const failed = (): boolean => op().status === "failed";
+  const open = signal<boolean | undefined>();
+  const expanded = (): boolean => open() ?? (pending() || failed());
+  const payload = (): Record<string, unknown> => op().payload;
+  const text = (key: string): string =>
     typeof payload()[key] === "string" ? (payload()[key] as string) : "";
-  const title = () =>
+  const title = (): string =>
     text("name") || text("title") || op().kind.replaceAll("_", " ");
   const badge = () => proposalStatusBadge(op().status);
-  const result = () =>
+  const result = (): string =>
     failed()
       ? (op().error?.trim() ?? "")
       : op().status === "applied" && op().kind === "create_agent"
         ? uiText("proposalAgentReady", { name: title() })
         : "";
-  const hasBody = () =>
+  const hasBody = (): boolean =>
     shownFields().length > 0 || pending() || Boolean(result());
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
-  const keyed = () =>
+  const keyed = (): boolean =>
     props.keys ?? CardKeys()({ kind: "proposal", id: op().id });
   // The window's keys while this is the card that takes them (docs/DESIGN.md §12): Enter is the
   // card's own primary action, Esc its decline; neither once the proposal is decided or busy.
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => pending() && !working(),
       enter: () => void decide("approve"),

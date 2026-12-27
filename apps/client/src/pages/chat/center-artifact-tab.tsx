@@ -4,22 +4,11 @@
  * renderers, and inline annotation drafting to dedicated cohesive modules.
  */
 import type { ArtifactStorage, WorkspaceTarget } from "@yuki/client-contracts";
-import { cleanup, Clipboard, computed, signal, View } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  Button,
-  colors,
-  grow,
-  Icon,
-  Label,
-  row,
-  Screen as useScreen,
-  SmoothScroll,
-} from "../../components";
+import { cleanup, Clipboard, computed, signal, View, type JSX } from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
 import { showToast } from "../../components/toast";
-import { border, control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { downloadArtifactFile } from "../../services/artifacts";
 import { fileSize } from "../../services/pictures";
@@ -39,6 +28,21 @@ import {
   Tabs,
   LayoutSelect,
   Segmented,
+  ActionItem,
+  ActionMenu,
+  Button,
+  colors,
+  grow,
+  Icon,
+  Label,
+  row,
+  Screen as useScreen,
+  SmoothScroll,
+  border,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../ui";
 import { ArtifactAnnotationBox } from "./artifact-annotation-box";
 import {
@@ -58,33 +62,34 @@ import type {
 
 export type { ArtifactViewerProps } from "./artifact-viewer-state";
 
-export function ArtifactViewer(props: ArtifactViewerProps) {
+export function ArtifactViewer(props: ArtifactViewerProps): JSX.Element {
   const c = colors();
   const layout = useScreen();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const saver = createFileSaver();
   const s = createArtifactViewerState(props);
-  const sharing = signal<string | undefined>(undefined);
+  const sharing = signal<string | undefined>();
   const inspector = signal<"closed" | "open" | "changed">("closed");
-  const sourceText = signal<string | undefined>(undefined);
-  const copyText = () =>
+  const sourceText = signal<string | undefined>();
+  const copyText = (): string | undefined =>
     s.mode() === "source"
       ? sourceText()
-      : s.textData()?.binary
+      : s.textData()?.binary === true
         ? undefined
         : s.textData()?.text;
-  const canInspect = () =>
+  const canInspect = (): boolean =>
     s.kind() === "html" &&
     s.host.can("artifacts.storage") &&
     s.host.can("artifacts.data") &&
     s.host.can("artifacts.kvList");
-  const visibleInspector = () =>
+  const visibleInspector = (): "open" | "closed" | "changed" =>
     !s.isDeleted() && canInspect() ? inspector() : "closed";
   // A live page can autosave its old data. Drop it on the first write and
   // remount without a hot snapshot once the inspector closes.
-  const showPreview = () =>
+  const showPreview = (): boolean =>
     s.mode() === "preview" && visibleInspector() !== "changed";
-  const actionButtonSize = () => (phone() ? control.touch : control.sm);
+  const actionButtonSize = (): 24 | 44 =>
+    phone() ? control.touch : control.sm;
 
   return (
     <View
@@ -129,7 +134,7 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               onPress={() => props.onBack?.()}
             />
           </If>
-          <If when={!props.compactHeader}>
+          <If when={props.compactHeader !== true}>
             <Icon name="artifact" size={icon.md} tone="ink" />
             <Label
               variant="small"
@@ -147,7 +152,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               value={String(s.activeVersion())}
               onChange={({ value }) => {
                 const parsed = Number(value);
-                if (!Number.isFinite(parsed)) return;
+                if (!Number.isFinite(parsed)) {
+                  return;
+                }
                 s.pinnedVersion.set(
                   parsed === s.latestVersion() ? undefined : parsed,
                 );
@@ -208,7 +215,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
                   tone={s.annotating() ? "plain" : "ghost"}
                   size={actionButtonSize()}
                   iconSize={icon.sm}
-                  onPress={() => s.annotating.update((was) => !was)}
+                  onPress={() => {
+                    s.annotating.update((was) => !was);
+                  }}
                 />
               </If>
               <Button
@@ -219,7 +228,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
                 tone="ghost"
                 size={actionButtonSize()}
                 iconSize={icon.sm}
-                onPress={() => s.webReload.update((n) => n + 1)}
+                onPress={() => {
+                  s.webReload.update((n) => n + 1);
+                }}
               />
             </If>
 
@@ -227,7 +238,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               <If when={canInspect()}>
                 <ActionItem
                   label={uiText("artifactDataTitle")}
-                  onSelect={() => inspector.set("open")}
+                  onSelect={() => {
+                    inspector.set("open");
+                  }}
                 />
               </If>
               <If when={s.kind() === "html"}>
@@ -242,7 +255,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
                   label={uiText("artifactCopy")}
                   onSelect={() => {
                     void Clipboard.writeText(copyText() ?? "")
-                      .then(() => showToast({ title: uiText("copied") }))
+                      .then(() => {
+                        showToast({ title: uiText("copied") });
+                      })
                       .catch(() => {});
                   }}
                 />
@@ -278,7 +293,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               <If when={s.host.can("artifacts.updateMeta")}>
                 <ActionItem
                   label={uiText(
-                    s.detail()?.pinned ? "artifactUnpin" : "artifactPin",
+                    s.detail()?.pinned === true
+                      ? "artifactUnpin"
+                      : "artifactPin",
                   )}
                   onSelect={() => void s.togglePin()}
                 />
@@ -349,7 +366,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               tone="ghost"
               size={actionButtonSize()}
               labelVariant="caption"
-              onPress={() => s.pinnedVersion.set(undefined)}
+              onPress={() => {
+                s.pinnedVersion.set(undefined);
+              }}
             />
           </View>
         </View>
@@ -427,7 +446,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
       >
         <ArtifactShareDialog
           artifactId={sharing()!}
-          onClose={() => sharing.set(undefined)}
+          onClose={() => {
+            sharing.set(undefined);
+          }}
         />
       </If>
       <If when={visibleInspector() !== "closed"}>
@@ -435,8 +456,12 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
           artifactId={props.artifactId}
           host={s.host}
           phone={phone}
-          onChange={() => inspector.set("changed")}
-          onClose={() => inspector.set("closed")}
+          onChange={() => {
+            inspector.set("changed");
+          }}
+          onClose={() => {
+            inspector.set("closed");
+          }}
         />
       </If>
       {/* Export to workspace dialogs */}
@@ -453,7 +478,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
           selectAll
           onChange={s.exportPath.set}
           onSave={() => void s.submitExportToWorkspace(false)}
-          onClose={() => s.exportOpen.set(false)}
+          onClose={() => {
+            s.exportOpen.set(false);
+          }}
         />
       </If>
       <If when={s.exportOverwritePath()}>
@@ -468,7 +495,9 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
             phone={phone()}
             busy={s.exporting()}
             onConfirm={() => void s.submitExportToWorkspace(true)}
-            onClose={() => s.exportOverwritePath.set(undefined)}
+            onClose={() => {
+              s.exportOverwritePath.set(undefined);
+            }}
           />
         )}
       </If>
@@ -485,7 +514,7 @@ export function CenterArtifactTabView(props: {
   taskId?: string | undefined;
   workspaceTarget?: WorkspaceTarget | undefined;
   onDraftPrompt?: (text: string) => void;
-}) {
+}): JSX.Element {
   const dirty = signal(false);
   let discard: (() => void) | undefined;
 
@@ -514,7 +543,9 @@ export function CenterArtifactTabView(props: {
       onDiscardRegister={(fn) => {
         discard = fn;
       }}
-      onDeleted={() => props.controller.remove(props.tab.id)}
+      onDeleted={() => {
+        props.controller.remove(props.tab.id);
+      }}
       onDraftPrompt={props.onDraftPrompt}
     />
   );
@@ -531,34 +562,36 @@ function ArtifactDataDialog(props: {
   phone: () => boolean;
   onChange: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const { host, artifactId } = props;
   const section = signal<"kv" | "db">("kv");
-  const storage = signal<ArtifactStorage | undefined>(undefined);
+  const storage = signal<ArtifactStorage | undefined>();
   const rows = signal<DataRow[]>([]);
   const offset = signal(0);
   const count = signal(0);
   const revision = signal(0);
   const busy = signal(false);
   const error = signal("");
-  const editor = signal<"add" | "edit" | "delete" | "clear" | undefined>(
-    undefined,
-  );
+  const editor = signal<"add" | "edit" | "delete" | "clear" | undefined>();
   const key = signal("");
   const value = signal("");
-  const isDb = () => section() === "db";
-  const name = () => uiText(isDb() ? "artifactDataDB" : "artifactDataKV");
-  const itemHeight = () => (props.phone() ? control.touch : control.md);
-  const editable = () =>
+  const isDb = (): boolean => section() === "db";
+  const name = (): string =>
+    uiText(isDb() ? "artifactDataDB" : "artifactDataKV");
+  const itemHeight = (): 28 | 44 =>
+    props.phone() ? control.touch : control.md;
+  const editable = (): boolean =>
     isDb() ? host.can("artifacts.data") : host.can("artifacts.kvSet");
-  const canDelete = () =>
+  const canDelete = (): boolean =>
     isDb() ? host.can("artifacts.data") : host.can("artifacts.kvDelete");
-  const canClear = () =>
+  const canClear = (): boolean =>
     isDb() ? host.can("artifacts.data") : host.can("artifacts.kvClear");
-  const removing = () => editor() === "delete" || editor() === "clear";
+  const removing = (): boolean => editor() === "delete" || editor() === "clear";
   const summary = computed(() => {
     const item = storage();
-    if (!item) return [];
+    if (!item) {
+      return [];
+    }
     return [
       { name: uiText("artifactDataFiles"), size: item.versionBytes },
       { name: uiText("artifactDataAssets"), size: item.assetBytes },
@@ -567,8 +600,10 @@ function ArtifactDataDialog(props: {
     ];
   });
   const pageSize = 20;
-  async function load(start = 0) {
-    if (busy()) return;
+  async function load(start = 0): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     rows.set([]);
@@ -605,19 +640,24 @@ function ArtifactDataDialog(props: {
       busy.set(false);
     }
   }
-  function open(action: "add" | "edit" | "delete" | "clear", item?: DataRow) {
+  function open(
+    action: "add" | "edit" | "delete" | "clear",
+    item?: DataRow,
+  ): void {
     error.set("");
     key.set(item?.key ?? "");
     value.set(item ? JSON.stringify(item.value, null, 2) : "{}");
     editor.set(action);
   }
-  function close() {
+  function close(): void {
     editor.set(undefined);
     error.set("");
   }
-  async function save() {
+  async function save(): Promise<void> {
     const mode = editor();
-    if (!mode || busy()) return;
+    if (!mode || busy()) {
+      return;
+    }
     let json: unknown;
     if (!removing()) {
       try {
@@ -688,7 +728,9 @@ function ArtifactDataDialog(props: {
           key: target,
           value: json,
         });
-      } else return;
+      } else {
+        return;
+      }
       props.onChange();
       close();
     } catch (reason) {
@@ -791,7 +833,9 @@ function ArtifactDataDialog(props: {
                       tone="ghost"
                       size={itemHeight()}
                       disabled={busy()}
-                      onPress={() => open("edit", item())}
+                      onPress={() => {
+                        open("edit", item());
+                      }}
                     />
                   </If>
                   <If when={canDelete()}>
@@ -800,7 +844,9 @@ function ArtifactDataDialog(props: {
                       tone="ghost"
                       size={itemHeight()}
                       disabled={busy()}
-                      onPress={() => open("delete", item())}
+                      onPress={() => {
+                        open("delete", item());
+                      }}
                     />
                   </If>
                 </View>
@@ -813,7 +859,9 @@ function ArtifactDataDialog(props: {
                 label={uiText("artifactDataAdd")}
                 disabled={busy()}
                 size={itemHeight()}
-                onPress={() => open("add")}
+                onPress={() => {
+                  open("add");
+                }}
               />
             </If>
             <If when={count() > 0 && canClear()}>
@@ -822,7 +870,9 @@ function ArtifactDataDialog(props: {
                 tone="ghost"
                 size={itemHeight()}
                 disabled={busy()}
-                onPress={() => open("clear")}
+                onPress={() => {
+                  open("clear");
+                }}
               />
             </If>
             <If when={offset() > 0}>

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/external-runtime-bounds.tsx";
@@ -37,9 +38,9 @@ test("agent creator auto-pins primary, hides Follow the project and Persona on e
   await app.waitUntil(() =>
     app.texts().some((line) => line.startsWith("agents.create ")),
   );
-  const callLine = app
-    .texts()
-    .find((line) => line.startsWith("agents.create "))!;
+  const callLine = expectPresent(
+    app.texts().find((line) => line.startsWith("agents.create ")),
+  );
   const args = JSON.parse(callLine.slice("agents.create ".length));
   expect(args).toMatchObject({
     name: "NewCody",

@@ -1,4 +1,4 @@
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { localizedText, uiText } from "../i18n";
 
 /**
@@ -117,78 +117,97 @@ export function machineRefusalText(
   names: RefusalNames = {},
 ): string | undefined {
   const refused = machineRefusal(problem);
-  if (!refused) return undefined;
+  if (!refused) {
+    return undefined;
+  }
   switch (refused.code) {
     case "agent_other_machine": {
-      const agent = refused.agentId
-        ? names.agent?.(refused.agentId)
-        : undefined;
+      const agent =
+        refused.agentId !== undefined && refused.agentId !== ""
+          ? names.agent?.(refused.agentId)
+          : undefined;
       // Where the agent runs, as the client knows it (the agent's own machine); the host's
       // `machineId` says which machine it speaks of when the agent is not in the list.
       const machineId = agent?.machineId ?? refused.machineId;
-      const machine = machineId ? names.machine?.(machineId) : undefined;
-      if (agent && machine)
+      const machine =
+        machineId !== undefined && machineId !== ""
+          ? names.machine?.(machineId)
+          : undefined;
+      if (agent && machine !== undefined && machine !== "") {
         return uiText("refusalAgentOnMachine", {
           agent: agent.name,
           machine,
         });
-      if (agent) return uiText("refusalAgentElsewhere", { agent: agent.name });
+      }
+      if (agent) {
+        return uiText("refusalAgentElsewhere", { agent: agent.name });
+      }
       return uiText("refusalAgentUnknown");
     }
     case "project_other_machine": {
       // The first project of the group is the page's to know: it names it where the group is made.
-      const project = refused.projectId
-        ? names.project?.(refused.projectId)
-        : undefined;
-      return project
+      const project =
+        refused.projectId !== undefined && refused.projectId !== ""
+          ? names.project?.(refused.projectId)
+          : undefined;
+      return project !== undefined && project !== ""
         ? uiText("refusalProjectOnAnotherMachine", { project })
         : uiText("refusalProjectElsewhere");
     }
     case "machine_offline": {
-      const machine = refused.machineId
-        ? names.machine?.(refused.machineId)
-        : undefined;
-      return machine
+      const machine =
+        refused.machineId !== undefined && refused.machineId !== ""
+          ? names.machine?.(refused.machineId)
+          : undefined;
+      return machine !== undefined && machine !== ""
         ? uiText("refusalMachineOffline", { machine })
         : uiText("refusalMachineOfflineUnknown");
     }
     case "runtime_not_on_machine": {
-      const runtime = refused.runtime
-        ? runtimeName(refused.runtime)
-        : uiText("runtime");
-      const machine = refused.machineId
-        ? names.machine?.(refused.machineId)
-        : undefined;
-      return machine
+      const runtime =
+        refused.runtime !== undefined && refused.runtime !== ""
+          ? runtimeName(refused.runtime)
+          : uiText("runtime");
+      const machine =
+        refused.machineId !== undefined && refused.machineId !== ""
+          ? names.machine?.(refused.machineId)
+          : undefined;
+      return machine !== undefined && machine !== ""
         ? uiText("refusalRuntimeNotOnMachine", { runtime, machine })
         : uiText("refusalRuntimeNotOnMachineUnknown", { runtime });
     }
     case "machine_fixed": {
       // The machine named is the agent's own, where all of it stays.
-      const agent = refused.agentId
-        ? names.agent?.(refused.agentId)
-        : undefined;
-      const machine = refused.machineId
-        ? names.machine?.(refused.machineId)
-        : undefined;
-      if (agent && machine)
+      const agent =
+        refused.agentId !== undefined && refused.agentId !== ""
+          ? names.agent?.(refused.agentId)
+          : undefined;
+      const machine =
+        refused.machineId !== undefined && refused.machineId !== ""
+          ? names.machine?.(refused.machineId)
+          : undefined;
+      if (agent && machine !== undefined && machine !== "") {
         return uiText("refusalMachineFixed", {
           agent: agent.name,
           machine,
         });
-      if (agent)
+      }
+      if (agent) {
         return uiText("refusalMachineFixedNoMachine", { agent: agent.name });
+      }
       return uiText("refusalMachineFixedUnknown");
     }
     case "unknown_runtime": {
-      const runtime = refused.runtime
-        ? runtimeName(refused.runtime)
-        : localizedText("that runtime", "这个运行方式");
+      const runtime =
+        refused.runtime !== undefined && refused.runtime !== ""
+          ? runtimeName(refused.runtime)
+          : localizedText("that runtime", "这个运行方式");
       // No machine named is this computer.
-      if (refused.machineId === undefined)
+      if (refused.machineId === undefined) {
         return uiText("refusalRuntimeUnknownHere", { runtime });
+      }
       const machine = names.machine?.(refused.machineId);
-      return machine
+      return machine !== undefined && machine !== ""
         ? uiText("refusalRuntimeUnknown", { runtime, machine })
         : uiText("refusalRuntimeUnknownNoMachine", { runtime });
     }

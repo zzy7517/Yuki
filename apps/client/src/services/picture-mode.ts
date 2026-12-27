@@ -12,7 +12,10 @@ export const pictureModes = ["compact", "expanded"] as const;
 
 const storageKey = "yuki.messages.pictures";
 
-export function createPictureMode() {
+export function createPictureMode(): {
+  mode: () => PictureMode;
+  set(next: PictureMode): void;
+} {
   const mode = createStoredSignal<PictureMode>({
     key: storageKey,
     initial: "compact",
@@ -22,7 +25,7 @@ export function createPictureMode() {
   });
   return {
     mode: () => mode.get(),
-    set(next: PictureMode) {
+    set(next: PictureMode): void {
       mode.set(next);
     },
   };

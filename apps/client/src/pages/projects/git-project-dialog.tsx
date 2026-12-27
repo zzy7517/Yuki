@@ -1,6 +1,18 @@
-import { sanitizeGitRemote, type ProjectResults } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
 import {
+  sanitizeGitRemote,
+  type ProjectResults,
+  type SanitizeGitRemoteResult,
+  type ProjectView,
+} from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
+
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import {
+  Callout,
+  Disclosure,
   Button,
   colors,
   dialogWidth,
@@ -12,13 +24,12 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../components";
-import { showToast } from "../../components/toast";
-import { control, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { Callout, Disclosure } from "../../ui";
-import { createFieldValidation, FormField } from "../../ui/input";
+  control,
+  space,
+  createFieldValidation,
+  FormField,
+} from "../../ui";
+
 import { projectFailure } from "./project-failure";
 
 interface ExtraRepoRow {
@@ -36,7 +47,7 @@ export function GitProjectDialog(props: {
   phone: boolean;
   onAdded: (projectId: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
@@ -47,31 +58,39 @@ export function GitProjectDialog(props: {
   const extras = signal<ExtraRepoRow[]>([]);
   let nextExtraId = 1;
   const busy = signal(false);
-  const error = signal<string | undefined>(undefined);
+  const error = signal<string | undefined>();
 
-  const parsedPrimary = () => {
+  const parsedPrimary = (): SanitizeGitRemoteResult | undefined => {
     const raw = url().trim();
-    if (raw === "") return undefined;
+    if (raw === "") {
+      return undefined;
+    }
     return sanitizeGitRemote(raw);
   };
 
   const urlField = createFieldValidation(() => {
     const raw = url().trim();
-    if (raw === "") return uiText("apGitUrlRequired");
+    if (raw === "") {
+      return uiText("apGitUrlRequired");
+    }
     const result = sanitizeGitRemote(raw);
     if (!result.ok) {
-      if (result.code === "remote_has_credentials")
+      if (result.code === "remote_has_credentials") {
         return uiText("gitRemoteHasCredentials");
-      if (result.code === "unsupported_protocol")
+      }
+      if (result.code === "unsupported_protocol") {
         return uiText("gitUnsupportedProtocol");
+      }
       return uiText("gitInvalidRemote");
     }
     return undefined;
   });
 
-  const duplicate = () => {
+  const duplicate = (): ProjectView | undefined => {
     const result = parsedPrimary();
-    if (!result || !result.ok) return undefined;
+    if (!result || !result.ok) {
+      return undefined;
+    }
     return host
       .projects()
       .find(
@@ -82,47 +101,59 @@ export function GitProjectDialog(props: {
       );
   };
 
-  const valid = () => {
+  const valid = (): boolean => {
     const primary = parsedPrimary();
-    if (!primary || !primary.ok) return false;
+    if (!primary || !primary.ok) {
+      return false;
+    }
     for (const extra of extras()) {
-      if (extra.url.trim() === "") continue;
-      if (!sanitizeGitRemote(extra.url).ok) return false;
+      if (extra.url.trim() === "") {
+        continue;
+      }
+      if (!sanitizeGitRemote(extra.url).ok) {
+        return false;
+      }
     }
     return true;
   };
 
-  function onUrlChange(next: string) {
+  function onUrlChange(next: string): void {
     url.set(next);
     error.set(undefined);
     if (!nameTouched()) {
       const parsed = sanitizeGitRemote(next);
-      if (parsed.ok) name.set(parsed.repoName);
+      if (parsed.ok) {
+        name.set(parsed.repoName);
+      }
     }
   }
 
-  function addExtra() {
+  function addExtra(): void {
     extras.update((list) => [
       ...list,
       { id: nextExtraId++, url: "", branch: "" },
     ]);
   }
 
-  function updateExtra(id: number, patch: Partial<ExtraRepoRow>) {
+  function updateExtra(id: number, patch: Partial<ExtraRepoRow>): void {
     extras.update((list) =>
       list.map((one) => (one.id === id ? { ...one, ...patch } : one)),
     );
     error.set(undefined);
   }
 
-  function removeExtra(id: number) {
+  function removeExtra(id: number): void {
     extras.update((list) => list.filter((one) => one.id !== id));
   }
 
-  async function submit() {
-    if (busy()) return;
+  async function submit(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     urlField.reveal();
-    if (!valid()) return;
+    if (!valid()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {
@@ -188,7 +219,7 @@ export function GitProjectDialog(props: {
               placeholder={uiText("apGitRepoAddressPlaceholder")}
               value={url()}
               autoFocus={!props.phone}
-              invalid={!!urlField.error()}
+              invalid={(urlField.error() ?? "") !== ""}
               onBlur={urlField.reveal}
               onChange={onUrlChange}
               onSubmit={() => void submit()}
@@ -209,7 +240,9 @@ export function GitProjectDialog(props: {
                     label={uiText("apGitOpenExisting")}
                     tone="plain"
                     size={props.phone ? control.touch : control.sm}
-                    onPress={() => props.onAdded(existing().id)}
+                    onPress={() => {
+                      props.onAdded(existing().id);
+                    }}
                   />
                 }
               />
@@ -256,9 +289,9 @@ export function GitProjectDialog(props: {
                         label={uiText("apGitRepoAddress")}
                         placeholder={uiText("apGitRepoAddressPlaceholder")}
                         value={item().url}
-                        onChange={(value) =>
-                          updateExtra(item().id, { url: value })
-                        }
+                        onChange={(value) => {
+                          updateExtra(item().id, { url: value });
+                        }}
                         style={{ ...fieldStyle(), flex: 1, minWidth: 0 }}
                       />
                       <Button
@@ -267,16 +300,18 @@ export function GitProjectDialog(props: {
                         iconOnly
                         tone="ghost"
                         size={props.phone ? control.touch : control.md}
-                        onPress={() => removeExtra(item().id)}
+                        onPress={() => {
+                          removeExtra(item().id);
+                        }}
                       />
                     </View>
                     <Field
                       label={uiText("apGitDefaultBranch")}
                       placeholder={uiText("apGitDefaultBranchPlaceholder")}
                       value={item().branch}
-                      onChange={(value) =>
-                        updateExtra(item().id, { branch: value })
-                      }
+                      onChange={(value) => {
+                        updateExtra(item().id, { branch: value });
+                      }}
                       style={fieldStyle()}
                     />
                   </View>

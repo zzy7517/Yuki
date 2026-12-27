@@ -1,9 +1,9 @@
 import type { WindowRef } from "nsh/desktop";
-import type { ViewStyle } from "nsh";
-import { Image, View, windowSize } from "nsh";
+import { type ViewStyle, Image, View, windowSize, type JSX } from "nsh";
+
 import logo from "../../assets/Yuki-Logo.png";
-import { colors, row } from "./theme";
-import type { light } from "./theme";
+import { colors, row, type light } from "./theme";
+
 import { border, control, icon, sizes, space, weight } from "./tokens";
 import { Label } from "./text";
 import {
@@ -26,7 +26,7 @@ export function WindowCaption(props: {
   win: WindowRef;
   /** The expanded sidebar already shows the portrait and name. */
   wordmark?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

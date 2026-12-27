@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
   readsDirectly,
@@ -25,7 +26,7 @@ test("multi-line Markdown with filenames, code blocks and lists stays on the dir
 
   const plugin = replyFiles(() => () => {});
   let isStreaming = true;
-  const part = plugin.view!.shown!({
+  const part = expectPresent(plugin.view).shown!({
     theme: {} as never,
     parts: {},
     variant: "body",

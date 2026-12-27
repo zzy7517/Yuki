@@ -5,6 +5,7 @@ import type {
   MemberView,
   MessageView,
   TimelineSection,
+  ConversationSummary,
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { logProblem } from "../../services/problem-text";
@@ -43,12 +44,18 @@ function isEmptyStoppedReply(message: MessageView): boolean {
     message.author !== "agent" ||
     message.kind !== "message" ||
     message.status !== "stopped"
-  )
+  ) {
     return false;
-  if (message.text.trim() !== "" || message.thinking.trim() !== "")
+  }
+  if (message.text.trim() !== "" || message.thinking.trim() !== "") {
     return false;
-  if (Array.isArray(message.data.activity) && message.data.activity.length > 0)
+  }
+  if (
+    Array.isArray(message.data.activity) &&
+    message.data.activity.length > 0
+  ) {
     return false;
+  }
   if (
     Array.isArray(message.data.process) &&
     message.data.process.some(
@@ -57,8 +64,9 @@ function isEmptyStoppedReply(message: MessageView): boolean {
         step !== null &&
         (step as { type?: unknown }).type !== "steer",
     )
-  )
+  ) {
     return false;
+  }
   return true;
 }
 
@@ -74,10 +82,10 @@ export function createConversationState(props: {
   let generation = 0;
   const older = signal<MessageView[]>([]);
   const detached = signal(false);
-  const hasOlder = signal<boolean | undefined>(undefined);
+  const hasOlder = signal<boolean | undefined>();
   const paging = signal(false);
   const atEnd = signal(true);
-  const target = () =>
+  const target = (): string =>
     props.access?.kind === "snapshot"
       ? props.access.target
       : `conversations.${props.id}`;
@@ -98,20 +106,22 @@ export function createConversationState(props: {
         })
       : undefined);
   const refresh = follow(target);
-  const info = () => host.section<ConversationInfo>(target(), "info");
-  const summary = () => host.conversation(props.id);
-  const draftSummary = () => draftRef?.summary;
-  const isDraft = () => Boolean(draftRef && !draftRef.accepted);
-  const previewingList = () =>
+  const info = (): ConversationInfo | undefined =>
+    host.section<ConversationInfo>(target(), "info");
+  const summary = (): ConversationSummary | undefined =>
+    host.conversation(props.id);
+  const draftSummary = (): ConversationSummary | undefined => draftRef?.summary;
+  const isDraft = (): boolean => Boolean(draftRef && !draftRef.accepted);
+  const previewingList = (): boolean =>
     !host.hasTarget("conversations") && Boolean(host.chatCache()?.list());
-  const members = () =>
+  const members = (): MemberView[] =>
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
     draftSummary()?.participants ??
     [];
-  const historical = () =>
+  const historical = (): boolean =>
     !props.access && projectHistory(host, info() ?? summary());
-  const leaderId = () => {
+  const leaderId = (): string | null => {
     const current = info();
     const row = summary() ?? draftSummary();
     const chat = current ?? row;
@@ -121,9 +131,13 @@ export function createConversationState(props: {
       const leader = host
         .projects()
         .find((one) => one.id === chat.projectId)?.leaderAgentId;
-      if (leader !== undefined) return leader;
+      if (leader !== undefined) {
+        return leader;
+      }
     }
-    if (current) return leaderOf(current);
+    if (current) {
+      return leaderOf(current);
+    }
     return row ? leaderOf(row) : null;
   };
   const timeline = computed(() =>
@@ -135,14 +149,17 @@ export function createConversationState(props: {
     props.access?.kind === "snapshot" || host.missing(target())
       ? undefined
       : host.chatCache()?.read(props.id);
-  const shownTimeline = () => timeline() ?? cached()?.timeline;
+  const shownTimeline = (): TimelineSection | undefined =>
+    timeline() ?? cached()?.timeline;
   const initialMemory =
     props.access?.kind === "snapshot"
       ? undefined
       : getChatScrollMemory(chatViewScope(origin, props.id));
   const restore = signal(
     initialMemory
-      ? !initialMemory.atEnd && initialMemory.anchorId
+      ? !initialMemory.atEnd &&
+        initialMemory.anchorId !== undefined &&
+        initialMemory.anchorId !== ""
         ? { id: initialMemory.anchorId, offset: initialMemory.offset ?? 0 }
         : undefined
       : cached()?.position,
@@ -150,11 +167,14 @@ export function createConversationState(props: {
   let savedTimeline: TimelineSection | undefined;
   effect(() => {
     const live = timeline();
-    if (!live || live === savedTimeline || props.access?.kind === "snapshot")
+    if (!live || live === savedTimeline || props.access?.kind === "snapshot") {
       return;
+    }
     const previous = savedTimeline;
     savedTimeline = live;
-    if (!previous) return;
+    if (!previous) {
+      return;
+    }
     const first = live.messages[0];
     const last = previous.messages.at(-1);
     if (
@@ -165,10 +185,14 @@ export function createConversationState(props: {
       live.messages.at(-1)!.seq < last.seq
     ) {
       // A rewind can invalidate both the loaded history and a pending request.
-      if (untracked(older).length || untracked(paging)) forgetOlder();
+      if (untracked(older).length || untracked(paging)) {
+        forgetOlder();
+      }
       return;
     }
-    if (untracked(detached)) return;
+    if (untracked(detached)) {
+      return;
+    }
     const prior = untracked(older);
     // A task's tool results arrive on settlement and can push an entire
     // previous turn out of the byte-limited tail, even at the bottom.
@@ -177,35 +201,43 @@ export function createConversationState(props: {
       !prior.length &&
       untracked(atEnd) &&
       !untracked(paging)
-    )
+    ) {
       return;
+    }
 
     // If the live window slides during reading or a page request, retain the rows
     // it drops. A reconnect may leave a gap: page forward before joining the tail.
     if (first.seq > last.seq + 1) {
-      if (untracked(atEnd)) forgetOlder();
-      else {
+      if (untracked(atEnd)) {
+        forgetOlder();
+      } else {
         detached.set(true);
         older.set([...prior, ...previous.messages]);
       }
       return;
     }
-    if (first.seq === previous.messages[0]?.seq) return;
+    if (first.seq === previous.messages[0]?.seq) {
+      return;
+    }
     const prefix = [...prior, ...previous.messages].filter(
       (row) => row.seq < first.seq,
     );
-    if (props.access?.kind === "task" && !prior.length && prefix.length)
+    if (props.access?.kind === "task" && !prior.length && prefix.length) {
       hasOlder.set(previous.hasMore);
+    }
     if (untracked(atEnd) && prefix.length > 80 && !untracked(paging)) {
       older.set(prefix.slice(-80));
       hasOlder.set(true);
-    } else older.set(prefix);
+    } else {
+      older.set(prefix);
+    }
   });
   cleanup(() => {
     generation++;
   });
-  const held = () => timeline()?.held ?? [];
-  const archived = () => Boolean(info()?.archived ?? summary()?.archived);
+  const held = (): MessageView[] => timeline()?.held ?? [];
+  const archived = (): boolean =>
+    Boolean(info()?.archived ?? summary()?.archived);
   const capabilities = computed(() =>
     conversationCapabilities({
       access: props.access,
@@ -239,13 +271,17 @@ export function createConversationState(props: {
   if (draftRef && !draftRef.accepted) {
     let closed = false;
     let restoring = false;
-    const markAccepted = () => {
+    const markAccepted = (): void => {
       draftRef.accepted = true;
-      if (legacyWorkspace) legacyWorkspace.accepted = true;
+      if (legacyWorkspace) {
+        legacyWorkspace.accepted = true;
+      }
       markConversationDraftAccepted(origin, props.id);
     };
-    const discard = () => {
-      if (draftRef.accepted || hostIdentity(host.address()) !== origin) return;
+    const discard = (): void => {
+      if (draftRef.accepted || hostIdentity(host.address()) !== origin) {
+        return;
+      }
       forgetConversationDraft(origin, props.id);
       if (host.can("conversations.discardDraft")) {
         void host
@@ -265,19 +301,39 @@ export function createConversationState(props: {
     cleanup(() => {
       closed = true;
       // A queued or in-flight send owns the draft until the host answers.
-      if (!outbox.busy() && !outbox.outgoing().some((one) => !one.failure))
+      if (
+        !outbox.busy() &&
+        !outbox
+          .outgoing()
+          .some((one) => one.failure === undefined || one.failure === "")
+      ) {
         discard();
+      }
     });
     effect(() => {
-      if (draftRef.accepted) return;
+      if (draftRef.accepted) {
+        return;
+      }
       const current = info();
-      if (current?.stewardId && draftRef.workspaceTask)
-        draftRef.workspaceTask.agentId = current.stewardId;
-      if (current?.stewardId && legacyWorkspace)
-        legacyWorkspace.session.agentId = current.stewardId;
       if (
-        current?.lastSeq ||
-        timeline()?.messages.some((row) => row.author === "user") ||
+        current?.stewardId !== undefined &&
+        current?.stewardId !== null &&
+        current?.stewardId !== "" &&
+        draftRef.workspaceTask
+      ) {
+        draftRef.workspaceTask.agentId = current.stewardId;
+      }
+      if (
+        current?.stewardId !== undefined &&
+        current?.stewardId !== null &&
+        current?.stewardId !== "" &&
+        legacyWorkspace
+      ) {
+        legacyWorkspace.session.agentId = current.stewardId;
+      }
+      if (
+        (current?.lastSeq !== undefined && Boolean(current?.lastSeq)) ||
+        timeline()?.messages.some((row) => row.author === "user") === true ||
         host.conversation(props.id)
       ) {
         markAccepted();
@@ -291,8 +347,9 @@ export function createConversationState(props: {
         closed ||
         host.status() !== "open" ||
         hostIdentity(host.address()) !== origin
-      )
+      ) {
         return;
+      }
       // A restarted host lost the draft target. Revalidate the original task-workspace binding.
       if (
         host.can("conversations.discardDraft") &&
@@ -307,18 +364,26 @@ export function createConversationState(props: {
               ...(wt.directoryId ? { directoryId: wt.directoryId } : {}),
               resumeId: props.id,
             },
-            ...(agentId ? { agentIds: [agentId], stewardId: agentId } : {}),
+            ...(agentId !== undefined && agentId !== ""
+              ? { agentIds: [agentId], stewardId: agentId }
+              : {}),
             draft: true,
           })
           .then(({ conversation: resumed, draft }) => {
             if (
               resumed.id !== props.id ||
               hostIdentity(host.address()) !== origin
-            )
+            ) {
               return;
-            if (!draft) markAccepted();
-            if (closed) discard();
-            else refresh();
+            }
+            if (!draft) {
+              markAccepted();
+            }
+            if (closed) {
+              discard();
+            } else {
+              refresh();
+            }
           })
           .catch(logProblem)
           .finally(() => {
@@ -329,8 +394,9 @@ export function createConversationState(props: {
       if (
         !host.can("taskWorkspace.sessionDiscard") ||
         !host.can("taskWorkspace.sessionCreate")
-      )
+      ) {
         return;
+      }
       restoring = true;
       const agentId = wt.agentId;
       void host
@@ -338,17 +404,23 @@ export function createConversationState(props: {
           taskId: wt.taskId,
           directoryId: wt.directoryId,
           resumeId: props.id,
-          ...(agentId ? { agentId } : {}),
+          ...(agentId !== undefined && agentId !== "" ? { agentId } : {}),
         })
         .then(({ session }) => {
           if (
             session.conversationId !== props.id ||
             hostIdentity(host.address()) !== origin
-          )
+          ) {
             return;
-          if (!session.draft) markAccepted();
-          if (closed) discard();
-          else refresh();
+          }
+          if (!session.draft) {
+            markAccepted();
+          }
+          if (closed) {
+            discard();
+          } else {
+            refresh();
+          }
         })
         .catch(logProblem)
         .finally(() => {
@@ -372,7 +444,9 @@ export function createConversationState(props: {
     }),
   );
   // The host's rows came: they show from now on.
-  effect(() => outbox.settle([...shownIds()]));
+  effect(() => {
+    outbox.settle([...shownIds()]);
+  });
   // When a live reply stops before producing any text, thinking, or tool steps, hand its tail
   // user prompt to the composer so it can be restored into an empty box (or kept if a draft exists).
   const seenStatuses = new Map<string, MessageView["status"]>();
@@ -384,9 +458,13 @@ export function createConversationState(props: {
       seenStatuses.clear();
       handledStopped.clear();
     }
-    if (!capabilities().rewrite || archived()) return;
+    if (!capabilities().rewrite || archived()) {
+      return;
+    }
     const list = timeline()?.messages;
-    if (!list) return;
+    if (!list) {
+      return;
+    }
     const newlyStopped: MessageView[] = [];
     for (const row of list) {
       const prev = seenStatuses.get(row.id);
@@ -395,21 +473,29 @@ export function createConversationState(props: {
         activeReply(prev) &&
         row.status === "stopped" &&
         isEmptyStoppedReply(row)
-      )
+      ) {
         newlyStopped.push(row);
+      }
       seenStatuses.set(row.id, row.status);
     }
     for (const reply of newlyStopped) {
       const triggerId = reply.replyToId;
-      if (!triggerId || handledStopped.has(triggerId)) continue;
+      if (
+        triggerId === null ||
+        triggerId === "" ||
+        handledStopped.has(triggerId)
+      ) {
+        continue;
+      }
       const trigger = list.find((entry) => entry.id === triggerId);
       if (
         !trigger ||
         trigger.author !== "user" ||
         trigger.kind !== "message" ||
         trigger.data.channel !== undefined
-      )
+      ) {
         continue;
+      }
       const tail = list.filter((entry) => entry.seq > trigger.seq);
       if (
         tail.length === 0 ||
@@ -417,10 +503,11 @@ export function createConversationState(props: {
           (entry) =>
             entry.replyToId === trigger.id && isEmptyStoppedReply(entry),
         )
-      )
+      ) {
         continue;
+      }
       handledStopped.add(trigger.id);
-      untracked(() =>
+      untracked(() => {
         outbox.retracting.set({
           id: trigger.id,
           text: trigger.text,
@@ -431,18 +518,24 @@ export function createConversationState(props: {
             ? (trigger.data.blocks as [number, number][])
             : undefined,
           mentions: trigger.mentions,
-        }),
-      );
+        });
+      });
     }
   });
   // A message saved by an earlier run of the app is placed once its chat knows who is busy.
   effect(() => {
-    if (previewingList() && !info()) return;
+    if (previewingList() && !info()) {
+      return;
+    }
     const kind = info()?.kind ?? summary()?.kind;
     const memberViews = members();
-    if (!kind || !memberViews.length || !outbox.ready()) return;
+    if (!kind || !memberViews.length || !outbox.ready()) {
+      return;
+    }
     const unplaced = outbox.outgoing().filter((item) => !item.waitsFor);
-    if (!unplaced.length) return;
+    if (!unplaced.length) {
+      return;
+    }
     untracked(() =>
       outbox.edit({
         outgoing: outbox.outgoing().map((item) =>
@@ -459,24 +552,29 @@ export function createConversationState(props: {
   });
   const deliveryActions = (id: string) => ({
     onRetry: capabilities().writable
-      ? () =>
+      ? (): void => {
           retryOutgoing(
             outbox,
             host,
             hostIdentity(host.address()) ?? host.address()!.origin,
             props.id,
             id,
-          )
+          );
+        }
       : undefined,
     onEdit: capabilities().writable
-      ? () => {
+      ? (): void => {
           const message = untracked(outbox.outgoing).find(
             (item) => item.id === id,
           );
-          if (message) outbox.editing.set(message);
+          if (message) {
+            outbox.editing.set(message);
+          }
         }
       : undefined,
-    onDiscard: () => discardOutgoing(outbox, host, props.id, id),
+    onDiscard: () => {
+      discardOutgoing(outbox, host, props.id, id);
+    },
   });
   const sending = computed(() =>
     onTheWay().filter((entry) => !entry.waitsFor.length),
@@ -505,7 +603,9 @@ export function createConversationState(props: {
   effect(() => {
     const ids = onTheWay().map((entry) => entry.message.id);
     const known = untracked(mine);
-    if (ids.some((id) => !known.has(id))) mine.set(new Set([...known, ...ids]));
+    if (ids.some((id) => !known.has(id))) {
+      mine.set(new Set([...known, ...ids]));
+    }
   });
   const messages = computed(() => {
     const waiting = new Set(held().map((message) => message.id));
@@ -536,7 +636,8 @@ export function createConversationState(props: {
   const ownNewest = computed(() => {
     const own = messages().findLast((message) => mine().has(message.id));
     return (
-      own && `${own.id}${deliveryRows().get(own.id)?.failure ? ":failed" : ""}`
+      own &&
+      `${own.id}${(deliveryRows().get(own.id)?.failure ?? "") !== "" ? ":failed" : ""}`
     );
   });
   // Read only while this chat is on screen, the window is focused, and the timeline is at its
@@ -545,9 +646,13 @@ export function createConversationState(props: {
   let markedFor = "";
   effect(() => {
     const id = props.id;
-    if (!capabilities().history) return;
+    if (!capabilities().history) {
+      return;
+    }
     if (id !== markedFor) {
-      if (markedFor) forgetOlder();
+      if (markedFor) {
+        forgetOlder();
+      }
       markedFor = id;
       markedSeq = 0;
       atEnd.set(true);
@@ -572,13 +677,16 @@ export function createConversationState(props: {
         unread: current?.unread ?? (seq > 0 ? 1 : 0),
         markedSeq,
       })
-    )
+    ) {
       return;
+    }
     markedSeq = seq;
     void host
       .call("conversations", "read", { conversationId: id, seq })
       .catch(() => {
-        if (markedFor === id && markedSeq === seq) markedSeq = 0;
+        if (markedFor === id && markedSeq === seq) {
+          markedSeq = 0;
+        }
       });
   });
 
@@ -589,7 +697,7 @@ export function createConversationState(props: {
       ) || members().some((member) => member.status !== "idle"),
   );
 
-  function forgetOlder() {
+  function forgetOlder(): void {
     generation++;
     detached.set(false);
     older.set([]);
@@ -600,10 +708,14 @@ export function createConversationState(props: {
     direction: "before" | "after" | "around" = "before",
     id?: string,
   ): Promise<void> {
-    if (!capabilities().history || !timeline() || host.status() !== "open")
+    if (!capabilities().history || !timeline() || host.status() !== "open") {
       return;
-    if (direction === "around") generation++;
-    else if (paging()) return;
+    }
+    if (direction === "around") {
+      generation++;
+    } else if (paging()) {
+      return;
+    }
     const generationAtStart = generation;
     const conversationId = props.id;
     const tail = timeline()!.messages;
@@ -626,8 +738,9 @@ export function createConversationState(props: {
         generation !== generationAtStart ||
         props.id !== conversationId ||
         page.conversationId !== conversationId
-      )
+      ) {
         return;
+      }
       if (direction === "before") {
         older.update((list) => [...page.messages, ...list]);
         hasOlder.set(page.hasMore);
@@ -643,12 +756,14 @@ export function createConversationState(props: {
           while (
             generation === generationAtStart &&
             props.id === conversationId &&
-            (hasOlder() ?? timeline()?.hasMore) &&
+            (hasOlder() ?? timeline()?.hasMore) === true &&
             !messages().some((row) => row.id === id)
           ) {
             const first = messages()[0]?.id;
             await history();
-            if (messages()[0]?.id === first) break;
+            if (messages()[0]?.id === first) {
+              break;
+            }
           }
         }
         return;
@@ -662,10 +777,14 @@ export function createConversationState(props: {
       older.set(
         !gap && first ? rows.filter((row) => row.seq < first.seq) : rows,
       );
-      if (direction === "around") hasOlder.set(page.hasMore);
+      if (direction === "around") {
+        hasOlder.set(page.hasMore);
+      }
       detached.set(gap);
     } finally {
-      if (generation === generationAtStart) paging.set(false);
+      if (generation === generationAtStart) {
+        paging.set(false);
+      }
     }
   }
   // Keep a contiguous preview of the same task rows the reader sees, even
@@ -678,10 +797,12 @@ export function createConversationState(props: {
       !live ||
       props.access?.kind === "snapshot" ||
       (draftRef && !live.messages.length)
-    )
+    ) {
       return;
-    if (props.access?.kind !== "task" || detached() || !older().length)
+    }
+    if (props.access?.kind !== "task" || detached() || !older().length) {
       return live;
+    }
     const rows = [...older().slice(-previewSize), ...live.messages];
     return {
       ...live,
@@ -691,7 +812,9 @@ export function createConversationState(props: {
   });
   effect(() => {
     const page = preview();
-    if (page) host.chatCache()?.rememberTimeline(props.id, page);
+    if (page) {
+      host.chatCache()?.rememberTimeline(props.id, page);
+    }
   });
 
   // A cold task subscription can start with just one tool-heavy reply.
@@ -700,28 +823,36 @@ export function createConversationState(props: {
   let requestedBefore: number | undefined;
   let pages = 0;
   effect(() => {
-    if (props.access?.kind !== "task" || detached() || restore() || paging())
+    if (props.access?.kind !== "task" || detached() || restore() || paging()) {
       return;
+    }
     const page = preview();
     const first = page?.messages[0];
     if (
-      !page?.hasMore ||
+      page?.hasMore !== true ||
       !first ||
       page.messages.length >= previewSize ||
       pages >= maxBackfillPages ||
       first.seq === requestedBefore ||
       host.status() !== "open"
-    )
+    ) {
       return;
+    }
     requestedBefore = first.seq;
     pages++;
     untracked(() => void history());
   });
   // New sends always return to the live tail and supersede any pending scroll restore.
   effect(() => {
-    if (!sending().length) return;
-    if (detached()) forgetOlder();
-    if (restore()) restore.set(undefined);
+    if (!sending().length) {
+      return;
+    }
+    if (detached()) {
+      forgetOlder();
+    }
+    if (restore()) {
+      restore.set(undefined);
+    }
   });
   return {
     target,

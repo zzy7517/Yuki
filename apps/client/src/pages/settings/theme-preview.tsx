@@ -1,17 +1,22 @@
 import { captionStyle } from "../../ui/window-caption";
 import type { PaletteId } from "../../components/palettes";
-import { computed, View } from "nsh";
-import { palette, row } from "../../components/theme";
+import { computed, View, type JSX } from "nsh";
+import { palette } from "../../components/theme";
+
+import { useText } from "../../i18n";
 import {
+  Button,
+  Card,
+  Icon,
+  Label,
+  row,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { useText } from "../../i18n";
-import { Button, Card, Icon, Label } from "../../ui";
+} from "../../ui";
 
 const minTileWidth = 168;
 const maxTileWidth = 224;
@@ -24,7 +29,10 @@ const bubbleWidth = "56%";
 const replyWidths = ["90%", "68%"] as const;
 
 /** Draw with the candidate's colors and edges, not those of the selected theme. */
-function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
+function ThemeWindow(props: {
+  id: PaletteId;
+  mode: "light" | "dark";
+}): JSX.Element {
   const c = computed(() => palette(props.mode, props.id));
   return (
     <View
@@ -164,7 +172,7 @@ export function ThemeTile(props: {
   note?: string;
   onPress: () => void;
   onRemove?: () => void;
-}) {
+}): JSX.Element {
   const text = useText();
   return (
     <View

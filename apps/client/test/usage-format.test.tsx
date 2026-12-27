@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { UsageHourBucket } from "@yuki/client-contracts";
 import { describe, expect, test } from "nsh/test";
 import {
@@ -29,15 +30,15 @@ function hourBucket(
     model: "claude-opus-5",
     requests: 1,
     failed: 0,
-    input: 1_000,
+    input: 1000,
     output: 500,
     cacheRead: 0,
     cacheWrite: 0,
     cacheWrite1h: 0,
     reasoning: 0,
-    total: 1_500,
+    total: 1500,
     cacheReportedRequests: 1,
-    cacheReportedPrompt: 1_000,
+    cacheReportedPrompt: 1000,
     cacheReportedRead: 0,
     cost: 0.0175,
     providerCost: 0,
@@ -76,7 +77,7 @@ describe("usage formatting and additive contract", () => {
     expect(compactTokens(0)).toBe("0");
     expect(compactTokens(512)).toBe("512");
     expect(compactTokens(999)).toBe("999");
-    expect(compactTokens(1_000)).toBe("1.0K");
+    expect(compactTokens(1000)).toBe("1.0K");
     expect(compactTokens(12_345)).toBe("12.3K");
     expect(compactTokens(999_949)).toBe("999.9K");
     expect(compactTokens(999_950)).toBe("1.0M");
@@ -107,7 +108,7 @@ describe("usage formatting and additive contract", () => {
     expect(formatHitRateValue(0.99999)).toBe("99.99%");
     expect(formatHitRateValue(0.001)).toBe("0.1%");
     expect(formatHitRateValue(0.00001)).toBe("0.01%");
-    expect(formatHitRate(9_000, 10_000)).toBe("90%");
+    expect(formatHitRate(9000, 10_000)).toBe("90%");
   });
 
   test("formatDelta, formatDuration, tokens, and conversation usage line obey strict null vs 0", () => {
@@ -170,12 +171,12 @@ describe("usage formatting and additive contract", () => {
         agentId: "a1",
         provider: "claude",
         model: "claude-opus-5",
-        input: 2_000,
-        output: 1_000,
-        cacheRead: 7_000,
+        input: 2000,
+        output: 1000,
+        cacheRead: 7000,
         total: 10_000,
-        cacheReportedPrompt: 9_000,
-        cacheReportedRead: 7_000,
+        cacheReportedPrompt: 9000,
+        cacheReportedRead: 7000,
         cost: 0.05,
         cacheSavings: 0.03,
       }),
@@ -186,7 +187,7 @@ describe("usage formatting and additive contract", () => {
         provider: "claude",
         model: "claude-opus-5",
         input: 15_000,
-        output: 5_000,
+        output: 5000,
         total: 20_000,
         cacheReportedPrompt: 15_000,
         cacheReportedRead: 0,
@@ -197,15 +198,15 @@ describe("usage formatting and additive contract", () => {
         agentId: "a2",
         provider: "custom",
         model: "my-local-model",
-        input: 4_000,
-        output: 1_000,
-        total: 5_000,
+        input: 4000,
+        output: 1000,
+        total: 5000,
         cacheReportedRequests: 0,
         cacheReportedPrompt: 0,
         cacheReportedRead: 0,
         cost: 0,
         unpriced: 1,
-        unpricedTokens: 5_000,
+        unpricedTokens: 5000,
       }),
       // Prior 6-day comparison window (Dec 4): 10k tokens, $0.10
       hourBucket({
@@ -213,10 +214,10 @@ describe("usage formatting and additive contract", () => {
         agentId: "a1",
         provider: "claude",
         model: "claude-opus-5",
-        input: 8_000,
-        output: 2_000,
+        input: 8000,
+        output: 2000,
         total: 10_000,
-        cacheReportedPrompt: 8_000,
+        cacheReportedPrompt: 8000,
         cacheReportedRead: 0,
         cost: 0.1,
       }),
@@ -238,7 +239,7 @@ describe("usage formatting and additive contract", () => {
     expect(todayDash.summary.displayTokens).toBe(10_000);
     expect(todayDash.comparison.tokenChange).toBeNull();
     expect(todayDash.agents).toHaveLength(1);
-    expect(todayDash.agents[0]!.agentId).toBe("a1");
+    expect(expectPresent(todayDash.agents[0]).agentId).toBe("a1");
 
     // 2. Toggle includeCacheReads = false drops the 7,000 cache reads from displayTokens!
     const noCacheDash = buildUsageDashboard({
@@ -252,7 +253,7 @@ describe("usage formatting and additive contract", () => {
       now,
       tzOffsetMinutes: tz,
     });
-    expect(noCacheDash.summary.displayTokens).toBe(3_000);
+    expect(noCacheDash.summary.displayTokens).toBe(3000);
     expect(noCacheDash.summary.allTokens).toBe(10_000);
 
     // 3. 7d range links all breakdowns, computes partialCost ($X+), excludes cache_reported=0 from hitRate,
@@ -273,12 +274,14 @@ describe("usage formatting and additive contract", () => {
     expect(weekDash.summary.partialCost).toBe(true);
     expect(weekDash.summary.unpriced).toBe(1);
     // Hit rate excludes a2's cache_reported=0 row: 7000 / (9000 + 15000) = 7/24
-    expectClose(weekDash.summary.hitRate, 7_000 / 24_000);
+    expectClose(weekDash.summary.hitRate, 7000 / 24_000);
     expect(weekDash.comparison.comparedDays).toBe(6);
     expectClose(weekDash.comparison.tokenChange, 25_000 / 10_000 - 1);
     expectClose(weekDash.comparison.costChange, 0.2 / 0.1 - 1);
     expect(weekDash.unpricedModels).toHaveLength(1);
-    expect(weekDash.unpricedModels[0]!.model).toBe("my-local-model");
+    expect(expectPresent(weekDash.unpricedModels[0]).model).toBe(
+      "my-local-model",
+    );
 
     // 4. Clicking 2026-12-12 drills down summary + agents + models + providers to that single day.
     const dayDash = buildUsageDashboard({
@@ -308,10 +311,10 @@ describe("usage formatting and additive contract", () => {
       now,
       tzOffsetMinutes: tz,
     });
-    expect(filteredDash.summary.displayTokens).toBe(5_000);
+    expect(filteredDash.summary.displayTokens).toBe(5000);
     expect(filteredDash.summary.cost).toBeNull();
     expect(filteredDash.agents).toHaveLength(1);
-    expect(filteredDash.agents[0]!.agentId).toBe("a2");
+    expect(expectPresent(filteredDash.agents[0]).agentId).toBe("a2");
   });
 
   test("localHourOf, createHeatScale, hourly matrices, calendar heatmap, stacked trends, and day detail", () => {
@@ -323,14 +326,13 @@ describe("usage formatting and additive contract", () => {
 
     // Outlier-resistant heat scale: one 100k spike must not crush 5k..10k buckets into level 1.
     const scale = createHeatScale([
-      0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000, 10_000,
-      100_000,
+      0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 10_000, 100_000,
     ]);
     expect(scale.level(0)).toBe(0);
     expect(scale.referenceValue).toBe(10_000);
     expect(scale.level(10_000)).toBe(4);
     expect(scale.level(100_000)).toBe(4);
-    expect(scale.level(6_000)).toBeGreaterThanOrEqual(3);
+    expect(scale.level(6000)).toBeGreaterThanOrEqual(3);
 
     // Build 6 distinct models on today + earlier day to verify Top 4 + Other merging.
     const tz = -480;
@@ -346,7 +348,7 @@ describe("usage formatting and additive contract", () => {
         model: "m1",
         input: 50_000,
         output: 10_000,
-        reasoning: 2_000,
+        reasoning: 2000,
         total: 60_000,
         cost: 0.6,
       }),
@@ -366,7 +368,7 @@ describe("usage formatting and additive contract", () => {
         provider: "google",
         model: "m3",
         input: 20_000,
-        output: 5_000,
+        output: 5000,
         total: 25_000,
         cost: 0.25,
       }),
@@ -376,7 +378,7 @@ describe("usage formatting and additive contract", () => {
         provider: "zhipuai",
         model: "m4",
         input: 12_000,
-        output: 3_000,
+        output: 3000,
         total: 15_000,
         cost: 0.15,
       }),
@@ -385,9 +387,9 @@ describe("usage formatting and additive contract", () => {
         agentId: "a5",
         provider: "custom",
         model: "m5",
-        input: 4_000,
-        output: 1_000,
-        total: 5_000,
+        input: 4000,
+        output: 1000,
+        total: 5000,
         cost: 0.05,
       }),
       hourBucket({
@@ -395,8 +397,8 @@ describe("usage formatting and additive contract", () => {
         agentId: "a1",
         provider: "claude",
         model: "m1",
-        input: 8_000,
-        output: 2_000,
+        input: 8000,
+        output: 2000,
         total: 10_000,
         cost: 0.1,
       }),
@@ -415,13 +417,13 @@ describe("usage formatting and additive contract", () => {
       tzOffsetMinutes: tz,
     });
     expect(dayDash.hourlyToday).toHaveLength(24);
-    expect(dayDash.hourlyToday[9]!.value).toBe(60_000);
-    expect(dayDash.hourlyToday[14]!.value).toBe(65_000);
+    expect(expectPresent(dayDash.hourlyToday[9]).value).toBe(60_000);
+    expect(expectPresent(dayDash.hourlyToday[14]).value).toBe(65_000);
     expect(dayDash.activityStats.peakLabel).toBe("14:00");
     expect(dayDash.activityStats.activeSlots).toBe(3);
     expect(dayDash.modelComposition).toHaveLength(5);
-    expect(dayDash.modelComposition[4]!.isOther).toBe(true);
-    expect(dayDash.modelComposition[4]!.value).toBe(5_000);
+    expect(expectPresent(dayDash.modelComposition[4]).isOther).toBe(true);
+    expect(expectPresent(dayDash.modelComposition[4]).value).toBe(5000);
     expect(dayDash.byModelTrend.series).toHaveLength(5);
     expect(dayDash.byModelTrend.buckets).toHaveLength(24);
     expect(dayDash.byAgentTrend.series).toHaveLength(5);
@@ -439,8 +441,10 @@ describe("usage formatting and additive contract", () => {
       tzOffsetMinutes: tz,
     });
     expect(weekDash.hourlyWeek).toHaveLength(7);
-    expect(weekDash.hourlyWeek[6]!.hours).toHaveLength(24);
-    expect(weekDash.hourlyWeek[6]!.hours[14]!.value).toBe(65_000);
+    expect(expectPresent(weekDash.hourlyWeek[6]).hours).toHaveLength(24);
+    expect(
+      expectPresent(expectPresent(weekDash.hourlyWeek[6]).hours[14]).value,
+    ).toBe(65_000);
     expect(weekDash.byModelTrend.buckets).toHaveLength(7);
 
     // 14d vs 30d calendar heatmap: 10 weeks x 7 days, day -20 is outside 14d window and inside 30d.
@@ -469,8 +473,12 @@ describe("usage formatting and additive contract", () => {
     expect(dash14.calendar.weeks).toHaveLength(10);
     expect(dash14.calendar.cells).toHaveLength(70);
     const oldDay = localDayKey(atLocal(-20, 10), tz);
-    const cell14 = dash14.calendar.cells.find((c) => c.day === oldDay)!;
-    const cell30 = dash30.calendar.cells.find((c) => c.day === oldDay)!;
+    const cell14 = expectPresent(
+      dash14.calendar.cells.find((c) => c.day === oldDay),
+    );
+    const cell30 = expectPresent(
+      dash30.calendar.cells.find((c) => c.day === oldDay),
+    );
     expect(cell14.value).toBe(10_000);
     expect(cell14.inWindow).toBe(false);
     expect(cell30.inWindow).toBe(true);
@@ -486,8 +494,8 @@ describe("usage formatting and additive contract", () => {
     });
     expect(detail.summary.displayTokens).toBe(10_000);
     expect(detail.models).toHaveLength(1);
-    expect(detail.models[0]!.model).toBe("m1");
+    expect(expectPresent(detail.models[0]).model).toBe("m1");
     expect(detail.agents).toHaveLength(1);
-    expect(detail.agents[0]!.agentId).toBe("a1");
+    expect(expectPresent(detail.agents[0]).agentId).toBe("a1");
   });
 });

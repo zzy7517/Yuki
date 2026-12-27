@@ -3,24 +3,31 @@ import type {
   UpgradeRemoteView,
   UpgradeStatusView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../../components";
-import type { JSX } from "nsh";
-import { effect, platform, signal, untracked, View } from "nsh";
+
+import { type JSX, effect, platform, signal, untracked, View } from "nsh";
+
+import { Spinner } from "../../../ui/spinner";
+
+import { uiText, useText } from "../../../i18n";
+import { useHost } from "../../../services/host";
+import { hostDisplayOrigin } from "../../../services/host-storage-key";
 import {
+  Selectable,
+  SettingCell,
+  SettingGroup,
+  SettingRow,
+  type Layout,
   Button,
   colors,
   grow,
   Label,
   row,
   SmoothScroll,
-} from "../../../components";
-import { Spinner } from "../../../ui/spinner";
-import { StatusDot } from "../../../components/status-dot";
-import { control, icon, space } from "../../../components/tokens";
-import { uiText, useText } from "../../../i18n";
-import { useHost } from "../../../services/host";
-import { hostDisplayOrigin } from "../../../services/host-storage-key";
-import { Selectable, SettingCell, SettingGroup, SettingRow } from "../../../ui";
+  StatusDot,
+  control,
+  icon,
+  space,
+} from "../../../ui";
 import { SettingsPageContainer } from "../layout";
 import { UpdateConfirm } from "./confirm";
 import {
@@ -48,7 +55,11 @@ import {
  */
 
 /** A sentence or more in a cell of its own: a reason, a list of files. */
-function Note(props: { text: string; mono?: boolean; testID?: string }) {
+function Note(props: {
+  text: string;
+  mono?: boolean;
+  testID?: string;
+}): JSX.Element {
   return (
     <SettingCell
       testID={props.testID}
@@ -58,8 +69,8 @@ function Note(props: { text: string; mono?: boolean; testID?: string }) {
         <Label
           variant="small"
           tone="muted"
-          {...(props.mono ? { mono: true } : {})}
-          lines={props.mono ? 4 : undefined}
+          {...(props.mono === true ? { mono: true } : {})}
+          lines={props.mono === true ? 4 : undefined}
         >
           {props.text}
         </Label>
@@ -73,7 +84,7 @@ function Note(props: { text: string; mono?: boolean; testID?: string }) {
  * failure or a block, §9), turning while it is being found out. The word for it is the row's
  * own line under the name, where a phone has room too: a colour is not a state by itself.
  */
-function StandingMark(props: { standing: Standing }) {
+function StandingMark(props: { standing: Standing }): JSX.Element {
   const c = colors();
   const tone = (): "green" | "red" | "warning" | "muted" => {
     switch (props.standing) {
@@ -90,9 +101,12 @@ function StandingMark(props: { standing: Standing }) {
         return "muted";
     }
   };
-  if (props.standing === "checking")
+  if (props.standing === "checking") {
     return <Spinner size={icon.sm} tone="muted" />;
-  if (props.standing === "never") return <StatusDot color={c().faint} />;
+  }
+  if (props.standing === "never") {
+    return <StatusDot color={c().faint} />;
+  }
   return (
     <StatusDot
       color={c()[tone()]}
@@ -151,22 +165,28 @@ export async function checkForUpdates(
 export function UpdateSettings(props: {
   layout: Layout;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const confirming = signal<"host" | "both">();
   const view = (): UpgradeCheckView | undefined => host.upgradeCheck();
-  const status = () => host.upgrade();
+  const status = (): UpgradeStatusView | undefined => host.upgrade();
   // A reconnect invalidates the checkout the user was asked about.
   effect(() => {
-    if (!view()) confirming.set(undefined);
+    if (!view()) {
+      confirming.set(undefined);
+    }
   });
-  const standing = () => standingOf(view(), host.upgradeChecking(), status());
-  const commits = () => shownCommits(view());
-  const checkout = () => {
+  const standing = (): Standing =>
+    standingOf(view(), host.upgradeChecking(), status());
+  const commits = (): { listed: UpgradeCheckView["commits"]; more: number } =>
+    shownCommits(view());
+  const checkout = (): string => {
     const name = checkoutName(view());
-    if (!name) return uiText("updateHostCheckout");
+    if (!name) {
+      return uiText("updateHostCheckout");
+    }
     const at = commitTime(view()?.commitAt ?? null);
     return uiText("updateCheckout", { name: at ? `${name} · ${at}` : name });
   };
@@ -175,8 +195,9 @@ export function UpdateSettings(props: {
   if (
     untracked(host.upgradeCheck) === undefined &&
     !untracked(host.upgradeChecking)
-  )
+  ) {
     void checkForUpdates(host);
+  }
   return (
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">
@@ -187,7 +208,11 @@ export function UpdateSettings(props: {
               <Note
                 text={
                   host.mac.enabled
-                    ? uiText(view()?.releasePin ? "macHostOnly" : "macLegacy")
+                    ? uiText(
+                        view()?.releasePin === true
+                          ? "macHostOnly"
+                          : "macLegacy",
+                      )
                     : nativeUpdateNote()
                 }
               />
@@ -209,7 +234,9 @@ export function UpdateSettings(props: {
                     label={uiText("macTitle")}
                     tone="primary"
                     busy={host.mac.busy()}
-                    onPress={() => confirming.set("both")}
+                    onPress={() => {
+                      confirming.set("both");
+                    }}
                   />
                 </SettingCell>
               </If>
@@ -223,7 +250,7 @@ export function UpdateSettings(props: {
               {(current) => (
                 <Note
                   text={
-                    current().runningCommit
+                    (current().runningCommit ?? "") !== ""
                       ? uiText("updateHostRunning", {
                           commit: shortCommit(current().runningCommit),
                         })
@@ -253,7 +280,9 @@ export function UpdateSettings(props: {
                   label={uiText("updateAndRestart")}
                   tone={host.mac.enabled ? "plain" : "primary"}
                   size={phone() ? control.touch : control.md}
-                  onPress={() => confirming.set("host")}
+                  onPress={() => {
+                    confirming.set("host");
+                  }}
                 />
               </SettingCell>
             </If>
@@ -380,7 +409,9 @@ export function UpdateSettings(props: {
             together={confirming() === "both"}
             view={current()}
             phone={phone()}
-            onClose={() => confirming.set(undefined)}
+            onClose={() => {
+              confirming.set(undefined);
+            }}
           />
         )}
       </If>

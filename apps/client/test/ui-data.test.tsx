@@ -1,19 +1,22 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { meterPercent } from "../src/ui/meter";
 
 const fixture = "./fixtures/ui-data.tsx";
 test("descriptions align values on desktop and give each value the phone's full width", async () => {
   const desktop = await open(fixture, { width: 800, height: 640 });
-  expect(desktop.layout("text:North")!.x).toBe(
-    desktop.layout("text:work/north")!.x,
+  expect(expectPresent(desktop.layout("text:North")).x).toBe(
+    expectPresent(desktop.layout("text:work/north")).x,
   );
-  expect(desktop.layout("text:North")!.x).toBeGreaterThan(
-    desktop.layout("text:Project")!.x,
+  expect(expectPresent(desktop.layout("text:North")).x).toBeGreaterThan(
+    expectPresent(desktop.layout("text:Project")).x,
   );
   const phone = await open(fixture, { width: 390, height: 640 });
-  expect(phone.layout("text:North")!.x).toBe(phone.layout("text:Project")!.x);
-  expect(phone.layout("text:North")!.y).toBeGreaterThan(
-    phone.layout("text:Project")!.y,
+  expect(expectPresent(phone.layout("text:North")).x).toBe(
+    expectPresent(phone.layout("text:Project")).x,
+  );
+  expect(expectPresent(phone.layout("text:North")).y).toBeGreaterThan(
+    expectPresent(phone.layout("text:Project")).y,
   );
 });
 

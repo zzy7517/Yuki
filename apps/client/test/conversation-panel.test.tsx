@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
 
@@ -43,7 +44,7 @@ test("an ordinary chat panel shows what waits without a Context tab, task list, 
   expect(app.shows("label:Context")).toBe(false);
   expect(app.count("label:Pending")).toBe(0);
   expect(app.count("label:Activity")).toBe(0);
-  const waiting = app.layout("id:panel-waiting")!;
+  const waiting = expectPresent(app.layout("id:panel-waiting"));
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
   expect(app.shows("label:Tasks to check")).toBe(false);
   // The panel lists what waits: the strip above the transcript does not point at it again.
@@ -282,10 +283,10 @@ test("however much waits, the bottom of the panel takes no more than half of it"
   expect(app.texts()).toContain("Waiting for you 5");
   expect(app.count("id:panel-waiting >> id:question-q1")).toBe(1);
   expect(app.texts()).not.toContain("Tasks to check 6");
-  const waiting = app.layout("id:panel-waiting")!;
+  const waiting = expectPresent(app.layout("id:panel-waiting"));
   expect(waiting.height).toBeLessThanOrEqual(501);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
-  const first = app.layout("id:panel-waiting >> id:question-q1")!;
+  const first = expectPresent(app.layout("id:panel-waiting >> id:question-q1"));
   expect(first.y).toBeGreaterThanOrEqual(waiting.y);
   expect(first.y + first.height).toBeLessThanOrEqual(
     waiting.y + waiting.height,
@@ -302,7 +303,7 @@ test("the desktop header switch folds and expands the panel", async () => {
   } as const;
   const app = await open(fixture, options);
   await app.waitFor("id:panel-header-toggle");
-  const toggle = app.layout("id:panel-header-toggle")!;
+  const toggle = expectPresent(app.layout("id:panel-header-toggle"));
   expect(toggle.clipped).toBe(false);
   expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
   expect(app.shows("id:panel-edge")).toBe(false);
@@ -310,7 +311,7 @@ test("the desktop header switch folds and expands the panel", async () => {
   const y = toggle.y;
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
-  const folded = app.layout("id:panel-header-toggle")!;
+  const folded = expectPresent(app.layout("id:panel-header-toggle"));
   expect(Math.abs(folded.y - y)).toBeLessThanOrEqual(1);
   expect(app.shows("id:panel-waiting")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
@@ -335,7 +336,9 @@ test("in Chinese the header switch reads 收起面板", async () => {
   const app = await openAt("single", 1440, "zh-CN");
   await app.waitFor("id:panel-header-toggle");
   expect(app.accessibility("label:收起面板")?.expanded).toBe(true);
-  expect(app.layout("id:panel-header-toggle")!.clipped).toBe(false);
+  expect(expectPresent(app.layout("id:panel-header-toggle")).clipped).toBe(
+    false,
+  );
   expect(app.shows("label:任务")).toBe(false);
   expect(app.shows("label:上下文")).toBe(false);
   expect(app.shows("id:panel-edge")).toBe(false);

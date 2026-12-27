@@ -1,20 +1,32 @@
-import type { UploadState } from "@yuki/client-contracts/composer-doc";
-import type { Signal } from "nsh";
-import type { RichNodeViewProps } from "nsh/base";
-import type { EditorHandle } from "../editor";
-import type { TextPlugin } from "../plugin";
+import { hint, colors } from "../../../ui";
+import {
+  type UploadState,
+  DOC_NODES,
+  docToDraft,
+} from "@yuki/client-contracts/composer-doc";
+import { type Signal, computed, effect, signal, type JSX } from "nsh";
+import {
+  type RichNodeViewProps,
+  defineExtension,
+  insertContent,
+} from "nsh/base";
+
+import type { TextPlugin, EditorHandle } from "../plugin";
 import { isPictureType, MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { DOC_NODES, docToDraft } from "@yuki/client-contracts/composer-doc";
+
 import { fileSize } from "@yuki/client-contracts/composer-draft";
-import { computed, effect, signal } from "nsh";
-import { defineExtension, insertContent } from "nsh/base";
+
 import { uiText } from "../../../i18n";
 import { AttachmentFiles } from "../../../services/attachment-files";
 import { Host } from "../../../services/host";
 import { isPicture, useAttachmentPictures } from "../../../services/pictures";
-import { hint } from "../../../ui/tooltip";
-import { Lightbox, picturePreview } from "../../picture-viewer";
-import { colors } from "../../theme";
+
+import {
+  Lightbox,
+  picturePreview,
+  type ViewedPicture,
+} from "../../picture-viewer";
+
 import { showToast } from "../../toast";
 import { fileInput, refusal } from "../file-input";
 import { Chip } from "../chip";
@@ -35,27 +47,29 @@ export interface Uploads {
   thumbnail: (id: string) => string | undefined;
 }
 
-const isImage = (type: string) => isPictureType(type);
+const isImage = (type: string): boolean => isPictureType(type);
 
 function FileView(input: {
   view: RichNodeViewProps;
   uploads: Uploads;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const props = input.view;
   const uploads = input.uploads;
   const c = colors();
   const pictureOf = useAttachmentPictures();
-  const id = () => String(props.node.attrs.id);
-  const name = () => String(props.node.attrs.name);
-  const image = () => isImage(String(props.node.attrs.contentType));
-  const state = () => uploads.state(id());
-  const failure = () => {
+  const id = (): string => String(props.node.attrs.id);
+  const name = (): string => String(props.node.attrs.name);
+  const image = (): boolean => isImage(String(props.node.attrs.contentType));
+  const state = (): UploadState | undefined => uploads.state(id());
+  const failure = ():
+    | { state: "failed"; error: string; retry?: boolean }
+    | undefined => {
     const current = state();
     return current?.state === "failed" ? current : undefined;
   };
   /** An uploaded picture: it previews on hover and opens in the lightbox on a press (#735). */
-  const picture = () => {
+  const picture = (): (ViewedPicture & { load: () => void }) | undefined => {
     const current = state();
     return image() && current?.state === "done" && isPicture(current.attachment)
       ? pictureOf(current.attachment)
@@ -63,15 +77,22 @@ function FileView(input: {
   };
   effect(() => picture()?.load());
   /** Uploading, failed: said after the name. A done file says its size; a picture says it on hover. */
-  const status = () => {
+  const status = (): string | undefined => {
     const current = state();
-    if (!current) return uiText("uploadLost");
-    if (current.state === "uploading") return uiText("uploading");
-    if (current.state === "failed")
-      return uiText(current.retry ? "uploadFailedRetry" : "uploadRefused");
+    if (!current) {
+      return uiText("uploadLost");
+    }
+    if (current.state === "uploading") {
+      return uiText("uploading");
+    }
+    if (current.state === "failed") {
+      return uiText(
+        current.retry === true ? "uploadFailedRetry" : "uploadRefused",
+      );
+    }
     return undefined;
   };
-  const size = () => {
+  const size = (): string => {
     const current = state();
     return current?.state === "done" ? fileSize(current.attachment.size) : "";
   };
@@ -83,7 +104,7 @@ function FileView(input: {
       detail={image() ? undefined : size() || undefined}
       status={status()}
       tone={state()?.state === "failed" || !state() ? "red" : "ink"}
-      tooltip={(() => {
+      tooltip={((): JSX.Element => {
         const shown = picture();
         // Why it failed, drawn (a bare string tooltip draws nothing on the web).
         return shown ? picturePreview(shown, 248) : hint(failure()?.error, c);
@@ -96,37 +117,47 @@ function FileView(input: {
           : undefined
       }
       selected={props.selected}
-      accessibilityLabel={(() => {
+      accessibilityLabel={((): string => {
         const current = state();
-        if (failure()?.retry) return uiText("retryUpload", { name: name() });
-        if (failure())
+        if (failure()?.retry === true) {
+          return uiText("retryUpload", { name: name() });
+        }
+        if (failure()) {
           return uiText("attachRefusedWhy", {
             name: name(),
             reason: failure()!.error,
           });
-        if (picture() && current?.state === "done")
+        }
+        if (picture() && current?.state === "done") {
           return uiText("openPicture", {
             name: name(),
             size: fileSize(current.attachment.size),
           });
+        }
         return uiText(image() ? "imageKindNamed" : "fileKindNamed", {
           name: name(),
         });
       })()}
       onPress={() => {
         const failed = failure();
-        if (failed?.retry) uploads.retry(id());
+        if (failed?.retry === true) {
+          uploads.retry(id());
+        }
         // Refused before uploading: a press says why (a touch screen has no hover).
-        else if (failed)
+        else if (failed) {
           showToast({
             title: uiText("attachRefused", { name: name() }),
             body: failed.error,
             tone: "red",
           });
-        else if (picture()) input.onOpen(id());
+        } else if (picture()) {
+          input.onOpen(id());
+        }
       }}
       removeLabel={uiText("removeAttachment", { name: name() })}
-      onRemove={() => props.deleteNode()}
+      onRemove={() => {
+        props.deleteNode();
+      }}
     />
   );
 }
@@ -135,11 +166,11 @@ function FileView(input: {
  * thumbnail (pressed, it opens large). */
 function ShownFileChip(props: {
   file: { id: string; name: string; contentType: string; size: number };
-}) {
+}): JSX.Element {
   const host = Host();
   const pictureOf = host ? useAttachmentPictures() : undefined;
   const open = signal(false);
-  const image = () => isImage(props.file.contentType);
+  const image = (): boolean => isImage(props.file.contentType);
   const picture = computed(() =>
     image() && pictureOf && isPicture(props.file)
       ? pictureOf(props.file)
@@ -151,12 +182,14 @@ function ShownFileChip(props: {
       <Chip
         label={props.file.name}
         copyText={props.file.name}
-        icon={picture()?.src() ? undefined : "file"}
+        icon={(picture()?.src() ?? "") !== "" ? undefined : "file"}
         thumbnail={picture()?.src()}
         detail={image() ? undefined : fileSize(props.file.size)}
-        status={picture()?.failed() ? uiText("pictureFailed") : undefined}
-        tone={picture()?.failed() ? "red" : "ink"}
-        tooltip={(() => {
+        status={
+          picture()?.failed() === true ? uiText("pictureFailed") : undefined
+        }
+        tone={picture()?.failed() === true ? "red" : "ink"}
+        tooltip={((): JSX.Element => {
           const shown = picture();
           return shown ? picturePreview(shown, 248) : undefined;
         })()}
@@ -171,14 +204,22 @@ function ShownFileChip(props: {
                 name: props.file.name,
               })
         }
-        onPress={picture() ? () => open.set(true) : undefined}
+        onPress={
+          picture()
+            ? (): void => {
+                open.set(true);
+              }
+            : undefined
+        }
       />
       <If when={picture()}>
         {(shown) => (
           <Lightbox
             pictures={() => [shown()]}
             index={() => (open() ? 0 : undefined)}
-            onIndex={(at) => open.set(at !== undefined)}
+            onIndex={(at) => {
+              open.set(at !== undefined);
+            }}
           />
         )}
       </If>
@@ -190,7 +231,7 @@ function ShownFileChip(props: {
  * saves the host's copy (the share sheet, the app's storage, or a browser's download). */
 export function SavedFileChip(props: {
   file: { id: string; name: string; contentType: string; size: number };
-}) {
+}): JSX.Element {
   const files = AttachmentFiles();
   return (
     <Chip
@@ -240,7 +281,7 @@ export function shownFiles(): TextPlugin {
 }
 
 /** How many attachment blocks the document holds. */
-function attachmentCount(editor: EditorHandle) {
+function attachmentCount(editor: EditorHandle): number {
   return docToDraft(editor.doc()).draft.filter((part) => part.type === "file")
     .length;
 }
@@ -262,7 +303,7 @@ export function attachment(options: {
   const open = signal<string>();
   let handle: EditorHandle | undefined;
   const { insert, pick } = fileInput(place, options.blocked);
-  function place(files: File[], editor: EditorHandle) {
+  function place(files: File[], editor: EditorHandle): boolean {
     const room = MAX_ATTACHMENTS - attachmentCount(editor);
     const nodes = files.map((file, index) => {
       const id = crypto.randomUUID();
@@ -277,7 +318,9 @@ export function attachment(options: {
         },
       };
     });
-    if (nodes.length) editor.session.run(oneStep(insertContent(nodes)));
+    if (nodes.length) {
+      editor.session.run(oneStep(insertContent(nodes)));
+    }
     return true;
   }
   return {
@@ -345,7 +388,9 @@ export function attachment(options: {
         />
       ),
       paste(action, editor) {
-        if (action.kind !== "textFile") return false;
+        if (action.kind !== "textFile") {
+          return false;
+        }
         return insert(
           [
             new File([action.text], uiText("pastedFile"), {
@@ -365,7 +410,7 @@ function PictureLightbox(props: {
   ids: () => string[];
   uploads: Uploads;
   open: Signal<string | undefined>;
-}) {
+}): JSX.Element {
   const pictureOf = useAttachmentPictures();
   const pictures = computed(() =>
     props.ids().flatMap((id) => {
@@ -375,9 +420,11 @@ function PictureLightbox(props: {
         : [];
     }),
   );
-  const index = () => {
+  const index = (): number | undefined => {
     const id = props.open();
-    if (id === undefined) return undefined;
+    if (id === undefined) {
+      return undefined;
+    }
     const at = pictures().findIndex((picture) => picture.key === id);
     return at < 0 ? undefined : at;
   };
@@ -385,9 +432,9 @@ function PictureLightbox(props: {
     <Lightbox
       pictures={pictures}
       index={index}
-      onIndex={(at) =>
-        props.open.set(at === undefined ? undefined : pictures()[at]?.key)
-      }
+      onIndex={(at) => {
+        props.open.set(at === undefined ? undefined : pictures()[at]?.key);
+      }}
     />
   );
 }

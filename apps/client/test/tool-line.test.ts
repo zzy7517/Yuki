@@ -22,10 +22,11 @@ const call = (name: string, input: unknown, details?: unknown): ToolBlock => ({
 });
 
 test("a file read, however the runtime names it, is Read and the file's own name", () => {
-  for (const name of ["read", "Read", "read_file", "view", "mcp__fs__read"])
+  for (const name of ["read", "Read", "read_file", "view", "mcp__fs__read"]) {
     expect(
       toolText(toolLine(call(name, { file_path: "src/auth/config.ts" }))),
     ).toBe("Read config.ts");
+  }
   expect(
     toolText(
       toolLine(call("read", { path: "/home/dev/work/web/package.json" })),
@@ -83,7 +84,7 @@ test("an edit, a write and a command are said by what they did", () => {
   ).toBe("Ran echo a echo b");
   expect(
     toolText(toolLine(call("bash", { command: `pnpm ${"x".repeat(80)}` }))),
-  ).toMatch(/…$/);
+  ).toMatch(/…$/u);
 });
 
 test("a plan is Planned, and a call nothing is known of keeps its own name", () => {

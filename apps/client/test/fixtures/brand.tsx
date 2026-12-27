@@ -1,8 +1,8 @@
 import { colorScheme, mount, View } from "nsh";
-import { Button, Palette, palette } from "../../src/components";
-import { space } from "../../src/components/tokens";
+import { palette } from "../../src/components";
+
 import { NavItem } from "../../src/navigation/sidebar";
-import { Segmented } from "../../src/ui";
+import { Segmented, Button, Palette, space } from "../../src/ui";
 
 // The three places a palette's brand shows (docs/DESIGN.md §3), each on its own: a primary
 // button, a row chosen in the sidebar (beside one that is not) and an unread count over an icon;

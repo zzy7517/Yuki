@@ -246,7 +246,7 @@ const usage: ProviderUsage[] = [
         cacheRead: 0,
         cacheWrite: 0,
         reasoning: 0,
-        total: 21000,
+        total: 21_000,
         cost: 0,
       },
       "7d": {
@@ -257,7 +257,7 @@ const usage: ProviderUsage[] = [
         cacheRead: 0,
         cacheWrite: 0,
         reasoning: 0,
-        total: 48213,
+        total: 48_213,
         cost: 0,
       },
       "30d": {
@@ -268,7 +268,7 @@ const usage: ProviderUsage[] = [
         cacheRead: 0,
         cacheWrite: 0,
         reasoning: 0,
-        total: 90000,
+        total: 90_000,
         cost: 0,
       },
     },
@@ -341,38 +341,42 @@ function Fixture() {
     if (action === "runtimes") {
       const rows =
         page === "empty"
-          ? emptyRuntimes(!!given.fresh)
+          ? emptyRuntimes(given.fresh === true)
           : page === "new-signed-out"
             ? codexSignedOutOnly
             : given.machineId === "m-gpu"
               ? gpu
-              : primary(!!given.fresh);
-      if (given.ids)
+              : primary(given.fresh === true);
+      if (given.ids === true) {
         return { runtimes: [], ids: rows.map((row) => row.id) } as T;
+      }
       return {
-        runtimes: given.runtime
-          ? rows.filter((row) => row.id === given.runtime)
-          : rows,
+        runtimes:
+          given.runtime !== undefined && given.runtime !== ""
+            ? rows.filter((row) => row.id === given.runtime)
+            : rows,
       } as T;
     }
     if (action === "runtimeAdmin") {
       const request = (
         args as { request: { action: string; confirmed?: boolean } }
       ).request;
-      if (request.action === "check")
+      if (request.action === "check") {
         return {
           kind: "update",
           installed: "0.167.2",
           latest: "0.170.0",
           available: true,
         } as T;
-      if (request.action === "plan")
+      }
+      if (request.action === "plan") {
         return {
           kind: "plan",
           steps: ["Install on this machine"],
           source: "fixture",
         } as T;
-      if (request.action === "login")
+      }
+      if (request.action === "login") {
         return {
           kind: "pending",
           ticket: "id",
@@ -383,12 +387,15 @@ function Fixture() {
             id: "q",
           },
         } as T;
-      if (request.action === "cancel")
+      }
+      if (request.action === "cancel") {
         return { kind: "done", status: "cancelled" } as T;
+      }
       return { kind: "done", status: "installed" } as T;
     }
-    if (action === "runtimeAccount")
+    if (action === "runtimeAccount") {
       return { account: accounts[given.runtime ?? ""] ?? {} } as T;
+    }
     return {} as T;
   };
   return (
@@ -428,7 +435,9 @@ function Page(props: {
           phone={layout === "phone"}
           tablet={layout === "tablet"}
           onClose={noop}
-          onRuntimes={() => props.calls.set(["open Runtimes"])}
+          onRuntimes={() => {
+            props.calls.set(["open Runtimes"]);
+          }}
         />
       ) : (
         <Settings

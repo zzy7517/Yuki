@@ -7,9 +7,29 @@ import {
   type ProjectRepoView,
   type ProjectResults,
   type ProjectView,
+  type SshHostView,
 } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
+
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { follow, useHost } from "../../services/host";
+import {
+  Callout,
+  Disclosure,
+  DownloadProgressBar,
+  Segmented,
   Button,
   colors,
   dialogWidth,
@@ -22,23 +42,16 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../components";
-import { shownWhile } from "../../ui/pending";
-import { Spinner } from "../../ui/spinner";
-import { showToast } from "../../components/toast";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
-import { Callout, Disclosure, DownloadProgressBar, Segmented } from "../../ui";
-import { FormField } from "../../ui/input";
-import { useHostChoices } from "../hosts/host-choices";
+  FormField,
+} from "../../ui";
+
+import { useHostChoices, type HostChoice } from "../hosts/host-choices";
 import { useHostConnect } from "../hosts/host-list";
 import { FolderBrowser, FolderIconButton } from "./add/folder-browser";
 import { cloneFailureText, placeFailure } from "./place-errors";
@@ -61,7 +74,7 @@ export function GitCheckoutDialog(props: {
   phone: boolean;
   onBound: (project: ProjectView) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
@@ -69,19 +82,21 @@ export function GitCheckoutDialog(props: {
   const connect = useHostConnect();
   follow(() => "places");
 
-  const hostChoice = () =>
+  const hostChoice = (): HostChoice | undefined =>
     choices().find((one) => one.machineId === props.machineId);
-  const machineName = () =>
+  const machineName = (): string =>
     hostChoice()?.name ??
     host.names.machine?.(props.machineId) ??
     props.machineId;
-  const isPrimary = () => props.machineId === host.primaryId();
-  const online = () => {
+  const isPrimary = (): boolean => props.machineId === host.primaryId();
+  const online = (): boolean => {
     const choice = hostChoice();
-    if (!choice) return isPrimary();
+    if (!choice) {
+      return isPrimary();
+    }
     return choice.up;
   };
-  const sshHost = () => hostChoice()?.ssh;
+  const sshHost = (): SshHostView | undefined => hostChoice()?.ssh;
 
   const discovering = signal(false);
   const candidates = signal<DiscoveredCheckoutView[]>([]);
@@ -98,9 +113,9 @@ export function GitCheckoutDialog(props: {
   const pickingParent = signal(false);
   const binding = signal(false);
   const cloning = signal(false);
-  const clone = signal<CloneView | undefined>(undefined);
-  const lastCloneFailure = signal<PlaceFailure | undefined>(undefined);
-  const error = signal<string | undefined>(undefined);
+  const clone = signal<CloneView | undefined>();
+  const lastCloneFailure = signal<PlaceFailure | undefined>();
+  const error = signal<string | undefined>();
 
   let alive = true;
   cleanup(() => {
@@ -109,7 +124,9 @@ export function GitCheckoutDialog(props: {
 
   // Discover existing checkouts and default clone parent once the machine is online.
   effect(() => {
-    if (!online()) return;
+    if (!online()) {
+      return;
+    }
     let active = true;
     cleanup(() => {
       active = false;
@@ -127,17 +144,23 @@ export function GitCheckoutDialog(props: {
         )
         .then(
           (res) => {
-            if (!active || !alive) return;
+            if (!active || !alive) {
+              return;
+            }
             const matched = res.candidates.filter(
               (one) => one.repoId === props.repo.id,
             );
             candidates.set(matched);
-            if (matched[0]) selectedPath.set(matched[0].path);
+            if (matched[0]) {
+              selectedPath.set(matched[0].path);
+            }
           },
           () => undefined,
         )
         .finally(() => {
-          if (active && alive) discovering.set(false);
+          if (active && alive) {
+            discovering.set(false);
+          }
         });
     }
     if (host.can("places.capabilities") && untracked(parent) === "") {
@@ -158,7 +181,9 @@ export function GitCheckoutDialog(props: {
 
   const currentClone = computed<CloneView | undefined>(() => {
     const mine = clone();
-    if (!mine) return undefined;
+    if (!mine) {
+      return undefined;
+    }
     return (
       host
         .list<CloneView>("places", "clones")
@@ -166,8 +191,10 @@ export function GitCheckoutDialog(props: {
     );
   });
 
-  async function bindPath(path: string, cloned: boolean) {
-    if (binding()) return;
+  async function bindPath(path: string, cloned: boolean): Promise<void> {
+    if (binding()) {
+      return;
+    }
     binding.set(true);
     error.set(undefined);
     try {
@@ -183,7 +210,7 @@ export function GitCheckoutDialog(props: {
           repoId: props.repo.id,
           machineId: props.machineId,
           path,
-          ...(cloned && preferredUrl
+          ...(cloned && preferredUrl !== null && preferredUrl !== ""
             ? { preferredRemoteUrl: preferredUrl }
             : {}),
         },
@@ -203,7 +230,9 @@ export function GitCheckoutDialog(props: {
 
   effect(() => {
     const now = currentClone();
-    if (!now || now.status === "running") return;
+    if (!now || now.status === "running") {
+      return;
+    }
     clone.set(undefined);
     cloning.set(false);
     if (now.status === "done") {
@@ -211,15 +240,19 @@ export function GitCheckoutDialog(props: {
       void bindPath(now.target.path, true);
       return;
     }
-    if (now.status === "cancelled") return;
+    if (now.status === "cancelled") {
+      return;
+    }
     const failure = now.failure ?? { code: "other" };
     lastCloneFailure.set(failure);
     error.set(cloneFailureText(failure));
   });
 
-  async function stopClone() {
+  async function stopClone(): Promise<void> {
     const mine = untracked(clone);
-    if (!mine || !host.can("places.cancelClone")) return;
+    if (!mine || !host.can("places.cancelClone")) {
+      return;
+    }
     clone.set(undefined);
     cloning.set(false);
     await host
@@ -227,14 +260,20 @@ export function GitCheckoutDialog(props: {
       .catch(() => {});
   }
 
-  const cloneUrl = () =>
+  const cloneUrl = (): string =>
     remoteUrlForProtocol(props.repo.remoteUrl, protocol()) ??
     props.repo.remoteUrl;
 
-  async function startClone(overrideProtocol?: "https" | "ssh") {
-    if (cloning() || binding()) return;
-    if (overrideProtocol) protocol.set(overrideProtocol);
-    if (parent().trim() === "") return;
+  async function startClone(overrideProtocol?: "https" | "ssh"): Promise<void> {
+    if (cloning() || binding()) {
+      return;
+    }
+    if (overrideProtocol) {
+      protocol.set(overrideProtocol);
+    }
+    if (parent().trim() === "") {
+      return;
+    }
     error.set(undefined);
     lastCloneFailure.set(undefined);
     cloning.set(true);
@@ -251,7 +290,8 @@ export function GitCheckoutDialog(props: {
           protocol: protocol(),
           parent: parent().trim(),
           name: folderName().trim() || props.repo.name,
-          ...(props.repo.defaultBranch
+          ...(props.repo.defaultBranch !== null &&
+          props.repo.defaultBranch !== ""
             ? { branch: props.repo.defaultBranch }
             : {}),
           shallow: true,
@@ -268,7 +308,7 @@ export function GitCheckoutDialog(props: {
 
   const showingDiscover = shownWhile(() => discovering());
   const showingClone = shownWhile(() => cloning());
-  const busy = () => cloning() || binding();
+  const busy = (): boolean => cloning() || binding();
 
   const fieldStyle = () => ({
     height: props.phone ? control.touch : control.lg,
@@ -277,7 +317,7 @@ export function GitCheckoutDialog(props: {
     borderColor: c().strong,
   });
 
-  const cloneAndBrowse = () => (
+  const cloneAndBrowse = (): JSX.Element => (
     <View style={{ gap: space[12] }}>
       <Segmented
         value={mode()}
@@ -289,7 +329,9 @@ export function GitCheckoutDialog(props: {
           { value: "browse" as const, label: uiText("gitBrowseTab") },
         ]}
         onChange={(next) => {
-          if (busy()) return;
+          if (busy()) {
+            return;
+          }
           error.set(undefined);
           mode.set(next);
         }}
@@ -317,7 +359,9 @@ export function GitCheckoutDialog(props: {
                 { value: "ssh" as const, label: uiText("gitProtocolSsh") },
               ]}
               onChange={(next) => {
-                if (!busy()) protocol.set(next);
+                if (!busy()) {
+                  protocol.set(next);
+                }
               }}
             />
           </View>
@@ -335,7 +379,9 @@ export function GitCheckoutDialog(props: {
               <FolderIconButton
                 icon="folder"
                 label={uiText("apChooseFolder")}
-                onPress={() => pickingParent.set(true)}
+                onPress={() => {
+                  pickingParent.set(true);
+                }}
               />
             </View>
           </FormField>
@@ -412,7 +458,9 @@ export function GitCheckoutDialog(props: {
             phone={props.phone}
             confirmLabel={uiText("gitUseThisFolder")}
             onPick={(folder) => void bindPath(folder.path, false)}
-            onCancel={() => mode.set("clone")}
+            onCancel={() => {
+              mode.set("clone");
+            }}
           />
         </View>
       </If>
@@ -430,7 +478,9 @@ export function GitCheckoutDialog(props: {
       modalFocus
       dismissible={!busy()}
       onClose={() => {
-        if (cloning()) void stopClone();
+        if (cloning()) {
+          void stopClone();
+        }
         props.onClose();
       }}
     >
@@ -454,7 +504,9 @@ export function GitCheckoutDialog(props: {
                           })}
                           tone="primary"
                           size={props.phone ? control.touch : control.sm}
-                          onPress={() => connect.connect(ssh())}
+                          onPress={() => {
+                            connect.connect(ssh());
+                          }}
                         />
                       )}
                     </If>
@@ -478,13 +530,16 @@ export function GitCheckoutDialog(props: {
                   </Label>
                   <Each of={candidates()} key={(item) => item.path}>
                     {(item) => {
-                      const chosen = () => selectedPath() === item().path;
+                      const chosen = (): boolean =>
+                        selectedPath() === item().path;
                       return (
                         <View
                           role="radio"
                           accessibilityLabel={item().display}
                           accessibilityState={{ checked: chosen() }}
-                          onPress={() => selectedPath.set(item().path)}
+                          onPress={() => {
+                            selectedPath.set(item().path);
+                          }}
                           style={{
                             ...row,
                             alignItems: "center",
@@ -610,7 +665,9 @@ export function GitCheckoutDialog(props: {
               parent.set(folder.path);
               pickingParent.set(false);
             }}
-            onCancel={() => pickingParent.set(false)}
+            onCancel={() => {
+              pickingParent.set(false);
+            }}
           />
         </View>
       </If>

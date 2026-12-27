@@ -4,14 +4,12 @@ import type {
   MachineView,
   ProviderUsage,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { RuntimeListing } from "./listing";
-import { computed, signal, View } from "nsh";
-import { Button, colors, Label, row, Selectable } from "../../../components";
+import { type JSX, computed, signal, View } from "nsh";
+import { type RuntimeListing, reachable } from "./listing";
+
 import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { StatusDot } from "../../../components/status-dot";
-import { control, icon, space, weight } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { AccountParts, Part } from "./account-parts";
 import { RuntimeAdminPanel } from "./admin";
@@ -19,13 +17,26 @@ import { RuntimeProfilesSection } from "./profiles";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
-import { SettingCell, SettingGroup } from "../../../ui";
+import {
+  SettingCell,
+  SettingGroup,
+  Button,
+  colors,
+  Label,
+  row,
+  Selectable,
+  StatusDot,
+  control,
+  icon,
+  space,
+  weight,
+} from "../../../ui";
 import { SettingsPageContainer } from "../layout";
 import { emptyStyle, EntityRow, leadingBoxWidth, LetterBox } from "../section";
 import { useMachineUsage } from "../machine-usage";
 import { addLocalDays, localDayKey } from "../../../usage";
 import { tokens } from "../setting-row";
-import { reachable } from "./listing";
+
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";
 import { reasonText, reasonTone, runtimeReason } from "./status";
@@ -34,12 +45,13 @@ import { reasonText, reasonTone, runtimeReason } from "./status";
 const runtimeLaneWidth = 152;
 
 /** The CLI's own `--version` line may carry its name (`codex-cli 0.167.2`): the number alone. */
-function versionOf(runtime: AgentRuntimeInfo) {
-  const number = runtime.version?.match(/\d+\.\d[\w.+-]*/)?.[0];
+function versionOf(runtime: AgentRuntimeInfo): string | undefined {
+  const number = runtime.version?.match(/\d+\.\d[\w.+-]*/u)?.[0];
   return number === undefined ? runtime.version : `v${number}`;
 }
 
-const custom = (runtime: AgentRuntimeInfo) => runtime.id.startsWith("acp.");
+const custom = (runtime: AgentRuntimeInfo): boolean =>
+  runtime.id.startsWith("acp.");
 
 /** What opens under a runtime's row: its account where it has one, its models, its own words. */
 function RuntimeDetail(props: {
@@ -48,10 +60,10 @@ function RuntimeDetail(props: {
   runtime: AgentRuntimeInfo;
   weekUsage: string | undefined;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   // A missing installation can still offer an installation plan.
-  const asksAccount = () => !custom(props.runtime);
+  const asksAccount = (): boolean => !custom(props.runtime);
   const account = () => props.listing.account(props.machine, props.runtime.id);
   return (
     <View
@@ -166,11 +178,13 @@ function RuntimeRow(props: {
   runtime: AgentRuntimeInfo;
   weekUsage: string | undefined;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const open = signal(false);
-  const reason = () => runtimeReason(props.runtime);
-  const meta = () =>
+  const reason = ():
+    | ("failed" | "unauthenticated" | "missing" | "timeout")
+    | undefined => runtimeReason(props.runtime);
+  const meta = (): string =>
     [
       custom(props.runtime)
         ? uiText("runtimeCustom")
@@ -205,8 +219,9 @@ function RuntimeRow(props: {
         onPress={() => {
           const next = !open();
           open.set(next);
-          if (next && !custom(props.runtime))
+          if (next && !custom(props.runtime)) {
             props.listing.loadAccount(props.machine, props.runtime.id);
+          }
         }}
       />
       <If when={open()}>
@@ -227,7 +242,7 @@ export function RuntimeRefresh(props: {
   listing: RuntimeListing;
   machine: MachineView;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   return (
     <If when={host.can("agents.runtimes") && reachable(props.machine)}>
@@ -254,12 +269,13 @@ function MachineRuntimes(props: {
   usage: ReadonlyMap<string, string>;
   grouped: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const runtimes = () => props.listing.installed(props.machine);
-  const online = () => reachable(props.machine);
-  const count = () => {
+  const runtimes = (): AgentRuntimeInfo[] | null | undefined =>
+    props.listing.installed(props.machine);
+  const online = (): boolean => reachable(props.machine);
+  const count = (): string => {
     const list = runtimes();
     return [
       props.machine.kind === "primary" ? uiText("runtimePrimary") : "",
@@ -272,7 +288,7 @@ function MachineRuntimes(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const notice = (text: string) => (
+  const notice = (text: string): JSX.Element => (
     <SettingCell
       style={{
         ...row,
@@ -390,21 +406,22 @@ export function RuntimeList(props: {
   listing: RuntimeListing;
   phone: boolean;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   follow(() => "usage");
   const hourly = useMachineUsage(() => props.machineId);
   const usage = computed(() => {
     const labels = new Map<string, string>();
-    if (!props.machineId) {
+    if (props.machineId === undefined || props.machineId === "") {
       for (const entry of host.section<ProviderUsage[]>("usage", "providers") ??
         []) {
         const total = entry.windows["7d"].total;
-        if (total)
+        if (total) {
           labels.set(
             entry.provider,
             uiText("runtimeWeekUsage", { usage: tokens(total) }),
           );
+        }
       }
       return labels;
     }
@@ -414,11 +431,12 @@ export function RuntimeList(props: {
     const totals = new Map<string, number>();
     for (const bucket of hourly() ?? []) {
       const day = localDayKey(bucket.hour);
-      if (day >= start && day <= today)
+      if (day >= start && day <= today) {
         totals.set(
           bucket.provider,
           (totals.get(bucket.provider) ?? 0) + bucket.total,
         );
+      }
     }
     for (const [provider, total] of totals) {
       labels.set(
@@ -428,12 +446,13 @@ export function RuntimeList(props: {
     }
     return labels;
   });
-  const machines = () => {
+  const machines = (): MachineView[] => {
     const all = props.listing
       .machines()
       .filter((item) => item.status !== "pending");
-    if (props.machineId)
+    if (props.machineId !== undefined && props.machineId !== "") {
       return all.filter((machine) => machine.id === props.machineId);
+    }
     return [
       ...all.filter(reachable),
       ...all.filter((machine) => !reachable(machine)),
@@ -465,7 +484,7 @@ export function RuntimeList(props: {
       <Each of={machines()} key={(machine) => machine.id}>
         {(machine) => (
           <MachineRuntimes
-            grouped={!props.machineId}
+            grouped={props.machineId === undefined || props.machineId === ""}
             listing={props.listing}
             machine={machine()}
             usage={usage()}

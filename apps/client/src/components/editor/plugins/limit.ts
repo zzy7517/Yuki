@@ -1,6 +1,10 @@
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import {
+  type DocNode,
+  DOC_NODES,
+  docText,
+} from "@yuki/client-contracts/composer-doc";
 import type { TextPlugin } from "../plugin";
-import { DOC_NODES, docText } from "@yuki/client-contracts/composer-doc";
+
 import {
   charCount,
   MAX_MESSAGE_CHARS,
@@ -11,7 +15,7 @@ import { characterCount } from "nsh/base";
 /** UTF-16 length of `docText(doc)` without allocating intermediate draft arrays or strings. */
 function docUtf16Length(doc: DocNode): number {
   let length = 0;
-  const walk = (node: DocNode) => {
+  const walk = (node: DocNode): void => {
     switch (node.type) {
       case DOC_NODES.text:
         length += (node.text ?? "").length;
@@ -30,12 +34,16 @@ function docUtf16Length(doc: DocNode): number {
         return;
       }
       default:
-        for (const child of node.content ?? []) walk(child);
+        for (const child of node.content ?? []) {
+          walk(child);
+        }
     }
   };
   const blocks = doc.content ?? [];
   for (let i = 0; i < blocks.length; i++) {
-    if (i > 0) length += 1;
+    if (i > 0) {
+      length += 1;
+    }
     walk(blocks[i]!);
   }
   return length;
@@ -56,7 +64,7 @@ export function limit(
     editor: {
       plugins: [characterCount()],
       setup(editor) {
-        const check = () => {
+        const check = (): void => {
           const typedChars = editor.session.characters();
           // Every UTF-16 code unit maps to at least 0.5 Unicode code points.
           if (typedChars > max * 2) {

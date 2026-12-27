@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type { ConversationSummary } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
 import { ChatList } from "../../src/navigation/chat-list";
@@ -38,11 +39,12 @@ function Fixture() {
     version: 0,
   });
   const groups = () => host.conversations();
-  const set = (next: ConversationSummary[]) =>
+  const set = (next: ConversationSummary[]) => {
     host.state.update((state) => ({
       ...state,
       targets: { ...state.targets, conversations: list(next) },
     }));
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -64,17 +66,25 @@ function Fixture() {
     args: { conversationId: string; name?: string; archived?: boolean },
   ) => {
     if (target !== "conversations" || action === "regenerateName") {
-      if (target !== "conversations") return {};
-      const current = groups().find(
-        (item) =>
-          item.id === (args as { conversationId: string }).conversationId,
-      )!;
+      if (target !== "conversations") {
+        return {};
+      }
+      const current = expectPresent(
+        groups().find(
+          (item) =>
+            item.id === (args as { conversationId: string }).conversationId,
+        ),
+      );
       const next = { ...current, name: "Named from the chat" };
       set(groups().map((item) => (item.id === current.id ? next : item)));
       return { conversation: next };
     }
-    if (action !== "update") return {};
-    const current = groups().find((item) => item.id === args.conversationId)!;
+    if (action !== "update") {
+      return {};
+    }
+    const current = expectPresent(
+      groups().find((item) => item.id === args.conversationId),
+    );
     const name = args.name?.trim();
     if (
       name !== undefined &&
@@ -85,8 +95,9 @@ function Fixture() {
           !item.archived &&
           item.name === name,
       )
-    )
+    ) {
       throw new Error(`a group named "${name}" already exists in this project`);
+    }
     const next = {
       ...current,
       name: name ?? current.name,

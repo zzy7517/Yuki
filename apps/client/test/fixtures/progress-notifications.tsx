@@ -1,13 +1,14 @@
+import { Button, colors, Label, row, space } from "../../src/ui";
 import type { UpgradeStatusView } from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
-import { Button, colors, Label, row } from "../../src/components";
+
 import { Chip } from "../../src/components/editor/chip";
 import { NotificationHost } from "../../src/components/notifications";
 import {
   formatRemaining,
   startProgress,
 } from "../../src/components/progress-notification";
-import { space } from "../../src/components/tokens";
+
 import { uiText } from "../../src/i18n";
 import { createHost, Host } from "../../src/services/host";
 
@@ -46,9 +47,9 @@ function Fixture(props: { mode: string }) {
           <View style={{ ...row, gap: space[8] }}>
             <Button
               label="Switch page"
-              onPress={() =>
-                page.set(page() === "page-a" ? "page-b" : "page-a")
-              }
+              onPress={() => {
+                page.set(page() === "page-a" ? "page-b" : "page-a");
+              }}
             />
             <Button
               label="Start export"
@@ -59,7 +60,9 @@ function Fixture(props: { mode: string }) {
                   title: "Export PDF",
                   detail: "Quarterly report",
                   progress: 0.25,
-                  onCancel: () => cancelled.update((n) => n + 1),
+                  onCancel: () => {
+                    cancelled.update((n) => n + 1);
+                  },
                 });
               }}
             />
@@ -73,7 +76,9 @@ function Fixture(props: { mode: string }) {
                 handle?.complete({
                   title: "Export PDF",
                   detail: "Saved quarterly.pdf",
-                  onOpen: () => opened.update((n) => n + 1),
+                  onOpen: () => {
+                    opened.update((n) => n + 1);
+                  },
                 })
               }
             />
@@ -117,11 +122,23 @@ function Fixture(props: { mode: string }) {
 
         <If when={props.mode === "chip"}>
           <View style={{ ...row, gap: space[8] }}>
-            <Button label="Upload 40%" onPress={() => chipProgress.set(0.4)} />
-            <Button label="Upload 85%" onPress={() => chipProgress.set(0.85)} />
+            <Button
+              label="Upload 40%"
+              onPress={() => {
+                chipProgress.set(0.4);
+              }}
+            />
+            <Button
+              label="Upload 85%"
+              onPress={() => {
+                chipProgress.set(0.85);
+              }}
+            />
             <Button
               label="Upload done"
-              onPress={() => chipProgress.set(undefined)}
+              onPress={() => {
+                chipProgress.set(undefined);
+              }}
             />
           </View>
           <View testID="chip-wrap" style={{ alignSelf: "flex-start" }}>

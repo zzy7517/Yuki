@@ -139,8 +139,10 @@ export type Message = keyof typeof messages;
 function systemLanguage(): Language {
   const preferred = localeSettings().languages;
   for (const tag of preferred.length ? preferred : [locale()]) {
-    const code = tag.toLowerCase().split(/[-_]/)[0];
-    if (code === "en" || code === "zh") return code;
+    const code = tag.toLowerCase().split(/[-_]/u)[0];
+    if (code === "en" || code === "zh") {
+      return code;
+    }
   }
   return "en";
 }
@@ -156,7 +158,7 @@ export const LanguageSettings = context<
 >(undefined);
 
 export function createLanguagePreference() {
-  function apply(value: LanguagePreference) {
+  function apply(value: LanguagePreference): void {
     preference.set(value);
     setLocale(value === "system" ? null : value);
   }
@@ -172,7 +174,7 @@ export function createLanguagePreference() {
   return {
     preference,
     language: selectedLanguage,
-    set(value: LanguagePreference) {
+    set(value: LanguagePreference): void {
       stored.set(value);
     },
   };
@@ -190,19 +192,21 @@ export function formatLocale() {
 export function uiText(
   key: keyof typeof clientMessages,
   values?: Record<string, unknown>,
-) {
+): string {
   const chinese = formatLocale() === "zh-CN";
   const text: string = clientMessages[key][chinese ? 1 : 0];
-  if (values === undefined) return text;
+  if (values === undefined) {
+    return text;
+  }
   // A placeholder the caller did not fill stays as it is written: the text names what is
   // missing, and `undefined` on the screen reads as a value the database did not have.
-  return text.replace(/\{\{(\w+)\}\}/g, (placeholder, name: string) =>
+  return text.replaceAll(/\{\{(\w+)\}\}/gu, (placeholder, name: string) =>
     values[name] === undefined || values[name] === null
       ? placeholder
       : String(values[name]),
   );
 }
 
-export function localizedText(english: string, chinese: string) {
+export function localizedText(english: string, chinese: string): string {
   return selectedLanguage() === "zh" ? chinese : english;
 }

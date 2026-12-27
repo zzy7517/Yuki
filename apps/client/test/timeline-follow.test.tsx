@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // The timeline does not move the page under the reader (DESIGN §12): at its end it follows a reply
@@ -21,7 +22,7 @@ type App = Awaited<ReturnType<typeof open>>;
 const box = (app: App, selector: string): Box => {
   const found = app.layout(selector);
   expect(found).not.toBeNull();
-  return found!;
+  return expectPresent(found);
 };
 /** Whether `selector` lies whole inside the message area. */
 const inView = (app: App, selector: string) => {
@@ -78,7 +79,7 @@ test("the bottom fade appears above more content and clears on returning to the 
   expect(app.shows(fade)).toBe(false);
   await app.scroll(messages, -300);
   await app.waitFor(fade);
-  expect(app.layout(fade)!.height).toBe(40);
+  expect(expectPresent(app.layout(fade)).height).toBe(40);
   await app.press("label:Grow last");
   expect(app.shows(fade)).toBe(true);
   await app.scroll(messages, 3000);

@@ -3,7 +3,9 @@
 // can lose it both during composition and on a direct insert (no preedit).
 // Confirm the empty field before either edit, using its current edit count.
 function confirmEmptyInput(player) {
-  if (!player?.root || !player.viewOf || !player.event) return;
+  if (!player?.root || !player.viewOf || !player.event) {
+    return;
+  }
   function confirm({ target }) {
     if (
       !(target instanceof HTMLTextAreaElement) ||
@@ -12,21 +14,24 @@ function confirmEmptyInput(player) {
       target._known !== "" ||
       !target._count ||
       !target.closest('[data-testid="editor"]')
-    )
+    ) {
       return;
+    }
     const view = player.viewOf(target);
-    if (view?._field === target)
+    if (view?._field === target) {
       player.event(view._id, "onChangeText", {
         text: "",
         count: target._count,
       });
+    }
   }
   player.root.addEventListener("compositionstart", confirm, true);
   player.root.addEventListener(
     "beforeinput",
     (event) => {
-      if (!event.isComposing && event.inputType === "insertText")
+      if (!event.isComposing && event.inputType === "insertText") {
         confirm(event);
+      }
     },
     true,
   );
@@ -39,10 +44,14 @@ export function createHost(player) {
   confirmEmptyInput(player);
   return {
     call(name, automaticId) {
-      if (name !== "reloadAfterUpgrade") throw new Error("Unknown page action");
+      if (name !== "reloadAfterUpgrade") {
+        throw new Error("Unknown page action");
+      }
       if (typeof automaticId === "string") {
         const key = "yuki.lastUpgradeReload";
-        if (sessionStorage.getItem(key) === automaticId) return false;
+        if (sessionStorage.getItem(key) === automaticId) {
+          return false;
+        }
         sessionStorage.setItem(key, automaticId);
       }
       window.location.reload();

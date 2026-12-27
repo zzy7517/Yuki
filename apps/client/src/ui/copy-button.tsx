@@ -1,6 +1,6 @@
-import type { ViewStyle } from "nsh";
+import { type ViewStyle, cleanup, Clipboard, signal, type JSX } from "nsh";
 import type { light } from "./theme";
-import { cleanup, Clipboard, signal } from "nsh";
+
 import { uiText } from "../i18n";
 import { Button } from "./button";
 
@@ -22,20 +22,26 @@ export function CopyButton(props: {
   style?: ViewStyle;
   /** Optional wrapper for host error reporting (e.g. `host.action`). */
   onError?: (error: unknown) => void;
-}) {
+}): JSX.Element {
   const copied = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+  });
 
-  async function copy() {
+  async function copy(): Promise<void> {
     const text =
       typeof props.value === "function" ? props.value() : props.value;
-    if (!text) return;
+    if (!text) {
+      return;
+    }
     try {
       await Clipboard.writeText(text);
       copied.set(true);
       clearTimeout(timer);
-      timer = setTimeout(() => copied.set(false), COPIED_RESET_MS);
+      timer = setTimeout(() => {
+        copied.set(false);
+      }, COPIED_RESET_MS);
     } catch (error) {
       props.onError?.(error);
     }

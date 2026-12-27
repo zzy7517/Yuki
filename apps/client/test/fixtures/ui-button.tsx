@@ -11,11 +11,26 @@ function App() {
         label="Save"
         tone="primary"
         busy={busy()}
-        onPress={() => count.update((n) => n + 1)}
+        onPress={() => {
+          count.update((n) => n + 1);
+        }}
       />
-      <Button label="Toggle busy" onPress={() => busy.set(!busy())} />
-      <BackButton onPress={() => nav.set("back")} />
-      <CloseButton onPress={() => nav.set("close")} />
+      <Button
+        label="Toggle busy"
+        onPress={() => {
+          busy.set(!busy());
+        }}
+      />
+      <BackButton
+        onPress={() => {
+          nav.set("back");
+        }}
+      />
+      <CloseButton
+        onPress={() => {
+          nav.set("close");
+        }}
+      />
       <Text>{`count:${count()} nav:${nav()}`}</Text>
     </View>
   );

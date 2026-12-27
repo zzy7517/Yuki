@@ -1,5 +1,5 @@
+import { motion } from "../src/ui";
 import { expect, open, test } from "nsh/test";
-import { motion } from "../src/components/motion";
 
 // A member's Inspect has two tabs: Trace (its run, where it opens) and Context (its session's
 // system prompt block by block and its tools, the old web Inspect). The members of
@@ -25,7 +25,7 @@ async function inspect(name: string) {
   ).toBe(name === "Ada");
   await app.press("label:Conversation info");
   expect(app.count("text:Inspect session")).toBe(1);
-  await app.press("id:info-member-" + name.toLowerCase());
+  await app.press(`id:info-member-${name.toLowerCase()}`);
   return app;
 }
 test(`Inspect opens on Trace and switches to Context on phone`, async () => {

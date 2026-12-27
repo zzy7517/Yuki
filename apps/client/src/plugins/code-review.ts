@@ -66,8 +66,11 @@ export function toggleReviewFindingSelected(
   const key = selectionKey(host, findingId);
   selectedKeys.update((prev) => {
     const next = new Set(prev);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
     return next;
   });
 }
@@ -81,7 +84,9 @@ export function clearSelectedReviewFindings(
     selectedKeys.update((prev) => {
       const next = new Set<string>();
       for (const k of prev) {
-        if (!k.startsWith(prefix)) next.add(k);
+        if (!k.startsWith(prefix)) {
+          next.add(k);
+        }
       }
       return next;
     });
@@ -89,7 +94,9 @@ export function clearSelectedReviewFindings(
   }
   selectedKeys.update((prev) => {
     const next = new Set(prev);
-    for (const id of ids) next.delete(selectionKey(host, id));
+    for (const id of ids) {
+      next.delete(selectionKey(host, id));
+    }
     return next;
   });
 }
@@ -115,17 +122,20 @@ export function resolveReviewTaskAccess(
   const board = host.tasks().find((t) => t.id === taskId);
   const task = detail ?? board;
   const execId = task ? executorOf(task) : null;
-  const executor = execId ? host.agentDisplay(execId) : undefined;
+  const executor =
+    execId !== null && execId !== "" ? host.agentDisplay(execId) : undefined;
   const execChatId = detail?.executionConversationId;
-  const chatInfo = execChatId
-    ? host.section<ConversationInfo | null>(
-        `conversations.${execChatId}`,
-        "info",
-      )
-    : undefined;
-  const members = execChatId
-    ? host.section<MemberView[]>(`conversations.${execChatId}`, "members")
-    : undefined;
+  const chatInfo =
+    execChatId !== undefined && execChatId !== ""
+      ? host.section<ConversationInfo | null>(
+          `conversations.${execChatId}`,
+          "info",
+        )
+      : undefined;
+  const members =
+    execChatId !== undefined && execChatId !== ""
+      ? host.section<MemberView[]>(`conversations.${execChatId}`, "members")
+      : undefined;
   return resolveTaskAnnotationAccess({
     task: task
       ? {
@@ -138,7 +148,9 @@ export function resolveReviewTaskAccess(
         }
       : undefined,
     executor:
-      execId && executor ? { id: execId, name: executor.name } : undefined,
+      execId !== null && execId !== "" && executor
+        ? { id: execId, name: executor.name }
+        : undefined,
     conversationArchived: chatInfo?.archived === true,
     members,
     connected: host.state().status === "open",
@@ -151,14 +163,18 @@ export async function loadTaskReviewReport(
   taskId: string,
   directoryId?: string,
 ): Promise<CodeReviewReport | null> {
-  if (!isCodeReviewEnabled(host)) return null;
+  if (!isCodeReviewEnabled(host)) {
+    return null;
+  }
   try {
     const reply = await host.call<{ report: CodeReviewReport | null }>(
       "codeReview",
       "get",
       {
         taskId,
-        ...(directoryId ? { directoryId } : {}),
+        ...(directoryId !== undefined && directoryId !== ""
+          ? { directoryId }
+          : {}),
       },
     );
     if (reply.report) {
@@ -203,18 +219,28 @@ export function diffContainsFindingLine(
   diff: WorkspaceDiffView,
   finding: Pick<CodeReviewFinding, "lineStart" | "side">,
 ): boolean {
-  if (diff.binary) return false;
+  if (diff.binary) {
+    return false;
+  }
   for (const hunk of diff.hunks) {
     let oldLine = hunk.oldStart;
     let newLine = hunk.newStart;
     for (const line of hunk.lines) {
       if (finding.side === "old") {
-        if (line.kind !== "add" && oldLine === finding.lineStart) return true;
+        if (line.kind !== "add" && oldLine === finding.lineStart) {
+          return true;
+        }
       } else {
-        if (line.kind !== "del" && newLine === finding.lineStart) return true;
+        if (line.kind !== "del" && newLine === finding.lineStart) {
+          return true;
+        }
       }
-      if (line.kind !== "add") oldLine += 1;
-      if (line.kind !== "del") newLine += 1;
+      if (line.kind !== "add") {
+        oldLine += 1;
+      }
+      if (line.kind !== "del") {
+        newLine += 1;
+      }
     }
   }
   return false;
@@ -247,13 +273,17 @@ export function isReviewBaselineFresh(
   if (isWorkingReview) {
     const workingPaths = new Set(fresh.changes.map((c) => c.path));
     for (const f of findings) {
-      if (!workingPaths.has(f.filePath)) return { fresh: false };
+      if (!workingPaths.has(f.filePath)) {
+        return { fresh: false };
+      }
     }
     return { fresh: true };
   }
 
   if (
-    fresh.comparison?.target &&
+    fresh.comparison?.target !== undefined &&
+    fresh.comparison?.target !== null &&
+    fresh.comparison?.target !== "" &&
     report.baseRef !== "HEAD" &&
     fresh.comparison.target !== report.baseRef
   ) {
@@ -269,7 +299,7 @@ export function isReviewBaselineFresh(
   }
   return {
     fresh: true,
-    ...(committedInfo?.snapshot
+    ...(committedInfo?.snapshot !== undefined && committedInfo?.snapshot !== ""
       ? { committedSnapshot: committedInfo.snapshot }
       : {}),
   };
@@ -288,8 +318,12 @@ function formatReviewFindingsMessage(
     const lines = [
       `${String(index + 1)}. [${f.severity.toUpperCase()}] \`${loc}\` — ${f.title}`,
       `   - Issue: ${f.body}`,
-      ...(f.suggestion ? [`   - Suggested fix: ${f.suggestion}`] : []),
-      ...(f.ruleRef ? [`   - Standard: ${f.ruleRef}`] : []),
+      ...(f.suggestion !== undefined && f.suggestion !== ""
+        ? [`   - Suggested fix: ${f.suggestion}`]
+        : []),
+      ...(f.ruleRef !== undefined && f.ruleRef !== ""
+        ? [`   - Standard: ${f.ruleRef}`]
+        : []),
     ];
     return lines.join("\n");
   });
@@ -310,7 +344,9 @@ export async function sendSelectedReviewFindings(
     delivery?: "steer" | "queue";
   },
 ): Promise<boolean> {
-  if (input.findings.length === 0) return false;
+  if (input.findings.length === 0) {
+    return false;
+  }
   const access = resolveReviewTaskAccess(host, input.taskId);
   if (!access.writable) {
     showToast({
@@ -334,14 +370,18 @@ export async function sendSelectedReviewFindings(
     const byFile = new Map<string, CodeReviewFinding[]>();
     for (const f of input.findings) {
       const list = byFile.get(f.filePath);
-      if (list) list.push(f);
-      else byFile.set(f.filePath, [f]);
+      if (list) {
+        list.push(f);
+      } else {
+        byFile.set(f.filePath, [f]);
+      }
     }
     for (const [filePath, fileFindings] of byFile.entries()) {
       const liveDiff = await host.call("taskWorkspace", "diff", {
         ...input.target,
         path: filePath,
-        ...(baseline.committedSnapshot
+        ...(baseline.committedSnapshot !== undefined &&
+        baseline.committedSnapshot !== ""
           ? { committed: baseline.committedSnapshot }
           : {}),
       });
@@ -421,11 +461,13 @@ export async function sendFinishingTouch(
   if (input.kind === "fix_selected") {
     const dirId = directoryIdOfTarget(input.target);
     const report = cachedReviewReport(host, input.taskId, dirId);
-    if (!report) return false;
+    if (!report) {
+      return false;
+    }
     const findings = report.findings.filter(
       (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     );
-    return await sendSelectedReviewFindings(host, {
+    return sendSelectedReviewFindings(host, {
       taskId: input.taskId,
       target: input.target,
       report,

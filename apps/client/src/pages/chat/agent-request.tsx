@@ -1,12 +1,31 @@
-import type { AgentRequestView, MessageView } from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { signal, View } from "nsh";
-import { Button, colors, Icon, Label, row, Selectable } from "../../components";
+import {
+  type Layout,
+  Button,
+  colors,
+  Icon,
+  Label,
+  row,
+  Selectable,
+  StatusDot,
+  avatar,
+  control,
+  icon,
+  radius,
+  space,
+  Disclosure,
+} from "../../ui";
+import type {
+  AgentRequestView,
+  MessageView,
+  AgentRequestStatus,
+} from "@yuki/client-contracts";
+
+import { signal, View, type JSX } from "nsh";
+
 import { AgentFace } from "../../components/agent-face";
-import { StatusDot } from "../../components/status-dot";
+
 import { showToast } from "../../components/toast";
-import { avatar, control, icon, radius, space } from "../../components/tokens";
-import { Disclosure } from "../../ui/disclosure";
+
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -25,13 +44,15 @@ export function agentRequestEvent(
   message: MessageView,
 ): AgentRequestEvent | undefined {
   const event = message.data.event;
-  if (message.kind !== "system") return undefined;
+  if (message.kind !== "system") {
+    return undefined;
+  }
   return event === "agent_request" || event === "agent_request_result"
     ? event
     : undefined;
 }
 
-const statusLabel = (status: AgentRequestView["status"]) =>
+const statusLabel = (status: AgentRequestView["status"]): string =>
   uiText(
     status === "queued"
       ? "collaborationQueued"
@@ -47,8 +68,8 @@ const statusLabel = (status: AgentRequestView["status"]) =>
 /** The request a system row is about, by the id it carries. */
 export function useAgentRequest() {
   const host = useHost();
-  return (id: string | undefined) =>
-    id
+  return (id: string | undefined): AgentRequestView | undefined =>
+    id !== undefined && id !== ""
       ? host
           .list<AgentRequestView>("collaboration")
           .find((request) => request.id === id)
@@ -67,34 +88,35 @@ export function AgentRequestCard(props: {
    * way is stopped. After it has ended the host says `request_finished`.
    */
   cancellable?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const open = signal(false);
   const busy = signal(false);
-  const phone = () => props.layout === "phone";
-  const request = () => props.request;
-  const name = (agentId: string) =>
+  const phone = (): boolean => props.layout === "phone";
+  const request = (): AgentRequestView | undefined => props.request;
+  const name = (agentId: string): string =>
     host.agentDisplay(agentId)?.name ?? uiText("taskDeletedAgent");
-  const project = (id: string | null) =>
-    id ? (host.projectDisplay(id)?.name ?? "") : "";
+  const project = (id: string | null): string =>
+    id !== null && id !== "" ? (host.projectDisplay(id)?.name ?? "") : "";
   /** "Ada asked Bo" (of project api), or the other way round where the names are missing. */
-  const line = () => {
+  const line = (): string => {
     const one = request();
-    if (!one)
+    if (!one) {
       return uiText(
         props.event === "agent_request_result"
           ? "collaborationAnsweredLine"
           : "collaborationArrivedLine",
       );
-    const to = `${name(one.to.agentId)}${one.to.projectId ? ` · ${project(one.to.projectId)}` : ""}`;
+    }
+    const to = `${name(one.to.agentId)}${one.to.projectId !== null && one.to.projectId !== "" ? ` · ${project(one.to.projectId)}` : ""}`;
     return uiText("collaborationAsk", {
       from: name(one.from.agentId),
       to,
     });
   };
-  const status = () => request()?.status;
-  const tone = () =>
+  const status = (): AgentRequestStatus | undefined => request()?.status;
+  const tone = (): "red" | "blue" | "green" | "muted" =>
     status() === "failed"
       ? "red"
       : status() === "answered"
@@ -102,23 +124,29 @@ export function AgentRequestCard(props: {
         : status() === "cancelled"
           ? "muted"
           : "blue";
-  function cancel() {
+  function cancel(): void {
     const one = request();
-    if (!one || busy()) return;
+    if (!one || busy()) {
+      return;
+    }
     busy.set(true);
     void host
       .action(() => host.call("collaboration", "cancel", { requestId: one.id }))
-      .then(() => open.set(false))
-      .catch((problem: unknown) =>
+      .then(() => {
+        open.set(false);
+      })
+      .catch((problem: unknown) => {
         showToast({
           title: uiText("saveFailed"),
           body: problemText(problem, host.names),
           tone: "red",
-        }),
-      )
-      .finally(() => busy.set(false));
+        });
+      })
+      .finally(() => {
+        busy.set(false);
+      });
   }
-  const one = () => request();
+  const one = (): AgentRequestView | undefined => request();
   return (
     <View
       testID="agent-request-card"
@@ -271,18 +299,18 @@ export function CollaborationList(props: {
   layout: Layout;
   /** How many to list before "more" folds the rest away. */
   limit?: number;
-}) {
+}): JSX.Element {
   const host = useHost();
   // The list is an eager target; followed here so what is drawn goes on changing.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
-  const shown = signal<number | undefined>(undefined);
-  const requests = () =>
+  const shown = signal<number | undefined>();
+  const requests = (): AgentRequestView[] =>
     projectRequests(
       host.list<AgentRequestView>("collaboration"),
       props.projectId,
     );
-  const limit = () => props.limit ?? 5;
-  const listed = () =>
+  const limit = (): number => props.limit ?? 5;
+  const listed = (): AgentRequestView[] =>
     shown() === undefined ? requests().slice(0, limit()) : requests();
   return (
     <View style={{ gap: space[8], paddingTop: space[4] }}>
@@ -309,7 +337,9 @@ export function CollaborationList(props: {
             tone="ghost"
             labelTone="muted"
             size={control.sm}
-            onPress={() => shown.set(requests().length)}
+            onPress={() => {
+              shown.set(requests().length);
+            }}
           />
         </View>
       </If>

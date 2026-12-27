@@ -1,26 +1,34 @@
-import type { UpgradeStatusView } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
-import type { ViewedPicture } from "../../src/components/picture-viewer";
-import type { ProgressHandle } from "../../src/components/progress-notification";
-import { colorScheme, mount, signal, Storage, View, windowSize } from "nsh";
 import {
+  type Layout,
   Button,
   dialogWidth,
   Fonts,
   Label,
   Modal,
-  palette,
   Palette,
   row,
   SafeArea,
   Screen,
-} from "../../src/components";
-import { DialogOverlay, NativeDialog } from "../../src/ui/dialog";
+  NativeDialog,
+  space,
+} from "../../src/ui";
+import type { UpgradeStatusView } from "@yuki/client-contracts";
+import { palette } from "../../src/components";
+import {
+  type ViewedPicture,
+  Lightbox,
+} from "../../src/components/picture-viewer";
+import {
+  type ProgressHandle,
+  startProgress,
+} from "../../src/components/progress-notification";
+import { colorScheme, mount, signal, Storage, View, windowSize } from "nsh";
+
+import { DialogOverlay } from "../../src/ui/dialog";
 import { NotificationHost } from "../../src/components/notifications";
-import { Lightbox } from "../../src/components/picture-viewer";
-import { startProgress } from "../../src/components/progress-notification";
+
 import { showToast } from "../../src/components/toast";
-import { space } from "../../src/components/tokens";
+
 import { InviteAgents } from "../../src/pages/chat/members";
 import { createHost, Host } from "../../src/services/host";
 
@@ -111,7 +119,9 @@ function Fixture(props: {
       body: "Moved to archive",
       action: {
         label: "Undo",
-        onPress: () => undoCount.update((n) => n + 1),
+        onPress: () => {
+          undoCount.update((n) => n + 1);
+        },
       },
     });
   };
@@ -136,7 +146,9 @@ function Fixture(props: {
       title: "Exporting archive",
       detail: "Preparing files",
       progress: 0.4,
-      onCancel: () => cancelCount.update((n) => n + 1),
+      onCancel: () => {
+        cancelCount.update((n) => n + 1);
+      },
     });
   };
 
@@ -145,7 +157,9 @@ function Fixture(props: {
       id: "indet",
       icon: "refresh",
       title: "Syncing workspace",
-      onCancel: () => cancelCount.update((n) => n + 1),
+      onCancel: () => {
+        cancelCount.update((n) => n + 1);
+      },
     });
   };
 
@@ -161,8 +175,11 @@ function Fixture(props: {
   };
 
   if (props.scene === "desktop-scene" || props.scene === "phone-scene") {
-    if (props.scene === "desktop-scene") focusedModalOpen.set(true);
-    else overlayModalOpen.set(true);
+    if (props.scene === "desktop-scene") {
+      focusedModalOpen.set(true);
+    } else {
+      overlayModalOpen.set(true);
+    }
     setTimeout(() => {
       showToast({
         title: "Plugin settings saved",
@@ -201,7 +218,9 @@ function Fixture(props: {
           activeProgress?.complete({
             title: "Archive exported",
             detail: "bundle.zip",
-            onOpen: () => openCount.update((n) => n + 1),
+            onOpen: () => {
+              openCount.update((n) => n + 1);
+            },
           })
         }
       />
@@ -250,27 +269,39 @@ function Fixture(props: {
                     <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
                       <Button
                         label="Open overlay modal"
-                        onPress={() => overlayModalOpen.set(true)}
+                        onPress={() => {
+                          overlayModalOpen.set(true);
+                        }}
                       />
                       <Button
                         label="Open phone inline modal"
-                        onPress={() => phoneInlineModalOpen.set(true)}
+                        onPress={() => {
+                          phoneInlineModalOpen.set(true);
+                        }}
                       />
                       <Button
                         label="Open focused modal"
-                        onPress={() => focusedModalOpen.set(true)}
+                        onPress={() => {
+                          focusedModalOpen.set(true);
+                        }}
                       />
                       <Button
                         label="Open padded dialog"
-                        onPress={() => paddedOpen.set(true)}
+                        onPress={() => {
+                          paddedOpen.set(true);
+                        }}
                       />
                       <Button
                         label="Open InviteAgents"
-                        onPress={() => membersOpen.set(true)}
+                        onPress={() => {
+                          membersOpen.set(true);
+                        }}
                       />
                       <Button
                         label="Open Lightbox"
-                        onPress={() => lightboxIndex.set(0)}
+                        onPress={() => {
+                          lightboxIndex.set(0);
+                        }}
                       />
                       <Button
                         label="Schedule notifications"
@@ -352,15 +383,21 @@ function Fixture(props: {
                       <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
                         <Button
                           label="Open nested overlay modal"
-                          onPress={() => nestedOverlayOpen.set(true)}
+                          onPress={() => {
+                            nestedOverlayOpen.set(true);
+                          }}
                         />
                         <Button
                           label="Open nested focused modal"
-                          onPress={() => nestedFocusedOpen.set(true)}
+                          onPress={() => {
+                            nestedFocusedOpen.set(true);
+                          }}
                         />
                         <Button
                           label="Open slow-leaving nested modal"
-                          onPress={() => slowOverlayModalOpen.set(true)}
+                          onPress={() => {
+                            slowOverlayModalOpen.set(true);
+                          }}
                         />
                       </View>
                     </If>
@@ -383,7 +420,9 @@ function Fixture(props: {
                       <Modal
                         title="Slow leaving modal"
                         width={dialogWidth.sm}
-                        onClose={() => slowOverlayModalOpen.set(false)}
+                        onClose={() => {
+                          slowOverlayModalOpen.set(false);
+                        }}
                       >
                         <View style={{ padding: space[16] }}>
                           <Label variant="small">Slow leaving body</Label>

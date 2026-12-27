@@ -1,5 +1,5 @@
-import type { Layout } from "../../src/components";
-import { Button, Screen } from "../../src/components";
+import { type Layout, Button, Screen } from "../../src/ui";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { SshPromptDialog } from "../../src/pages/settings/ssh/ssh-prompt-dialog";
@@ -17,7 +17,7 @@ function Fixture() {
   // With "agent" in the URL, the agent creator.
   const creator = variant.includes("agent");
   // With "refuse-runtime-unavailable" in the URL, a button asks for what the host refuses.
-  const refusing = /refuse-(runtime-unavailable|fixed|unknown-runtime)/.test(
+  const refusing = /refuse-(runtime-unavailable|fixed|unknown-runtime)/u.test(
     variant,
   );
   const width = windowSize().width;

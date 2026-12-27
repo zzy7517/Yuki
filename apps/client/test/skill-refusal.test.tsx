@@ -1,9 +1,10 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   SkillPlacementState,
   SkillPlacementView,
   SkillView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import {
   alsoReading,
@@ -150,8 +151,9 @@ test("a git address is said as owner/repo, whichever way it was written", () => 
     ["kit", "kit"],
     // A local path as an address keeps its last two.
     ["/srv/git/acme/kit", "acme/kit"],
-  ] as const)
+  ] as const) {
     expect(shortGit(address)).toBe(short);
+  }
 });
 
 test("who cannot be ticked for a skill, and who reads it all the same", () => {
@@ -163,11 +165,17 @@ test("who cannot be ticked for a skill, and who reads it all the same", () => {
     agent("zoe", "claude", "m-lab"),
   ];
   // An agent that says no machine is on this one; one pinned elsewhere is not.
-  expect(tickBlocked(agents[0]!, roots, "m1")).toBeUndefined();
-  expect(tickBlocked(agents[3]!, roots, "m1")).toBe("libraryAgentNoFolder");
-  expect(tickBlocked(agents[4]!, roots, "m1")).toBe("libraryAgentOtherMachine");
+  expect(tickBlocked(expectPresent(agents[0]), roots, "m1")).toBeUndefined();
+  expect(tickBlocked(expectPresent(agents[3]), roots, "m1")).toBe(
+    "libraryAgentNoFolder",
+  );
+  expect(tickBlocked(expectPresent(agents[4]), roots, "m1")).toBe(
+    "libraryAgentOtherMachine",
+  );
   // Until the roots arrive nobody is held back.
-  expect(tickBlocked(agents[4]!, undefined, "m1")).toBeUndefined();
+  expect(
+    tickBlocked(expectPresent(agents[4]), undefined, "m1"),
+  ).toBeUndefined();
   // Ticked for Ada: Lin, of the same runtime on the same machine, reads it too; the others do not.
   const also = alsoReading(agents, ["ada"], roots, "m1").map((one) => one.id);
   expect(also).toEqual(["lin"]);

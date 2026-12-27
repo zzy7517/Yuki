@@ -2,9 +2,18 @@ import type {
   ProjectRepoView,
   ProjectView,
   RustAccelerationMode,
+  ProjectCheckoutView,
+  ProjectMachineConfigView,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { signal, View, type JSX } from "nsh";
+import { RailSection } from "../../components";
+
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
 import {
+  ConfirmDialog,
   ActionItem,
   ActionMenu,
   Button,
@@ -14,24 +23,17 @@ import {
   Icon,
   Label,
   Modal,
-  RailSection,
   row,
   textFaces,
   textStyle,
-} from "../../components";
-import { StatusDot } from "../../components/status-dot";
-import { showToast } from "../../components/toast";
-import {
+  StatusDot,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { ConfirmDialog } from "../../ui";
+} from "../../ui";
 import { useHostChoices } from "../hosts/host-choices";
 import { useHostConnect } from "../hosts/host-list";
 import { RuntimeButton } from "../settings/agents/runtime";
@@ -46,21 +48,23 @@ export function GitReposSection(props: {
   phone: boolean;
   folded: boolean;
   onToggle: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
-  const editingBranch = signal<ProjectRepoView | undefined>(undefined);
+  const editingBranch = signal<ProjectRepoView | undefined>();
   const addingRepo = signal(false);
   const newUrl = signal("");
   const newBranch = signal("");
   const busy = signal(false);
-  const error = signal<string | undefined>(undefined);
+  const error = signal<string | undefined>();
 
-  const repos = () => props.project.repos ?? [];
+  const repos = (): ProjectRepoView[] => props.project.repos ?? [];
 
-  async function addRepo() {
-    if (!newUrl().trim() || busy()) return;
+  async function addRepo(): Promise<void> {
+    if (!newUrl().trim() || busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {
@@ -79,8 +83,10 @@ export function GitReposSection(props: {
     }
   }
 
-  async function removeRepo(repo: ProjectRepoView) {
-    if (busy()) return;
+  async function removeRepo(repo: ProjectRepoView): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     try {
       await host.call("projects", "removeRepo", {
@@ -121,7 +127,7 @@ export function GitReposSection(props: {
                   {repo().canonicalKey}
                 </Label>
                 <Label variant="caption" tone="muted" lines={1}>
-                  {repo().defaultBranch
+                  {(repo().defaultBranch ?? "") !== ""
                     ? uiText("gitRepoDefaultBranch", {
                         branch: repo().defaultBranch!,
                       })
@@ -180,8 +186,12 @@ export function GitReposSection(props: {
             project={props.project}
             repo={target()}
             phone={props.phone}
-            onSaved={() => editingBranch.set(undefined)}
-            onClose={() => editingBranch.set(undefined)}
+            onSaved={() => {
+              editingBranch.set(undefined);
+            }}
+            onClose={() => {
+              editingBranch.set(undefined);
+            }}
           />
         )}
       </If>
@@ -193,7 +203,9 @@ export function GitReposSection(props: {
           phone={props.phone}
           overPhoneNavigation
           modalFocus
-          onClose={() => addingRepo.set(false)}
+          onClose={() => {
+            addingRepo.set(false);
+          }}
         >
           <View style={{ padding: space[16], gap: space[12] }}>
             <Field
@@ -226,7 +238,9 @@ export function GitReposSection(props: {
                 exit
                 tone="ghost"
                 size={props.phone ? control.touch : control.md}
-                onPress={() => addingRepo.set(false)}
+                onPress={() => {
+                  addingRepo.set(false);
+                }}
               />
               <Button
                 label={uiText("gitAddRepo")}
@@ -250,8 +264,8 @@ export function GitMachinesSection(props: {
   phone: boolean;
   folded: boolean;
   onToggle: () => void;
-  onTask: (taskId: string) => void;
-}) {
+  onConversation: (conversationId: string) => void;
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const choices = useHostChoices();
@@ -259,8 +273,8 @@ export function GitMachinesSection(props: {
 
   const preparing = signal<
     { machineId: string; repo: ProjectRepoView } | undefined
-  >(undefined);
-  const inspectingMachine = signal<string | undefined>(undefined);
+  >();
+  const inspectingMachine = signal<string | undefined>();
   const unbinding = signal<
     | {
         machineId: string;
@@ -269,16 +283,17 @@ export function GitMachinesSection(props: {
         display: string;
       }
     | undefined
-  >(undefined);
+  >();
   const busy = signal(false);
-  const error = signal<string | undefined>(undefined);
+  const error = signal<string | undefined>();
 
-  const primaryRepo = () => props.project.repos?.[0];
-  const checkoutsFor = (machineId: string) =>
+  const primaryRepo = (): ProjectRepoView | undefined =>
+    props.project.repos?.[0];
+  const checkoutsFor = (machineId: string): ProjectCheckoutView[] =>
     (props.project.checkouts ?? []).filter(
       (one) => one.machineId === machineId,
     );
-  const configFor = (machineId: string) =>
+  const configFor = (machineId: string): ProjectMachineConfigView | undefined =>
     (props.project.machineConfigs ?? []).find(
       (one) => one.machineId === machineId,
     );
@@ -290,9 +305,12 @@ export function GitMachinesSection(props: {
         const machineId = choice.machineId!;
         const bound = checkoutsFor(machineId);
         const config = configFor(machineId);
-        const agent = config?.defaultAgentId
-          ? host.agent(config.defaultAgentId)
-          : undefined;
+        const agent =
+          config?.defaultAgentId !== undefined &&
+          config?.defaultAgentId !== null &&
+          config?.defaultAgentId !== ""
+            ? host.agent(config.defaultAgentId)
+            : undefined;
         return {
           choice,
           machineId,
@@ -303,8 +321,9 @@ export function GitMachinesSection(props: {
         };
       });
 
-  const readyCount = () => machineRows().filter((one) => one.ready).length;
-  const unboundCount = () => machineRows().length - readyCount();
+  const readyCount = (): number =>
+    machineRows().filter((one) => one.ready).length;
+  const unboundCount = (): number => machineRows().length - readyCount();
 
   async function saveMachineConfig(
     machineId: string,
@@ -312,8 +331,10 @@ export function GitMachinesSection(props: {
       defaultAgentId?: string | null;
       rustAcceleration?: RustAccelerationMode;
     },
-  ) {
-    if (busy()) return;
+  ): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     try {
       await host.call("projects", "setMachineConfig", {
@@ -332,9 +353,11 @@ export function GitMachinesSection(props: {
     }
   }
 
-  async function confirmUnbind() {
+  async function confirmUnbind(): Promise<void> {
     const target = unbinding();
-    if (!target || busy()) return;
+    if (!target || busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {
@@ -354,7 +377,9 @@ export function GitMachinesSection(props: {
 
   const inspectedRow = () => {
     const id = inspectingMachine();
-    return id ? machineRows().find((one) => one.machineId === id) : undefined;
+    return id !== undefined && id !== ""
+      ? machineRows().find((one) => one.machineId === id)
+      : undefined;
   };
 
   return (
@@ -412,7 +437,9 @@ export function GitMachinesSection(props: {
                     icon="right"
                     tone="ghost"
                     size={control.sm}
-                    onPress={() => inspectingMachine.set(item().machineId)}
+                    onPress={() => {
+                      inspectingMachine.set(item().machineId);
+                    }}
                   />
                 </If>
               </View>
@@ -438,7 +465,9 @@ export function GitMachinesSection(props: {
                             })}
                             tone="plain"
                             size={props.phone ? control.touch : control.sm}
-                            onPress={() => connect.connect(ssh())}
+                            onPress={() => {
+                              connect.connect(ssh());
+                            }}
                           />
                         )}
                       </If>
@@ -454,12 +483,12 @@ export function GitMachinesSection(props: {
                           icon="plus"
                           tone="plain"
                           size={props.phone ? control.touch : control.sm}
-                          onPress={() =>
+                          onPress={() => {
                             preparing.set({
                               machineId: item().machineId,
                               repo: repo(),
-                            })
-                          }
+                            });
+                          }}
                         />
                       )}
                     </If>
@@ -481,12 +510,14 @@ export function GitMachinesSection(props: {
             phone={props.phone}
             overPhoneNavigation
             modalFocus
-            onClose={() => inspectingMachine.set(undefined)}
+            onClose={() => {
+              inspectingMachine.set(undefined);
+            }}
           >
             <View style={{ padding: space[16], gap: space[16] }}>
               <Each of={props.project.repos ?? []} key={(r) => r.id}>
                 {(repo) => {
-                  const bound = () =>
+                  const bound = (): ProjectCheckoutView | undefined =>
                     entry().bound.find((c) => c.repoId === repo().id);
                   return (
                     <View style={{ gap: space[4] }}>
@@ -569,7 +600,7 @@ export function GitMachinesSection(props: {
                 <LayerPanel
                   projectId={props.project.id}
                   phone={props.phone}
-                  onTask={props.onTask}
+                  onConversation={props.onConversation}
                   machineId={entry().machineId}
                   machineName={entry().choice.name}
                   online={entry().choice.up}
@@ -637,8 +668,12 @@ export function GitMachinesSection(props: {
             repo={target().repo}
             machineId={target().machineId}
             phone={props.phone}
-            onBound={() => preparing.set(undefined)}
-            onClose={() => preparing.set(undefined)}
+            onBound={() => {
+              preparing.set(undefined);
+            }}
+            onClose={() => {
+              preparing.set(undefined);
+            }}
           />
         )}
       </If>
@@ -659,7 +694,9 @@ export function GitMachinesSection(props: {
             busy={busy()}
             error={error()}
             onConfirm={() => void confirmUnbind()}
-            onClose={() => unbinding.set(undefined)}
+            onClose={() => {
+              unbinding.set(undefined);
+            }}
           />
         )}
       </If>

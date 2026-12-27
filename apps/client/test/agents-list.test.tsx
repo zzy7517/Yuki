@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // Settings' list of agents: where the host says what models an agent's runtime can run, the row
@@ -30,12 +31,12 @@ test("a runtime that names its models has the menu on its row, with the editor b
   expect(app.texts()).toContain("Sonnet");
   expect(app.texts()).toContain("Hy");
   // The menu stands at the row's end, after the name and what runs the agent; the pencil after it.
-  const menu = app.layout(codyMenu)!;
-  const row = app.layout("label:cody, Idle")!;
+  const menu = expectPresent(app.layout(codyMenu));
+  const row = expectPresent(app.layout("label:cody, Idle"));
   expect(menu.x + menu.width).toBeGreaterThan(row.x + row.width - 80);
-  expect(app.layout("label:Edit agent >> nth=0")!.x).toBeGreaterThan(
-    menu.x + menu.width,
-  );
+  expect(
+    expectPresent(app.layout("label:Edit agent >> nth=0")).x,
+  ).toBeGreaterThan(menu.x + menu.width);
   // The state is a dot beside the menu: kai's row alone keeps a lane with a word.
   expect(app.count("text:Idle")).toBe(1);
 });
@@ -91,8 +92,8 @@ test("a runtime that names no models keeps its row, and the editor is the way in
 
 test("on a phone the menu stands across the row under the name, and the row is the way in", async () => {
   const app = await page(true);
-  const row = app.layout("label:hy, Idle")!;
-  const menu = app.layout(hyMenu)!;
+  const row = expectPresent(app.layout("label:hy, Idle"));
+  const menu = expectPresent(app.layout(hyMenu));
   expect(menu.y).toBeGreaterThan(row.y + 20);
   expect(menu.x).toBe(row.x + 16);
   expect(menu.width).toBeGreaterThan(300);

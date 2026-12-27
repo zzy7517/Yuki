@@ -3,7 +3,7 @@ import type {
   ConversationSummary,
   ProjectView,
 } from "@yuki/client-contracts";
-import { signal } from "nsh";
+import { signal, type JSX } from "nsh";
 import { ConfirmDialog } from "../../ui";
 import { uiText } from "../../i18n";
 import {
@@ -39,9 +39,11 @@ const folderRefusals = new Set([
  */
 const refusalText = (problem: unknown, names: RefusalNames): string => {
   const coded = machineRefusalText(problem, names);
-  if (coded !== undefined) return coded;
+  if (coded !== undefined) {
+    return coded;
+  }
   const code = refusalCode(problem);
-  return code && folderRefusals.has(code)
+  return code !== undefined && code !== "" && folderRefusals.has(code)
     ? projectFailure(problem).text
     : problemText(problem, names);
 };
@@ -61,7 +63,7 @@ export function TopicDirectoriesDialog(props: {
   onClose: () => void;
   /** The topic that was made, to open. */
   onCreated: (conversationId: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   const error = signal("");
@@ -71,8 +73,10 @@ export function TopicDirectoriesDialog(props: {
     undefined,
     () => props.topic?.directoryIds,
   );
-  async function confirm() {
-    if (busy() || !choice.valid()) return;
+  async function confirm(): Promise<void> {
+    if (busy() || !choice.valid()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     const directoryIds = choice.ids();

@@ -74,7 +74,9 @@ export type Standing =
 export function checkoutName(
   view: Pick<UpgradeCheckView, "branch" | "commit"> | undefined,
 ): string {
-  if (view === undefined || view.commit === null) return "";
+  if (view === undefined || view.commit === null) {
+    return "";
+  }
   return view.branch === null
     ? shortCommit(view.commit)
     : `${view.branch} · ${shortCommit(view.commit)}`;
@@ -89,12 +91,24 @@ export function standingOf(
   checking: boolean,
   status: UpgradeStatusView | undefined,
 ): Standing {
-  if (status?.state === "running") return "checking";
-  if (checking) return "checking";
-  if (view === undefined) return "never";
-  if (view.blocked !== null) return "blocked";
-  if (view.error !== null) return "failed";
-  if (view.available) return "behind";
+  if (status?.state === "running") {
+    return "checking";
+  }
+  if (checking) {
+    return "checking";
+  }
+  if (view === undefined) {
+    return "never";
+  }
+  if (view.blocked !== null) {
+    return "blocked";
+  }
+  if (view.error !== null) {
+    return "failed";
+  }
+  if (view.available) {
+    return "behind";
+  }
   return "up-to-date";
 }
 
@@ -169,9 +183,10 @@ export function shownCommits(
 /** The running code's own metadata, independent of the host's checkout. */
 export function appVersion(): string {
   const { version, build } = appInfo();
-  const name = version
-    ? uiText("updateApp", { version })
-    : uiText("updateAppUnknown");
+  const name =
+    version !== null && version !== ""
+      ? uiText("updateApp", { version })
+      : uiText("updateAppUnknown");
   return build == null ? name : `${name} · ${uiText("updateBuild", { build })}`;
 }
 
@@ -180,8 +195,9 @@ export function nativeUpdateNote(): string {
 }
 
 export function completionText(status: UpgradeStatusView): string {
-  if (verifiedUpdate(status))
+  if (verifiedUpdate(status)) {
     return uiText("updateDoneTitle", { commit: shortCommit(status.to) });
+  }
   return status.from && status.from === status.to
     ? uiText("updateUpToDate")
     : uiText("updateUnconfirmed");
@@ -229,9 +245,9 @@ export function standingWord(
   const say = options.say ?? uiText;
   switch (standing) {
     case "checking":
-      return options.compact ? "" : say("updateChecking");
+      return options.compact === true ? "" : say("updateChecking");
     case "never":
-      return options.compact ? "" : say("updateNeverChecked");
+      return options.compact === true ? "" : say("updateNeverChecked");
     case "up-to-date":
       return say("updateUpToDate");
     case "behind": {
@@ -243,6 +259,8 @@ export function standingWord(
     case "failed":
       return say("updateCheckFailed");
     case "blocked":
-      return options.compact ? say("updateCannotHere") : blockedWord(view, say);
+      return options.compact === true
+        ? say("updateCannotHere")
+        : blockedWord(view, say);
   }
 }

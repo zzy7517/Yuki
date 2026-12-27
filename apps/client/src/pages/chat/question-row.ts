@@ -27,7 +27,9 @@ export function questionRowIndex(
   rows: readonly { id: string }[],
   replyId: string | null,
 ): number | undefined {
-  if (replyId === null) return undefined;
+  if (replyId === null) {
+    return undefined;
+  }
   const index = rows.findIndex((row) => row.id === replyId);
   return index < 0 ? undefined : index;
 }
@@ -49,7 +51,9 @@ export function questionSource(
   }[],
 ): QuestionSource | undefined {
   const index = questionRowIndex(rows, question.replyId);
-  if (index !== undefined) return { kind: "row", index };
+  if (index !== undefined) {
+    return { kind: "row", index };
+  }
   if (question.taskId !== undefined && question.taskId !== "") {
     return { kind: "task", taskId: question.taskId };
   }
@@ -78,13 +82,15 @@ export function conversationQuestions<
   conversationId: string,
   runs: readonly { sessionId: string | null }[] = [],
   taskId?: string,
-) {
+): { strip: T[]; standalone: T[]; first: T | undefined } {
   const strip: T[] = [];
   const standalone: T[] = [];
   let first: T | undefined;
   const seen = new Set<string>();
   for (const item of [...pending].sort((a, b) => a.createdAt - b.createdAt)) {
-    if (seen.has(item.id)) continue;
+    if (seen.has(item.id)) {
+      continue;
+    }
     seen.add(item.id);
     if (
       item.replyId === null &&
@@ -92,10 +98,13 @@ export function conversationQuestions<
         ? item.taskId === taskId
         : item.sessionId !== "" &&
           runs.some((run) => run.sessionId === item.sessionId))
-    )
+    ) {
       standalone.push(item);
-    else if (item.conversationId === conversationId) strip.push(item);
-    else continue;
+    } else if (item.conversationId === conversationId) {
+      strip.push(item);
+    } else {
+      continue;
+    }
     first ??= item;
   }
   return { strip, standalone, first };

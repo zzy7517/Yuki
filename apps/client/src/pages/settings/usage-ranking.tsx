@@ -1,8 +1,21 @@
-import { computed, signal, View } from "nsh";
-import { colors, focusRing, grow, row } from "../../components";
-import { border, control, space, weight } from "../../components/tokens";
+import { computed, signal, View, type JSX } from "nsh";
+
 import { formatLocale, uiText } from "../../i18n";
-import { Button, hint, Label, Meter, Segmented } from "../../ui";
+import {
+  Button,
+  hint,
+  Label,
+  Meter,
+  Segmented,
+  colors,
+  focusRing,
+  grow,
+  row,
+  border,
+  control,
+  space,
+  weight,
+} from "../../ui";
 import {
   formatCost,
   formatHitRateValue,
@@ -31,11 +44,15 @@ const hitWidth = 76;
 const actionWidth = 88;
 const detailWidth = 800;
 
-function NumberCell(props: { width: number; text: string; warning?: boolean }) {
+function NumberCell(props: {
+  width: number;
+  text: string;
+  warning?: boolean;
+}): JSX.Element {
   return (
     <Label
       variant="caption"
-      tone={props.warning ? "warningInk" : "mutedInk"}
+      tone={props.warning === true ? "warningInk" : "mutedInk"}
       style={{ width: props.width, textAlign: "right" }}
     >
       {props.text}
@@ -51,13 +68,13 @@ function MetricCell(props: {
   text: string;
   cost?: boolean;
   width: number;
-}) {
-  const decimal = () => props.text.indexOf(".");
-  const whole = () =>
+}): JSX.Element {
+  const decimal = (): number => props.text.indexOf(".");
+  const whole = (): string =>
     decimal() < 0
       ? props.text.replace("+", "")
       : props.text.slice(0, decimal());
-  const fraction = () =>
+  const fraction = (): string =>
     decimal() < 0
       ? props.text.endsWith("+")
         ? "+"
@@ -102,7 +119,7 @@ function MetricCell(props: {
           linear
           value={props.value ?? 0}
           max={props.max}
-          tone={props.cost ? "chartCacheWrite" : "chartInput"}
+          tone={props.cost === true ? "chartCacheWrite" : "chartInput"}
         />
       </If>
     </View>
@@ -120,11 +137,11 @@ export function UsageRanking(props: {
   onProvider: (provider: string) => void;
   priceLabel: (m: UsageModelRow) => string;
   onPrice: (m: UsageModelRow) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const dimension = signal<Dimension>("agents");
-  const compact = () => props.width < detailWidth;
-  const width = () => (compact() ? narrowMetric : metricWidth);
+  const compact = (): boolean => props.width < detailWidth;
+  const width = (): 88 | 128 => (compact() ? narrowMetric : metricWidth);
   const options = () =>
     [
       { value: "agents", label: uiText("usageByAgent") },
@@ -136,28 +153,34 @@ export function UsageRanking(props: {
     switch (dimension()) {
       case "agents":
         return d.agents.map((data) => ({
-          id: "a:" + JSON.stringify(data.agentId),
+          id: `a:${JSON.stringify(data.agentId)}`,
           name: props.agentName(data.agentId),
           data,
           selected: props.filter.agentId === data.agentId,
-          select: () => props.onAgent(data.agentId),
+          select: () => {
+            props.onAgent(data.agentId);
+          },
         }));
       case "models":
         return d.models.map((data) => ({
-          id: "m:" + data.key,
+          id: `m:${data.key}`,
           name: data.model,
           model: data,
           data,
           selected: props.filter.modelKey === data.key,
-          select: () => props.onModel(data.provider, data.model),
+          select: () => {
+            props.onModel(data.provider, data.model);
+          },
         }));
       case "providers":
         return d.providers.map((data) => ({
-          id: "p:" + data.provider,
+          id: `p:${data.provider}`,
           name: data.provider,
           data,
           selected: props.filter.provider === data.provider,
-          select: () => props.onProvider(data.provider),
+          select: () => {
+            props.onProvider(data.provider);
+          },
         }));
     }
   });
@@ -168,19 +191,19 @@ export function UsageRanking(props: {
     Math.max(0, ...entries().map((e) => e.data.cost ?? 0)),
   );
 
-  const counts = (d: UsageSummaryMetrics) =>
+  const counts = (d: UsageSummaryMetrics): string =>
     [
       uiText("usageRequests", { count: d.requests }),
       uiText("usageFailedCount", { count: d.failed }),
       uiText("usageCacheHitShort", { rate: formatHitRateValue(d.hitRate) }),
     ].join(" · ");
-  const values = (e: Entry) =>
+  const values = (e: Entry): string =>
     [
       tokens(e.data.displayTokens),
       formatCost(e.data.cost, e.data.unpriced, formatLocale()),
       counts(e.data),
     ].join(" · ");
-  const caption = (e: Entry) =>
+  const caption = (e: Entry): string =>
     [
       e.model?.provider,
       e.data.unpriced
@@ -256,14 +279,16 @@ export function UsageRanking(props: {
           </View>
           <Each of={entries()} key={(e) => e.id}>
             {(entry) => {
-              const data = () => entry().data;
-              const price = () => (
+              const data = (): UsageSummaryMetrics => entry().data;
+              const price = (): JSX.Element => (
                 <View style={{ width: actionWidth, alignItems: "flex-end" }}>
                   <Button
                     tone="ghost"
                     size={control.lg}
                     label={props.priceLabel(entry().model!)}
-                    onPress={() => props.onPrice(entry().model!)}
+                    onPress={() => {
+                      props.onPrice(entry().model!);
+                    }}
                   />
                 </View>
               );
@@ -286,7 +311,9 @@ export function UsageRanking(props: {
                         values(entry()),
                       ].join(" ")}
                       accessibilityState={{ selected: entry().selected }}
-                      onPress={() => entry().select()}
+                      onPress={() => {
+                        entry().select();
+                      }}
                       tooltip={hint(
                         [entry().name, caption(entry()), values(entry())]
                           .filter(Boolean)

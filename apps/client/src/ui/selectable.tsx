@@ -1,5 +1,5 @@
-import type { JSX, ViewProps, ViewStyle } from "nsh";
-import { context, View } from "nsh";
+import { type JSX, type ViewProps, type ViewStyle, context, View } from "nsh";
+
 import { selectShown, takeShownCopies } from "./shown-selection";
 
 const InSelectable = context<boolean>(false);
@@ -17,7 +17,7 @@ export function Selectable(props: {
   testID?: string;
   accessibilityLabel?: string;
   onSelectionChange?: ViewProps["onSelectionChange"];
-}) {
+}): JSX.Element {
   if (InSelectable() && !props.onSelectionChange) {
     return (
       <View

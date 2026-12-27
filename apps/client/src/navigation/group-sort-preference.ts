@@ -1,6 +1,6 @@
-import { groupSortModes } from "./group-sort";
-import type { GroupSortMode } from "./group-sort";
-import { createStoredSignal } from "../services/stored";
+import { groupSortModes, type GroupSortMode } from "./group-sort";
+
+import { createStoredSignal, type StoredSignal } from "../services/stored";
 
 /**
  * How the sidebar's groups are put in order, and the arrangement manual mode keeps.
@@ -17,7 +17,9 @@ const orderKey = "yuki.groups-order.v1";
 function idsIn(raw: string): string[] {
   try {
     const saved: unknown = JSON.parse(raw);
-    if (!Array.isArray(saved)) return [];
+    if (!Array.isArray(saved)) {
+      return [];
+    }
     return saved.filter((id): id is string => typeof id === "string");
   } catch {
     return [];
@@ -54,7 +56,7 @@ export function setGroupsOrder(ids: readonly string[]): void {
 }
 
 /** Folder order and folds are independent of the ordering of chats inside a folder. */
-function projectPreference(key: string) {
+function projectPreference(key: string): StoredSignal<readonly string[]> {
   return createStoredSignal<readonly string[]>({
     key,
     initial: [],
@@ -76,19 +78,26 @@ export function foldProjects(
   ids: readonly string[],
   fold: boolean,
   direct = false,
-) {
+): void {
   const update = (
     preference: typeof foldedProjects,
     selected: readonly string[],
     add: boolean,
-  ) => {
-    if (!selected.length) return;
+  ): void => {
+    if (!selected.length) {
+      return;
+    }
     const next = new Set(preference.get());
     for (const id of selected) {
-      if (add) next.add(id);
-      else next.delete(id);
+      if (add) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
     }
-    if (next.size !== preference.get().length) preference.set([...next]);
+    if (next.size !== preference.get().length) {
+      preference.set([...next]);
+    }
   };
   if (!direct) {
     update(foldedProjects, ids, fold);

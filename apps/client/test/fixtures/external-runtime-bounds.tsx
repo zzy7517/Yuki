@@ -1,3 +1,5 @@
+import { Button } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRuntimeInfo,
   AgentView,
@@ -10,7 +12,7 @@ import type {
   TaskRunView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { Proposal } from "../../src/pages/chat/approvals";
 import { InviteAgents } from "../../src/pages/chat/members";
 import { LeaderSelect } from "../../src/components/leader-select";
@@ -247,7 +249,7 @@ const run: TaskRunView = {
   error: null,
   createdAt: now,
   startedAt: now,
-  finishedAt: now + 1_000,
+  finishedAt: now + 1000,
 };
 
 const primaryTask: BoardTaskDetail = {
@@ -381,22 +383,30 @@ function Fixture() {
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target === "agents" && action === "runtimes") return { runtimes } as T;
-    if (target === "places" && action === "capabilities")
+    if (target === "agents" && action === "runtimes") {
+      return { runtimes } as T;
+    }
+    if (target === "places" && action === "capabilities") {
       return { git: true, gh: "missing" } as T;
+    }
     if (target === "places" && action === "resolve") {
       const raw = (args as { raw?: string } | undefined)?.raw ?? "";
       return { path: raw, display: raw, exists: true, directory: true } as T;
     }
-    if (target === "places" && action === "search") return { matches: [] } as T;
-    if (target === "places" && action === "list")
+    if (target === "places" && action === "search") {
+      return { matches: [] } as T;
+    }
+    if (target === "places" && action === "list") {
       return { path: "/", entries: [], parent: null } as T;
+    }
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
-    if (target === "conversations" && action === "create")
+    if (target === "conversations" && action === "create") {
       return { conversation: primaryGroup } as T;
-    if (target === "tasks" && action === "create")
+    }
+    if (target === "tasks" && action === "create") {
       return { created: [primaryTask] } as T;
+    }
     return {} as T;
   };
 
@@ -413,8 +423,18 @@ function LeaderHarness() {
   const chosen = signal<string | undefined>(undefined);
   return (
     <View style={{ gap: 8 }}>
-      <Button label="Pick studio" onPress={() => machineId.set("m-primary")} />
-      <Button label="Pick gpu-box" onPress={() => machineId.set("m-daemon")} />
+      <Button
+        label="Pick studio"
+        onPress={() => {
+          machineId.set("m-primary");
+        }}
+      />
+      <Button
+        label="Pick gpu-box"
+        onPress={() => {
+          machineId.set("m-daemon");
+        }}
+      />
       <LeaderSelect
         value={chosen()}
         machineId={machineId()}
@@ -429,7 +449,7 @@ function Page(props: {
   calls: { (): string[]; set: (next: string[]) => void };
 }) {
   const noop = () => {};
-  const extAgent = agents[1]!;
+  const extAgent = expectPresent(agents[1]);
   return (
     <View style={{ flex: 1 }}>
       <Text>{props.calls().join("\n")}</Text>
@@ -444,9 +464,9 @@ function Page(props: {
           id="a-ext-missing-model"
           phone={false}
           onClose={noop}
-          onRuntimes={() =>
-            props.calls.set([...props.calls(), "open Runtimes"])
-          }
+          onRuntimes={() => {
+            props.calls.set([...props.calls(), "open Runtimes"]);
+          }}
         />
       ) : props.page === "list-and-proposals" ? (
         <View style={{ gap: 16 }}>

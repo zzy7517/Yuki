@@ -1,14 +1,33 @@
+import {
+  Modal,
+  dialogWidth,
+  SearchField,
+  colors,
+  focusRing,
+  row,
+  Caption,
+  Icon,
+  Label,
+  control,
+  icon,
+  radius,
+  space,
+} from "../ui";
 import type { IconName } from "../ui/icons";
-import type { ViewRef } from "nsh";
-import { computed, effect, keymap, signal, View } from "nsh";
+import {
+  type ViewRef,
+  computed,
+  effect,
+  keymap,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../i18n";
 import { formatUnread } from "../services/unread";
-import { Modal, dialogWidth } from "../ui/dialog";
-import { SearchField } from "../ui/search-field";
+
 import { bindListKeys, createRovingFocus } from "../ui/behaviors/roving-focus";
-import { colors, focusRing, row } from "./theme";
-import { Caption, Icon, Label } from "../ui/text";
-import { control, icon, radius, space } from "./tokens";
 
 /** Something the palette runs: a page to go to, a thing to open, a setting to change. */
 export interface PaletteCommand {
@@ -61,7 +80,7 @@ export function CommandPalette(props: {
   commands: () => PaletteCommand[];
   onGroup: (id: string) => void;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const query = signal("");
   const chosen = signal(0);
@@ -74,8 +93,8 @@ export function CommandPalette(props: {
       chosen.set(0);
     }
   });
-  const wanted = () => query().trim().toLowerCase();
-  const matches = (text: string) =>
+  const wanted = (): string => query().trim().toLowerCase();
+  const matches = (text: string): boolean =>
     !wanted() || text.toLowerCase().includes(wanted());
   const entries = computed((): Entry[] => {
     const out: Entry[] = [];
@@ -85,10 +104,12 @@ export function CommandPalette(props: {
         .filter(
           (one) =>
             matches(one.name) ||
-            one.projects?.some(matches) ||
-            (one.detail ? matches(one.detail) : false),
+            (one.projects?.some(matches) ?? false) ||
+            (one.detail !== undefined && one.detail !== ""
+              ? matches(one.detail)
+              : false),
         )
-        .slice(0, perKind))
+        .slice(0, perKind)) {
         out.push({
           key: `g:${group.id}`,
           kind: "group",
@@ -97,36 +118,52 @@ export function CommandPalette(props: {
             [group.detail, formatUnread(group.unread ?? 0)]
               .filter(Boolean)
               .join(" · ") || undefined,
-          run: () => props.onGroup(group.id),
+          run: () => {
+            props.onGroup(group.id);
+          },
         });
+      }
       const taskMatches = createTaskMatcher(wanted());
-      for (const task of props.tasks().filter(taskMatches).slice(0, perKind))
+      for (const task of props.tasks().filter(taskMatches).slice(0, perKind)) {
         out.push({
           key: `t:${task.id}`,
           kind: "task",
           label: task.title,
           detail: `#${task.number}`,
-          run: () => props.onTask(task.id),
+          run: () => {
+            props.onTask(task.id);
+          },
         });
+      }
     }
-    for (const command of props.commands().filter((one) => matches(one.label)))
+    for (const command of props
+      .commands()
+      .filter((one) => matches(one.label))) {
       out.push({
         key: `c:${command.id}`,
         kind: "command",
         label: command.label,
-        detail: command.shortcut ? keymap.label(command.shortcut) : undefined,
+        detail:
+          command.shortcut !== undefined && command.shortcut !== ""
+            ? keymap.label(command.shortcut)
+            : undefined,
         icon: command.icon,
         run: command.run,
       });
+    }
     return out;
   });
   // The list changes under the chosen row: keep it on a row.
   effect(() => {
     const count = entries().length;
-    if (chosen() >= count) chosen.set(Math.max(count - 1, 0));
+    if (chosen() >= count) {
+      chosen.set(Math.max(count - 1, 0));
+    }
   });
-  const run = (entry: Entry | undefined) => {
-    if (!entry) return;
+  const run = (entry: Entry | undefined): void => {
+    if (!entry) {
+      return;
+    }
     props.onClose();
     entry.run();
   };
@@ -141,15 +178,21 @@ export function CommandPalette(props: {
     items: () => entries().map((one) => ({ id: one.key })),
     onFocusChange: (id) => {
       const at = entries().findIndex((one) => one.key === id);
-      if (at >= 0) chosen.set(at);
+      if (at >= 0) {
+        chosen.set(at);
+      }
     },
   });
-  const attachRow = (key: string, node: ViewRef | null) => {
+  const attachRow = (key: string, node: ViewRef | null): void => {
     roving.register(key, node);
-    if (node) rows.set(key, node);
-    else rows.delete(key);
+    if (node) {
+      rows.set(key, node);
+    } else {
+      rows.delete(key);
+    }
   };
-  const activeRow = () => rows.get(entries()[chosen()]?.key ?? "") ?? null;
+  const activeRow = (): ViewRef | null =>
+    rows.get(entries()[chosen()]?.key ?? "") ?? null;
   // The field keeps the focus, so typing goes on, and the row the keys land on is pointed at with
   // aria-activedescendant, so the arrows move the list as app shortcuts while the palette is open.
   bindListKeys(roving, { active: () => props.open && !composing() });
@@ -174,13 +217,19 @@ export function CommandPalette(props: {
             autoFocus
             clearLabel={uiText("clearSearch")}
             accessibilityActiveDescendant={activeRow()}
-            onCompositionChange={(event) => composing.set(event.composing)}
-            onBlur={() => composing.set(false)}
+            onCompositionChange={(event) => {
+              composing.set(event.composing);
+            }}
+            onBlur={() => {
+              composing.set(false);
+            }}
             onChange={(value) => {
               query.set(value);
               chosen.set(0);
             }}
-            onSubmit={() => run(entries()[chosen()])}
+            onSubmit={() => {
+              run(entries()[chosen()]);
+            }}
           />
           <View testID="palette-rows" role="listbox" style={{ gap: space[2] }}>
             <If when={entries().length === 0}>
@@ -213,11 +262,15 @@ export function CommandPalette(props: {
                     />
                   </If>
                   <View
-                    ref={(node) => attachRow(entry().key, node)}
+                    ref={(node) => {
+                      attachRow(entry().key, node);
+                    }}
                     testID={`palette-row:${index()}`}
                     role="option"
                     accessibilityState={{ selected: index() === chosen() }}
-                    onPress={() => run(entry())}
+                    onPress={() => {
+                      run(entry());
+                    }}
                     hoverStyle={{ backgroundColor: c().selected }}
                     focusVisibleStyle={focusRing(c(), "inset")}
                     style={{
@@ -262,14 +315,22 @@ export function CommandPalette(props: {
 
 /** A standalone #number matches only that task's own number, including when combined with project and title words. */
 function createTaskMatcher(query: string) {
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
   const exact = words
-    .filter((word) => /^#\d+$/.test(word))
+    .filter((word) => /^#\d+$/u.test(word))
     .map((word) => Number(word.slice(1)));
-  const terms = words.filter((word) => !/^#\d+$/.test(word));
-  return (task: { number: number; title: string; projects?: string[] }) => {
-    if (exact.some((number) => number !== task.number)) return false;
-    if (!terms.length) return true;
+  const terms = words.filter((word) => !/^#\d+$/u.test(word));
+  return (task: {
+    number: number;
+    title: string;
+    projects?: string[];
+  }): boolean => {
+    if (exact.some((number) => number !== task.number)) {
+      return false;
+    }
+    if (!terms.length) {
+      return true;
+    }
     const text = [task.title, ...(task.projects ?? []), `#${task.number}`]
       .join(" ")
       .toLowerCase();

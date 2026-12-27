@@ -1,6 +1,6 @@
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import type { EditorHandle } from "../editor";
-import type { TextPlugin } from "../plugin";
+
+import type { TextPlugin, EditorHandle } from "../plugin";
 
 /**
  * Keeps the document where the place keeps its draft (each chat, each task, each popover its
@@ -15,7 +15,7 @@ export function draft(store: {
 }): TextPlugin & { flush: (force?: boolean) => void } {
   let handle: EditorHandle | undefined;
   let queued = false;
-  function flush(force = false) {
+  function flush(force = false): void {
     if (handle && (queued || force)) {
       queued = false;
       store.save(handle.doc());
@@ -29,16 +29,22 @@ export function draft(store: {
       setup(editor) {
         handle = editor;
         const offRevision = editor.session.on("revision", () => {
-          if (queued) return;
+          if (queued) {
+            return;
+          }
           queued = true;
           // A burst of changes (a paste, fast typing) is saved once.
           queueMicrotask(() => {
-            if (!queued) return;
+            if (!queued) {
+              return;
+            }
             queued = false;
             store.save(editor.doc());
           });
         });
-        const offBlur = editor.session.on("blur", () => flush());
+        const offBlur = editor.session.on("blur", () => {
+          flush();
+        });
         return () => {
           offRevision();
           offBlur();

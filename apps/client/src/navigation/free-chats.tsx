@@ -3,12 +3,36 @@ import type {
   ConversationSummary,
   GlobalLeaderView,
 } from "@yuki/client-contracts";
-import type { Point, ViewStyle } from "nsh";
-import type { Layout } from "../components";
-import type { CreateChat } from "./project-folder";
-import { computed, effect, safeArea, signal, View } from "nsh";
-import { Sheet } from "nsh/base";
 import {
+  type Point,
+  type ViewStyle,
+  computed,
+  effect,
+  safeArea,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+
+import type { CreateChat } from "./project-folder";
+
+import { Sheet } from "nsh/base";
+
+import { canHover, touchSlop } from "../ui/pointer";
+
+import { uiText, useText } from "../i18n";
+import type { TaskLinks } from "./task-links";
+import { projectsOf } from "../services/bindings";
+import { useHost } from "../services/host";
+import { singleLeader } from "../services/project-chats";
+import { chatUnreadTotal, formatUnread } from "../services/unread";
+import {
+  Empty,
+  hint,
+  Popover,
+  SearchField,
+  UnreadPill,
+  type Layout,
   Button,
   colors,
   Compact,
@@ -19,26 +43,17 @@ import {
   row,
   sizes,
   SmoothScroll,
-} from "../components";
-import { canHover, touchSlop } from "../ui/pointer";
-import { hoverFade } from "../components/motion";
-import { screenInsets } from "../ui/safe-area";
-import { dotSize, StatusDot } from "../components/status-dot";
-import {
+  hoverFade,
+  screenInsets,
+  dotSize,
+  StatusDot,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../components/tokens";
-import { uiText, useText } from "../i18n";
-import type { TaskLinks } from "./task-links";
-import { projectsOf } from "../services/bindings";
-import { useHost } from "../services/host";
-import { singleLeader } from "../services/project-chats";
-import { chatUnreadTotal, formatUnread } from "../services/unread";
-import { Empty, hint, Popover, SearchField, UnreadPill } from "../ui";
+} from "../ui";
 import { createDismissable } from "../ui/behaviors";
 import { GroupRow } from "./chat-list-rows";
 import {
@@ -75,29 +90,29 @@ export function FreeChatsControl(props: {
   taskLinks?: TaskLinks | undefined;
   onCreate: CreateChat;
   onArchived: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const text = useText();
   const host = useHost();
   const open = signal(false);
   const query = signal("");
-  const menu = signal<{ id: string; at: Point } | undefined>(undefined);
+  const menu = signal<{ id: string; at: Point } | undefined>();
   const renaming = signal("");
   const resetting = signal("");
   const archiving = signal("");
 
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
   );
   const deletedProjectIds = computed(
     () => new Set(host.deletedProjects().map((project) => project.id)),
   );
-  const home = () => host.can("conversations.ensureGlobalLeader");
-  const globalLeader = () =>
+  const home = (): boolean => host.can("conversations.ensureGlobalLeader");
+  const globalLeader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const door = () => globalLeader()?.conversationId;
-  const pinned = (id: string) => home() && door() === id;
+  const door = (): string | undefined => globalLeader()?.conversationId;
+  const pinned = (id: string): boolean => home() && door() === id;
 
   const attention = computed(() =>
     groupAttention(
@@ -106,7 +121,7 @@ export function FreeChatsControl(props: {
       host.list<CaptainOperationView>("captain", "operations"),
     ),
   );
-  const recentAt = (chat: ConversationSummary) => {
+  const recentAt = (chat: ConversationSummary): number => {
     const info = phone() ? undefined : attention().get(chat.id);
     return Math.max(
       activityOf(chat),
@@ -114,16 +129,19 @@ export function FreeChatsControl(props: {
       info?.runs?.newest ?? 0,
     );
   };
-  const running = (chat: ConversationSummary) =>
+  const running = (chat: ConversationSummary): boolean =>
     chat.participants.some((person) => memberWorking(person.status)) ||
     !!attention().get(chat.id)?.runs;
 
   /** Unified list of all unarchived free chats: unbound, project-scoped, and task-workspace. */
   const chats = computed(() => {
     const items = host.conversations().filter((group) => {
-      if (group.archived || group.kind !== "group" || pinned(group.id))
+      if (group.archived || group.kind !== "group" || pinned(group.id)) {
         return false;
-      if (group.workspaceTask) return true;
+      }
+      if (group.workspaceTask) {
+        return true;
+      }
       return !deletedProjectIds().has(chatFolderId(group, projects()));
     });
     return arrangeGroups(items, groupsSortMode(), groupsOrder(), recentAt);
@@ -143,26 +161,33 @@ export function FreeChatsControl(props: {
     const folderId = chatFolderId(chat, projects());
     if (folderId !== freeChats) {
       const name = projects().get(folderId)?.name;
-      if (name) return { text: name };
+      if (name !== undefined && name !== "") {
+        return { text: name };
+      }
     }
     return undefined;
   };
 
   const searchMatches = (chat: ConversationSummary, key: string): boolean => {
-    if (chat.name.toLowerCase().includes(key)) return true;
+    if (chat.name.toLowerCase().includes(key)) {
+      return true;
+    }
     const wt = chat.workspaceTask;
     if (wt) {
       if (
         `#${wt.number}`.toLowerCase().includes(key) ||
         String(wt.number).includes(key) ||
         wt.title.toLowerCase().includes(key)
-      )
+      ) {
         return true;
+      }
     }
     const folderId = chatFolderId(chat, projects());
     if (folderId !== freeChats) {
       const folderName = projects().get(folderId)?.name;
-      if (folderName?.toLowerCase().includes(key)) return true;
+      if (folderName?.toLowerCase().includes(key) === true) {
+        return true;
+      }
     }
     for (const id of projectsOf(chat)) {
       const project = projects().get(id);
@@ -170,8 +195,9 @@ export function FreeChatsControl(props: {
         project &&
         project.kind !== "agent_home" &&
         project.name.toLowerCase().includes(key)
-      )
+      ) {
         return true;
+      }
     }
     return false;
   };
@@ -181,22 +207,23 @@ export function FreeChatsControl(props: {
     return key ? chats().filter((chat) => searchMatches(chat, key)) : chats();
   });
 
-  const named = (id: string) =>
+  const named = (id: string): ConversationSummary | undefined =>
     host.conversations().find((group) => group.id === id);
-  const unread = () => chatUnreadTotal(chats());
-  const runningCount = () => chats().filter(running).length;
-  const active = () => chats().some((chat) => chat.id === props.selected);
-  const createLabel = () =>
+  const unread = (): number => chatUnreadTotal(chats());
+  const runningCount = (): number => chats().filter(running).length;
+  const active = (): boolean =>
+    chats().some((chat) => chat.id === props.selected);
+  const createLabel = (): string =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
 
-  const ids = () => filtered().map((chat) => chat.id);
-  const draggable = () =>
+  const ids = (): string[] => filtered().map((chat) => chat.id);
+  const draggable = (): boolean =>
     groupsSortMode() === "manual" && canHover && !query().trim();
-  const drag = groupRowsDrag(ids, (id, to) =>
-    setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
-  );
+  const drag = groupRowsDrag(ids, (id, to) => {
+    setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to));
+  });
 
-  function show(next: boolean) {
+  function show(next: boolean): void {
     if (!next) {
       menu.set(undefined);
       query.set("");
@@ -206,14 +233,18 @@ export function FreeChatsControl(props: {
 
   // A disabled stack entry still blocks Escape in the editor underneath it.
   effect(() => {
-    if (!open()) return;
+    if (!open()) {
+      return;
+    }
     createDismissable({
-      onDismiss: () => show(false),
+      onDismiss: () => {
+        show(false);
+      },
       enabled: () => !menu() && !renaming() && !resetting() && !archiving(),
     });
   });
 
-  function archive(group: ConversationSummary) {
+  function archive(group: ConversationSummary): void {
     if (openReplies(group) > 0) {
       archiving.set(group.id);
       return;
@@ -222,7 +253,7 @@ export function FreeChatsControl(props: {
     props.onArchived(group.id);
   }
 
-  function startNew() {
+  function startNew(): void {
     const previous = query();
     show(false);
     props.onCreate(undefined, () => {
@@ -231,7 +262,7 @@ export function FreeChatsControl(props: {
     });
   }
 
-  function openItem(chat: ConversationSummary) {
+  function openItem(chat: ConversationSummary): void {
     show(false);
     const wt = chat.workspaceTask;
     if (wt && props.taskLinks) {
@@ -241,19 +272,22 @@ export function FreeChatsControl(props: {
     props.onConversation(chat.id);
   }
 
-  const statusNote = () => {
-    if (unread() > 0) return formatUnread(unread());
-    if (runningCount() > 0)
+  const statusNote = (): string | undefined => {
+    if (unread() > 0) {
+      return formatUnread(unread());
+    }
+    if (runningCount() > 0) {
       return uiText("chatRunningCount", { count: runningCount() });
+    }
     return undefined;
   };
 
-  const buttonSize = () => (phone() ? control.touch : control.md);
-  const highlighted = () => active() || open();
-  const slop = () => touchSlop(buttonSize());
+  const buttonSize = (): 28 | 44 => (phone() ? control.touch : control.md);
+  const highlighted = (): boolean => active() || open();
+  const slop = (): number | undefined => touchSlop(buttonSize());
 
-  const triggerLabel = () => uiText("chatFreeFolder");
-  const trigger = () => (
+  const triggerLabel = (): string => uiText("chatFreeFolder");
+  const trigger = (): JSX.Element => (
     <View
       testID="free-chats-trigger"
       role="button"
@@ -269,7 +303,9 @@ export function FreeChatsControl(props: {
           ? hint([triggerLabel(), statusNote()].filter(Boolean).join(" · "), c)
           : undefined
       }
-      onPress={() => show(!open())}
+      onPress={() => {
+        show(!open());
+      }}
       hoverStyle={{
         backgroundColor: highlighted() ? c().selected : c().selectedSoft,
       }}
@@ -340,7 +376,7 @@ export function FreeChatsControl(props: {
     </View>
   );
 
-  const header = () => (
+  const header = (): JSX.Element => (
     <View
       style={{
         ...row,
@@ -375,11 +411,11 @@ export function FreeChatsControl(props: {
     </View>
   );
 
-  const rows = () => (
+  const rows = (): JSX.Element => (
     <Each of={filtered()} key={(chat) => chat.id}>
       {(chat) => {
         const held = drag.gesture(chat().id);
-        const choose = (then: () => void) => () => {
+        const choose = (then: () => void) => (): void => {
           menu.set(undefined);
           show(false);
           then();
@@ -394,12 +430,18 @@ export function FreeChatsControl(props: {
             activityAt={recentAt(chat())}
             note={door() === chat().id ? uiText("globalLeader") : undefined}
             selected={props.selected === chat().id}
-            onPress={() => openItem(chat())}
-            onMenu={(at) => menu.set({ id: chat().id, at })}
+            onPress={() => {
+              openItem(chat());
+            }}
+            onMenu={(at) => {
+              menu.set({ id: chat().id, at });
+            }}
             drag={{
               active: () => drag.active() === chat().id,
               enabled: draggable,
-              register: (view) => drag.register(chat().id, view),
+              register: (view) => {
+                drag.register(chat().id, view);
+              },
               gesture: held,
             }}
           >
@@ -409,10 +451,18 @@ export function FreeChatsControl(props: {
                   pinned={false}
                   group={chat()}
                   at={opened().at}
-                  onClose={() => menu.set(undefined)}
-                  onRename={choose(() => renaming.set(chat().id))}
-                  onArchive={choose(() => archive(chat()))}
-                  onResetContext={choose(() => resetting.set(chat().id))}
+                  onClose={() => {
+                    menu.set(undefined);
+                  }}
+                  onRename={choose(() => {
+                    renaming.set(chat().id);
+                  })}
+                  onArchive={choose(() => {
+                    archive(chat());
+                  })}
+                  onResetContext={choose(() => {
+                    resetting.set(chat().id);
+                  })}
                 />
               )}
             </If>
@@ -422,7 +472,7 @@ export function FreeChatsControl(props: {
     </Each>
   );
 
-  const freeList = () => (
+  const freeList = (): JSX.Element => (
     <>
       <If when={chats().length > 0}>
         <View
@@ -491,7 +541,7 @@ export function FreeChatsControl(props: {
     </>
   );
 
-  const body = () => (
+  const body = (): JSX.Element => (
     <Compact when={!phone()}>
       {header()}
       {freeList()}
@@ -499,7 +549,8 @@ export function FreeChatsControl(props: {
   );
 
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
 
   return (
     <>
@@ -508,8 +559,8 @@ export function FreeChatsControl(props: {
         else={
           <Popover
             open={open()}
-            placement={props.collapsed ? "right" : "bottom"}
-            align={props.collapsed ? "start" : (props.align ?? "end")}
+            placement={props.collapsed === true ? "right" : "bottom"}
+            align={props.collapsed === true ? "start" : (props.align ?? "end")}
             offset={space[4]}
             margin={space[8]}
             elevation="popover"
@@ -529,7 +580,9 @@ export function FreeChatsControl(props: {
         <Sheet
           side="bottom"
           open={open()}
-          onOpenChange={(event) => show(event.open)}
+          onOpenChange={(event) => {
+            show(event.open);
+          }}
           popupStyle={{
             width: "100%",
             borderTopWidth: border.hair,
@@ -566,7 +619,9 @@ export function FreeChatsControl(props: {
           <RenameGroup
             group={group()}
             phone={phone()}
-            onClose={() => renaming.set("")}
+            onClose={() => {
+              renaming.set("");
+            }}
           />
         )}
       </If>
@@ -575,7 +630,9 @@ export function FreeChatsControl(props: {
           <ResetGroupContext
             group={group()}
             phone={phone()}
-            onClose={() => resetting.set("")}
+            onClose={() => {
+              resetting.set("");
+            }}
           />
         )}
       </If>
@@ -584,7 +641,9 @@ export function FreeChatsControl(props: {
           <ArchiveGroup
             group={group()}
             phone={phone()}
-            onClose={() => archiving.set("")}
+            onClose={() => {
+              archiving.set("");
+            }}
             onArchived={props.onArchived}
           />
         )}

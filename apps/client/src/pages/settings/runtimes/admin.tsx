@@ -4,11 +4,21 @@ import type {
   RuntimeAdminRequest,
   RuntimeAdminResult,
   RuntimeAction,
+  RuntimeProvider,
 } from "@yuki/client-contracts";
-import { cleanup, openUrl, signal, View } from "nsh";
-import { CopyButton, SearchField } from "../../../ui";
-import { Button, Field, Label, row, Selectable } from "../../../components";
-import { space, control } from "../../../components/tokens";
+import { cleanup, openUrl, signal, View, type JSX } from "nsh";
+import {
+  CopyButton,
+  SearchField,
+  Button,
+  Field,
+  Label,
+  row,
+  Selectable,
+  space,
+  control,
+} from "../../../ui";
+
 import { localizedText as tr, uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { sameHostIdentity } from "../../../services/host-storage-key";
@@ -33,7 +43,7 @@ export function RuntimeAdminPanel(props: {
   profileId?: string;
   /** Optional display label for the isolated account profile. */
   profileLabel?: string;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   const pending = signal<Login>();
@@ -44,22 +54,20 @@ export function RuntimeAdminPanel(props: {
   const error = signal("");
   const answer = signal("");
   holdHostWhile(() => busy() || !!answer());
-  const actions = () => props.account.actions ?? [];
-  const has = (action: RuntimeAction) => actions().includes(action);
-  const supported = () =>
+  const actions = (): RuntimeAction[] => props.account.actions ?? [];
+  const has = (action: RuntimeAction): boolean => actions().includes(action);
+  const supported = (): boolean =>
     host.can("agents.runtimeAdmin") && actions().length > 0;
-  const visible = () =>
+  const visible = (): RuntimeProvider[] =>
     choices()?.providers.filter((p) =>
-      (p.id + " " + p.name)
-        .toLowerCase()
-        .includes(filter().trim().toLowerCase()),
+      `${p.id} ${p.name}`.toLowerCase().includes(filter().trim().toLowerCase()),
     ) ?? [];
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runtime = props.runtime;
   const machine = props.machine;
   const profileId = props.profileId;
-  const send = (request: RuntimeAdminRequest) =>
+  const send = (request: RuntimeAdminRequest): Promise<RuntimeAdminResult> =>
     host.call<RuntimeAdminResult>(
       "agents",
       "runtimeAdmin",
@@ -77,31 +85,39 @@ export function RuntimeAdminPanel(props: {
       },
     );
   const service = host.address();
-  const cancel = (ticket: string) => {
+  const cancel = (ticket: string): void => {
     if (
       service !== host.address() &&
       !sameHostIdentity(service, host.address())
-    )
+    ) {
       return;
+    }
     void send({ action: "cancel", ticket }).catch(() => {});
   };
   cleanup(() => {
     disposed = true;
     clearTimeout(timer);
     const login = pending();
-    if (login) cancel(login.ticket);
+    if (login) {
+      cancel(login.ticket);
+    }
     answer.set("");
   });
-  const refresh = () =>
+  const refresh = (): void => {
     props.listing.loadAccount(machine, runtime, true, profileId);
-  const failed = (reason: string) => {
-    error.set(uiText("failed") + " · " + reason);
+  };
+  const failed = (reason: string): void => {
+    error.set(`${uiText("failed")} · ${reason}`);
     const login = pending();
-    if (login) cancel(login.ticket);
+    if (login) {
+      cancel(login.ticket);
+    }
     pending.set(undefined);
   };
-  async function run(request: RuntimeAdminRequest) {
-    if (busy() || disposed) return;
+  async function run(request: RuntimeAdminRequest): Promise<void> {
+    if (busy() || disposed) {
+      return;
+    }
     const polling = request.action === "poll";
     const previousPromptId = pending()?.prompt?.id;
     busy.set(true);
@@ -116,7 +132,9 @@ export function RuntimeAdminPanel(props: {
     try {
       const value = await send(request);
       if (disposed) {
-        if (value.kind === "pending") cancel(value.ticket);
+        if (value.kind === "pending") {
+          cancel(value.ticket);
+        }
         return;
       }
       if (value.kind === "failed") {
@@ -140,14 +158,15 @@ export function RuntimeAdminPanel(props: {
             confirm.set({
               label: tr("Upgrade", "升级"),
               request: { action: "upgrade" },
-              details: [value.installed + " → " + value.latest],
+              details: [`${value.installed} → ${value.latest}`],
             });
-          } else
+          } else {
             notice.set(
               value.available
                 ? value.installed + " → " + value.latest
                 : tr("Up to date", "已是最新版") + " · " + value.installed,
             );
+          }
           break;
         case "providers":
           filter.set("");
@@ -165,7 +184,7 @@ export function RuntimeAdminPanel(props: {
           notice.set(
             value.status === "cancelled"
               ? uiText("taskCancelled")
-              : uiText("completed") + " · " + value.status,
+              : `${uiText("completed")} · ${value.status}`,
           );
           if (value.status !== "cancelled") {
             refresh();
@@ -176,20 +195,23 @@ export function RuntimeAdminPanel(props: {
           break;
       }
     } catch {
-      if (!disposed)
+      if (!disposed) {
         failed(tr("Could not reach the runtime", "无法连接运行时"));
+      }
     } finally {
       busy.set(false);
     }
   }
-  function propose(label: string, request: RuntimeAdminRequest) {
+  function propose(label: string, request: RuntimeAdminRequest): void {
     error.set("");
     notice.set("");
     confirm.set({ label, request });
   }
-  const respond = (text: string) => {
+  const respond = (text: string): void => {
     const login = pending();
-    if (!text.trim() || !login?.prompt) return;
+    if (!text.trim() || !login?.prompt) {
+      return;
+    }
     void run({
       action: "answer",
       ticket: login.ticket,
@@ -198,7 +220,7 @@ export function RuntimeAdminPanel(props: {
     });
   };
   const buttons = { ...row, flexWrap: "wrap" as const, gap: space[4] };
-  const button = (label: string, onPress: () => void) => (
+  const button = (label: string, onPress: () => void): JSX.Element => (
     <Button
       label={label}
       tone="ghost"
@@ -207,12 +229,14 @@ export function RuntimeAdminPanel(props: {
       onPress={onPress}
     />
   );
-  const signIn = () =>
-    profileId && props.account.auth?.kind === "logged_in"
+  const signIn = (): string =>
+    profileId !== undefined &&
+    profileId !== "" &&
+    props.account.auth?.kind === "logged_in"
       ? tr("Sign in again", "重新登录")
       : tr("Sign in", "登录");
-  const signOut = () => tr("Sign out", "退出登录");
-  const subject = () =>
+  const signOut = (): string => tr("Sign out", "退出登录");
+  const subject = (): string =>
     [runtime, props.profileLabel, machine.name].filter(Boolean).join(" · ");
   return (
     <If when={supported()}>
@@ -230,9 +254,9 @@ export function RuntimeAdminPanel(props: {
                 <Each of={props.account.lines ?? []}>
                   {(line) =>
                     button(
-                      tr("Preview install", "查看安装步骤") +
-                        " · " +
-                        line().description,
+                      `${tr("Preview install", "查看安装步骤")} · ${
+                        line().description
+                      }`,
                       () => void run({ action: "plan", line: line().line }),
                     )
                   }
@@ -246,19 +270,21 @@ export function RuntimeAdminPanel(props: {
               )}
             </If>
             <If when={has("upgrade") && !has("check")}>
-              {button(tr("Upgrade", "升级"), () =>
-                propose(tr("Upgrade", "升级"), { action: "upgrade" }),
-              )}
+              {button(tr("Upgrade", "升级"), () => {
+                propose(tr("Upgrade", "升级"), { action: "upgrade" });
+              })}
             </If>
             <If when={has("login")}>
-              {button(signIn(), () => propose(signIn(), { action: "login" }))}
+              {button(signIn(), () => {
+                propose(signIn(), { action: "login" });
+              })}
             </If>
             <If
               when={has("logout") && props.account.auth?.kind !== "logged_out"}
             >
-              {button(signOut(), () =>
-                propose(signOut(), { action: "logout" }),
-              )}
+              {button(signOut(), () => {
+                propose(signOut(), { action: "logout" });
+              })}
             </If>
             <If when={has("providers")}>
               {button(
@@ -285,42 +311,44 @@ export function RuntimeAdminPanel(props: {
               <View style={buttons}>
                 <Label variant="small">
                   {provider().name}
-                  {provider().configured
-                    ? " · " + tr("Configured", "已配置")
+                  {provider().configured === true
+                    ? ` · ${tr("Configured", "已配置")}`
                     : ""}
                 </Label>
                 <Each of={provider().methods}>
                   {(method) =>
-                    button(method() === "api_key" ? "API key" : "OAuth", () =>
+                    button(method() === "api_key" ? "API key" : "OAuth", () => {
                       propose(
-                        signIn() + " · " + provider().name + " · " + method(),
+                        `${signIn()} · ${provider().name} · ${method()}`,
                         {
                           action: "login",
                           provider: provider().id,
                           method: method(),
                         },
-                      ),
-                    )
+                      );
+                    })
                   }
                 </Each>
                 <If when={provider().configured && provider().canLogout}>
-                  {button(signOut(), () =>
-                    propose(signOut() + " · " + provider().name, {
+                  {button(signOut(), () => {
+                    propose(`${signOut()} · ${provider().name}`, {
                       action: "logout",
                       provider: provider().id,
-                    }),
-                  )}
+                    });
+                  })}
                 </If>
               </View>
             )}
           </Each>
-          {button(uiText("close"), () => choices.set(undefined))}
+          {button(uiText("close"), () => {
+            choices.set(undefined);
+          })}
         </If>
         <If when={confirm()}>
           {(choice) => (
             <View style={{ gap: space[4] }}>
               <Label variant="small">
-                {choice().label + " · " + subject()}
+                {`${choice().label} · ${subject()}`}
               </Label>
               <Each of={choice().details ?? []}>
                 {(detail) => (
@@ -337,7 +365,9 @@ export function RuntimeAdminPanel(props: {
                     void run({ ...choice().request, confirmed: true })
                   }
                 />
-                {button(uiText("cancel"), () => confirm.set(undefined))}
+                {button(uiText("cancel"), () => {
+                  confirm.set(undefined);
+                })}
               </View>
             </View>
           )}
@@ -346,11 +376,11 @@ export function RuntimeAdminPanel(props: {
           {(login) => (
             <View style={{ gap: space[4] }}>
               <Label variant="small">
-                {tr("Waiting for sign-in", "正在等待登录") +
-                  " · " +
-                  (props.profileLabel
+                {`${tr("Waiting for sign-in", "正在等待登录")} · ${
+                  props.profileLabel !== undefined && props.profileLabel !== ""
                     ? `${props.profileLabel} · ${machine.name}`
-                    : machine.name)}
+                    : machine.name
+                }`}
               </Label>
               <If when={profileId !== undefined}>
                 <Label variant="caption" tone="muted">
@@ -400,18 +430,22 @@ export function RuntimeAdminPanel(props: {
                             value={answer()}
                             onChange={answer.set}
                             masked={ask().kind !== "text"}
-                            onSubmit={() => respond(answer())}
+                            onSubmit={() => {
+                              respond(answer());
+                            }}
                             style={{ flex: 1 }}
                           />
-                          {button(tr("Submit", "提交"), () =>
-                            respond(answer()),
-                          )}
+                          {button(tr("Submit", "提交"), () => {
+                            respond(answer());
+                          })}
                         </View>
                       }
                     >
                       <Each of={ask().options ?? []}>
                         {(option) =>
-                          button(option().label, () => respond(option().id))
+                          button(option().label, () => {
+                            respond(option().id);
+                          })
                         }
                       </Each>
                     </If>

@@ -1,7 +1,5 @@
+import { Button, dotSize, StatusDot, space } from "../../src/ui";
 import { mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
-import { dotSize, StatusDot } from "../../src/components/status-dot";
-import { space } from "../../src/components/tokens";
 
 // The mark of a state (docs/DESIGN.md §9), each face on its own with a test id: a disc, a
 // failure's cross, a dot too small for a cross, and one under way that can be told to be still.
@@ -21,7 +19,12 @@ function App() {
         size={space[16]}
         testID="running"
       />
-      <Button label="Be still" onPress={() => running.set(false)} />
+      <Button
+        label="Be still"
+        onPress={() => {
+          running.set(false);
+        }}
+      />
       <Text>{`${dotSize}`}</Text>
     </View>
   );

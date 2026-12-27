@@ -1,7 +1,6 @@
-import type { ViewStyle } from "nsh";
-import type { TextVariant } from "./theme";
-import { View } from "nsh";
-import { colors, focusRing, row } from "./theme";
+import { type ViewStyle, View, type JSX } from "nsh";
+import { type TextVariant, colors, focusRing, row } from "./theme";
+
 import { chosenFade, hoverFade } from "./motion";
 import { border, radius, shadow, space, weight } from "./tokens";
 import { createRovingFocus } from "./behaviors";
@@ -28,9 +27,9 @@ export function Tabs<T extends string>(props: {
   boldActive?: boolean;
   style?: ViewStyle;
   onChange: (value: T) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const sidebar = () => props.variant === "sidebar";
+  const sidebar = (): boolean => props.variant === "sidebar";
   const roving = createRovingFocus<T>({
     orientation: props.variant === "sidebar" ? "vertical" : "horizontal",
     activeId: () => props.value,
@@ -39,7 +38,9 @@ export function Tabs<T extends string>(props: {
         id: option.value,
         disabled: option.disabled,
       })),
-    onFocusChange: (id) => props.onChange(id),
+    onFocusChange: (id) => {
+      props.onChange(id);
+    },
   });
   return (
     <View
@@ -63,7 +64,7 @@ export function Tabs<T extends string>(props: {
               height: space[40],
               flexShrink: 0,
               gap: space[4],
-              paddingHorizontal: props.stretch ? space[8] : space[12],
+              paddingHorizontal: props.stretch === true ? space[8] : space[12],
               borderBottomWidth: border.hair,
               borderColor: c().border,
               ...props.style,
@@ -72,10 +73,12 @@ export function Tabs<T extends string>(props: {
     >
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
-          const active = () => props.value === option().value;
+          const active = (): boolean => props.value === option().value;
           return (
             <View
-              ref={(node) => roving.register(option().value, node)}
+              ref={(node) => {
+                roving.register(option().value, node);
+              }}
               role="tab"
               focusable={roving.isTabStop(option().value)}
               accessibilityLabel={option().label}
@@ -84,10 +87,12 @@ export function Tabs<T extends string>(props: {
                 disabled: option().disabled,
               }}
               onPress={() => {
-                if (!option().disabled) props.onChange(option().value);
+                if (option().disabled !== true) {
+                  props.onChange(option().value);
+                }
               }}
               hoverStyle={
-                !option().disabled
+                option().disabled !== true
                   ? {
                       backgroundColor: active()
                         ? sidebar()
@@ -106,7 +111,8 @@ export function Tabs<T extends string>(props: {
                       paddingHorizontal: space[12],
                       borderRadius: radius.md,
                       backgroundColor: active() ? c().selected : "transparent",
-                      cursor: option().disabled ? "default" : "pointer",
+                      cursor:
+                        option().disabled === true ? "default" : "pointer",
                       ...hoverFade(),
                       ...chosenFade(active()),
                     }
@@ -115,7 +121,7 @@ export function Tabs<T extends string>(props: {
                       height: space[24] + space[4],
                       paddingHorizontal: space[12],
                       gap: space[4],
-                      ...(props.stretch
+                      ...(props.stretch === true
                         ? { flex: 1, justifyContent: "center" }
                         : {}),
                       borderRadius: radius.pill,
@@ -123,7 +129,8 @@ export function Tabs<T extends string>(props: {
                       borderColor: active() ? c().border : "transparent",
                       backgroundColor: active() ? c().canvas : "transparent",
                       boxShadow: active() ? shadow().control : undefined,
-                      cursor: option().disabled ? "default" : "pointer",
+                      cursor:
+                        option().disabled === true ? "default" : "pointer",
                       ...hoverFade(),
                       ...chosenFade(active()),
                     }
@@ -131,10 +138,11 @@ export function Tabs<T extends string>(props: {
             >
               <Label
                 variant={
-                  props.labelVariant ?? (props.stretch ? "small" : undefined)
+                  props.labelVariant ??
+                  (props.stretch === true ? "small" : undefined)
                 }
                 weight={
-                  active() && (props.boldActive ?? props.stretch)
+                  active() && (props.boldActive ?? props.stretch) === true
                     ? weight.strong
                     : active()
                       ? weight.medium
@@ -143,7 +151,7 @@ export function Tabs<T extends string>(props: {
                 tone={
                   active()
                     ? "ink"
-                    : sidebar() || props.stretch
+                    : sidebar() || props.stretch === true
                       ? "mutedInk"
                       : "muted"
                 }
@@ -183,7 +191,7 @@ export function Segmented<T extends string>(props: {
   /** The darker outline the tablet header draws. */
   strong?: boolean;
   onChange: (value: T) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const roving = createRovingFocus<T>({
     orientation: "horizontal",
@@ -193,7 +201,9 @@ export function Segmented<T extends string>(props: {
         id: option.value,
         disabled: option.disabled,
       })),
-    onFocusChange: (id) => props.onChange(id),
+    onFocusChange: (id) => {
+      props.onChange(id);
+    },
   });
   return (
     <View
@@ -210,10 +220,12 @@ export function Segmented<T extends string>(props: {
     >
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
-          const active = () => props.value === option().value;
+          const active = (): boolean => props.value === option().value;
           return (
             <View
-              ref={(node) => roving.register(option().value, node)}
+              ref={(node) => {
+                roving.register(option().value, node);
+              }}
               role="tab"
               focusable={roving.isTabStop(option().value)}
               accessibilityLabel={option().label}
@@ -222,10 +234,12 @@ export function Segmented<T extends string>(props: {
                 disabled: option().disabled,
               }}
               onPress={() => {
-                if (!option().disabled) props.onChange(option().value);
+                if (option().disabled !== true) {
+                  props.onChange(option().value);
+                }
               }}
               hoverStyle={
-                active() || option().disabled
+                active() || option().disabled === true
                   ? undefined
                   : { backgroundColor: c().selectedSoft }
               }
@@ -236,20 +250,20 @@ export function Segmented<T extends string>(props: {
                 borderRadius: radius.pill,
                 borderWidth: border.hair,
                 borderColor: active()
-                  ? props.subtle
-                    ? props.strong
+                  ? props.subtle === true
+                    ? props.strong === true
                       ? c().strong
                       : c().border
                     : c().ink
                   : "transparent",
                 // The chosen segment is the palette's ink or paper capsule, not its brand (DESIGN §3).
                 backgroundColor: active()
-                  ? props.subtle
+                  ? props.subtle === true
                     ? c().canvas
                     : c().ink
                   : undefined,
                 boxShadow: active() ? shadow().control : undefined,
-                cursor: option().disabled ? "default" : "pointer",
+                cursor: option().disabled === true ? "default" : "pointer",
                 ...hoverFade(),
                 ...chosenFade(active()),
               }}
@@ -257,9 +271,17 @@ export function Segmented<T extends string>(props: {
               <Label
                 variant={props.labelVariant ?? "small"}
                 weight={
-                  active() && props.boldActive ? weight.strong : weight.regular
+                  active() && props.boldActive === true
+                    ? weight.strong
+                    : weight.regular
                 }
-                tone={active() ? (props.subtle ? "ink" : "buttonInk") : "muted"}
+                tone={
+                  active()
+                    ? props.subtle === true
+                      ? "ink"
+                      : "buttonInk"
+                    : "muted"
+                }
                 style={chosenFade(active())}
               >
                 {option().label}

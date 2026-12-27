@@ -1,6 +1,7 @@
+import { icon } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
-import { icon } from "../src/components/tokens";
 
 const fixture = "./fixtures/task-pin-ui.tsx";
 const side = "id:desktop-sidebar >> ";
@@ -18,14 +19,18 @@ test("sidebar classic and tasks modes sort pinned rows first, show restrained 12
   await app.waitFor(`${side}id:project-task-t-pinned`);
 
   // Classic mode: pinned #202 and pinned #204 appear above newer unpinned #201.
-  expect(app.layout(`${side}id:project-task-t-pinned`)!.y).toBeLessThan(
-    app.layout(`${side}id:project-task-t-recent`)!.y,
+  expect(
+    expectPresent(app.layout(`${side}id:project-task-t-pinned`)).y,
+  ).toBeLessThan(
+    expectPresent(app.layout(`${side}id:project-task-t-recent`)).y,
   );
-  expect(app.layout(`${side}id:project-task-t-child`)!.y).toBeLessThan(
-    app.layout(`${side}id:project-task-t-recent`)!.y,
+  expect(
+    expectPresent(app.layout(`${side}id:project-task-t-child`)).y,
+  ).toBeLessThan(
+    expectPresent(app.layout(`${side}id:project-task-t-recent`)).y,
   );
   // Pin mark is 12px and shown only on actually pinned tasks.
-  const pinMark = app.layout(`${side}id:task-pin-mark-t-pinned`)!;
+  const pinMark = expectPresent(app.layout(`${side}id:task-pin-mark-t-pinned`));
   expect(pinMark.width).toBe(icon.sm);
   expect(pinMark.height).toBe(icon.sm);
   expect(app.shows(`${side}id:task-pin-mark-t-recent`)).toBe(false);
@@ -60,8 +65,10 @@ test("sidebar classic and tasks modes sort pinned rows first, show restrained 12
   // Tasks mode: parent bubbles up via pinned child, child shows pin mark, unpinned parent does NOT.
   await app.press("label:Tasks mode");
   await app.waitFor(`${side}id:project-task-t-parent`);
-  expect(app.layout(`${side}id:project-task-t-parent`)!.y).toBeLessThan(
-    app.layout(`${side}id:project-task-t-recent`)!.y,
+  expect(
+    expectPresent(app.layout(`${side}id:project-task-t-parent`)).y,
+  ).toBeLessThan(
+    expectPresent(app.layout(`${side}id:project-task-t-recent`)).y,
   );
   expect(app.shows(`${side}id:task-pin-mark-t-child`)).toBe(true);
   expect(app.shows(`${side}id:task-pin-mark-t-parent`)).toBe(false);
@@ -99,8 +106,8 @@ test("task header places pin button left of later button on desktop, toggles sel
   await desktop.waitFor("id:task-pin-button");
   await desktop.waitFor("id:task-later-button");
 
-  const pinBox = desktop.layout("id:task-pin-button")!;
-  const laterBox = desktop.layout("id:task-later-button")!;
+  const pinBox = expectPresent(desktop.layout("id:task-pin-button"));
+  const laterBox = expectPresent(desktop.layout("id:task-later-button"));
   expect(pinBox.x + pinBox.width).toBeLessThanOrEqual(laterBox.x);
   expect(pinBox.height).toBe(laterBox.height);
   expect(desktop.accessibility("id:task-pin-button")?.name).toBe("置顶");
@@ -165,9 +172,9 @@ test("overview, leader panel, and task workspace list render restrained pin mark
     urlScheme: "yuki://fixture/?view=overview",
   });
   await overview.waitFor("id:overview-pin-mark-t-pinned");
-  expect(overview.layout("id:overview-row-t-pinned")!.y).toBeLessThan(
-    overview.layout("id:overview-row-t-recent")!.y,
-  );
+  expect(
+    expectPresent(overview.layout("id:overview-row-t-pinned")).y,
+  ).toBeLessThan(expectPresent(overview.layout("id:overview-row-t-recent")).y);
   expect(overview.shows("id:overview-pin-mark-t-recent")).toBe(false);
   overview.dispose();
 
@@ -181,9 +188,9 @@ test("overview, leader panel, and task workspace list render restrained pin mark
     urlScheme: "yuki://fixture/?view=leader",
   });
   await leader.waitFor("id:leader-task-pin-mark-t-pinned");
-  expect(leader.layout("id:leader-task-row-t-pinned")!.y).toBeLessThan(
-    leader.layout("id:leader-task-row-t-recent")!.y,
-  );
+  expect(
+    expectPresent(leader.layout("id:leader-task-row-t-pinned")).y,
+  ).toBeLessThan(expectPresent(leader.layout("id:leader-task-row-t-recent")).y);
   expect(leader.shows("id:leader-task-pin-mark-t-recent")).toBe(false);
   leader.dispose();
 
@@ -200,13 +207,13 @@ test("overview, leader panel, and task workspace list render restrained pin mark
   // Unpinned parent bubbled up by pinned child does not draw parent pin mark.
   expect(list.shows("id:task-group-pin-mark-t-parent")).toBe(false);
   // Orphans place pinned #202 above unpinned #201.
-  expect(list.layout("text:Older pinned task")!.y).toBeLessThan(
-    list.layout("text:Recent unpinned task")!.y,
+  expect(expectPresent(list.layout("text:Older pinned task")).y).toBeLessThan(
+    expectPresent(list.layout("text:Recent unpinned task")).y,
   );
   await list.press("label:By status");
   await list.waitFor("text:Older pinned task");
-  expect(list.layout("text:Older pinned task")!.y).toBeLessThan(
-    list.layout("text:Recent unpinned task")!.y,
+  expect(expectPresent(list.layout("text:Older pinned task")).y).toBeLessThan(
+    expectPresent(list.layout("text:Recent unpinned task")).y,
   );
   list.dispose();
 });

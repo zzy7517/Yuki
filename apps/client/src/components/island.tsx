@@ -1,9 +1,37 @@
+import {
+  Button,
+  Popover,
+  screenInsets,
+  StatusDot,
+  Caption,
+  Icon,
+  Label,
+  colors,
+  focusRing,
+  row,
+  textFaces,
+  border,
+  icon,
+  layer,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../ui";
 import type {
   ConversationSummary,
   InboxItemView,
 } from "@yuki/client-contracts";
-import type { Accessor } from "nsh";
-import { computed, effect, signal, View, windowSize } from "nsh";
+import {
+  type Accessor,
+  computed,
+  effect,
+  signal,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../i18n";
 import {
   islandGroupKey,
@@ -15,14 +43,8 @@ import {
   type IslandRow,
   type IslandView,
 } from "../services/island";
-import { Button } from "../ui/button";
-import { Popover } from "../ui/popover";
+
 import { NotificationPreferences } from "../services/notification-preferences";
-import { screenInsets } from "../ui/safe-area";
-import { StatusDot } from "./status-dot";
-import { Caption, Icon, Label } from "../ui/text";
-import { colors, focusRing, row, textFaces } from "./theme";
-import { border, icon, layer, radius, shadow, space, weight } from "./tokens";
 
 // The island (docs/DESIGN.md §17): one line for unread tasks and unread group chats, and — pressed
 // — the few newest of those, each a press away from where it lives. One unread thing is named;
@@ -42,10 +64,10 @@ const islandTop = space[48];
 function IslandRowLine(props: {
   row: Accessor<IslandRow>;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   // A question from a bare session has no page of its own: the card says it without offering it.
-  const opens = () => islandRowOpens(props.row());
+  const opens = (): boolean => islandRowOpens(props.row());
   return (
     <View
       role={opens() ? "button" : undefined}
@@ -79,8 +101,8 @@ function IslandRowLine(props: {
 function IslandGroupLines(props: {
   group: Accessor<IslandGroup>;
   onRow: (row: IslandRow) => void;
-}) {
-  const more = () => props.group().count - props.group().rows.length;
+}): JSX.Element {
+  const more = (): number => props.group().count - props.group().rows.length;
   return (
     <View style={{ paddingVertical: space[4] }}>
       <View
@@ -93,7 +115,12 @@ function IslandGroupLines(props: {
       </View>
       <Each of={props.group().rows} key={(line) => line.id}>
         {(line) => (
-          <IslandRowLine row={line} onPress={() => props.onRow(line())} />
+          <IslandRowLine
+            row={line}
+            onPress={() => {
+              props.onRow(line());
+            }}
+          />
         )}
       </Each>
       <If when={more() > 0}>
@@ -114,9 +141,9 @@ function IslandCard(props: {
   view: IslandView;
   onRow: (row: IslandRow) => void;
   onOpenInbox: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const tasks = () =>
+  const tasks = (): boolean =>
     props.view.groups.some((group) => group.phase === "tasks");
   return (
     <View testID="island-card" desktop={{ windowDrag: false }}>
@@ -160,13 +187,14 @@ export function Island(props: {
   onOpenConversation: (id: string) => void;
   onOpenTask: (id: string) => void;
   onOpenInbox: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const insets = screenInsets();
   const type = textFaces();
   // `small` is 13/18. The float is that line, the air around it, and the hair
   // border, so the pill does not cut the glyphs.
-  const floatHeight = () => type("small").line + space[8] + border.hair * 2;
+  const floatHeight = (): number =>
+    type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
   const view = computed(() =>
@@ -178,31 +206,37 @@ export function Island(props: {
   );
   // Close the card when all unread items clear so it never reopens on the next unread event.
   effect(() => {
-    if (!view()) open.set(false);
+    if (!view()) {
+      open.set(false);
+    }
   });
   // One unread thing is named, the way a notch names the session you have not
   // opened. More than one is counted.
-  const alone = () =>
+  const alone = (): string =>
     view()?.total === 1 ? (view()?.lead.rows[0]?.title ?? "") : "";
-  const phrases = () => {
+  const phrases = (): string[] => {
     const name = alone();
-    if (name) return [name];
+    if (name) {
+      return [name];
+    }
     return (view()?.groups ?? []).map((group) =>
       uiText(islandPhraseKey(group.phase), { count: group.count }),
     );
   };
-  const lead = () => phrases()[0] ?? "";
-  const rest = () => phrases().slice(1).join(" · ");
-  const openRow = (line: IslandRow) => {
+  const lead = (): string => phrases()[0] ?? "";
+  const rest = (): string => phrases().slice(1).join(" · ");
+  const openRow = (line: IslandRow): void => {
     open.set(false);
-    if (line.taskId) {
+    if (line.taskId !== null && line.taskId !== "") {
       props.onOpenTask(line.taskId);
       return;
     }
-    if (!line.conversationId) return;
+    if (line.conversationId === null || line.conversationId === "") {
+      return;
+    }
     props.onOpenConversation(line.conversationId);
   };
-  const width = () =>
+  const width = (): number =>
     props.phone ? windowSize().width - space[24] : islandWidth;
   return (
     <If when={notes.island()}>
@@ -210,12 +244,14 @@ export function Island(props: {
         testID="island"
         desktop={{ windowDrag: false }}
         style={
-          props.inline
+          props.inline === true
             ? {
                 alignItems: "center",
                 flexShrink: 0,
-                paddingVertical: view() && !props.compact ? space[4] : 0,
-                backgroundColor: props.compact ? undefined : c().canvas,
+                paddingVertical:
+                  view() && props.compact !== true ? space[4] : 0,
+                backgroundColor:
+                  props.compact === true ? undefined : c().canvas,
               }
             : {
                 position: "absolute",
@@ -235,7 +271,9 @@ export function Island(props: {
               placement="bottom"
               align="center"
               offset={space[4]}
-              onOpenChange={(next) => open.set(next)}
+              onOpenChange={(next) => {
+                open.set(next);
+              }}
               popupStyle={{ width: width() }}
               trigger={
                 <View
@@ -252,18 +290,20 @@ export function Island(props: {
                     gap: space[8],
                     maxWidth: props.phone
                       ? width()
-                      : props.inline
+                      : props.inline === true
                         ? "100%"
                         : undefined,
                     height: floatHeight(),
                     paddingVertical: space[4],
-                    paddingHorizontal: props.compact ? space[8] : space[12],
+                    paddingHorizontal:
+                      props.compact === true ? space[8] : space[12],
                     overflow: "visible",
                     borderWidth: border.hair,
                     borderColor: c().border,
                     borderRadius: radius.pill,
                     backgroundColor: c().canvas,
-                    boxShadow: props.compact ? undefined : shadow().float,
+                    boxShadow:
+                      props.compact === true ? undefined : shadow().float,
                     cursor: "pointer",
                   }}
                 >

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/add-project.tsx";
@@ -107,22 +108,22 @@ test("the connection is said to be being brought up only once it has lasted a mo
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
   // A refused sign-in, connected again from the picker: from the press nothing more to press,
   // and nothing new said.
-  await app.clock!.runFor(20);
+  await expectPresent(app.clock).runFor(20);
   expect(app.texts()).toContain("Auth failed");
   expect(has(app, "The host did not accept a key")).toBe(true);
   expect(app.enabled("label:Reconnect")).toBe(false);
   expect(has(app, "Joining nas")).toBe(false);
-  await app.clock!.runFor(250);
+  await expectPresent(app.clock).runFor(250);
   expect(app.texts()).toContain("Auth failed");
   expect(has(app, "Joining nas")).toBe(false);
   // Said once it has lasted a moment: what is being done, as the SSH hosts page says it.
-  await app.clock!.runFor(100);
+  await expectPresent(app.clock).runFor(100);
   expect(app.texts()).not.toContain("Auth failed");
   expect(app.texts()).toContain("Connecting…");
   expect(has(app, "Checking nas for what it has")).toBe(true);
   expect(app.enabled("label:Browse folder…")).toBe(false);
   // Refused as before: said as soon as the host says it, and the way to try again is back.
-  await app.clock!.runFor(1300);
+  await expectPresent(app.clock).runFor(1300);
   expect(app.texts()).toContain("Auth failed");
   expect(has(app, "Joining nas")).toBe(false);
   expect(app.enabled("label:Reconnect")).toBe(true);
@@ -296,7 +297,7 @@ test("a way the menu opened on a host that is not up waits for the connection on
   expect(app.shows("label:Home")).toBe(false);
   expect(count(app, "places.list")).toBe(0);
   // Up: the way pressed goes on to the folder by itself.
-  await app.clock!.runFor(2000);
+  await expectPresent(app.clock).runFor(2000);
   await app.waitUntil(() => count(app, "places.list") === 1);
   expect(args(app, "places.list")).toEqual({ machineId: "m-box", files: true });
   expect(app.texts()).toContain("Opens as a project on box · ~");

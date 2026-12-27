@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mount, Storage, View } from "nsh";
 import { expect, test } from "nsh/test";
 import { docText, textToNodes } from "@yuki/client-contracts/composer-doc";
@@ -28,7 +29,9 @@ test("a failed draft read cannot replace saved words and pending sends with an e
   await Storage.setItem(key, saved);
   const read = Storage.getItem.bind(Storage);
   Storage.getItem = async (id) => {
-    if (id === key) throw new Error("Cannot read");
+    if (id === key) {
+      throw new Error("Cannot read");
+    }
     return read(id);
   };
   const { draft, dispose } = openDraft("read");
@@ -42,7 +45,7 @@ test("a failed draft read cannot replace saved words and pending sends with an e
     expect(draft.safeToRestart()).toBe(false);
     await draft.retryLoad();
     expect(draft.ready()).toBe(true);
-    expect(docText(draft.doc()!)).toBe("Already saved");
+    expect(docText(expectPresent(draft.doc()))).toBe("Already saved");
     expect(draft.outgoing()).toEqual(outgoing);
     await draft.edit({ outgoing: [] });
   } finally {
@@ -71,7 +74,7 @@ test("malformed draft data is preserved until storage can be read again", async 
     expect(draft.ready()).toBe(false);
     await Storage.setItem(key, JSON.stringify({ doc: doc("Repaired") }));
     await draft.retryLoad();
-    expect(docText(draft.doc()!)).toBe("Repaired");
+    expect(docText(expectPresent(draft.doc()))).toBe("Repaired");
   } finally {
     dispose();
     await Storage.removeItem(key);
@@ -89,7 +92,9 @@ test("v1 survives a failed migration and retires only after the draft and outbox
   await Storage.setItem(legacy, old);
   const write = Storage.setItem.bind(Storage);
   Storage.setItem = async (id, value) => {
-    if (id === key) throw new Error("Storage full");
+    if (id === key) {
+      throw new Error("Storage full");
+    }
     await write(id, value);
   };
   const { draft, dispose } = openDraft("migrate");
@@ -101,7 +106,7 @@ test("v1 survives a failed migration and retires only after the draft and outbox
     Storage.setItem = write;
     await draft.retrySave();
     expect(await Storage.getItem(legacy)).toBe(null);
-    const saved = JSON.parse((await Storage.getItem(key))!);
+    const saved = JSON.parse(expectPresent(await Storage.getItem(key)));
     expect(docText(saved.doc)).toBe("Earlier draft");
     expect(saved.outgoing).toEqual(outgoing);
     expect(draft.safeToRestart()).toBe(true);

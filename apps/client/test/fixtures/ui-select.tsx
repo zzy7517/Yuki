@@ -1,9 +1,9 @@
 import type { ProvidersView } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
-import { Screen } from "../../src/components/theme";
+
 import { createHost, Host } from "../../src/services/host";
 import { ModelSelect } from "../../src/components/host-model-picker";
-import { Label, LayoutSelect } from "../../src/ui";
+import { Label, LayoutSelect, Screen } from "../../src/ui";
 
 const choices = [
   { value: "alpha", title: "Alpha" },
@@ -72,7 +72,9 @@ function App() {
           accessibilityLabel="Desktop select"
           items={choices}
           value={desktopValue()}
-          onChange={({ value }) => desktopValue.set(value ?? "alpha")}
+          onChange={({ value }) => {
+            desktopValue.set(value ?? "alpha");
+          }}
           trigger={<Label>{desktopValue()}</Label>}
         />
         <Text>{`desktop:${desktopValue()}`}</Text>
@@ -87,7 +89,9 @@ function App() {
           emptyText="No matching remote branches"
           items={branchChoices}
           value={branchValue()}
-          onChange={({ value }) => branchValue.set(value ?? "")}
+          onChange={({ value }) => {
+            branchValue.set(value ?? "");
+          }}
           trigger={<Label>{branchValue() || "auto"}</Label>}
         />
         <Text>{`branch:${branchValue()}`}</Text>
@@ -102,7 +106,9 @@ function App() {
             accessibilityLabel="Phone select"
             items={choices}
             value={phoneValue()}
-            onChange={({ value }) => phoneValue.set(value ?? "alpha")}
+            onChange={({ value }) => {
+              phoneValue.set(value ?? "alpha");
+            }}
             trigger={<Label>{phoneValue()}</Label>}
           />
           <View testID="phone-model">

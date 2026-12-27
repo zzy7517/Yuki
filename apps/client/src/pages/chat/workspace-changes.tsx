@@ -5,9 +5,27 @@
 import type {
   WorkspaceComparison,
   WorkspacePullRequestView,
+  WorkspaceTarget,
+  WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { cleanup, computed, openUrl, signal, View, windowSize } from "nsh";
 import {
+  cleanup,
+  computed,
+  openUrl,
+  signal,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+import { canHover } from "../../ui/pointer";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import {
+  LayoutSelect,
+  SearchField,
   Button,
   colors,
   focusRing,
@@ -16,22 +34,16 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { canHover } from "../../ui/pointer";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { LayoutSelect, SearchField } from "../../ui";
+  hint,
+} from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
-import { hint } from "../../ui/tooltip";
+
 import {
   categoryIcons,
   categoryLabel,
@@ -85,10 +97,14 @@ const branchMenuWidth = 288;
  * Clearly distinguishes Open (green gitPullRequest), Draft (muted gitPullRequest),
  * and Merged (purple gitMerge) without pastel box clutter; omitted when no PR exists.
  */
-function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
+function PullRequestBadge(props: {
+  pr: WorkspacePullRequestView | null;
+}): JSX.Element {
   const presentation = () => {
     const pr = props.pr;
-    if (!pr) return null;
+    if (!pr) {
+      return null;
+    }
     const meta = pullRequestState(pr.state);
     return {
       ...meta,
@@ -105,9 +121,9 @@ function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
   return (
     <If when={presentation()}>
       {(meta) => {
-        const pr = () => props.pr!;
-        const fullLabel = () =>
-          pr().title
+        const pr = (): WorkspacePullRequestView => props.pr!;
+        const fullLabel = (): string =>
+          (pr().title ?? "") !== ""
             ? uiText("workspacePrBadgeTitle", {
                 number: pr().number,
                 state: meta().stateText,
@@ -150,32 +166,36 @@ function ChangeRow(props: {
   change: ListedChange;
   onOpen: ((change: ListedChange) => void) | undefined;
   onPrefetch?: ((change: ListedChange) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
-  const change = () => props.change;
+  const change = (): ListedChange => props.change;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancelPrefetch = () => {
+  const cancelPrefetch = (): void => {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
   };
-  const schedulePrefetch = () => {
-    if (!props.onOpen || !props.onPrefetch) return;
+  const schedulePrefetch = (): void => {
+    if (!props.onOpen || !props.onPrefetch) {
+      return;
+    }
     cancelPrefetch();
     timer = setTimeout(() => {
       timer = undefined;
-      if (props.onOpen) props.onPrefetch?.(change());
+      if (props.onOpen) {
+        props.onPrefetch?.(change());
+      }
     }, PREFETCH_HOVER_MS);
   };
   cleanup(cancelPrefetch);
   const category = computed(() => changeCategory(change().path));
-  const counts = () => countsOf(change());
-  const full = () => changeFullPath(change().path, change().repo);
-  const stage = () =>
+  const counts = (): { plus: string; minus: string } => countsOf(change());
+  const full = (): string => changeFullPath(change().path, change().repo);
+  const stage = (): string =>
     uiText(changeStageKey(change(), Boolean(change().committed)));
-  const mark = () => changeLetter(change().change);
-  const caption = () => changeCaption(change().path, change().repo);
+  const mark = (): string => changeLetter(change().change);
+  const caption = (): string => changeCaption(change().path, change().repo);
   return (
     <View
       style={{
@@ -189,20 +209,17 @@ function ChangeRow(props: {
       <View
         role={props.onOpen ? "button" : undefined}
         accessibilityLabel={
-          change().committed ? stage() + " · " + full() : full()
+          (change().committed ?? "") !== "" ? `${stage()} · ${full()}` : full()
         }
         tooltip={hint(
-          categoryLabel(category()) +
-            " · " +
-            stage() +
-            " · " +
-            (change().from ? change().from + " → " : "") +
-            full(),
+          `${categoryLabel(category())} · ${stage()} · ${
+            (change().from ?? "") !== "" ? change().from + " → " : ""
+          }${full()}`,
           c,
         )}
         onPress={
           props.onOpen
-            ? () => {
+            ? (): void => {
                 cancelPrefetch();
                 props.onOpen?.(change());
               }
@@ -326,15 +343,25 @@ const normalComparisonStates = new Set<string>([
 function comparisonAlert(
   info: WorkspaceComparison,
 ): Parameters<typeof uiText>[0] | null {
-  if (info.freshness === "failed") return "workspaceFetchFailed";
-  if (normalComparisonStates.has(info.state)) return null;
+  if (info.freshness === "failed") {
+    return "workspaceFetchFailed";
+  }
+  if (normalComparisonStates.has(info.state)) {
+    return null;
+  }
   // Nothing failed: the branches merged each other's older tips, so there is no one base.
   if (info.state === "error" && info.cause === "crossed") {
     return "workspaceCrossed";
   }
-  if (info.state === "missing") return "workspaceMissing";
-  if (info.state === "unborn") return "workspaceUnborn";
-  if (info.state === "unrelated") return "workspaceUnrelated";
+  if (info.state === "missing") {
+    return "workspaceMissing";
+  }
+  if (info.state === "unborn") {
+    return "workspaceUnborn";
+  }
+  if (info.state === "unrelated") {
+    return "workspaceUnrelated";
+  }
   // A state a newer host knows and this one does not is said as unavailable: a word that is
   // not there would take the whole panel with it.
   return "workspaceCompareError";
@@ -358,17 +385,18 @@ function Baseline(props: {
   section: Section;
   comparison: WorkspaceComparison;
   state: ChangesState;
-}) {
+}): JSX.Element {
   const c = colors();
-  const target = () => props.section.repo.target;
-  const info = () => props.comparison;
-  const failed = () => info().freshness === "failed";
-  const name = () => info().target ?? uiText("workspaceSelectBranch");
-  const busy = () => props.state.fetching(target());
-  const behind = () => info().behind ?? 0;
-  const ahead = () => info().ahead ?? 0;
+  const target = (): WorkspaceTarget => props.section.repo.target;
+  const info = (): WorkspaceComparison => props.comparison;
+  const failed = (): boolean => info().freshness === "failed";
+  const name = (): string => info().target ?? uiText("workspaceSelectBranch");
+  const busy = (): boolean => props.state.fetching(target());
+  const behind = (): number => info().behind ?? 0;
+  const ahead = (): number => info().ahead ?? 0;
   const comparisonNotice = () => comparisonAlert(info());
-  const selectedValue = () => (info().custom ? (info().target ?? "") : "");
+  const selectedValue = (): string =>
+    info().custom ? (info().target ?? "") : "";
   return (
     <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
       <View style={{ ...row, alignItems: "center", gap: space[4] }}>
@@ -514,22 +542,21 @@ function Group(props: {
   filter: ChangeFilter;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const canDiff = () => host.can("taskWorkspace.diff");
-  const filtering = () => isFilteringChanges(props.filter);
-  const truncated = () =>
+  const canDiff = (): boolean => host.can("taskWorkspace.diff");
+  const filtering = (): boolean => isFilteringChanges(props.filter);
+  const truncated = (): boolean | undefined =>
     props.committed
       ? props.section.answer?.comparison?.committed?.truncated
       : props.section.answer?.truncated;
-  const label = () =>
-    uiText(props.committed ? "workspaceBranchChanges" : "workspaceWorking") +
-    " " +
-    props.items.length +
-    (!filtering() && truncated() ? "+" : "");
-  const key = () =>
+  const label = (): string =>
+    `${uiText(
+      props.committed ? "workspaceBranchChanges" : "workspaceWorking",
+    )} ${props.items.length}${!filtering() && truncated() === true ? "+" : ""}`;
+  const key = (): string =>
     JSON.stringify([props.section.repo.target, props.committed, filtering()]);
-  const open = () => props.state.expanded(key());
+  const open = (): boolean => props.state.expanded(key());
   return (
     <If when={!filtering() || props.items.length > 0}>
       <View>
@@ -545,7 +572,9 @@ function Group(props: {
           <View
             role="button"
             accessibilityLabel={label()}
-            onPress={() => props.state.toggle(key(), !open())}
+            onPress={() => {
+              props.state.toggle(key(), !open());
+            }}
             style={{
               ...row,
               flex: 1,
@@ -596,11 +625,7 @@ function Group(props: {
           <Each
             of={props.items}
             key={(change) =>
-              change.path +
-              "\0" +
-              (change.committed ?? "") +
-              "\0" +
-              (change.from ?? "")
+              `${change.path}\0${change.committed ?? ""}\0${change.from ?? ""}`
             }
           >
             {(change) => (
@@ -639,10 +664,11 @@ function Repository(props: {
   filter: ChangeFilter;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const section = () => props.matches.section;
-  const info = () => section().answer?.comparison;
+  const info = (): WorkspaceComparison | undefined =>
+    section().answer?.comparison;
   return (
     <View
       style={{
@@ -673,7 +699,7 @@ function Repository(props: {
           <Icon name="gitBranch" size={icon.sm} tone="muted" />
           <View
             tooltip={
-              section().answer?.path
+              (section().answer?.path ?? "") !== ""
                 ? hint(section().answer!.path, c)
                 : undefined
             }
@@ -724,7 +750,10 @@ function Repository(props: {
   );
 }
 
-function ChangesSearchToggle(props: { open: boolean; onToggle: () => void }) {
+function ChangesSearchToggle(props: {
+  open: boolean;
+  onToggle: () => void;
+}): JSX.Element {
   return (
     <Button
       label={uiText("workspaceSearchChanges")}
@@ -748,30 +777,34 @@ export function ChangesPane(props: {
   state: ChangesState;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const searchOpen = signal(false);
   const selection = props.state.changesFilter;
   const query = computed(() => selection().query);
-  const setQuery = (value: string): void =>
+  const setQuery = (value: string): void => {
     selection.update((prev) => ({ ...prev, query: value }));
-  const searchVisible = () => searchOpen() || query().length > 0;
-  const closeSearch = () => {
+  };
+  const searchVisible = (): boolean => searchOpen() || query().length > 0;
+  const closeSearch = (): void => {
     setQuery("");
     searchOpen.set(false);
   };
-  const toggleSearch = () => {
-    if (searchVisible()) closeSearch();
-    else searchOpen.set(true);
+  const toggleSearch = (): void => {
+    if (searchVisible()) {
+      closeSearch();
+    } else {
+      searchOpen.set(true);
+    }
   };
-  const currentStatus = () =>
+  const currentStatus = (): WorkspaceStatusView | undefined =>
     props.state.activeStatus() ?? props.state.status();
-  const hasEntries = () =>
+  const hasEntries = (): boolean =>
     props.state
       .sections()
       .some((s) => s.answer?.comparison || s.working.length || !s.answer);
-  const showSearch = () => !props.state.gitless() && hasEntries();
-  const hasBranchActions = () =>
+  const showSearch = (): boolean => !props.state.gitless() && hasEntries();
+  const hasBranchActions = (): boolean =>
     (!props.state.plain() && props.state.pullRequest() !== null) ||
     showSearch();
   // Keep the full section for branch actions, including the dirty-worktree check.
@@ -788,13 +821,13 @@ export function ChangesPane(props: {
   const groups = computed(() =>
     matches().flatMap((m) => [m.working, m.committed]),
   );
-  const truncated = () =>
+  const truncated = (): boolean =>
     matches().some(
       ({ section }) =>
-        section.answer?.truncated ||
+        (section.answer?.truncated ?? false) ||
         section.answer?.comparison?.committed?.truncated,
     );
-  const hasChanges = () =>
+  const hasChanges = (): boolean =>
     matches().some(
       ({ section }) => section.working.length || section.committed.length,
     );
@@ -806,7 +839,7 @@ export function ChangesPane(props: {
   const options = computed(() =>
     categoryOptions(groups(), filter().category, truncated()),
   );
-  const noMatches = () =>
+  const noMatches = (): boolean =>
     isFilteringChanges(filter()) &&
     !groups().some((group) => group[filter().category].length > 0);
   return (
@@ -831,7 +864,9 @@ export function ChangesPane(props: {
           />
           <View
             tooltip={
-              currentStatus()?.path ? hint(currentStatus()!.path, c) : undefined
+              (currentStatus()?.path ?? "") !== ""
+                ? hint(currentStatus()!.path, c)
+                : undefined
             }
             style={{ flex: 1, minWidth: 0 }}
           >
@@ -911,9 +946,9 @@ export function ChangesPane(props: {
                   <ChangeCategories
                     options={options()}
                     value={filter().category}
-                    onChange={(category) =>
-                      selection.update((prev) => ({ ...prev, category }))
-                    }
+                    onChange={(category) => {
+                      selection.update((prev) => ({ ...prev, category }));
+                    }}
                   />
                 </If>
               </View>
@@ -980,7 +1015,7 @@ function ChangesSearchBar(props: {
   value: string;
   onChange: (value: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   createDismissable({ onDismiss: props.onClose });
   return (
     <View

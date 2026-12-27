@@ -41,14 +41,18 @@ host.call = (async (
   args: { path: string; text?: string },
 ) => {
   if (action === "status") {
-    if (failStatus) throw new Error("offline");
+    if (failStatus) {
+      throw new Error("offline");
+    }
     return { path: "/repo", isGit: true, changes: [] };
   }
   if (action === "send") {
     sent.update((n) => n + 1);
     return {};
   }
-  if (action === "diff") onDiff?.();
+  if (action === "diff") {
+    onDiff?.();
+  }
   if (action === "file") {
     if (args.path === "note.md") {
       return {
@@ -106,7 +110,9 @@ function Drafts() {
     state.setAnnotationFeedback("feedback");
     await select(2);
     state.setAnnotationPreview("custom");
-    for (let index = 3; index <= 27; index++) await select(index);
+    for (let index = 3; index <= 27; index++) {
+      await select(index);
+    }
     await state.showDiff("1", null);
     const feedback = state.annotation()?.feedback;
     await state.showDiff("2", null);
@@ -148,15 +154,24 @@ function Drafts() {
       <Text>{() => (state.annotation() ? "selected" : "none")}</Text>
       <Text>{() => `sent:${sent()}`}</Text>
       {action("Select", () => void select(1))}
-      {action("Feedback", () => state.setAnnotationFeedback("feedback"))}
-      {action("Clear", () => state.setAnnotationFeedback(" "))}
-      {action("Preview", () => state.setAnnotationPreview("custom"))}
+      {action("Feedback", () => {
+        state.setAnnotationFeedback("feedback");
+      })}
+      {action("Clear", () => {
+        state.setAnnotationFeedback(" ");
+      })}
+      {action("Preview", () => {
+        state.setAnnotationPreview("custom");
+      })}
       {action("Reset", state.resetAnnotationPreview)}
       {action("Cancel", state.cancelAnnotation)}
       {action("Fill", () => void fill())}
       {action(
         "File",
-        () => void state.edit("1").then(() => result.set("failed")),
+        () =>
+          void state.edit("1").then(() => {
+            result.set("failed");
+          }),
       )}
       {action("Race", () => void race())}
       {action("Send", () => void state.sendAnnotation())}

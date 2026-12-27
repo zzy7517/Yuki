@@ -1,11 +1,29 @@
-import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
-import { View, type ViewRef } from "nsh";
-import { Caption, colors, focusRing, Label, row } from "../../components";
+import type {
+  BoardTaskStatus,
+  BoardTaskView,
+  TaskWaitView,
+} from "@yuki/client-contracts";
+import { View, type ViewRef, type JSX } from "nsh";
+
 import { TaskGlyph, tones, progressColor } from "../../components/task-marks";
-import { icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
-import { Badge, Card, Disclosure, Icon } from "../../ui";
-import { StatusDot } from "../../components/status-dot";
+import {
+  Badge,
+  Card,
+  Disclosure,
+  Icon,
+  Caption,
+  colors,
+  focusRing,
+  Label,
+  row,
+  icon,
+  space,
+  weight,
+  StatusDot,
+} from "../../ui";
+
 import { useHost } from "../../services/host";
 import { dispatchLabel } from "./dispatch";
 import { runLine, runTone, runUnderWay } from "./facts";
@@ -20,7 +38,7 @@ export { statusName, taskNeedsAttention } from "../../services/task-facts";
 export function TaskRunLine(props: {
   task: BoardTaskView;
   variant: "small" | "caption";
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   return (
@@ -59,19 +77,20 @@ const statusHints = {
 } as const satisfies Record<BoardTaskStatus, Parameters<typeof uiText>[0]>;
 
 /** What moving a task to a status does, under its name in the status menu. */
-export function statusHint(status: BoardTaskStatus, waiting = 0) {
-  if (status === "cancelled" && waiting)
+export function statusHint(status: BoardTaskStatus, waiting = 0): string {
+  if (status === "cancelled" && waiting) {
     return uiText(
       waiting === 1
         ? "statusHintCancelledDependent"
         : "statusHintCancelledDependents",
       { count: waiting },
     );
+  }
   return uiText(statusHints[status]);
 }
 
-export function TaskStatus(props: { task: BoardTaskView }) {
-  const waiting = () =>
+export function TaskStatus(props: { task: BoardTaskView }): JSX.Element {
+  const waiting = (): boolean =>
     Boolean(props.task.waitingOn?.length && props.task.status === "todo");
   return (
     <Badge
@@ -93,7 +112,10 @@ export function TaskStatus(props: { task: BoardTaskView }) {
 }
 
 /** A parent's subtasks, oldest first, each as one coloured segment. */
-export function subtasksOf(tasks: BoardTaskView[], parent: BoardTaskView) {
+export function subtasksOf(
+  tasks: BoardTaskView[],
+  parent: BoardTaskView,
+): BoardTaskView[] {
   return tasks
     .filter(
       (task) => task.parentId === parent.id && task.status !== "cancelled",
@@ -105,7 +127,7 @@ export function SubtaskSegments(props: {
   subtasks: BoardTaskView[];
   width?: number;
   gap?: number;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ ...row, gap: props.gap ?? 1, flexShrink: 0 }}>
@@ -125,13 +147,13 @@ export function SubtaskSegments(props: {
 }
 
 /** The status pill of a task card in the transcript: glyph, then what it waits on. */
-function TaskCardStatus(props: { task: BoardTaskView }) {
-  const task = () => props.task;
-  const waitingOn = () =>
+function TaskCardStatus(props: { task: BoardTaskView }): JSX.Element {
+  const task = (): BoardTaskView => props.task;
+  const waitingOn = (): TaskWaitView[] =>
     task().status === "todo" ? (task().waitingOn ?? []) : [];
-  const waiting = () => waitingOn().length > 0;
-  const blocked = () => task().status === "blocked";
-  const label = () => {
+  const waiting = (): boolean => waitingOn().length > 0;
+  const blocked = (): boolean => task().status === "blocked";
+  const label = (): string => {
     const waits = waitingOn();
     if (waits.length > 0) {
       const first = waits[0]!;
@@ -142,9 +164,11 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
           })
         : uiText("taskWaitingForNumber", { number: first.number });
     }
-    if (blocked()) return uiText("taskBlockedNeedsDecision");
+    if (blocked()) {
+      return uiText("taskBlockedNeedsDecision");
+    }
     const total = task().subtasks?.total;
-    return total
+    return total !== undefined && Boolean(total)
       ? `${statusName(task().status)} · ${task().subtasks?.done ?? 0}/${total}`
       : statusName(task().status);
   };
@@ -166,8 +190,10 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
   );
 }
 
-function runText(task: BoardTaskView) {
-  if (task.status === "done") return uiText("taskRunDone");
+function runText(task: BoardTaskView): string {
+  if (task.status === "done") {
+    return uiText("taskRunDone");
+  }
   return task.runStatus
     ? runStateText(task.runStatus, "log")
     : statusName(task.status);
@@ -213,12 +239,12 @@ export function TaskSummary(props: {
   onToggle: () => void;
   controlRef?: (node: ViewRef) => void;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const subtasks = () => props.subtasks ?? [];
-  const plan = () => planNowThen(subtasks());
-  const kind = () => uiText("taskKind");
-  const openTask = () =>
+  const subtasks = (): BoardTaskView[] => props.subtasks ?? [];
+  const plan = (): string => planNowThen(subtasks());
+  const kind = (): string => uiText("taskKind");
+  const openTask = (): string =>
     uiText("taskCardOpenTask", { number: props.task.number });
   return (
     <Card style={{ alignSelf: "stretch" }}>
@@ -238,7 +264,9 @@ export function TaskSummary(props: {
           <View
             role="link"
             accessibilityLabel={openTask()}
-            onPress={() => props.onPress()}
+            onPress={() => {
+              props.onPress();
+            }}
             focusVisibleStyle={focusRing(c())}
             style={{
               ...row,
@@ -275,7 +303,9 @@ export function TaskSummary(props: {
         </If>
         <Disclosure.Content>
           <View
-            onPress={() => props.onPress()}
+            onPress={() => {
+              props.onPress();
+            }}
             focusable={false}
             hoverStyle={{ backgroundColor: c().selected }}
             style={{
@@ -301,7 +331,7 @@ export function TaskSummary(props: {
                   </Label>
                   <UsageLine
                     task={props.task}
-                    model={!props.phone}
+                    model={props.phone !== true}
                     rate
                     tone="mutedInk"
                   />

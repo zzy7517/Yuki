@@ -1,17 +1,20 @@
-import { View } from "nsh";
 import {
   colors,
   Icon,
   Label,
-  Revealed,
   row,
-  SkeletonBar,
-  SkeletonReveal,
-} from "../../components";
-import { CheckControl } from "../../ui/selection-controls";
+  CheckControl,
+  icon,
+  opacity,
+  space,
+  weight,
+} from "../../ui";
+import { View, type JSX } from "nsh";
+import { Revealed, SkeletonBar, SkeletonReveal } from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
 import { settled } from "../../ui/pending";
-import { icon, opacity, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -41,7 +44,7 @@ const skeletonRows = {
 
 /** Loading · persona rows: a checkbox square, a name bar, a description bar
  * and a short trailing bar, two rows as on the web. */
-function PersonaSkeleton(props: { phone: boolean }) {
+function PersonaSkeleton(props: { phone: boolean }): JSX.Element {
   const c = colors();
   return (
     <Revealed>
@@ -113,7 +116,7 @@ export function PersonaStep(props: {
   selected: (id: string) => boolean;
   onToggle: (id: string) => void;
   onRetry?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const ready = settled(() => !props.loading);
   const host = useHost();
@@ -162,12 +165,13 @@ export function PersonaStep(props: {
         <If when={ready()}>
           <Each of={props.cards} key={(card) => card.id}>
             {(card, index) => {
-              const installed = () => props.installed(card().id);
-              const checked = () => installed() || props.selected(card().id);
+              const installed = (): boolean => props.installed(card().id);
+              const checked = (): boolean =>
+                installed() || props.selected(card().id);
               // Installed rows, and every row on its way in, show the settled grey box.
-              const settledRow = () =>
+              const settledRow = (): boolean =>
                 installed() || (props.working && checked());
-              const active = () =>
+              const active = (): boolean =>
                 props.activeCard === card().id && !installed();
               return (
                 <SkeletonReveal index={index()}>
@@ -175,7 +179,9 @@ export function PersonaStep(props: {
                     label={card().name}
                     checked={checked()}
                     disabled={installed() || props.working}
-                    onChange={() => props.onToggle(card().id)}
+                    onChange={() => {
+                      props.onToggle(card().id);
+                    }}
                     size={icon.md}
                     markSize={icon.sm}
                     indicatorStyle={{

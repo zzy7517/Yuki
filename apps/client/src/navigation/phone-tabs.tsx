@@ -1,17 +1,29 @@
 import type { InboxItemView } from "@yuki/client-contracts";
 import type { Navigation } from "./routes";
-import { Image, View } from "nsh";
-import { colors, Label, row, sizes } from "../components";
+import { Image, View, type JSX } from "nsh";
+
 import { pickerTarget } from "../ui/element-picker";
-import { chosenFade, hoverFade } from "../components/motion";
+
 import { phoneTabPaths } from "../ui/icons";
-import { border, icon, space, weight } from "../components/tokens";
+
 import { useText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal } from "../services/unread";
-import { UnreadPill } from "../ui";
+import {
+  UnreadPill,
+  colors,
+  Label,
+  row,
+  sizes,
+  chosenFade,
+  hoverFade,
+  border,
+  icon,
+  space,
+  weight,
+} from "../ui";
 
 export const phoneTabs = [
   ["chat", "chat"],
@@ -28,15 +40,16 @@ export function PhoneTabItem(props: {
   selected: boolean;
   count: number;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const text = useText();
   const picker = pickerTarget(
     "PhoneTabItem",
     "apps/client/src/navigation/phone-tabs.tsx",
   );
-  const page = () => props.tab[0];
-  const glyph = () => {
+  const page = (): "more" | "chat" | "projects" | "tasks" | "pending" =>
+    props.tab[0];
+  const glyph = (): string => {
     const paths = phoneTabPaths[page()][props.selected ? "selected" : "idle"];
     const color = props.selected ? c().ink : c().muted;
     const markup = paths
@@ -55,7 +68,9 @@ export function PhoneTabItem(props: {
       role="button"
       accessibilityLabel={text(props.tab[1])}
       accessibilityState={{ selected: props.selected }}
-      onPress={() => props.onPress()}
+      onPress={() => {
+        props.onPress();
+      }}
       style={{
         flex: 1,
         height: sizes.phoneNav - border.hair,
@@ -96,7 +111,7 @@ export function PhoneTabItem(props: {
   );
 }
 
-export function PhoneNavigation(props: Navigation) {
+export function PhoneNavigation(props: Navigation): JSX.Element {
   const c = colors();
   const host = useHost();
   // A phone's tabs are those the host has something to show in: the chats and More always.
@@ -110,8 +125,8 @@ export function PhoneNavigation(props: Navigation) {
         (page === "tasks" && features.tasks()) ||
         (page === "pending" && features.pending()),
     );
-  const chats = () => chatUnreadTotal(host.conversations());
-  const waiting = () =>
+  const chats = (): number => chatUnreadTotal(host.conversations());
+  const waiting = (): number =>
     inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
   return (
     <View
@@ -143,7 +158,9 @@ export function PhoneNavigation(props: Navigation) {
                   ? chats()
                   : 0
             }
-            onPress={() => props.onNavigate(tab()[0])}
+            onPress={() => {
+              props.onNavigate(tab()[0]);
+            }}
           />
         )}
       </Each>

@@ -1,18 +1,23 @@
+import type { EditorHandle } from "../../components/editor/plugin";
 import type {
   ConversationResults,
   MemberView,
   MessageView,
 } from "@yuki/client-contracts";
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
+import {
+  type DocNode,
+  DOC_NODES,
+  isBlankDoc,
+} from "@yuki/client-contracts/composer-doc";
+
 import type { PasteRange } from "@yuki/client-contracts/composer-draft";
 import { computed, effect, lifecycle, signal, untracked } from "nsh";
-import type { EditorHandle } from "../../components/editor/editor";
+
 import { chatText, type serialize } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { invokePluginSlash, matchPluginSlash } from "../../plugins";
-import { useArtifactsList } from "../../services/artifacts";
+import type { useArtifactsList } from "../../services/artifacts";
 import { isPendingMainChat } from "../../services/conversation-kind";
 import type { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -79,19 +84,27 @@ export function createHeldQueueController(options: {
   const busyMap = signal<ReadonlyMap<string, HeldBusyKind>>(new Map());
   const notice = signal("");
   effect(() => {
-    if (!notice()) return;
-    const timer = setTimeout(() => notice.set(""), 6000);
-    return () => clearTimeout(timer);
+    if (!notice()) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      notice.set("");
+    }, 6000);
+    return (): void => {
+      clearTimeout(timer);
+    };
   });
 
-  const supportsInPlaceEdit = () =>
+  const supportsInPlaceEdit = (): boolean =>
     Boolean(options.onStartEdit) && supportsInPlaceQueuedEdit(options.host);
 
   async function take(
     message: MessageView,
     kind: "pull" | "drop",
   ): Promise<boolean> {
-    if (busyMap().has(message.id)) return false;
+    if (busyMap().has(message.id)) {
+      return false;
+    }
     busyMap.update((current) => {
       const next = new Map(current);
       next.set(message.id, kind);
@@ -111,8 +124,11 @@ export function createHeldQueueController(options: {
         options.onSettled();
         return false;
       }
-      if (kind === "pull") options.onPullBack(message.text);
-      else options.onSettled();
+      if (kind === "pull") {
+        options.onPullBack(message.text);
+      } else {
+        options.onSettled();
+      }
       return true;
     } catch (error) {
       notice.set(
@@ -124,7 +140,9 @@ export function createHeldQueueController(options: {
       return false;
     } finally {
       busyMap.update((current) => {
-        if (!current.has(message.id)) return current;
+        if (!current.has(message.id)) {
+          return current;
+        }
         const next = new Map(current);
         next.delete(message.id);
         return next;
@@ -136,7 +154,9 @@ export function createHeldQueueController(options: {
     if (!supportsInPlaceEdit() || !options.onStartEdit) {
       return take(message, "pull");
     }
-    if (busyMap().has(message.id)) return false;
+    if (busyMap().has(message.id)) {
+      return false;
+    }
     busyMap.update((current) => {
       const next = new Map(current);
       next.set(message.id, "edit");
@@ -147,7 +167,9 @@ export function createHeldQueueController(options: {
       return await options.onStartEdit(message);
     } finally {
       busyMap.update((current) => {
-        if (!current.has(message.id)) return current;
+        if (!current.has(message.id)) {
+          return current;
+        }
         const next = new Map(current);
         next.delete(message.id);
         return next;
@@ -155,16 +177,18 @@ export function createHeldQueueController(options: {
     }
   }
 
-  const latestFailedQueued = () => {
+  const latestFailedQueued = (): Delivery | undefined => {
     const entries = options.queuing?.() ?? [];
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i]!;
-      if (entry.failure) return entry;
+      if (entry.failure !== undefined && entry.failure !== "") {
+        return entry;
+      }
     }
     return undefined;
   };
 
-  const canPullLatest = () => {
+  const canPullLatest = (): boolean => {
     const held = options.held();
     if (held.length > 0) {
       const latest = held[held.length - 1]!;
@@ -191,12 +215,16 @@ export function createHeldQueueController(options: {
     busyKind: (id) => busyMap().get(id),
     isBusy: () => busyMap().size > 0,
     notice,
-    setNotice: (text) => notice.set(text),
+    setNotice: (text) => {
+      notice.set(text);
+    },
     editingId: () => options.editingId?.(),
     supportsInPlaceEdit,
     take,
     startEdit,
-    focusEditor: () => options.onSettled(),
+    focusEditor: () => {
+      options.onSettled();
+    },
     canPullLatest,
     pullLatest,
   };
@@ -238,16 +266,18 @@ export function createComposerOutboxController(options: {
   onResetContext?: () => (() => Promise<boolean>) | undefined;
 }) {
   const { host, store, origin, conversationId } = options;
-  const outgoing = () => store.outgoing();
-  const editingQueued = signal<QueuedEditSession | undefined>(undefined);
+  const outgoing = (): Outgoing[] => store.outgoing();
+  const editingQueued = signal<QueuedEditSession | undefined>();
   const savingQueuedEdit = signal(false);
 
   function cloneDoc(doc: DocNode | null | undefined): DocNode | null {
-    if (!doc || isBlankDoc(doc)) return null;
+    if (!doc || isBlankDoc(doc)) {
+      return null;
+    }
     return JSON.parse(JSON.stringify(doc)) as DocNode;
   }
 
-  function restoreStashedDoc(stashed: DocNode | null) {
+  function restoreStashedDoc(stashed: DocNode | null): void {
     if (stashed && !isBlankDoc(stashed)) {
       options.setDocProgrammatically(stashed);
     } else {
@@ -256,7 +286,7 @@ export function createComposerOutboxController(options: {
     options.flushDraft(true);
   }
 
-  function keepAsOrdinaryDraftAfterSend() {
+  function keepAsOrdinaryDraftAfterSend(): void {
     editingQueued.set(undefined);
     options.flushDraft(true);
     heldQueue.setNotice(uiText("queueEditSentKeptDraft"));
@@ -320,9 +350,11 @@ export function createComposerOutboxController(options: {
     }
   }
 
-  function cancelQueuedEdit(opts?: { unlock?: boolean }) {
+  function cancelQueuedEdit(opts?: { unlock?: boolean }): void {
     const session = untracked(editingQueued);
-    if (!session) return;
+    if (!session) {
+      return;
+    }
     editingQueued.set(undefined);
     restoreStashedDoc(session.stashedDoc);
     if (opts?.unlock !== false && host.can("conversations.editQueuedUnlock")) {
@@ -338,7 +370,9 @@ export function createComposerOutboxController(options: {
 
   async function saveQueuedEdit(): Promise<boolean> {
     const session = untracked(editingQueued);
-    if (!session || savingQueuedEdit()) return false;
+    if (!session || savingQueuedEdit()) {
+      return false;
+    }
     const sent = options.out.read();
     const row = options.held().find((m) => m.id === session.messageId);
     const hasAttachments =
@@ -348,7 +382,9 @@ export function createComposerOutboxController(options: {
       blocks: sent.blocks,
       hasAttachments,
     });
-    if (decision === "empty") return false;
+    if (decision === "empty") {
+      return false;
+    }
     if (decision === "unchanged") {
       cancelQueuedEdit({ unlock: true });
       return true;
@@ -391,9 +427,13 @@ export function createComposerOutboxController(options: {
   effect(() => {
     const session = editingQueued();
     const held = options.held();
-    if (!session || savingQueuedEdit()) return;
+    if (!session || savingQueuedEdit()) {
+      return;
+    }
     if (!held.some((item) => item.id === session.messageId)) {
-      untracked(() => keepAsOrdinaryDraftAfterSend());
+      untracked(() => {
+        keepAsOrdinaryDraftAfterSend();
+      });
     }
   });
 
@@ -405,11 +445,14 @@ export function createComposerOutboxController(options: {
       active: options.active ? options.active() : true,
       lifecycleState: lifecycle(),
     });
-    if (!session || !shouldRenew || !host.can("conversations.editQueuedLock"))
+    if (!session || !shouldRenew || !host.can("conversations.editQueuedLock")) {
       return;
+    }
     const messageId = session.messageId;
-    const renew = () => {
-      if (untracked(editingQueued)?.messageId !== messageId) return;
+    const renew = (): void => {
+      if (untracked(editingQueued)?.messageId !== messageId) {
+        return;
+      }
       void host
         .call<ConversationResults["editQueuedLock"]>(
           "conversations",
@@ -428,7 +471,9 @@ export function createComposerOutboxController(options: {
         .catch(() => {});
     };
     const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
-    return () => clearInterval(timer);
+    return (): void => {
+      clearInterval(timer);
+    };
   });
 
   const flush = (): void =>
@@ -442,20 +487,23 @@ export function createComposerOutboxController(options: {
     }).filter((entry) => entry.waitsFor.length),
   );
 
-  function prepend(value: string) {
+  function prepend(value: string): void {
     const editor = options.editor();
     const nodes = blocksOf(
       chatText.read({ text: value, mentions: options.mentionRefs() }),
     );
     options.runProgrammaticEdit(() => {
-      if (isBlankDoc(editor.doc())) editor.insert(nodes);
-      else editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+      if (isBlankDoc(editor.doc())) {
+        editor.insert(nodes);
+      } else {
+        editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+      }
     });
     editor.focus();
   }
 
   /** A failed or recalled send back in the box to edit, above what is there. */
-  function restore(message: Outgoing) {
+  function restore(message: Outgoing): void {
     const editor = options.editor();
     store.remember(message.attachments);
     const nodes = blocksOf(
@@ -465,7 +513,7 @@ export function createComposerOutboxController(options: {
         mentions: options.mentionRefs(),
       }),
     );
-    if (message.attachments.length)
+    if (message.attachments.length) {
       nodes.push({
         type: DOC_NODES.paragraph,
         content: message.attachments.map((file) => ({
@@ -478,14 +526,19 @@ export function createComposerOutboxController(options: {
           },
         })),
       });
+    }
     void store.edit({ outgoing: removeOutgoing(outgoing(), message.id) });
-    if (isBlankDoc(editor.doc()))
+    if (isBlankDoc(editor.doc())) {
       options.setDocProgrammatically({ type: DOC_NODES.doc, content: nodes });
-    else options.runProgrammaticEdit(() => editor.insert(nodes, 0));
+    } else {
+      options.runProgrammaticEdit(() => {
+        editor.insert(nodes, 0);
+      });
+    }
     editor.focus();
   }
 
-  async function runSlashReset() {
+  async function runSlashReset(): Promise<void> {
     const editor = options.editor();
     const onResetContext = options.onResetContext?.();
     if (onResetContext) {
@@ -517,13 +570,17 @@ export function createComposerOutboxController(options: {
     }
   }
 
-  function send() {
-    if (store.rewinding()) return;
+  function send(): void {
+    if (store.rewinding()) {
+      return;
+    }
     if (untracked(editingQueued)) {
       void saveQueuedEdit();
       return;
     }
-    if (!options.sendable()) return;
+    if (!options.sendable()) {
+      return;
+    }
     const editor = options.editor();
     options.flushDraft();
     const targetAtSend = options.target();
@@ -545,11 +602,13 @@ export function createComposerOutboxController(options: {
       const projectId = options.projectId();
       void invokePluginSlash(host, matchedPluginSlash.command, {
         conversationId,
-        ...(projectId ? { projectId } : {}),
+        ...(projectId !== undefined && projectId !== "" ? { projectId } : {}),
       });
       return;
     }
-    if (slash && options.controlGoal(slash)) return;
+    if (slash && options.controlGoal(slash)) {
+      return;
+    }
     if (slash === "/clear" || slash === "/new") {
       if (isPendingMainChat(conversationId)) {
         options.clearEditorProgrammatically();
@@ -618,7 +677,7 @@ export function createComposerOutboxController(options: {
    * A tail message whose reply was stopped before producing any output: retract it back into an
    * empty composer, or leave it in the timeline without overwriting an existing draft.
    */
-  async function handleRetracted(message: Outgoing) {
+  async function handleRetracted(message: Outgoing): Promise<void> {
     const editor = options.editor();
     const boxEmpty =
       isBlankDoc(editor.doc()) &&
@@ -649,7 +708,9 @@ export function createComposerOutboxController(options: {
             messageId: message.id,
           },
         );
-        if (answer && answer.retracted === false) return;
+        if (answer && answer.retracted === false) {
+          return;
+        }
       } catch {
         return;
       }
@@ -666,7 +727,9 @@ export function createComposerOutboxController(options: {
     onStartEdit: startEditQueued,
     onPullBack: prepend,
     onRestoreFailed: restore,
-    onSettled: () => options.editor().focus(),
+    onSettled: () => {
+      options.editor().focus();
+    },
   });
 
   store.guardRewind(
@@ -686,8 +749,11 @@ export function createComposerOutboxController(options: {
     restore,
     send,
     handleRetracted,
-    retry: (id: string) =>
-      retryOutgoing(store, host, origin, conversationId, id),
-    discard: (id: string) => discardOutgoing(store, host, conversationId, id),
+    retry: (id: string) => {
+      retryOutgoing(store, host, origin, conversationId, id);
+    },
+    discard: (id: string) => {
+      discardOutgoing(store, host, conversationId, id);
+    },
   };
 }

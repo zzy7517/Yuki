@@ -16,6 +16,7 @@
  * - Preserves full click-to-filter linkage, `FilterBar`, `UsageRanking`, unpriced banner,
  *   `UsagePriceDialog`, pricing refresh, custom price list, and `MagpieSetting`.
  */
+import type { UnpricedModelRow } from "../../usage/model";
 import type {
   AgentUsage,
   CustomModelPrice,
@@ -25,15 +26,7 @@ import type {
   UsagePricingStatus,
 } from "@yuki/client-contracts";
 import { computed, effect, type JSX, signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  grow,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
-import { border, control, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import {
@@ -42,8 +35,19 @@ import {
   Empty,
   FilterBar,
   Segmented,
+  Button,
+  colors,
+  grow,
+  Label,
+  row,
+  SmoothScroll,
+  border,
+  control,
+  space,
+  weight,
+  ToggleSwitch,
 } from "../../ui";
-import { ToggleSwitch } from "../../ui/selection-controls";
+
 import {
   buildUsageDashboard,
   buildUsageDayDetail,
@@ -71,12 +75,12 @@ function isHeatmapRange(range: UsageRangeKey): boolean {
 
 export function UsageSettings(
   props: { phone?: boolean; machineId?: string; hostTabs?: JSX.Element } = {},
-) {
+): JSX.Element {
   const host = useHost();
   const c = colors();
   const room = signal(0);
-  const compact = () => room() > 0 && room() < compactChartBreakpoint;
-  const phone = () => props.phone === true;
+  const compact = (): boolean => room() > 0 && room() < compactChartBreakpoint;
+  const phone = (): boolean => props.phone === true;
 
   const range = signal<UsageRangeKey>("7d");
   const metric = signal<UsageMetricKey>("tokens");
@@ -86,14 +90,16 @@ export function UsageSettings(
   const caretRatio = signal(0.5);
   const filter = signal<UsageFilter>({});
   const refreshing = signal(false);
-  const statusNote = signal<string | undefined>(undefined);
+  const statusNote = signal<string | undefined>();
   const priceDraft = signal<CustomPriceDraft | null>(null);
 
   holdHostWhile(() => !!priceDraft());
   follow(() => "usage");
   let previous = props.machineId;
   effect(() => {
-    if (previous === props.machineId) return;
+    if (previous === props.machineId) {
+      return;
+    }
     previous = props.machineId;
     inspectedDay.set(null);
     selectedCellKey.set(null);
@@ -101,20 +107,23 @@ export function UsageSettings(
   });
 
   const hourly = useMachineUsage(() => props.machineId);
-  const since = () => host.section<number | null>("usage", "since");
-  const customPrices = () =>
+  const since = (): number | null | undefined =>
+    host.section<number | null>("usage", "since");
+  const customPrices = (): CustomModelPrice[] =>
     host.section<CustomModelPrice[]>("usage", "customPrices") ?? [];
-  const legacyAgents = () =>
+  const legacyAgents = (): AgentUsage[] =>
     host.section<AgentUsage[]>("usage", "agents") ?? [];
-  const legacyDays = () => host.section<DayUsage[]>("usage", "days") ?? [];
-  const legacyProviders = () =>
+  const legacyDays = (): DayUsage[] =>
+    host.section<DayUsage[]>("usage", "days") ?? [];
+  const legacyProviders = (): ProviderUsage[] =>
     host.section<ProviderUsage[]>("usage", "providers") ?? [];
-  const legacyModels = () =>
+  const legacyModels = (): ModelUsage[] =>
     host.section<ModelUsage[]>("usage", "models") ?? [];
-  const pricing = () => host.section<UsagePricingStatus>("usage", "pricing");
+  const pricing = (): UsagePricingStatus | undefined =>
+    host.section<UsagePricingStatus>("usage", "pricing");
 
   const legacyFallback = () =>
-    props.machineId
+    props.machineId !== undefined && props.machineId !== ""
       ? undefined
       : {
           days: legacyDays(),
@@ -132,14 +141,19 @@ export function UsageSettings(
       includeCacheReads: includeCacheReads(),
       selectedDay: null,
       filter: filter(),
-      since: props.machineId ? undefined : since(),
+      since:
+        props.machineId !== undefined && props.machineId !== ""
+          ? undefined
+          : since(),
       now: Date.now(),
     }),
   );
 
   const dayDetail = computed(() => {
     const day = inspectedDay();
-    if (day === null) return null;
+    if (day === null) {
+      return null;
+    }
     return buildUsageDayDetail({
       hourly: hourly(),
       legacy: legacyFallback(),
@@ -150,17 +164,31 @@ export function UsageSettings(
     });
   });
 
-  const emptyMessage = () => {
+  const emptyMessage = (): string => {
     const state = host.state();
-    if (state.status !== "open") return uiText("problemOffline");
-    if (state.missing.usage) return uiText("usageUnavailable");
-    if (!state.targets.usage) return uiText("usageLoading");
-    if (props.machineId && !hourly()) return uiText("usageNoMachineData");
-    return uiText(props.machineId ? "usageNoMachineRecords" : "usageEmptyAll");
+    if (state.status !== "open") {
+      return uiText("problemOffline");
+    }
+    if (state.missing.usage) {
+      return uiText("usageUnavailable");
+    }
+    if (!state.targets.usage) {
+      return uiText("usageLoading");
+    }
+    if (props.machineId !== undefined && props.machineId !== "" && !hourly()) {
+      return uiText("usageNoMachineData");
+    }
+    return uiText(
+      props.machineId !== undefined && props.machineId !== ""
+        ? "usageNoMachineRecords"
+        : "usageEmptyAll",
+    );
   };
 
   const agentName = (agentId: string | null): string => {
-    if (agentId === null) return uiText("usageNoAgent");
+    if (agentId === null) {
+      return uiText("usageNoAgent");
+    }
     return host.agentDisplay(agentId)?.name ?? uiText("taskDeletedAgent");
   };
 
@@ -201,15 +229,17 @@ export function UsageSettings(
     );
   };
 
-  const onRefreshPricing = async () => {
-    if (refreshing()) return;
+  const onRefreshPricing = async (): Promise<void> => {
+    if (refreshing()) {
+      return;
+    }
     refreshing.set(true);
     statusNote.set(undefined);
     try {
       const res = (await host.call("usage", "refreshPricing", {})) as
         | { ok?: boolean; models?: number }
         | undefined;
-      if (res?.ok) {
+      if (res?.ok === true) {
         statusNote.set(
           uiText("usagePricingUpdated", { count: String(res.models ?? 0) }),
         );
@@ -223,7 +253,7 @@ export function UsageSettings(
     }
   };
 
-  const onRangeChange = (next: UsageRangeKey) => {
+  const onRangeChange = (next: UsageRangeKey): void => {
     const prev = range();
     range.set(next);
     // Switching 14d <-> 30d shares the same 65-day calendar grid, so keep the open day drawer.
@@ -234,7 +264,11 @@ export function UsageSettings(
     }
   };
 
-  const onSelectHourCell = (day: string, cellKey: string, ratio: number) => {
+  const onSelectHourCell = (
+    day: string,
+    cellKey: string,
+    ratio: number,
+  ): void => {
     if (selectedCellKey() === cellKey) {
       inspectedDay.set(null);
       selectedCellKey.set(null);
@@ -245,7 +279,7 @@ export function UsageSettings(
     caretRatio.set(ratio);
   };
 
-  const onSelectCalendarDay = (day: string, ratio: number) => {
+  const onSelectCalendarDay = (day: string, ratio: number): void => {
     if (inspectedDay() === day) {
       inspectedDay.set(null);
       selectedCellKey.set(null);
@@ -256,19 +290,19 @@ export function UsageSettings(
     caretRatio.set(ratio);
   };
 
-  const closeDayDetail = () => {
+  const closeDayDetail = (): void => {
     inspectedDay.set(null);
     selectedCellKey.set(null);
   };
 
-  const toggleAgentFilter = (agentId: string | null) => {
+  const toggleAgentFilter = (agentId: string | null): void => {
     filter.update((prev) => ({
       ...prev,
       agentId: prev.agentId === agentId ? undefined : agentId,
     }));
   };
 
-  const toggleModelFilter = (provider: string, model: string) => {
+  const toggleModelFilter = (provider: string, model: string): void => {
     const key = modelFilterKey(provider, model);
     filter.update((prev) => ({
       ...prev,
@@ -276,7 +310,7 @@ export function UsageSettings(
     }));
   };
 
-  const toggleProviderFilter = (provider: string) => {
+  const toggleProviderFilter = (provider: string): void => {
     filter.update((prev) => ({
       ...prev,
       provider: prev.provider === provider ? undefined : provider,
@@ -285,46 +319,58 @@ export function UsageSettings(
 
   const activeModelLabel = (): string => {
     const key = filter().modelKey;
-    if (key === undefined) return "";
+    if (key === undefined) {
+      return "";
+    }
     const idx = key.indexOf("\u0000");
     return idx >= 0 ? key.slice(idx + 1) : key;
   };
 
-  const activeFilters = () => {
+  const activeFilters = (): ActiveFilter[] => {
     const items: ActiveFilter[] = [];
     const { agentId, modelKey, provider } = filter();
-    if (agentId !== undefined)
+    if (agentId !== undefined) {
       items.push({
         id: "agent",
         label: uiText("usageFilterAgent", { name: agentName(agentId) }),
-        remove: () =>
-          filter.update((prev) => ({ ...prev, agentId: undefined })),
+        remove: () => {
+          filter.update((prev) => ({ ...prev, agentId: undefined }));
+        },
       });
-    if (modelKey !== undefined)
+    }
+    if (modelKey !== undefined) {
       items.push({
         id: "model",
         label: uiText("usageFilterModel", { name: activeModelLabel() }),
-        remove: () =>
-          filter.update((prev) => ({ ...prev, modelKey: undefined })),
+        remove: () => {
+          filter.update((prev) => ({ ...prev, modelKey: undefined }));
+        },
       });
-    if (provider !== undefined)
+    }
+    if (provider !== undefined) {
       items.push({
         id: "provider",
         label: uiText("usageFilterProvider", { name: provider }),
-        remove: () =>
-          filter.update((prev) => ({ ...prev, provider: undefined })),
+        remove: () => {
+          filter.update((prev) => ({ ...prev, provider: undefined }));
+        },
       });
+    }
     return items;
   };
 
-  const clearAllFilters = () => {
+  const clearAllFilters = (): void => {
     filter.set({});
   };
 
   const catalogCaption = (): string => {
-    if (statusNote() !== undefined) return statusNote()!;
+    if (statusNote() !== undefined) {
+      return statusNote()!;
+    }
     const p = pricing();
-    if (!p) return "";
+    if (!p) {
+      return "";
+    }
     const custom = p.customCount ?? customPrices().length;
     if (custom > 0) {
       return uiText("usagePricingCatalogWithCustom", {
@@ -343,7 +389,7 @@ export function UsageSettings(
       { value: "30d" as const, label: uiText("usageRange30dShort") },
     ] as const;
 
-  const windowCaption = () => {
+  const windowCaption = (): string => {
     const labelKey =
       range() === "today"
         ? "usageWindowToday"
@@ -358,7 +404,7 @@ export function UsageSettings(
     return span ? `${uiText(labelKey)} · ${span}` : uiText(labelKey);
   };
 
-  const unpricedBannerRows = () =>
+  const unpricedBannerRows = (): readonly UnpricedModelRow[] =>
     dashboard().unpricedModels.length > 0
       ? dashboard().unpricedModels
       : dashboard().allUnpricedModels;
@@ -367,7 +413,9 @@ export function UsageSettings(
     <>
       <SmoothScroll style={grow}>
         <View
-          onLayout={({ bounds }) => room.set(bounds.size.width)}
+          onLayout={({ bounds }) => {
+            room.set(bounds.size.width);
+          }}
           style={{
             width: "100%",
             maxWidth: dashboardWidth,
@@ -510,7 +558,9 @@ export function UsageSettings(
                         : agentName(s.agentId ?? null)
                     }
                     onSelectSeries={(s) => {
-                      if (!s.isOther) toggleAgentFilter(s.agentId ?? null);
+                      if (!s.isOther) {
+                        toggleAgentFilter(s.agentId ?? null);
+                      }
                     }}
                   />
                 </>
@@ -535,13 +585,13 @@ export function UsageSettings(
                       ? uiText("usageEditPrice")
                       : uiText("usageSetPrice")
                   }
-                  onPrice={(m) =>
+                  onPrice={(m) => {
                     priceDraft.set({
                       provider: m.provider,
                       model: m.model,
                       existing: findCustomPrice(m.provider, m.model),
-                    })
-                  }
+                    });
+                  }}
                 />
               </View>
             </>
@@ -583,7 +633,7 @@ export function UsageSettings(
                         label={uiText("usageSetPrice")}
                         tone="plain"
                         size={control.sm}
-                        onPress={() =>
+                        onPress={() => {
                           priceDraft.set({
                             provider: item().provider,
                             model: item().model,
@@ -591,8 +641,8 @@ export function UsageSettings(
                               item().provider,
                               item().model,
                             ),
-                          })
-                        }
+                          });
+                        }}
                       />
                     </View>
                   )}
@@ -639,7 +689,9 @@ export function UsageSettings(
                 label={uiText("usageAddCustomPrice")}
                 tone="ghost"
                 size={control.md}
-                onPress={() => priceDraft.set({ provider: "", model: "" })}
+                onPress={() => {
+                  priceDraft.set({ provider: "", model: "" });
+                }}
               />
               <Button
                 label={
@@ -691,13 +743,13 @@ export function UsageSettings(
                         label={uiText("usageEditPrice")}
                         tone="ghost"
                         size={control.sm}
-                        onPress={() =>
+                        onPress={() => {
                           priceDraft.set({
                             provider: cp().provider,
                             model: cp().model,
                             existing: cp(),
-                          })
-                        }
+                          });
+                        }}
                       />
                     </View>
                   )}
@@ -714,9 +766,15 @@ export function UsageSettings(
       <UsagePriceDialog
         draft={priceDraft()}
         phone={phone()}
-        onClose={() => priceDraft.set(null)}
-        onSaved={() => statusNote.set(uiText("usagePriceSaved"))}
-        onRemoved={() => statusNote.set(uiText("usagePriceRemoved"))}
+        onClose={() => {
+          priceDraft.set(null);
+        }}
+        onSaved={() => {
+          statusNote.set(uiText("usagePriceSaved"));
+        }}
+        onRemoved={() => {
+          statusNote.set(uiText("usagePriceRemoved"));
+        }}
       />
     </>
   );

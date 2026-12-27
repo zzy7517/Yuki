@@ -1,15 +1,18 @@
+import { textSmoothing } from "../src/ui";
 import { setColorScheme } from "nsh";
 import { expect, test } from "nsh/test";
 import { storedPalette } from "../src/app/appearance-preferences";
 import { sidebarStatusColor } from "../src/components/status-dot";
 import { onlyMode, paletteIds } from "../src/components/palettes";
-import { palette, textSmoothing } from "../src/components/theme";
+import { palette } from "../src/components/theme";
 
 const modes = ["light", "dark"] as const;
 
 test("Appearance offers one built-in palette and resolves legacy IDs on read", () => {
   expect([...paletteIds]).toEqual(["default"]);
-  for (const id of paletteIds) expect(storedPalette(id)).toBe(id);
+  for (const id of paletteIds) {
+    expect(storedPalette(id)).toBe(id);
+  }
   for (const retired of [
     "sand",
     "win98",
@@ -20,8 +23,9 @@ test("Appearance offers one built-in palette and resolves legacy IDs on read", (
     "vercel",
     "unknown",
     null,
-  ])
+  ]) {
     expect(storedPalette(retired)).toBe("default");
+  }
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
@@ -45,7 +49,7 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   expect(luminance(night.ink)).toBeLessThan(luminance(night.strongInk));
   expect(day.foreground).toBe(day.ink);
   expect(day.chrome).toBe(day.surface);
-  expect(night.chrome).toMatch(/^#[0-9a-f]{8}$/i);
+  expect(night.chrome).toMatch(/^#[0-9a-f]{8}$/iu);
   expect(luminance(night.canvas)).toBeLessThan(luminance(night.surface));
   for (const c of [day, night]) {
     for (const role of [
@@ -95,8 +99,9 @@ test("prose keeps system smoothing while dark controls stay antialiased", () => 
 test("sidebar activity icons keep their contrast and leave warnings and failures alone", () => {
   for (const mode of modes) {
     const c = palette(mode);
-    for (const tone of ["red", "warning", "faint"] as const)
+    for (const tone of ["red", "warning", "faint"] as const) {
       expect(sidebarStatusColor(c, tone)).toBe(c[tone]);
+    }
     for (const tone of ["blue", "green"] as const) {
       const quiet = sidebarStatusColor(c, tone);
       expect(quiet).not.toBe(c[tone]);
@@ -136,10 +141,11 @@ test("every palette reads, in both modes: its text, its four states and its bran
         least: number,
       ) => {
         const ratio = contrast(ink, ground);
-        if (ratio < least)
+        if (ratio < least) {
           failing.push(
             `${id} ${mode}: ${what} is ${ratio.toFixed(2)}:1 (${ink} on ${ground}), under ${least}`,
           );
+        }
       };
       reads("the text in an input", c.ink, c.input, 7);
       reads("the text on the page", c.ink, c.canvas, 7);
@@ -149,8 +155,9 @@ test("every palette reads, in both modes: its text, its four states and its bran
         ["page", c.canvas],
         ["shell", c.surface],
         ["chosen row", c.selected],
-      ] as const)
+      ] as const) {
         reads(`an explanation on the ${name}`, c.muted, ground, 4.5);
+      }
       reads("the faint on the page", c.faint, c.canvas, 3);
       reads(
         "tactile control border on page (WCAG 1.4.11)",
@@ -171,8 +178,9 @@ test("every palette reads, in both modes: its text, its four states and its bran
         ["warning", c.warning],
         ["warning text", c.warningInk],
         ["red", c.red],
-      ] as const)
+      ] as const) {
         reads(`${state} on the page`, colour, c.canvas, 4.5);
+      }
       reads("the button's ink on the brand", c.buttonInk, c.brand, 4.5);
       reads("the primary button hovered", c.buttonInk, c.ink, 4.5);
       reads("the primary button pressed", c.buttonInk, c.mutedInk, 4.5);
@@ -186,6 +194,7 @@ test("every palette reads, in both modes: its text, its four states and its bran
 
 test("The built-in pair follows both color modes", () => {
   expect(onlyMode("default")).toBe(undefined);
-  for (const role of ["canvas", "surface", "ink"] as const)
+  for (const role of ["canvas", "surface", "ink"] as const) {
     expect(palette("light")[role]).not.toBe(palette("dark")[role]);
+  }
 });

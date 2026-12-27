@@ -1,6 +1,7 @@
+import { Label } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
-import { Label } from "../../src/components";
+
 import { chatText, descriptionText } from "../../src/components/editor";
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";

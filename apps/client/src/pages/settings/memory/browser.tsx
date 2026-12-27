@@ -14,7 +14,16 @@ import {
   untracked,
   View,
 } from "nsh";
+
+import { EmptyState } from "../../../components/empty-state";
+
+import { uiText } from "../../../i18n";
+import { useHost } from "../../../services/host";
+import { hostIdentity } from "../../../services/host-storage-key";
 import {
+  CopyButton,
+  settingTriggerStyle,
+  Tabs,
   ActionItem,
   ActionMenu,
   Button,
@@ -24,20 +33,13 @@ import {
   Label,
   row,
   Selectable,
-} from "../../../components";
-import { EmptyState } from "../../../components/empty-state";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../../components/tokens";
-import { uiText } from "../../../i18n";
-import { useHost } from "../../../services/host";
-import { hostIdentity } from "../../../services/host-storage-key";
-import { CopyButton, settingTriggerStyle, Tabs } from "../../../ui";
+} from "../../../ui";
 import {
   boxStyle,
   buildScopeMarkdown,
@@ -76,9 +78,9 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
     closed = true;
   });
 
-  const memSettings = () =>
+  const memSettings = (): MemorySettings | undefined =>
     host.section<MemorySettings>("conversations", "memory");
-  const needKey = () =>
+  const needKey = (): boolean =>
     memSettings()?.provider === "everos" && memSettings()?.hasKey !== true;
   const currentMeta = computed(
     () =>
@@ -105,10 +107,12 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
     scope: string,
     opts?: { silent?: boolean; page?: number },
   ): Promise<void> {
-    if (closed || !host.can("memory.readScope")) return;
+    if (closed || !host.can("memory.readScope")) {
+      return;
+    }
     const epoch = (scopeEpoch += 1);
     const page = opts?.page ?? 1;
-    if (!opts?.silent && opts?.page === undefined) {
+    if (opts?.silent !== true && opts?.page === undefined) {
       scopeLoading.set(true);
       scopeError.set(false);
     }
@@ -120,7 +124,9 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
         longTermPage: page,
         includeLongTerm: !needKey(),
       });
-      if (closed || epoch !== scopeEpoch) return;
+      if (closed || epoch !== scopeEpoch) {
+        return;
+      }
       scopeData.set(res);
       longTermPage.set(page);
       scopeError.set(false);
@@ -129,12 +135,16 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
         scopeError.set(true);
       }
     } finally {
-      if (!closed && epoch === scopeEpoch) scopeLoading.set(false);
+      if (!closed && epoch === scopeEpoch) {
+        scopeLoading.set(false);
+      }
     }
   }
 
   async function loadOverview(silent = false): Promise<void> {
-    if (closed || !host.can("memory.overview")) return;
+    if (closed || !host.can("memory.overview")) {
+      return;
+    }
     const epoch = (overviewEpoch += 1);
     if (!silent) {
       overviewLoading.set(overview() === undefined);
@@ -142,25 +152,33 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
     }
     try {
       const res = await host.call("memory", "overview", {});
-      if (closed || epoch !== overviewEpoch) return;
+      if (closed || epoch !== overviewEpoch) {
+        return;
+      }
       overview.set(res);
       overviewError.set(false);
       const next = res.scopes.some((s) => s.scope === selectedScope())
         ? selectedScope()
         : (res.scopes[0]?.scope ?? "personal");
-      if (next !== selectedScope()) selectedScope.set(next);
+      if (next !== selectedScope()) {
+        selectedScope.set(next);
+      }
       await loadScope(next, { silent });
     } catch {
       if (!closed && epoch === overviewEpoch && (!silent || !overview())) {
         overviewError.set(true);
       }
     } finally {
-      if (!closed && epoch === overviewEpoch) overviewLoading.set(false);
+      if (!closed && epoch === overviewEpoch) {
+        overviewLoading.set(false);
+      }
     }
   }
 
   function selectScope(next: string): void {
-    if (next === selectedScope()) return;
+    if (next === selectedScope()) {
+      return;
+    }
     selectedScope.set(next);
     scopeData.set(undefined);
     longTermPage.set(1);
@@ -200,14 +218,16 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
   );
 
   const scopeRow = (item: () => MemoryScopeOverview): JSX.Element => {
-    const active = () => selectedScope() === item().scope;
-    const total = () => item().notesCount + item().sessionsCount;
+    const active = (): boolean => selectedScope() === item().scope;
+    const total = (): number => item().notesCount + item().sessionsCount;
     return (
       <View
         role="button"
         accessibilityLabel={scopeLabel(item())}
         accessibilityState={{ selected: active() }}
-        onPress={() => selectScope(item().scope)}
+        onPress={() => {
+          selectScope(item().scope);
+        }}
         hoverStyle={{
           backgroundColor: active() ? c().selected : c().selectedSoft,
         }}
@@ -243,12 +263,15 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
       testID="memory-document-browser"
       style={{
         marginTop: space[24],
-        paddingHorizontal: props.phone ? space[16] : 0,
+        paddingHorizontal: props.phone === true ? space[16] : 0,
         gap: space[8],
       }}
     >
       <View
-        style={{ ...spreadRow, paddingHorizontal: props.phone ? 0 : space[4] }}
+        style={{
+          ...spreadRow,
+          paddingHorizontal: props.phone === true ? 0 : space[4],
+        }}
       >
         <Label variant="small" weight={weight.medium} tone="mutedInk">
           {uiText("memoryBrowserTitle")}
@@ -259,7 +282,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
           iconOnly
           icon="refresh"
           tone="ghost"
-          size={props.phone ? control.touch : control.sm}
+          size={props.phone === true ? control.touch : control.sm}
           busy={overviewLoading() || scopeLoading()}
           spinIcon
           onPress={() => void loadOverview()}
@@ -293,9 +316,9 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
           }
         >
           {(data) => {
-            const personal = () =>
+            const personal = (): MemoryScopeOverview | undefined =>
               data().scopes.find((s) => s.kind === "personal");
-            const projects = () =>
+            const projects = (): MemoryScopeOverview[] =>
               data().scopes.filter((s) => s.kind === "project");
             return (
               <View>
@@ -340,9 +363,10 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
 
                 <View
                   style={{
-                    flexDirection: props.phone ? "column" : "row",
+                    flexDirection: props.phone === true ? "column" : "row",
                     alignItems: "stretch",
-                    minHeight: props.phone ? undefined : browserMinHeight,
+                    minHeight:
+                      props.phone === true ? undefined : browserMinHeight,
                   }}
                 >
                   <If
@@ -404,7 +428,9 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
                             <ActionItem
                               label={scopeLabel(i())}
                               checked={selectedScope() === i().scope}
-                              onSelect={() => selectScope(i().scope)}
+                              onSelect={() => {
+                                selectScope(i().scope);
+                              }}
                             />
                           )}
                         </Each>
@@ -432,10 +458,14 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
                           label: uiText("memoryBrowserTabMarkdown"),
                         },
                       ]}
-                      onChange={(next) => activeTab.set(next)}
+                      onChange={(next) => {
+                        activeTab.set(next);
+                      }}
                     />
                     <View
-                      style={{ padding: props.phone ? space[12] : space[16] }}
+                      style={{
+                        padding: props.phone === true ? space[12] : space[16],
+                      }}
                     >
                       <If
                         when={scopeError() || scopeLoading()}
@@ -489,7 +519,7 @@ export function MemoryDocumentBrowser(props: { phone?: boolean }): JSX.Element {
                                         )}
                                         tone="plain"
                                         size={
-                                          props.phone
+                                          props.phone === true
                                             ? control.touch
                                             : control.sm
                                         }

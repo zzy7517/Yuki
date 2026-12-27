@@ -18,10 +18,11 @@ test("tablet transcript links replace the inbox, inbox and palette rows stay bes
   });
   expect(taskRoute(start, { type: "inbox", id: "a" }).show).toBe("pending");
   expect(taskRoute(start, { type: "current", id: "a" }).show).toBe(undefined);
-  for (const layout of ["desktop", "phone"] as const)
+  for (const layout of ["desktop", "phone"] as const) {
     expect(
       taskRoute({ ...start, layout }, { type: "current", id: "a" }).show,
     ).toBe("tasks");
+  }
 });
 
 test("Back pops related tasks before checking where the inbox is visible after resize", () => {

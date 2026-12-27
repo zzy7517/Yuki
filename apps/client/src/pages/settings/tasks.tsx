@@ -1,27 +1,18 @@
-import type {
-  MachineView,
-  TaskBoardSettings,
-  TaskDraftTimeout,
-} from "@yuki/client-contracts";
 import {
+  type MachineView,
+  type TaskBoardSettings,
+  type TaskDraftTimeout,
   defaultBugReviewerForMachine,
   isTaskBranchPrefix,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
+  type DefaultBugReviewer,
 } from "@yuki/client-contracts";
+
 import { computed, signal, View, type JSX } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  Field,
-  grow,
-  Label,
-  row,
-  Screen,
-  SmoothScroll,
-} from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
-import { space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
@@ -32,6 +23,15 @@ import {
   SettingRow,
   settingFieldStyle,
   settingTriggerStyle,
+  ActionItem,
+  ActionMenu,
+  Field,
+  grow,
+  Label,
+  row,
+  Screen,
+  SmoothScroll,
+  space,
 } from "../../ui";
 import { ReviewerMenu } from "../tasks/reviewer-menu";
 import { DispatchTiers } from "./dispatch-tiers";
@@ -50,13 +50,14 @@ export function TaskSettings(
     phone?: boolean;
     header?: JSX.Element;
   } = {},
-) {
+): JSX.Element {
   const host = useHost();
   const layout = Screen();
   const saving = signal(false);
-  const promptDraft = signal<string | undefined>(undefined);
+  const promptDraft = signal<string | undefined>();
   holdHostWhile(saving);
-  const settings = () => host.section<TaskBoardSettings>("tasks", "settings");
+  const settings = (): TaskBoardSettings | undefined =>
+    host.section<TaskBoardSettings>("tasks", "settings");
   const prefixDraft = signal<string>();
   const prefix = (): string => prefixDraft() ?? settings()?.branchPrefix ?? "";
   const prefixField = createFieldValidation(() =>
@@ -80,13 +81,13 @@ export function TaskSettings(
     prefixDraft.set(undefined);
     prefixField.reset();
   }
-  const machines = () =>
+  const machines = (): MachineView[] =>
     props.scope?.choices() ??
     host
       .list<MachineView>("machines")
       .filter((machine) => machine.status !== "pending");
   const selectedMachine = computed(() =>
-    props.scope?.editId()
+    props.scope && props.scope.editId() !== ""
       ? props.scope.target()
       : (machines().find((machine) => machine.kind === "primary") ??
         machines()[0]),
@@ -94,13 +95,13 @@ export function TaskSettings(
   const taskHostScope = props.scope
     ? { ...props.scope, target: selectedMachine }
     : undefined;
-  const perHost = () =>
+  const perHost = (): boolean =>
     settings()?.dispatchTiersByHost !== undefined ||
     settings()?.defaultBugReviewerByHost !== undefined;
-  const hasDispatch = () =>
+  const hasDispatch = (): boolean =>
     settings()?.dispatchTiers !== undefined ||
     settings()?.dispatchTiersByHost !== undefined;
-  const hasReviewerSetting = () =>
+  const hasReviewerSetting = (): boolean =>
     settings()?.defaultBugReviewer !== undefined ||
     settings()?.defaultBugReviewerByHost !== undefined;
   const routingScope = () =>
@@ -108,14 +109,17 @@ export function TaskSettings(
     (hasDispatch() || (hasReviewerSetting() && host.can("tasks.skipBugReview")))
       ? taskHostScope
       : undefined;
-  const missingTarget = () => routingScope()?.missingTarget();
-  const activeMachineId = () =>
-    perHost() && !missingTarget()
+  const missingTarget = (): boolean | undefined =>
+    routingScope()?.missingTarget();
+  const activeMachineId = (): string | undefined =>
+    perHost() && missingTarget() !== true
       ? (selectedMachine()?.id ?? host.primaryId())
       : undefined;
-  const reviewer = () => {
+  const reviewer = (): DefaultBugReviewer | null | undefined => {
     const current = settings();
-    if (!current || !hasReviewerSetting()) return undefined;
+    if (!current || !hasReviewerSetting()) {
+      return undefined;
+    }
     return defaultBugReviewerForMachine(
       current,
       activeMachineId(),
@@ -125,17 +129,24 @@ export function TaskSettings(
       },
     );
   };
-  const reviewerAgent = () => {
+  const reviewerAgent = (): string | undefined => {
     const choice = reviewer();
     return choice && "agentId" in choice ? choice.agentId : undefined;
   };
-  const reviewerTier = () => {
+  const reviewerTier = ():
+    | "normal"
+    | "ultra"
+    | "simple"
+    | "complex"
+    | undefined => {
     const choice = reviewer();
     return choice && "tier" in choice ? choice.tier : undefined;
   };
-  const reacting = () => settings()?.reactToResults === true;
-  async function setReacting(value: boolean) {
-    if (saving()) return;
+  const reacting = (): boolean => settings()?.reactToResults === true;
+  async function setReacting(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { reactToResults: value }),
@@ -144,18 +155,23 @@ export function TaskSettings(
   }
   // Whether an agent's proposal becomes a task at once: the user's standing yes to what a draft
   // would otherwise ask them (`tasks.createTasksDirectly`).
-  const creatingDirectly = () => settings()?.createTasksDirectly === true;
-  async function setCreatingDirectly(value: boolean) {
-    if (saving()) return;
+  const creatingDirectly = (): boolean =>
+    settings()?.createTasksDirectly === true;
+  async function setCreatingDirectly(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { createTasksDirectly: value }),
     );
     saving.set(false);
   }
-  const autoAnswer = () => settings()?.autoAnswerAsks ?? false;
-  async function setAutoAnswer(value: boolean) {
-    if (saving()) return;
+  const autoAnswer = (): boolean => settings()?.autoAnswerAsks ?? false;
+  async function setAutoAnswer(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { autoAnswerAsks: value }),
@@ -168,8 +184,10 @@ export function TaskSettings(
       minutes: TASK_DRAFT_TIMEOUT_MINUTES.default,
       action: "discard",
     };
-  async function saveTimeout(change: Partial<TaskDraftTimeout>) {
-    if (saving()) return;
+  async function saveTimeout(change: Partial<TaskDraftTimeout>): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { draftTimeout: change }),
@@ -177,13 +195,13 @@ export function TaskSettings(
     saving.set(false);
   }
   // The minutes field keeps what is typed until it is committed; what the host kept is shown again.
-  const typed = signal<string | undefined>(undefined);
+  const typed = signal<string | undefined>();
   const minutesInvalid = signal(false);
   const range = {
     min: TASK_DRAFT_TIMEOUT_MINUTES.min,
     max: TASK_DRAFT_TIMEOUT_MINUTES.max,
   };
-  async function commitMinutes() {
+  async function commitMinutes(): Promise<void> {
     const text = (typed() ?? "").trim();
     typed.set(undefined);
     if (text === "") {
@@ -196,9 +214,11 @@ export function TaskSettings(
       return;
     }
     minutesInvalid.set(false);
-    if (value !== timeout().minutes) await saveTimeout({ minutes: value });
+    if (value !== timeout().minutes) {
+      await saveTimeout({ minutes: value });
+    }
   }
-  const actionLabel = (action: TaskDraftTimeout["action"]) =>
+  const actionLabel = (action: TaskDraftTimeout["action"]): string =>
     uiText(action === "accept" ? "draftTimeoutAccept" : "draftTimeoutDiscard");
   const minutesStyle = () => ({
     ...settingFieldStyle(minutesWidth, minutesInvalid()),
@@ -207,7 +227,7 @@ export function TaskSettings(
       ? { width: "auto" as const, flexGrow: 1, minWidth: 0 }
       : {}),
   });
-  const phone = () => props.phone ?? layout() === "phone";
+  const phone = (): boolean => props.phone ?? layout() === "phone";
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <SettingsPageContainer phone={phone()}>
@@ -227,12 +247,12 @@ export function TaskSettings(
           />
         </If>
         <If when={host.can("tasks.setSettings")}>
-          <If when={missingTarget() ? routingScope() : undefined}>
+          <If when={missingTarget() === true ? routingScope() : undefined}>
             {(scope) => <HostChoices scope={scope()} phone={phone()} />}
           </If>
           <If
             when={
-              !missingTarget() && machines().length > 1
+              missingTarget() !== true && machines().length > 1
                 ? routingScope()
                 : undefined
             }
@@ -352,7 +372,9 @@ export function TaskSettings(
                   maxLength={4}
                   invalid={minutesInvalid()}
                   style={minutesStyle()}
-                  onChange={(value) => typed.set(value)}
+                  onChange={(value) => {
+                    typed.set(value);
+                  }}
                   onSubmit={() => void commitMinutes()}
                   onBlur={() => void commitMinutes()}
                 />
@@ -377,8 +399,9 @@ export function TaskSettings(
                       label={actionLabel(choice())}
                       checked={choice() === timeout().action}
                       onSelect={() => {
-                        if (choice() !== timeout().action)
+                        if (choice() !== timeout().action) {
                           void saveTimeout({ action: choice() });
+                        }
                       }}
                     />
                   )}
@@ -387,7 +410,7 @@ export function TaskSettings(
             </SettingRow>
           </SettingGroup>
           <Each
-            of={missingTarget() ? [] : [activeMachineId() ?? ""]}
+            of={missingTarget() === true ? [] : [activeMachineId() ?? ""]}
             key={(id) => id}
           >
             {(machine) => (
@@ -416,14 +439,18 @@ export function TaskSettings(
                         disabled={saving()}
                         phone={phone()}
                         onChange={async (defaultBugReviewer) => {
-                          if (saving()) return;
+                          if (saving()) {
+                            return;
+                          }
                           saving.set(true);
                           const machineId = machine() || undefined;
                           await host.action(() =>
                             host.call(
                               "tasks",
                               "setSettings",
-                              perHost() && machineId
+                              perHost() &&
+                                machineId !== undefined &&
+                                machineId !== ""
                                 ? {
                                     defaultBugReviewerByHost: {
                                       [machineId]: defaultBugReviewer,

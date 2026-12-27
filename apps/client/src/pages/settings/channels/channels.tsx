@@ -1,31 +1,20 @@
 /**
  * Messaging: a chat-platform account, the agent or legacy chat it belongs to, and who is heard.
  */
-import type {
-  ChannelPlatform,
-  ChannelResults,
-  ChannelStatus,
-  ChannelView,
-  ConversationSummary,
-} from "@yuki/client-contracts";
-import { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
-import { signal, View, windowSize } from "nsh";
 import {
-  ActionMenu,
-  ActionItem,
-  Button,
-  colors,
-  Field,
-  grow,
-  Header,
-  Label,
-  row,
-  Selectable,
-  SmoothScroll,
-} from "../../../components";
-import { StatusDot } from "../../../components/status-dot";
+  type ChannelPlatform,
+  type ChannelResults,
+  type ChannelStatus,
+  type ChannelView,
+  type ConversationSummary,
+  CHANNEL_PLATFORMS,
+  type AgentView,
+} from "@yuki/client-contracts";
+
+import { signal, View, windowSize, type JSX } from "nsh";
+
 import { showToast } from "../../../components/toast";
-import { control, icon, space, weight } from "../../../components/tokens";
+
 import { uiText, useText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
@@ -42,6 +31,22 @@ import {
   SettingRow,
   settingTriggerStyle,
   ToggleSwitch,
+  ActionMenu,
+  ActionItem,
+  Button,
+  colors,
+  Field,
+  grow,
+  Header,
+  Label,
+  row,
+  Selectable,
+  SmoothScroll,
+  StatusDot,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../../ui";
 import { SettingsPageContainer, SettingsPageHeader } from "../layout";
 import { emptyStyle } from "../section";
@@ -60,7 +65,7 @@ const platformHelp = {
   slack: "channelsSlackHelp",
 } as const;
 
-function failed(error: unknown) {
+function failed(error: unknown): void {
   showToast({ title: problemDetail(error) });
 }
 
@@ -78,18 +83,19 @@ export function ChannelsSettings(props: {
   onBack: () => void;
   onAgent?: (id: string) => void;
   onConversation?: ((id: string) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   follow(() => (host.can("channels.add") ? "channels" : undefined));
   const adding = signal(false);
   const editing = signal<ChannelView | undefined>();
   const removing = signal<ChannelView | undefined>();
-  const channels = () => host.list<ChannelView>("channels");
+  const channels = (): ChannelView[] => host.list<ChannelView>("channels");
   const choose = (agentId: string | null) =>
     void host.call("agents", "setDefault", { agentId }).catch(failed);
-  const selected = () => host.people().find((agent) => agent.isDefault);
-  const groups = () =>
+  const selected = (): AgentView | undefined =>
+    host.people().find((agent) => agent.isDefault);
+  const groups = (): ConversationSummary[] =>
     host
       .conversations()
       .filter((item) => !item.archived && item.kind === "group");
@@ -118,7 +124,9 @@ export function ChannelsSettings(props: {
                 tone="primary"
                 size={props.phone ? control.md : control.sm}
                 disabled={!host.can("channels.add") || !selected()}
-                onPress={() => adding.set(true)}
+                onPress={() => {
+                  adding.set(true);
+                }}
               />
             }
           />
@@ -133,7 +141,7 @@ export function ChannelsSettings(props: {
                   label={uiText("channelsDefault")}
                   value={
                     selected()
-                      ? selected()!.name + " · " + selected()!.runtime
+                      ? `${selected()!.name} · ${selected()!.runtime}`
                       : uiText("channelsNone")
                   }
                   triggerStyle={settingTriggerStyle()}
@@ -141,14 +149,18 @@ export function ChannelsSettings(props: {
                   <ActionItem
                     label={uiText("channelsNone")}
                     checked={!selected()}
-                    onSelect={() => choose(null)}
+                    onSelect={() => {
+                      choose(null);
+                    }}
                   />
                   <Each of={host.people()} key={(one) => one.id}>
                     {(one) => (
                       <ActionItem
-                        label={one().name + " · " + one().runtime}
-                        checked={!!one().isDefault}
-                        onSelect={() => choose(one().id)}
+                        label={`${one().name} · ${one().runtime}`}
+                        checked={one().isDefault === true}
+                        onSelect={() => {
+                          choose(one().id);
+                        }}
                       />
                     )}
                   </Each>
@@ -200,12 +212,16 @@ export function ChannelsSettings(props: {
                               channelId: item().id,
                               enabled,
                             })
-                            .catch((error: unknown) =>
-                              showToast({ title: problemDetail(error) }),
-                            )
+                            .catch((error: unknown) => {
+                              showToast({ title: problemDetail(error) });
+                            })
                         }
-                        onEdit={() => editing.set(item())}
-                        onRemove={() => removing.set(item())}
+                        onEdit={() => {
+                          editing.set(item());
+                        }}
+                        onRemove={() => {
+                          removing.set(item());
+                        }}
                       />
                     </SettingCell>
                   )}
@@ -226,7 +242,9 @@ export function ChannelsSettings(props: {
           phone={props.phone}
           groups={groups()}
           agentId={selected()?.id}
-          onClose={() => adding.set(false)}
+          onClose={() => {
+            adding.set(false);
+          }}
         />
       </If>
       <If when={editing()}>
@@ -235,7 +253,9 @@ export function ChannelsSettings(props: {
             phone={props.phone}
             groups={groups()}
             existing={item()}
-            onClose={() => editing.set(undefined)}
+            onClose={() => {
+              editing.set(undefined);
+            }}
           />
         )}
       </If>
@@ -252,11 +272,13 @@ export function ChannelsSettings(props: {
               removing.set(undefined);
               void host
                 .call("channels", "remove", { channelId: id })
-                .catch((error: unknown) =>
-                  showToast({ title: problemDetail(error) }),
-                );
+                .catch((error: unknown) => {
+                  showToast({ title: problemDetail(error) });
+                });
             }}
-            onClose={() => removing.set(undefined)}
+            onClose={() => {
+              removing.set(undefined);
+            }}
           />
         )}
       </If>
@@ -271,20 +293,21 @@ function ChannelRow(props: {
   onEnabled: (enabled: boolean) => void;
   onEdit: () => void;
   onRemove: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const agent = () => host.agent(props.item.agentId);
-  const repair = () => agent() ?? host.people().find((one) => one.isDefault);
-  const legacy = () =>
+  const agent = (): AgentView | undefined => host.agent(props.item.agentId);
+  const repair = (): AgentView | undefined =>
+    agent() ?? host.people().find((one) => one.isDefault);
+  const legacy = (): ConversationSummary | undefined =>
     host
       .conversations()
       .find((one) => one.id === props.item.conversationId && !one.archived);
-  const needsRepair = () =>
+  const needsRepair = (): boolean | "" | undefined =>
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
-  const time = (stamp: number) => localizedDateTime(stamp);
-  const statusColor = () => {
+  const time = (stamp: number): string => localizedDateTime(stamp);
+  const statusColor = (): string => {
     switch (props.item.status) {
       case "connected":
         return c().green;
@@ -339,7 +362,9 @@ function ChannelRow(props: {
               }
             >
               {uiText(statusLabel[props.item.status])}
-              {props.item.lastError ? ` · ${props.item.lastError}` : ""}
+              {props.item.lastError !== null && props.item.lastError !== ""
+                ? ` · ${props.item.lastError}`
+                : ""}
               {props.item.droppedCount > 0
                 ? ` · ${uiText("channelsDropped", { count: props.item.droppedCount })}`
                 : ""}
@@ -358,16 +383,19 @@ function ChannelRow(props: {
         </If>
         <Label variant="small" tone="muted">
           {[
-            props.item.lastMessageAt
+            props.item.lastMessageAt !== null &&
+            Boolean(props.item.lastMessageAt)
               ? uiText("channelsReceived", {
                   time: time(props.item.lastMessageAt),
                 })
               : uiText("channelsWaiting"),
             !props.item.mirror
-              ? uiText("channelsMirror") +
-                " · " +
-                uiText("channelsStatusDisabled")
-              : props.item.lastReplyAt
+              ? `${uiText("channelsMirror")} · ${uiText(
+                  "channelsStatusDisabled",
+                )}`
+              : props.item.lastReplyAt !== undefined &&
+                  props.item.lastReplyAt !== null &&
+                  Boolean(props.item.lastReplyAt)
                 ? uiText("channelsReplied", {
                     time: time(props.item.lastReplyAt),
                   })
@@ -398,7 +426,8 @@ function ChannelRow(props: {
           props.item.status === "connected" &&
           !!agent() &&
           props.item.pairing &&
-          !props.item.pairing.senderId
+          (props.item.pairing.senderId === undefined ||
+            props.item.pairing.senderId === "")
             ? props.item.pairing
             : undefined
         }
@@ -429,18 +458,18 @@ function ChannelRow(props: {
               label={legacy()?.name ?? uiText("channelsStatusTarget")}
               tone="plain"
               size={control.sm}
-              onPress={() =>
+              onPress={() => {
                 legacy()
                   ? props.onConversation?.(props.item.conversationId)
-                  : props.onEdit()
-              }
+                  : props.onEdit();
+              }}
             />
           }
         >
           <If when={agent()}>
             {(one) => (
               <Button
-                label={one().name + " · " + one().runtime}
+                label={`${one().name} · ${one().runtime}`}
                 tone="plain"
                 size={control.sm}
                 onPress={() => props.onAgent?.(one().id)}
@@ -466,7 +495,7 @@ function ChannelRow(props: {
             {(chat) => (
               <If when={!chat().unavailable}>
                 <Button
-                  label={uiText("channelsGroup") + " · " + chat().senderId}
+                  label={`${uiText("channelsGroup")} · ${chat().senderId}`}
                   tone="plain"
                   size={control.sm}
                   onPress={() => props.onConversation?.(chat().conversationId)}
@@ -518,7 +547,9 @@ function ChannelRow(props: {
             label={uiText("channelsRetry")}
             tone="plain"
             size={control.sm}
-            onPress={() => props.onEnabled(true)}
+            onPress={() => {
+              props.onEnabled(true);
+            }}
           />
         </If>
         <Button
@@ -545,11 +576,12 @@ function ChannelForm(props: {
   /** Set when the form changes an account. The platform stays; a blank token keeps the saved one. */
   existing?: ChannelView;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const existing = props.existing;
   const bound = existing?.agentId ?? props.agentId;
-  const legacy = !!existing && !existing.agentId;
+  const legacy =
+    !!existing && (existing.agentId === undefined || existing.agentId === "");
   const platform = signal<ChannelPlatform>(existing?.platform ?? "telegram");
   const name = signal(existing?.name ?? "");
   const token = signal("");
@@ -559,17 +591,18 @@ function ChannelForm(props: {
   const mirror = signal(existing?.mirror ?? true);
   const enabled = signal(existing?.enabled ?? true);
   const saving = signal(false);
-  const tokenLabel = () =>
+  const tokenLabel = (): string =>
     platform() === "dingtalk"
       ? "AppSecret"
       : platform() === "slack"
         ? "Bot token (xoxb-)"
         : uiText("channelsToken");
-  const keyLabel = () =>
+  const keyLabel = (): string =>
     uiText(
       platform() === "dingtalk" ? "channelsAppKeyDing" : "channelsAppKeySlack",
     );
-  const needsKey = () => platform() === "dingtalk" || platform() === "slack";
+  const needsKey = (): boolean =>
+    platform() === "dingtalk" || platform() === "slack";
   const tokenField = createFieldValidation(() =>
     existing || token().trim() ? undefined : uiText("channelsTokenHint"),
   );
@@ -582,19 +615,21 @@ function ChannelForm(props: {
             : "channelsAppKeySlack",
         ),
   );
-  const formHeight = () =>
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
 
-  const senderIds = () =>
+  const senderIds = (): string[] =>
     senders()
-      .split(/[,\n]/)
+      .split(/[,\n]/u)
       .map((item) => item.trim())
       .filter((item) => item !== "");
 
-  async function save() {
+  async function save(): Promise<void> {
     tokenField.reveal();
     keyField.reveal();
-    if (saving() || !tokenField.valid() || !keyField.valid()) return;
+    if (saving() || !tokenField.valid() || !keyField.valid()) {
+      return;
+    }
     saving.set(true);
     try {
       const nextToken = token().trim();
@@ -661,7 +696,9 @@ function ChannelForm(props: {
                         label={uiText(platformLabel[id()])}
                         checked={platform() === id()}
                         onSelect={() => {
-                          if (platform() === id()) return;
+                          if (platform() === id()) {
+                            return;
+                          }
                           token.set("");
                           appKey.set("");
                           platform.set(id());
@@ -686,7 +723,9 @@ function ChannelForm(props: {
               placeholder={uiText(platformLabel[platform()])}
               label={uiText("channelsName")}
               value={name()}
-              onChange={(value) => name.set(value)}
+              onChange={(value) => {
+                name.set(value);
+              }}
             />
           </FormField>
           <FormField label={tokenLabel()} error={tokenField.error()}>
@@ -699,7 +738,9 @@ function ChannelForm(props: {
                 existing ? "channelsTokenKeep" : "channelsTokenHint",
               )}
               onBlur={tokenField.reveal}
-              onChange={(value) => token.set(value)}
+              onChange={(value) => {
+                token.set(value);
+              }}
             />
           </FormField>
           <If when={needsKey()}>
@@ -717,7 +758,9 @@ function ChannelForm(props: {
                       : "channelsAppKeySlack",
                 )}
                 onBlur={keyField.reveal}
-                onChange={(value) => appKey.set(value)}
+                onChange={(value) => {
+                  appKey.set(value);
+                }}
               />
             </FormField>
           </If>
@@ -736,7 +779,9 @@ function ChannelForm(props: {
                     <ActionItem
                       label={one().name}
                       checked={conversationId() === one().id}
-                      onSelect={() => conversationId.set(one().id)}
+                      onSelect={() => {
+                        conversationId.set(one().id);
+                      }}
                     />
                   )}
                 </Each>
@@ -753,7 +798,9 @@ function ChannelForm(props: {
             label={uiText("channelsSenders")}
             value={senders()}
             placeholder={uiText("channelsSendersHint")}
-            onChange={(value) => senders.set(value)}
+            onChange={(value) => {
+              senders.set(value);
+            }}
           />
           <SettingRow
             name={uiText("channelsMirror")}
@@ -762,14 +809,18 @@ function ChannelForm(props: {
             <ToggleSwitch
               checked={mirror()}
               label={uiText("channelsMirror")}
-              onChange={(value) => mirror.set(value)}
+              onChange={(value) => {
+                mirror.set(value);
+              }}
             />
           </SettingRow>
           <SettingRow name={uiText("channelsEnabled")}>
             <ToggleSwitch
               checked={enabled()}
               label={uiText("channelsEnabled")}
-              onChange={(value) => enabled.set(value)}
+              onChange={(value) => {
+                enabled.set(value);
+              }}
             />
           </SettingRow>
         </View>

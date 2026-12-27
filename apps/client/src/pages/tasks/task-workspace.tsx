@@ -1,8 +1,6 @@
-import type { JSX } from "nsh";
-import type { Layout } from "../../components";
-import { View } from "nsh";
-import { colors, fill, grow, row } from "../../components";
-import { pushed } from "../../components/motion";
+import { type Layout, colors, fill, grow, row, pushed } from "../../ui";
+import { type JSX, View } from "nsh";
+
 import { TaskDetail } from "./task-detail";
 import { Tasks } from "./tasks";
 
@@ -22,12 +20,12 @@ export function TaskWorkspace(props: {
   /** Off for a project where no task can be started: New is closed on the list. */
   canCreate?: boolean;
   onCreate: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   // On a phone the task comes in over the list and goes back off it, the list drawn while it
   // moves (`pushed`); another task taking its place comes in within it. The larger layouts
   // change at once.
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const push = pushed();
   /** The task going back off the list, drawn while it goes. */
   let leaving = "";
@@ -35,23 +33,33 @@ export function TaskWorkspace(props: {
    * frame shows the list or the task without the other. */
   const moving =
     <A extends unknown[]>(change: (...args: A) => void) =>
-    (...args: A) => {
+    (...args: A): void => {
       const was = props.taskId;
       change(...args);
       const id = props.taskId;
-      if (!phone() || id === was) return;
-      if (id && !was) void push.enter();
-      else if (id) push.swap("end");
-      else {
+      if (!phone() || id === was) {
+        return;
+      }
+      if (id && !was) {
+        void push.enter();
+      } else if (id) {
+        push.swap("end");
+      } else {
         leaving = was;
         void push.leave();
       }
     };
-  const open = moving((id: string) => props.onOpen(id));
-  const related = moving((id: string) => props.onRelatedTask(id));
-  const close = moving(() => props.onClose());
-  const listHidden = () => !!props.taskId && !push.under();
-  const detail = (id: string) => (
+  const open = moving((id: string) => {
+    props.onOpen(id);
+  });
+  const related = moving((id: string) => {
+    props.onRelatedTask(id);
+  });
+  const close = moving(() => {
+    props.onClose();
+  });
+  const listHidden = (): boolean => !!props.taskId && !push.under();
+  const detail = (id: string): JSX.Element => (
     <TaskDetail
       id={id}
       unread={props.unread}

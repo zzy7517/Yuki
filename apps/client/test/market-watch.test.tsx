@@ -170,8 +170,9 @@ test("a contract after the first 40 results can be added by scrolling", async ()
 test("an empty watchlist remains empty and can be repopulated from contract search", async () => {
   const app = await open(fixture, viewport);
   await app.waitFor(all);
-  for (const symbol of ["ETHUSDT", "SOLUSDT", "BTCUSDT"])
+  for (const symbol of ["ETHUSDT", "SOLUSDT", "BTCUSDT"]) {
     await app.press("id:market-remove-" + symbol);
+  }
   await app.waitFor("text:Add a symbol to start watching prices");
   await app.waitUntil(
     () => app.storage()[prefs]?.includes('"symbols":[]') === true,

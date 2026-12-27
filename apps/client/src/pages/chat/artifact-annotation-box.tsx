@@ -2,28 +2,44 @@
  * Inline artifact annotation composer with stale-version warning, target access checks,
  * and task-worker steer/queue delivery switch.
  */
-import { View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
-import { border, control, space, weight } from "../../components/tokens";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
-import { Field, Segmented, WarningLine } from "../../ui";
-import { artifactAnnotationBlockedText } from "./artifact-annotation";
+import {
+  Field,
+  Segmented,
+  WarningLine,
+  Button,
+  colors,
+  Label,
+  row,
+  border,
+  control,
+  space,
+  weight,
+} from "../../ui";
+import {
+  artifactAnnotationBlockedText,
+  type AnnotationTargetAccess,
+} from "./artifact-annotation";
 import type { ArtifactViewerState } from "./artifact-viewer-state";
 
 export function ArtifactAnnotationBox(props: {
   state: ArtifactViewerState;
   phone: () => boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const s = props.state;
-  const buttonSize = () => (props.phone() ? control.touch : control.md);
-  const segmentedHeight = () => (props.phone() ? control.touch : control.sm);
+  const buttonSize = (): 28 | 44 =>
+    props.phone() ? control.touch : control.md;
+  const segmentedHeight = (): 24 | 44 =>
+    props.phone() ? control.touch : control.sm;
 
   return (
     <If when={s.annotation()}>
       {(draft) => {
-        const access = () => s.annotationAccess();
-        const rangeLabel = () => {
+        const access = (): AnnotationTargetAccess => s.annotationAccess();
+        const rangeLabel = (): string => {
           const anchor = draft().anchor;
           if (anchor) {
             return anchor.width !== undefined && anchor.height !== undefined
@@ -42,7 +58,7 @@ export function ArtifactAnnotationBox(props: {
                 end: draft().endLine,
               });
         };
-        const annotationHeader = () =>
+        const annotationHeader = (): string =>
           `${s.title()} · ${uiText("artifactVersionTag", { version: draft().annotatedVersion })} · ${rangeLabel()}`;
         return (
           <View
@@ -147,7 +163,7 @@ export function ArtifactAnnotationBox(props: {
               }}
             >
               <If
-                when={(() => {
+                when={((): boolean => {
                   const a = access();
                   return a.writable && a.kind === "task" && a.workerBusy;
                 })()}

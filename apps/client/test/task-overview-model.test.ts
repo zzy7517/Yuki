@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { BoardTaskView, InteractionView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
@@ -231,12 +232,12 @@ test("parked tasks have one quiet group even during a run and never advance the 
   ]);
   expect(timeline.longestRun).toBeUndefined();
   expect(timeline.ranking).toEqual([]);
-  const active = timeline.rows[1]!.timing;
+  const active = expectPresent(timeline.rows[1]).timing;
   expect(active.run?.duration).toBe(10 * hour);
   expect(active.reviewMs).toBe(hour);
   expect(active.laterMs).toBe(7 * hour);
-  expect(timeline.rows[2]!.timing.laterMs).toBeUndefined();
-  const later = timingRows(board, now + hour).rows[1]!.timing;
+  expect(expectPresent(timeline.rows[2]).timing.laterMs).toBeUndefined();
+  const later = expectPresent(timingRows(board, now + hour).rows[1]).timing;
   expect(later.reviewMs).toBe(hour);
   expect(later.laterMs).toBe(8 * hour);
 });
@@ -339,7 +340,7 @@ test("only live execution advances, even when a pending question puts a running 
   const timeline = timingRows(view.board, now);
   expect(timeline.span).toBe(3 * hour);
   const byId = (id: string) =>
-    timeline.rows.find((r) => r.entry.task.id === id)!.timing;
+    expectPresent(timeline.rows.find((r) => r.entry.task.id === id)).timing;
   expect(byId("t1").run).toBeUndefined();
   expect(byId("t1").waits).toEqual([]);
   expect(byId("t2").run).toBeUndefined();

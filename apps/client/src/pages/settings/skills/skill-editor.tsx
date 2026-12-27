@@ -1,22 +1,14 @@
-import type { TextStyle } from "nsh";
-import { cleanup, effect, keymap, signal, View, windowSize } from "nsh";
 import {
-  colors,
-  Fonts,
-  grow,
-  monoFontFamily,
-  row,
-  SmoothScroll,
-  textFaces,
-  textStyle,
-} from "../../../components";
-import {
-  border,
-  control,
-  icon,
-  space,
-  weight,
-} from "../../../components/tokens";
+  type TextStyle,
+  cleanup,
+  effect,
+  keymap,
+  signal,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -28,6 +20,19 @@ import {
   Field,
   Label,
   Modal,
+  colors,
+  Fonts,
+  grow,
+  monoFontFamily,
+  row,
+  SmoothScroll,
+  textFaces,
+  textStyle,
+  border,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../../ui";
 import { createDismissable, shortcuts } from "../../../ui/behaviors";
 import { createLatestRequest, useLibraryEffects } from "../library/controller";
@@ -46,7 +51,7 @@ export function SkillEditor(props: {
   phone: boolean;
   onSaved?: (text: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const { notify, online } = useLibraryEffects();
   const c = colors();
@@ -54,17 +59,22 @@ export function SkillEditor(props: {
   const fonts = Fonts();
   const text = signal("");
   /** The text as the library has it; nothing until it was read, so nothing can be saved. */
-  const saved = signal<string | undefined>(undefined);
+  const saved = signal<string | undefined>();
   const saving = signal(false);
   const confirmingDiscard = signal(false);
-  const failure = signal<SkillFailure | undefined>(undefined);
-  const dirty = () => saved() !== undefined && text() !== saved();
+  const failure = signal<SkillFailure | undefined>();
+  const dirty = (): boolean => saved() !== undefined && text() !== saved();
   const requestClose = (): void => {
-    if (saving()) return;
-    if (dirty()) confirmingDiscard.set(true);
-    else props.onClose();
+    if (saving()) {
+      return;
+    }
+    if (dirty()) {
+      confirmingDiscard.set(true);
+    } else {
+      props.onClose();
+    }
   };
-  const bodyHeight = () =>
+  const bodyHeight = (): number =>
     Math.min(editorHeight, windowSize().height - space[64] * 3);
   const readRequest = createLatestRequest();
   effect(() => {
@@ -72,19 +82,25 @@ export function SkillEditor(props: {
     const token = readRequest.next();
     void host.call("skills", "read", { id }).then(
       (result) => {
-        if (!readRequest.isLatest(token)) return;
+        if (!readRequest.isLatest(token)) {
+          return;
+        }
         failure.set(undefined);
         text.set(result.text);
         saved.set(result.text);
       },
       (problem: unknown) => {
-        if (!readRequest.isLatest(token)) return;
+        if (!readRequest.isLatest(token)) {
+          return;
+        }
         failure.set(skillFailure(problem));
       },
     );
   });
-  async function save() {
-    if (!online() || saving() || !dirty()) return;
+  async function save(): Promise<void> {
+    if (!online() || saving() || !dirty()) {
+      return;
+    }
     const sent = text();
     saving.set(true);
     failure.set(undefined);
@@ -211,7 +227,9 @@ export function SkillEditor(props: {
       <If when={dirty() && !confirmingDiscard()}>
         <DirtyEscapeGuard
           enabled={() => !saving()}
-          onEscape={() => confirmingDiscard.set(true)}
+          onEscape={() => {
+            confirmingDiscard.set(true);
+          }}
         />
       </If>
       <If when={confirmingDiscard()}>
@@ -225,7 +243,9 @@ export function SkillEditor(props: {
             confirmingDiscard.set(false);
             props.onClose();
           }}
-          onClose={() => confirmingDiscard.set(false)}
+          onClose={() => {
+            confirmingDiscard.set(false);
+          }}
         />
       </If>
     </Modal>
@@ -235,7 +255,7 @@ export function SkillEditor(props: {
 function DirtyEscapeGuard(props: {
   enabled: () => boolean;
   onEscape: () => void;
-}) {
+}): JSX.Element {
   createDismissable({
     enabled: props.enabled,
     onDismiss: props.onEscape,

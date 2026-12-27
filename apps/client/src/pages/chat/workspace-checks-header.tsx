@@ -1,6 +1,12 @@
 import type { WorkspacePullRequestDetails } from "@yuki/client-contracts";
 import { Clipboard, type JSX, openUrl, View } from "nsh";
+
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { localizedDateTime } from "../../services/time-format";
 import {
+  Badge,
   ActionItem,
   ActionMenu,
   Button,
@@ -8,12 +14,10 @@ import {
   Label,
   row,
   Selectable,
-} from "../../components";
-import { showToast } from "../../components/toast";
-import { control, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { localizedDateTime } from "../../services/time-format";
-import { Badge } from "../../ui";
+  control,
+  space,
+  weight,
+} from "../../ui";
 import type { WorkspaceChecks } from "./workspace-checks-state";
 import { pullRequestState } from "./workspace-policy";
 

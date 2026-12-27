@@ -20,26 +20,32 @@ export function createSelection<T extends string = string>(
   const selected = (): readonly T[] =>
     options.value ? options.value() : own();
 
-  function commit(next: readonly T[]) {
-    if (!options.value) own.set(next);
+  function commit(next: readonly T[]): void {
+    if (!options.value) {
+      own.set(next);
+    }
     options.onChange?.(next);
   }
 
-  function isSelected(id: T) {
+  function isSelected(id: T): boolean {
     return selected().includes(id);
   }
 
-  function select(id: T) {
+  function select(id: T): void {
     if (mode === "single") {
-      if (selected().length === 1 && selected()[0] === id) return;
+      if (selected().length === 1 && selected()[0] === id) {
+        return;
+      }
       commit([id]);
       return;
     }
-    if (isSelected(id)) return;
+    if (isSelected(id)) {
+      return;
+    }
     commit([...selected(), id]);
   }
 
-  function toggle(id: T) {
+  function toggle(id: T): void {
     if (mode === "single") {
       commit(isSelected(id) ? [] : [id]);
       return;
@@ -51,8 +57,10 @@ export function createSelection<T extends string = string>(
     );
   }
 
-  function clear() {
-    if (selected().length === 0) return;
+  function clear(): void {
+    if (selected().length === 0) {
+      return;
+    }
     commit([]);
   }
 

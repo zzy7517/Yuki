@@ -1,15 +1,15 @@
-import type { ShownText } from "../src/components/editor/view-source";
-import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
-import { TextView } from "nsh/base";
-import { expect, test } from "nsh/test";
-import { selectedText } from "../src/components/editor/selected-text";
-import { readSelectionFrom } from "../src/components/editor/text-system";
 import {
+  type ShownText,
   standIn,
   swapInline,
   viewDocument,
   viewSource,
 } from "../src/components/editor/view-source";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+import { TextView } from "nsh/base";
+import { expect, test } from "nsh/test";
+import { selectedText } from "../src/components/editor/selected-text";
+import { readSelectionFrom } from "../src/components/editor/text-system";
 
 // What Quote takes from a reply: the selection a platform reports (the strings below are what the
 // web and Linux desktop builds reported for these selections), read back in the reply as written.

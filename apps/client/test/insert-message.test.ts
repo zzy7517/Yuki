@@ -833,7 +833,7 @@ test("legacy steering visits only its run and matching replies as history grows"
   const history: MessageView[] = [];
   let reads = 0;
   for (let i = 0; i < 100; i++) {
-    const id = "r" + i;
+    const id = `r${i}`;
     const seq = i * 2;
     history.push(
       msg(id, {
@@ -843,7 +843,7 @@ test("legacy steering visits only its run and matching replies as history grows"
         seq,
         data: { taskRunId: id },
       }),
-      msg("s" + i, { seq: seq + 1, data: { into: id } }),
+      msg(`s${i}`, { seq: seq + 1, data: { into: id } }),
     );
   }
   const measured = history.map((message) => ({
@@ -877,10 +877,10 @@ test("only pre-start records pass a reserved reply, with insert jumps on the rep
     data: { taskRunId: "run", taskRole: "executor" },
   });
   const record = (seq: number, createdAt: number) =>
-    msg("note" + seq, {
+    msg(`note${seq}`, {
       seq,
       createdAt,
-      rootMessageId: "note" + seq,
+      rootMessageId: `note${seq}`,
       author: "agent",
       agentId: "same",
       data: { delivery: "record", taskRole: "leader" },

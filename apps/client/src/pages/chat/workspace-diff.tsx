@@ -1,7 +1,22 @@
+import {
+  Segmented,
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  Selectable,
+  border,
+  control,
+  space,
+  weight,
+} from "../../ui";
 import type {
   CodeReviewFinding,
   WorkspaceDiffView,
   WorkspaceTarget,
+  CodeReviewReport,
 } from "@yuki/client-contracts";
 import {
   PluginActionSlot,
@@ -20,7 +35,7 @@ import {
   toggleReviewFindingSelected,
 } from "../../plugins";
 import { useHost } from "../../services/host";
-import { Segmented } from "../../ui/tabs";
+
 import { mix } from "../../ui/colors";
 import {
   diffDrawingOf,
@@ -46,9 +61,9 @@ export {
   type DiffPair,
   type DiffRow,
 } from "./workspace-diff-model";
-import type { JSX, TextStyle } from "nsh";
-import type { WorkspacePlaceKind, WorkspaceState } from "./workspace-state";
 import {
+  type JSX,
+  type TextStyle,
   type ListRef,
   Text,
   computed,
@@ -59,17 +74,10 @@ import {
   signal,
   View,
 } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  grow,
-  Label,
-  row,
-  Selectable,
-} from "../../components";
+import type { WorkspacePlaceKind, WorkspaceState } from "./workspace-state";
+
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
-import { border, control, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   isRowInSelection,
@@ -139,12 +147,12 @@ export function DiffLine(props: {
   annotateLabel?: string;
   onAnnotate?: () => void;
   onEdit?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const parts = computed(() => inlineParts(props.line));
-  const added = () => props.line.sign === "+";
-  const removed = () => props.line.sign === "-";
-  const chosen = () => Boolean(props.selected);
+  const added = (): boolean => props.line.sign === "+";
+  const removed = (): boolean => props.line.sign === "-";
+  const chosen = (): boolean => Boolean(props.selected);
   const number = (value: () => number | null): JSX.Element => (
     <Label
       variant="caption"
@@ -175,7 +183,7 @@ export function DiffLine(props: {
     <Label
       variant="small"
       mono
-      style={props.wrap ? { flex: 1, minWidth: 0 } : whole}
+      style={props.wrap === true ? { flex: 1, minWidth: 0 } : whole}
     >
       <If when={parts()} else={props.line.text || " "}>
         {(tokens) => (
@@ -208,7 +216,7 @@ export function DiffLine(props: {
       testID={props.testID}
       style={{
         ...row,
-        ...(props.wrap
+        ...(props.wrap === true
           ? { flex: 1, minWidth: 0 }
           : props.onAnnotate || props.onEdit
             ? { flexGrow: 1 }
@@ -249,7 +257,9 @@ export function DiffLine(props: {
               <View
                 role="button"
                 accessibilityLabel={uiText("workspaceOpen")}
-                onPress={() => onEdit()()}
+                onPress={() => {
+                  onEdit()();
+                }}
                 hoverStyle={{ backgroundColor: c().selected }}
                 focusVisibleStyle={focusRing(c(), "inset")}
                 style={{
@@ -279,7 +289,9 @@ export function DiffLine(props: {
             testID={props.annotateTestID}
             accessibilityLabel={props.annotateLabel ?? ""}
             accessibilityState={{ selected: chosen() }}
-            onPress={() => onAnnotate()()}
+            onPress={() => {
+              onAnnotate()();
+            }}
             hoverStyle={{ backgroundColor: c().selected }}
             focusVisibleStyle={focusRing(c(), "inset")}
             style={{
@@ -303,7 +315,7 @@ export function DiffLine(props: {
 }
 
 /** A note under what is shown: that there is more of it. */
-function More(props: { text: string }) {
+function More(props: { text: string }): JSX.Element {
   return (
     <Label
       variant="caption"
@@ -321,17 +333,26 @@ function More(props: { text: string }) {
  * file updates), so the wide rows below do not widen the scroller as they come and narrow it as
  * they go.
  */
-function Ruler(props: { text: string; onWidth: (width: number) => void }) {
-  const report = (width: number) => props.onWidth(Math.ceil(width) + gutter);
+function Ruler(props: {
+  text: string;
+  onWidth: (width: number) => void;
+}): JSX.Element {
+  const report = (width: number): void => {
+    props.onWidth(Math.ceil(width) + gutter);
+  };
   return (
     <View style={{ height: 0, overflow: "hidden", flexDirection: "row" }}>
       <View
         ref={(node) => {
           void node.measure().then((size) => {
-            if (size) report(size.bounds.size.width);
+            if (size) {
+              report(size.bounds.size.width);
+            }
           });
         }}
-        onLayout={(event) => report(event.bounds.size.width)}
+        onLayout={(event) => {
+          report(event.bounds.size.width);
+        }}
         style={{ alignSelf: "flex-start", flexDirection: "row" }}
       >
         <Label variant="small" mono style={whole}>
@@ -350,33 +371,41 @@ export function WorkspaceDiff(props: {
   state: DiffState;
   active?: () => boolean;
   reviewTarget?: WorkspaceTarget;
-}) {
+}): JSX.Element {
   const { state } = props;
   const host = useHost();
   const c = colors();
-  const view = () => props.view;
-  const reviewTaskId = () => taskIdOfTarget(props.reviewTarget);
-  const reviewDirId = () => directoryIdOfTarget(props.reviewTarget);
-  const reviewEnabled = () =>
+  const view = (): WorkspaceDiffView => props.view;
+  const reviewTaskId = (): string | undefined =>
+    taskIdOfTarget(props.reviewTarget);
+  const reviewDirId = (): string | undefined =>
+    directoryIdOfTarget(props.reviewTarget);
+  const reviewEnabled = (): boolean =>
     reviewTaskId() !== undefined && isCodeReviewEnabled(host);
   const sendingSelected = signal(false);
 
   effect(() => {
     const taskId = reviewTaskId();
-    if (!taskId || !reviewEnabled()) return;
-    if (cachedReviewReport(host, taskId, reviewDirId())) return;
+    if (taskId === undefined || taskId === "" || !reviewEnabled()) {
+      return;
+    }
+    if (cachedReviewReport(host, taskId, reviewDirId())) {
+      return;
+    }
     void loadTaskReviewReport(host, taskId, reviewDirId());
   });
 
-  const fileReviewReport = () => {
+  const fileReviewReport = (): CodeReviewReport | undefined => {
     const taskId = reviewTaskId();
-    return taskId && reviewEnabled()
+    return taskId !== undefined && taskId !== "" && reviewEnabled()
       ? cachedReviewReport(host, taskId, reviewDirId())
       : undefined;
   };
   const fileFindings = computed<CodeReviewFinding[]>(() => {
     const report = fileReviewReport();
-    if (!report) return [];
+    if (!report) {
+      return [];
+    }
     return report.findings.filter(
       (f) => f.filePath === view().path && f.status !== "dismissed",
     );
@@ -398,11 +427,19 @@ export function WorkspaceDiff(props: {
       (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     ),
   );
-  async function sendCheckedToWorker() {
+  async function sendCheckedToWorker(): Promise<void> {
     const taskId = reviewTaskId();
     const report = fileReviewReport();
     const target = props.reviewTarget;
-    if (!taskId || !report || !target || sendingSelected()) return;
+    if (
+      taskId === undefined ||
+      taskId === "" ||
+      !report ||
+      !target ||
+      sendingSelected()
+    ) {
+      return;
+    }
     sendingSelected.set(true);
     try {
       await sendSelectedReviewFindings(host, {
@@ -416,33 +453,40 @@ export function WorkspaceDiff(props: {
     }
   }
   const width = signal(0);
-  const wide = () => width() >= splitAt;
-  const mode = () =>
+  const wide = (): boolean => width() >= splitAt;
+  const mode = (): "normal" | "wrap" | "split" =>
     wide() && state.split() ? "split" : state.wrap() ? "wrap" : "normal";
-  const deleted = () =>
+  const deleted = (): boolean =>
     view().change === "deleted" ||
     state.activeStatus?.()?.changes.find((one) => one.path === view().path)
       ?.change === "deleted";
-  const split = () => mode() === "split";
-  const wrap = () => mode() !== "normal";
-  const unified = () => drawingOf(view(), false);
-  const count = () => unified().count;
-  const current = () => Math.min(state.change(), Math.max(0, count() - 1));
+  const split = (): boolean => mode() === "split";
+  const wrap = (): boolean => mode() !== "normal";
+  const unified = (): DiffDrawing => drawingOf(view(), false);
+  const count = (): number => unified().count;
+  const current = (): number =>
+    Math.min(state.change(), Math.max(0, count() - 1));
   const jump = signal(0);
   const folded = signal(false);
-  function go(to: number) {
+  function go(to: number): void {
     const total = count();
-    if (!total) return;
+    if (!total) {
+      return;
+    }
     state.change.set((to + total) % total);
     jump.update((n) => n + 1);
   }
   keymap.bind({
     f7: () => {
-      if (props.active && !props.active()) return;
+      if (props.active && !props.active()) {
+        return;
+      }
       go(current() + 1);
     },
     "shift+f7": () => {
-      if (props.active && !props.active()) return;
+      if (props.active && !props.active()) {
+        return;
+      }
       go(current() - 1);
     },
   });
@@ -455,12 +499,12 @@ export function WorkspaceDiff(props: {
   // to. A list draws the rows near its viewport, so one made at a row has it from the first
   // frame; a jump makes the list anew at the row it names, and a mode change (whose rows are
   // another height) preserves the row the reader is currently on.
-  const at = (stop = current(), isSplit = split()) =>
+  const at = (stop = current(), isSplit = split()): number =>
     drawingOf(view(), isSplit).stops[stop] ?? 0;
   let lastSplit = split();
   let lastOpening = place.start(at());
   const made = signal(0);
-  function jumpTo(stop: number) {
+  function jumpTo(stop: number): void {
     const row = at(stop);
     lastOpening = row;
     place.mark(row);
@@ -498,7 +542,9 @@ export function WorkspaceDiff(props: {
   return (
     <View
       style={{ ...grow, minHeight: 0 }}
-      onLayout={(event) => width.set(event.bounds.size.width)}
+      onLayout={(event) => {
+        width.set(event.bounds.size.width);
+      }}
     >
       <If when={view().binary}>
         <More text={uiText("workspaceFileBinary")} />
@@ -512,7 +558,7 @@ export function WorkspaceDiff(props: {
       <If when={!view().binary && !count() && !deleted() && !view().truncated}>
         <More
           text={uiText(
-            state.opened?.()?.committed
+            (state.opened?.()?.committed ?? "") !== ""
               ? "workspaceMetadata"
               : "workspaceNoChange",
           )}
@@ -534,14 +580,18 @@ export function WorkspaceDiff(props: {
               size={control.md}
               tone="ghost"
               label={uiText("workspaceFirst")}
-              onPress={() => go(0)}
+              onPress={() => {
+                go(0);
+              }}
             />
             <Button
               size={control.md}
               tone="ghost"
               label="↑"
               tooltip={uiText("workspacePrev")}
-              onPress={() => go(current() - 1)}
+              onPress={() => {
+                go(current() - 1);
+              }}
             />
             <Label
               mono
@@ -552,7 +602,9 @@ export function WorkspaceDiff(props: {
               tone="ghost"
               label="↓"
               tooltip={uiText("workspaceNext")}
-              onPress={() => go(current() + 1)}
+              onPress={() => {
+                go(current() + 1);
+              }}
             />
             <If when={mode() !== "split"}>
               <Button
@@ -561,7 +613,9 @@ export function WorkspaceDiff(props: {
                 label={uiText(
                   state.wrap() ? "workspaceUnwrap" : "workspaceWrap",
                 )}
-                onPress={() => state.wrap.set(!state.wrap())}
+                onPress={() => {
+                  state.wrap.set(!state.wrap());
+                }}
               />
             </If>
             <If when={unified().folds.size > 0}>
@@ -576,7 +630,9 @@ export function WorkspaceDiff(props: {
                 tooltip={uiText(
                   folded() ? "workspaceShowContext" : "workspaceFoldContext",
                 )}
-                onPress={() => folded.set(!folded())}
+                onPress={() => {
+                  folded.set(!folded());
+                }}
               />
             </If>
             <If when={wide()}>
@@ -586,7 +642,9 @@ export function WorkspaceDiff(props: {
                   { value: "split", label: uiText("workspaceSplit") },
                 ]}
                 value={split() ? "split" : "unified"}
-                onChange={(value) => state.split.set(value === "split")}
+                onChange={(value) => {
+                  state.split.set(value === "split");
+                }}
                 height={control.md}
                 labelVariant="caption"
                 subtle
@@ -606,7 +664,9 @@ export function WorkspaceDiff(props: {
               tone={state.annotation() ? "plain" : "ghost"}
               size={control.md}
               iconTestID="workspace-annotate-current"
-              onPress={() => state.annotateCurrent(current(), split())}
+              onPress={() => {
+                state.annotateCurrent(current(), split());
+              }}
             />
           </If>
           <If when={reviewEnabled()}>
@@ -614,14 +674,17 @@ export function WorkspaceDiff(props: {
               slot="diff.toolbar"
               compact
               tone="ghost"
-              context={() => ({
-                ...(reviewTaskId() ? { taskId: reviewTaskId()! } : {}),
-                ...(reviewDirId() ? { directoryId: reviewDirId()! } : {}),
-                path: view().path,
-                ...(state.opened?.()?.committed
-                  ? { committed: state.opened()!.committed! }
-                  : {}),
-              })}
+              context={() => {
+                const taskId = reviewTaskId();
+                const directoryId = reviewDirId();
+                const committed = state.opened?.()?.committed;
+                return {
+                  ...(taskId ? { taskId } : {}),
+                  ...(directoryId ? { directoryId } : {}),
+                  path: view().path,
+                  ...(committed ? { committed } : {}),
+                };
+              }}
               onResult={(result) => {
                 if (isCodeReviewReport(result.data)) {
                   rememberReviewReport(host, result.data);
@@ -699,9 +762,9 @@ export function WorkspaceDiff(props: {
                 <ReviewFindingCard
                   finding={finding()}
                   selected={isReviewFindingSelected(host, finding().id)}
-                  onToggle={() =>
-                    toggleReviewFindingSelected(host, finding().id)
-                  }
+                  onToggle={() => {
+                    toggleReviewFindingSelected(host, finding().id);
+                  }}
                   onDismiss={() => {
                     const report = fileReviewReport();
                     if (report) {
@@ -713,7 +776,7 @@ export function WorkspaceDiff(props: {
             </Each>
           </View>
         </If>
-        <Each of={[mode() + "#" + made()]} key={(key) => key}>
+        <Each of={[`${mode()}#${made()}`]} key={(key) => key}>
           {() => (
             <Lines
               view={view}
@@ -724,17 +787,23 @@ export function WorkspaceDiff(props: {
               folded={folded()}
               code={() => code()}
               onWidth={(width) => {
-                if (width !== code()) code.set(width);
+                if (width !== code()) {
+                  code.set(width);
+                }
               }}
               place={place}
               opening={openingFor()}
               deleted={deleted}
               findings={inlineFindings}
               isFindingSelected={(id) => isReviewFindingSelected(host, id)}
-              onToggleFinding={(id) => toggleReviewFindingSelected(host, id)}
+              onToggleFinding={(id) => {
+                toggleReviewFindingSelected(host, id);
+              }}
               onDismissFinding={(finding) => {
                 const report = fileReviewReport();
-                if (report) void dismissReviewFinding(host, report, finding.id);
+                if (report) {
+                  void dismissReviewFinding(host, report, finding.id);
+                }
               }}
             />
           )}
@@ -759,21 +828,26 @@ function keeper(
       list = node;
     },
     /** The row to open at: where they left, or the first of what they asked to see. */
-    start(fallback: number) {
+    start(fallback: number): number {
       return state?.place(kind()) ?? fallback;
     },
     /** Where it came to rest: what their eyes are on, for the next time. */
-    keep(sourceIndex: (index: number) => number = (index) => index) {
-      if (!state) return;
+    keep(
+      sourceIndex: (index: number) => number = (index): number => index,
+    ): void {
+      if (!state) {
+        return;
+      }
       const mine = generation;
       const currentKind = kind();
       void list?.measureScrollPosition().then((at) => {
-        if (at && mine === generation)
+        if (at && mine === generation) {
           state.rememberPlace(sourceIndex(at.index), currentKind);
+        }
       });
     },
     /** Record a programmatic jump so returning to this view lands at the jump. */
-    mark(row: number) {
+    mark(row: number): void {
       ++generation;
       state?.rememberPlace(row, kind());
     },
@@ -799,7 +873,7 @@ function Lines(props: {
   isFindingSelected?: (id: string) => boolean;
   onToggleFinding?: (id: string) => void;
   onDismissFinding?: (finding: CodeReviewFinding) => void;
-}) {
+}): JSX.Element {
   const { state, split, wrap, place } = props;
   const c = colors();
   let listNode: ListRef | undefined;
@@ -815,15 +889,21 @@ function Lines(props: {
   });
   const projection = computed(() => {
     const { rows, folds } = props.drawing();
-    if (!props.folded || !folds.size) return undefined;
+    if (!props.folded || !folds.size) {
+      return undefined;
+    }
     const shown: Drawn[] = [];
     const source: number[] = [];
     for (let i = 0; i < rows.length; ) {
       const entry = rows[i]!;
       const hidden = folds.get(i);
       source.push(i);
-      if (hidden && !expanded().has("fold-" + entry.key)) {
-        shown.push({ key: "fold-" + entry.key, hidden });
+      if (
+        hidden !== undefined &&
+        Boolean(hidden) &&
+        !expanded().has(`fold-${entry.key}`)
+      ) {
+        shown.push({ key: `fold-${entry.key}`, hidden });
         i += hidden;
       } else {
         shown.push(entry);
@@ -832,7 +912,7 @@ function Lines(props: {
     }
     return { shown, source };
   });
-  const start = () => {
+  const start = (): number => {
     const indices = projection()?.source;
     return indices
       ? Math.max(
@@ -841,7 +921,7 @@ function Lines(props: {
         )
       : props.opening;
   };
-  const rows = () => (
+  const rows = (): JSX.Element => (
     <List
       each={projection()?.shown ?? props.drawing().rows}
       keyExtractor={(row) => row.key}
@@ -885,17 +965,21 @@ function Lines(props: {
                   <If when={item().pair}>
                     {(pair) => {
                       const canAnnotate = state.canAnnotateDiff();
-                      const canEdit = () =>
+                      const canEdit = (): boolean =>
                         state.edit !== undefined &&
                         !props.deleted() &&
                         !props.view().binary;
-                      const editAt = (targetLine: number) => {
+                      const editAt = (targetLine: number): void => {
                         state.change.set(Math.max(0, pair().stop));
                         void state.edit?.(props.view().path, targetLine);
                       };
-                      const pickRow = (one: Row, side: DiffSideChoice) => {
-                        if (one.hunk === undefined || one.row === undefined)
+                      const pickRow = (
+                        one: Row,
+                        side: DiffSideChoice,
+                      ): void => {
+                        if (one.hunk === undefined || one.row === undefined) {
                           return;
+                        }
                         state.pickDiffLine({
                           hunk: one.hunk,
                           row: one.row,
@@ -905,7 +989,7 @@ function Lines(props: {
                       const rowSelected = (
                         one: Row,
                         renderSide?: "old" | "new",
-                      ) =>
+                      ): boolean =>
                         one.hunk !== undefined &&
                         one.row !== undefined &&
                         isRowInSelection(
@@ -917,7 +1001,9 @@ function Lines(props: {
                         );
                       const rowFindings = (): CodeReviewFinding[] => {
                         const list = props.findings?.() ?? [];
-                        if (list.length === 0) return [];
+                        if (list.length === 0) {
+                          return [];
+                        }
                         const newLine = split
                           ? (pair().right?.new ?? null)
                           : (pair().left?.new ?? null);
@@ -967,12 +1053,16 @@ function Lines(props: {
                                       }
                                       onAnnotate={
                                         canAnnotate
-                                          ? () => pickRow(left(), "auto")
+                                          ? (): void => {
+                                              pickRow(left(), "auto");
+                                            }
                                           : undefined
                                       }
                                       onEdit={
                                         canEdit()
-                                          ? () => editAt(pair().target)
+                                          ? (): void => {
+                                              editAt(pair().target);
+                                            }
                                           : undefined
                                       }
                                     />
@@ -1008,12 +1098,16 @@ function Lines(props: {
                                       }
                                       onAnnotate={
                                         canAnnotate
-                                          ? () => pickRow(left(), "old")
+                                          ? (): void => {
+                                              pickRow(left(), "old");
+                                            }
                                           : undefined
                                       }
                                       onEdit={
                                         canEdit()
-                                          ? () => editAt(pair().target)
+                                          ? (): void => {
+                                              editAt(pair().target);
+                                            }
                                           : undefined
                                       }
                                     />
@@ -1041,15 +1135,18 @@ function Lines(props: {
                                       }
                                       onAnnotate={
                                         canAnnotate
-                                          ? () => pickRow(right(), "new")
+                                          ? (): void => {
+                                              pickRow(right(), "new");
+                                            }
                                           : undefined
                                       }
                                       onEdit={
                                         canEdit()
-                                          ? () =>
+                                          ? (): void => {
                                               editAt(
                                                 right().new ?? pair().target,
-                                              )
+                                              );
+                                            }
                                           : undefined
                                       }
                                     />
@@ -1091,11 +1188,11 @@ function Lines(props: {
                   size={control.md}
                   tone="ghost"
                   labelVariant="caption"
-                  onPress={() =>
+                  onPress={() => {
                     expanded.update((current) =>
                       new Set(current).add(item().key),
-                    )
-                  }
+                    );
+                  }}
                 />
               </If>
             }
@@ -1149,7 +1246,7 @@ function Lines(props: {
 }
 
 /** The `+N −M` of a diff, as its header shows them. */
-export function DiffCounts(props: { view: WorkspaceDiffView }) {
+export function DiffCounts(props: { view: WorkspaceDiffView }): JSX.Element {
   const counts = countsOf(props.view);
   return (
     <View style={{ ...row, gap: space[8], flexShrink: 0 }}>

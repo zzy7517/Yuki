@@ -1,4 +1,6 @@
-import type { WireSocket, WireSocketEvents } from "@yuki/client-contracts/wire";
+import { readOverWire } from "../src/services/downloads";
+import { expectPresent } from "../../../test/expect-present";
+import type { WireSocket, WireSocketEvents } from "@yuki/client-transport";
 import { expect } from "nsh/test";
 import { test } from "./async-test";
 import {
@@ -34,7 +36,6 @@ import { diagnose } from "../src/pages/connection/diagnostics";
 import {
   createRelayProfileFromOffer,
   openRelaySocket,
-  readAttachmentOverWire,
   selectDialCredential,
   type RelayHostProfile,
 } from "../src/services/relay-transport";
@@ -285,7 +286,9 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
   );
 
   // Wait for auto-mode fallback timer to fire.
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => {
+    setTimeout(r, 60);
+  });
 
   expect(directClosed).toBe(1);
   expect(relayEvents).toBeDefined();
@@ -311,55 +314,17 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
   expect(relayClosed).toBe(1);
 });
 
-test("readAttachmentOverWire reassembles multi-chunk base64 payloads, reports progress, and honors AbortSignal", async () => {
+test("readOverWire reassembles multi-chunk base64 payloads, reports progress, and honors AbortSignal", async () => {
   const full = "hello-relay-chunked-download-1234567890";
   const part1 = full.slice(0, 16);
   const part2 = full.slice(16);
   const progress: number[] = [];
 
-  const result = await readAttachmentOverWire(
-    async ({ offset = 0 }) => {
-      if (offset === 0) {
-        return {
-          id: "att-1",
-          name: "sample.txt",
-          contentType: "text/plain",
-          size: full.length,
-          offset: 0,
-          data: btoa(part1),
-          done: false,
-        };
-      }
-      return {
-        id: "att-1",
-        name: "sample.txt",
-        contentType: "text/plain",
-        size: full.length,
-        offset: 16,
-        data: btoa(part2),
-        done: true,
-      };
-    },
-    "att-1",
-    (p) => progress.push(p),
-  );
-
-  expect(result.name).toBe("sample.txt");
-  expect(result.contentType).toBe("text/plain");
-  expect(new TextDecoder().decode(result.bytes)).toBe(full);
-  expect(progress.length).toBe(2);
-  expect(progress[1]).toBe(1);
-
-  // Aborting after first chunk stops requesting remaining chunks and rejects.
-  const controller = new AbortController();
-  let calls = 0;
-  let aborted = false;
-  try {
-    await readAttachmentOverWire(
-      async ({ offset = 0 }) => {
-        calls += 1;
+  const result = await readOverWire(
+    {
+      attachmentId: "att-1",
+      readAttachment: async ({ offset = 0 }) => {
         if (offset === 0) {
-          controller.abort();
           return {
             id: "att-1",
             name: "sample.txt",
@@ -380,7 +345,51 @@ test("readAttachmentOverWire reassembles multi-chunk base64 payloads, reports pr
           done: true,
         };
       },
-      "att-1",
+    },
+    (p) => {
+      progress.push(p);
+    },
+  );
+
+  expect(result.name).toBe("sample.txt");
+  expect(result.contentType).toBe("text/plain");
+  expect(new TextDecoder().decode(result.bytes)).toBe(full);
+  expect(progress.length).toBe(2);
+  expect(progress[1]).toBe(1);
+
+  // Aborting after first chunk stops requesting remaining chunks and rejects.
+  const controller = new AbortController();
+  let calls = 0;
+  let aborted = false;
+  try {
+    await readOverWire(
+      {
+        attachmentId: "att-1",
+        readAttachment: async ({ offset = 0 }) => {
+          calls += 1;
+          if (offset === 0) {
+            controller.abort();
+            return {
+              id: "att-1",
+              name: "sample.txt",
+              contentType: "text/plain",
+              size: full.length,
+              offset: 0,
+              data: btoa(part1),
+              done: false,
+            };
+          }
+          return {
+            id: "att-1",
+            name: "sample.txt",
+            contentType: "text/plain",
+            size: full.length,
+            offset: 16,
+            data: btoa(part2),
+            done: true,
+          };
+        },
+      },
       undefined,
       controller.signal,
     );
@@ -406,13 +415,17 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
 
       // Start in relay-only mode -> must NOT poll HTTP.
       watch.start(built);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(fetchCalls).toBe(0);
 
       // Switch to direct mode on the SAME origin -> address change must be detected and poll HTTP!
       const directSameOrigin: HostAddress = { origin: built.origin };
       watch.start(directSameOrigin);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(fetchCalls).toBe(1);
 
       // Switch back to relayed mode on the SAME origin -> must reset and stop HTTP polling.
@@ -420,7 +433,9 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
         ...built,
         relay: { ...built.relay, mode: "auto", url: "ws://192.168.1.99:8799" },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(fetchCalls).toBe(1);
 
       watch.start(null);
@@ -472,7 +487,9 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     #hostSession: E2eeSession | undefined;
 
     constructor(_url: string) {
-      queueMicrotask(() => this.#emit("open", {}));
+      queueMicrotask(() => {
+        this.#emit("open", {});
+      });
     }
 
     addEventListener(type: string, fn: (ev: unknown) => void) {
@@ -482,7 +499,9 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     }
 
     #emit(type: string, ev: unknown) {
-      for (const fn of this.#listeners.get(type) ?? []) fn(ev);
+      for (const fn of this.#listeners.get(type) ?? []) {
+        fn(ev);
+      }
     }
 
     send(data: string | Uint8Array) {
@@ -519,7 +538,8 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
           connId: "conn-rot-1",
           credentialKind: "resume",
           acceptedAs: "current",
-          resumeExpiresAt: initialProfile.resumeBundle.current!.expiresAt,
+          resumeExpiresAt: expectPresent(initialProfile.resumeBundle.current)
+            .expiresAt,
           relayEpoch: 1,
           e2eeReady,
         };
@@ -527,7 +547,7 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
         return;
       }
 
-      const session = this.#hostSession!;
+      const session = expectPresent(this.#hostSession);
       const dec = await session.decrypt(data);
       const text = session.decodeText(dec);
       if (dec.payloadType === E2eePayloadType.AuthJson) {
@@ -596,13 +616,17 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
         close: () => {},
       },
       {
-        onProfileChange: (next) => profileUpdates.push(next),
+        onProfileChange: (next) => {
+          profileUpdates.push(next);
+        },
       },
     );
 
-    const deadline = Date.now() + 2_000;
+    const deadline = Date.now() + 2000;
     while (profileUpdates.length < 2 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => {
+        setTimeout(r, 10);
+      });
     }
     sock.close();
 
@@ -610,13 +634,13 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     // Update 1 persists `pending` BEFORE sending rotation RPC; Update 2 commits rotated `current` + `grace`.
     expect(profileUpdates.length).toBe(2);
     expect(profileUpdates[0]?.resumeBundle.pending).toBeDefined();
-    const committed = profileUpdates[1]!;
+    const committed = expectPresent(profileUpdates[1]);
     expect(committed.resumeBundle.pending).toBeUndefined();
     expect(committed.resumeBundle.current?.expiresAt).toBe(newExpiresAt);
     expect(committed.resumeBundle.current?.token).not.toBe(oldCurrentToken);
-    expect(await sha256B64Url(committed.resumeBundle.current!.token)).toBe(
-      rotatedTokenHash,
-    );
+    expect(
+      await sha256B64Url(expectPresent(committed.resumeBundle.current).token),
+    ).toBe(rotatedTokenHash);
     expect(committed.resumeBundle.grace?.token).toBe(oldCurrentToken);
   });
 });
@@ -630,7 +654,9 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
   await withPatchedFetch(
     (async () => {
       fetchCalls += 1;
-      if (relayUpMode === "down") throw new Error("network down");
+      if (relayUpMode === "down") {
+        throw new Error("network down");
+      }
       if (relayUpMode === "wrong") {
         return new Response("<html>not yuki</html>", { status: 200 });
       }
@@ -692,7 +718,9 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
       );
 
       watch.start(built);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(fetchCalls).toBe(httpCallsBeforeWatch);
       expect(watch.status()?.id).toBe("upg-relay-1");
       expect(watch.status()?.state).toBe("running");
@@ -700,13 +728,17 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
 
       // Host goes down mid-restart -> unreachable becomes true while keeping running status.
       watch.refresh();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(watch.unreachable()).toBe(true);
       expect(watch.status()?.state).toBe("running");
 
       // Host reconnects and reports done -> unreachable clears, onFinished fires, outcome is set.
       watch.refresh();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
       expect(watch.unreachable()).toBe(false);
       expect(watch.status()?.state).toBe("done");
       expect(watch.outcome()?.id).toBe("upg-relay-1");

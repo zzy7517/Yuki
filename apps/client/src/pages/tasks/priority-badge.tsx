@@ -1,9 +1,8 @@
+import { row, space, Badge } from "../../ui";
 import type { TaskNextAction } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { row } from "../../components";
-import { space } from "../../components/tokens";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
-import { Badge } from "../../ui/badge";
 
 export { TaskPinMark } from "../../components/task-marks";
 
@@ -60,10 +59,10 @@ export function TaskTriageBadges(props: {
   downstreamBlockCount?: number | undefined;
   nextAction?: TaskNextAction | undefined;
   showNextAction?: boolean;
-}) {
-  const hasPriority = () =>
+}): JSX.Element {
+  const hasPriority = (): boolean =>
     props.pinned === true || (props.downstreamBlockCount ?? 0) > 0;
-  const hasAction = () =>
+  const hasAction = (): boolean =>
     props.showNextAction !== false && props.nextAction !== undefined;
   return (
     <If when={hasPriority() || hasAction()}>

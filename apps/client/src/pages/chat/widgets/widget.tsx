@@ -1,6 +1,19 @@
-import { isShowWidgetTool, type RunBlock } from "@yuki/client-contracts";
-import type { WebViewRef } from "nsh";
 import {
+  Button,
+  colors,
+  fontFamily,
+  Fonts,
+  Label,
+  monoFontFamily,
+  row,
+  Screen as useScreen,
+  space,
+  control,
+  icon,
+} from "../../../ui";
+import { isShowWidgetTool, type RunBlock } from "@yuki/client-contracts";
+import {
+  type WebViewRef,
   cleanup,
   colorScheme,
   computed,
@@ -9,20 +22,11 @@ import {
   untracked,
   View,
   WebView,
+  type JSX,
 } from "nsh";
-import {
-  Button,
-  colors,
-  fontFamily,
-  Fonts,
-  Label,
-  monoFontFamily,
-  Revealed,
-  row,
-  Screen as useScreen,
-  SkeletonBar,
-} from "../../../components";
-import { space, control, icon } from "../../../components/tokens";
+
+import { Revealed, SkeletonBar } from "../../../components";
+
 import { uiText } from "../../../i18n";
 import { showToast } from "../../../components/toast";
 import { useHost } from "../../../services/host";
@@ -32,7 +36,7 @@ import { TimelineRowVisibility } from "../timeline-visibility";
 import { widgetDocument, type WidgetInitialPayload } from "./widget-document";
 
 const MAX_CODE = 60_000;
-const MAX_HEIGHT = 1_200;
+const MAX_HEIGHT = 1200;
 const STREAM_INTERVAL = 120;
 const widgetMinHeight = 160;
 const MAX_ACTIVE_WIDGET_WEBVIEWS_DESKTOP = 4;
@@ -43,9 +47,11 @@ const MAX_REMEMBERED_HEIGHTS = 256;
 const widgetLruOrder: string[] = [];
 const widgetLruVersion = signal(0);
 
-function touchWidgetLru(instanceId: string, cap: number) {
+function touchWidgetLru(instanceId: string, cap: number): void {
   const index = widgetLruOrder.indexOf(instanceId);
-  if (index >= 0) widgetLruOrder.splice(index, 1);
+  if (index >= 0) {
+    widgetLruOrder.splice(index, 1);
+  }
   widgetLruOrder.push(instanceId);
   while (widgetLruOrder.length > cap) {
     widgetLruOrder.shift();
@@ -53,7 +59,7 @@ function touchWidgetLru(instanceId: string, cap: number) {
   widgetLruVersion.update((n) => n + 1);
 }
 
-function releaseWidgetLru(instanceId: string) {
+function releaseWidgetLru(instanceId: string): void {
   const index = widgetLruOrder.indexOf(instanceId);
   if (index >= 0) {
     widgetLruOrder.splice(index, 1);
@@ -71,19 +77,25 @@ const rememberedHeights = new Map<string, number>();
 
 function readRememberedHeight(key: string): number | undefined {
   const cached = rememberedHeights.get(key);
-  if (cached === undefined) return undefined;
+  if (cached === undefined) {
+    return undefined;
+  }
   rememberedHeights.delete(key);
   rememberedHeights.set(key, cached);
   return cached;
 }
 
 function rememberWidgetHeight(key: string, value: number): void {
-  if (value <= 0) return;
+  if (value <= 0) {
+    return;
+  }
   rememberedHeights.delete(key);
   rememberedHeights.set(key, value);
   while (rememberedHeights.size > MAX_REMEMBERED_HEIGHTS) {
     const oldest = rememberedHeights.keys().next().value;
-    if (oldest === undefined) break;
+    if (oldest === undefined) {
+      break;
+    }
     rememberedHeights.delete(oldest);
   }
 }
@@ -94,13 +106,16 @@ function newBridgeToken(): string {
   ).join("");
 }
 
-export function widgetFrom(block: RunBlock) {
+export function widgetFrom(
+  block: RunBlock,
+): { id: string; title: string; code: string; streaming: boolean } | undefined {
   if (
     block.type !== "tool" ||
     !isShowWidgetTool(block.name) ||
     block.status === "failed"
-  )
+  ) {
     return undefined;
+  }
   const details = block.details as
     | { widget_code?: unknown; title?: unknown }
     | undefined;
@@ -112,8 +127,9 @@ export function widgetFrom(block: RunBlock) {
       ? details
       : input;
   const code = source?.widget_code;
-  if (typeof code !== "string" || code.length > MAX_CODE || !code.trim())
+  if (typeof code !== "string" || code.length > MAX_CODE || !code.trim()) {
     return undefined;
+  }
   const title =
     typeof source?.title === "string" && source.title.trim()
       ? source.title
@@ -134,32 +150,46 @@ export function Widget(props: {
   messageId?: string | undefined;
   onDraft?: (text: string) => void;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
   const screen = useScreen();
   const visibility = TimelineRowVisibility();
   const instanceId = `widget:${props.value.id}:${crypto.randomUUID()}`;
-  const heightKey = () =>
+  const heightKey = (): string =>
     `${props.value.id}\0${String(props.value.code.length)}`;
-  const placeholderHeight = () =>
+  const placeholderHeight = (): number =>
     Math.max(widgetMinHeight, readRememberedHeight(heightKey()) ?? 0);
   const nearViewport = computed(() => {
-    if (props.value.streaming || !props.messageId) return true;
+    if (
+      props.value.streaming ||
+      props.messageId === undefined ||
+      props.messageId === ""
+    ) {
+      return true;
+    }
     return visibility.isNearViewport(props.messageId);
   });
   const savingArtifact = signal(false);
   const savedArtifact = signal<
     { artifactId: string; title: string; version: number } | undefined
-  >(undefined);
-  const canSaveArtifact = () =>
+  >();
+  const canSaveArtifact = (): boolean =>
     !props.value.streaming &&
     Boolean(props.conversationId && props.messageId) &&
     host.can("artifacts.createFromWidget");
 
-  async function saveAsArtifact(openAfter = false) {
-    if (savingArtifact() || !props.conversationId || !props.messageId) return;
+  async function saveAsArtifact(openAfter = false): Promise<void> {
+    if (
+      savingArtifact() ||
+      props.conversationId === undefined ||
+      props.conversationId === "" ||
+      props.messageId === undefined ||
+      props.messageId === ""
+    ) {
+      return;
+    }
     const existing = savedArtifact();
     if (existing) {
       props.onOpenArtifact?.({
@@ -251,7 +281,7 @@ export function Widget(props: {
     };
   }
 
-  function prepareMountDocument() {
+  function prepareMountDocument(): void {
     token = newBridgeToken();
     const { payload: themePayload, key: themeKey } = untracked(() =>
       currentThemeSnapshot(),
@@ -269,11 +299,13 @@ export function Widget(props: {
     sent = inlineContent ? { code: value.code, final: true } : undefined;
   }
 
-  function armTimeout() {
+  function armTimeout(): void {
     clearTimeout(startup);
     startup = setTimeout(() => {
-      if (!ready() && mounted()) problem.set(true);
-    }, 8_000);
+      if (!ready() && mounted()) {
+        problem.set(true);
+      }
+    }, 8000);
   }
 
   // Keep visible timeline widgets in the bounded LRU (desktop: 4, phone: 2).
@@ -283,11 +315,13 @@ export function Widget(props: {
         ? MAX_ACTIVE_WIDGET_WEBVIEWS_PHONE
         : MAX_ACTIVE_WIDGET_WEBVIEWS_DESKTOP;
     if (nearViewport()) {
-      untracked(() => touchWidgetLru(instanceId, cap));
+      untracked(() => {
+        touchWidgetLru(instanceId, cap);
+      });
     }
   });
 
-  const mounted = () => nearViewport() || isInWidgetLru(instanceId);
+  const mounted = (): boolean => nearViewport() || isInWidgetLru(instanceId);
 
   cleanup(() => {
     disposed = true;
@@ -322,7 +356,7 @@ export function Widget(props: {
     });
   });
 
-  function retryWidget() {
+  function retryWidget(): void {
     clearTimeout(timer);
     timer = undefined;
     frame = undefined;
@@ -334,25 +368,31 @@ export function Widget(props: {
     armTimeout();
   }
 
-  function post(message: object) {
+  function post(message: object): void {
     frame?.postMessage(JSON.stringify({ token, message }));
   }
-  function draw() {
+  function draw(): void {
     const { code, streaming } = props.value;
     const final = !streaming;
-    if (sent?.code === code && sent.final === final) return;
+    if (sent?.code === code && sent.final === final) {
+      return;
+    }
     sent = { code, final };
     post({ kind: "content", html: code, final });
   }
   effect(() => {
-    if (!ready() || !mounted()) return;
+    if (!ready() || !mounted()) {
+      return;
+    }
     const { payload: themePayload, key: themeKey } = currentThemeSnapshot();
     if (themeKey !== themeSent) {
       themeSent = themeKey;
       post({ kind: "theme", ...themePayload });
     }
     const { code, streaming } = props.value;
-    if (!code) return;
+    if (!code) {
+      return;
+    }
     if (!streaming) {
       clearTimeout(timer);
       timer = undefined;
@@ -365,8 +405,10 @@ export function Widget(props: {
     }
   });
 
-  function receive({ data }: { data: string }) {
-    if (disposed || data.length > 50_000) return;
+  function receive({ data }: { data: string }): void {
+    if (disposed || data.length > 50_000) {
+      return;
+    }
     let result: unknown;
     try {
       result = JSON.parse(data);
@@ -379,7 +421,9 @@ export function Widget(props: {
       height?: unknown;
       text?: unknown;
     } | null;
-    if (message?.token !== token) return;
+    if (message?.token !== token) {
+      return;
+    }
     if (message.kind === "ready") {
       clearTimeout(startup);
       problem.set(false);
@@ -403,7 +447,9 @@ export function Widget(props: {
       message.text.length <= 8192
     ) {
       const text = message.text.trim();
-      if (text) props.onDraft?.(text);
+      if (text) {
+        props.onDraft?.(text);
+      }
     }
   }
 
@@ -528,7 +574,9 @@ export function Widget(props: {
                 frame = node;
               }}
               onMessage={receive}
-              onError={() => problem.set(true)}
+              onError={() => {
+                problem.set(true);
+              }}
             />
           )}
         </Each>

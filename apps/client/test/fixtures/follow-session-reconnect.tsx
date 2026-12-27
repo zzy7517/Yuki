@@ -1,6 +1,8 @@
-import type { WireSocketEvents } from "@yuki/client-contracts/wire";
+import { Button } from "../../src/ui";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import type { WireSocketEvents } from "@yuki/client-transport";
 import { mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+
 import {
   createHost,
   followSession,
@@ -80,9 +82,13 @@ function Fixture() {
             }
             return;
           }
-          if (parsed.op === "subscribe" && parsed.target) {
+          if (
+            parsed.op === "subscribe" &&
+            parsed.target !== undefined &&
+            parsed.target !== ""
+          ) {
             frames.update((all) => [...all, `sub:g${gen}:${parsed.target}`]);
-            const sess = parsed.target.replace(/^sessions\./, "");
+            const sess = parsed.target.replace(/^sessions\./u, "");
             if (openedOnServer.has(`${gen}:${sess}`)) {
               events.message(
                 JSON.stringify({
@@ -112,7 +118,9 @@ function Fixture() {
 
   const greet = (tasksTitle = "Original title") => {
     const current = sockets.at(-1);
-    if (!current) return;
+    if (!current) {
+      return;
+    }
     eventsOpenAndGreet(current, tasksTitle);
   };
 
@@ -121,7 +129,10 @@ function Fixture() {
     events.message(
       JSON.stringify({
         type: "hello",
-        ops: [{ name: "sessions.resync" }],
+        protocolVersion: PROTOCOL_VERSION,
+        ops: [
+          { name: "sessions.resync", target: "sessions", action: "resync" },
+        ],
         mounted: [],
         state: {
           tasks: {
@@ -143,7 +154,12 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1, gap: 8, padding: 16 }}>
-        <Button label="Greet" onPress={() => greet()} />
+        <Button
+          label="Greet"
+          onPress={() => {
+            greet();
+          }}
+        />
         <Button
           label="Drop and restart server"
           onPress={() => {

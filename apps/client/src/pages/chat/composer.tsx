@@ -1,25 +1,3 @@
-import type {
-  BusyView,
-  ConversationType,
-  MemberView,
-  MessageView,
-  NativeChildView,
-  ProjectResults,
-  PromptShortcutScope,
-} from "@yuki/client-contracts";
-import type {
-  MenuArtifact,
-  MenuItem,
-} from "@yuki/client-contracts/composer-menu";
-import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
-import {
-  composerTarget,
-  mentionLabel,
-} from "@yuki/client-contracts/composer-target";
-import { routeMessage } from "@yuki/client-contracts/routing";
-import { computed, effect, signal, untracked, View } from "nsh";
-import { focus } from "nsh/base";
 import {
   Button,
   colors,
@@ -27,10 +5,38 @@ import {
   type Layout,
   row,
   textFaces,
-} from "../../components";
+  StatusDot,
+  border,
+  control,
+  radius,
+  space,
+} from "../../ui";
+import {
+  type BusyView,
+  type ConversationType,
+  type MemberView,
+  type MessageView,
+  type NativeChildView,
+  type ProjectResults,
+  type PromptShortcutScope,
+  MAX_ATTACHMENTS,
+} from "@yuki/client-contracts";
+import type {
+  MenuArtifact,
+  MenuItem,
+} from "@yuki/client-contracts/composer-menu";
+
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+import {
+  composerTarget,
+  mentionLabel,
+} from "@yuki/client-contracts/composer-target";
+import { routeMessage } from "@yuki/client-contracts/routing";
+import { computed, effect, signal, untracked, View, type JSX } from "nsh";
+import { focus } from "nsh/base";
+
 import { chatText } from "../../components/editor";
-import { StatusDot } from "../../components/status-dot";
-import { border, control, radius, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
 import { machineOfAgent } from "../../services/agent-machine";
@@ -39,7 +45,11 @@ import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { chatGutter } from "../tasks/reading-column";
-import { addressedIn, type Addressing } from "./addressing";
+import {
+  addressedIn,
+  type Addressing,
+  type NamelessMention,
+} from "./addressing";
 import { ComposerActionBar } from "./composer-action-bar";
 import { drainOutbox, openComposerDraft } from "./composer-draft";
 import { RewindComposer } from "./composer-rewind";
@@ -52,7 +62,10 @@ import {
   blocksOf,
   createComposerOutboxController,
 } from "./composer-outbox-controller";
-import { ComposerRecipients } from "./composer-recipients";
+import {
+  ComposerRecipients,
+  type AddressableAgent,
+} from "./composer-recipients";
 import { ComposerSessionTray } from "./composer-session-details";
 import {
   ComposerSlashPanel,
@@ -140,15 +153,6 @@ interface ComposerProps {
     | undefined;
 }
 
-/** An agent `@` can name in a chat, and where else it is working just now, if it is. */
-export interface AddressableAgent {
-  id: string;
-  name: string;
-  /** The name of the other chat of this project the agent is working in. */
-  busyIn?: string | undefined;
-  busyTopic?: string | undefined;
-}
-
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
 const quoted = new WeakSet<object>();
 const appliedWidgets = new WeakSet<object>();
@@ -161,30 +165,41 @@ function sameAddressing(
   a: Addressing | undefined,
   b: Addressing | undefined,
 ): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.ids.length !== b.ids.length || a.nameless.length !== b.nameless.length)
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
     return false;
+  }
+  if (
+    a.ids.length !== b.ids.length ||
+    a.nameless.length !== b.nameless.length
+  ) {
+    return false;
+  }
   for (let i = 0; i < a.ids.length; i++) {
-    if (a.ids[i] !== b.ids[i]) return false;
+    if (a.ids[i] !== b.ids[i]) {
+      return false;
+    }
   }
   for (let i = 0; i < a.nameless.length; i++) {
     if (
       a.nameless[i]!.label !== b.nameless[i]!.label ||
       a.nameless[i]!.id !== b.nameless[i]!.id
-    )
+    ) {
       return false;
+    }
   }
   return true;
 }
 
 /** The chat's composer: its outbox and queue above, the editor (`chatText.Editor`) and its bar. */
-export function Composer(props: ComposerProps) {
+export function Composer(props: ComposerProps): JSX.Element {
   const host = useHost();
   const origin = hostIdentity(host.address()) ?? host.address()!.origin;
   const conversationId = props.id;
   const store = props.draft ?? openComposerDraft(origin, conversationId);
-  async function retryRead() {
+  async function retryRead(): Promise<void> {
     await store.retryLoad();
     await drainOutbox(store, host, origin, conversationId);
   }
@@ -220,7 +235,8 @@ export function Composer(props: ComposerProps) {
                 entry={entry()}
                 name={props.name}
                 active={
-                  props.focus?.active !== false && !props.focus?.deferFocus
+                  props.focus?.active !== false &&
+                  props.focus?.deferFocus !== true
                 }
                 blocked={Boolean(props.blocked || props.missingDirectory)}
                 onRewind={props.onRewind}
@@ -239,10 +255,10 @@ export function Composer(props: ComposerProps) {
 
 /** The box while the saved draft loads: its outline at the empty box's height, so the layout
  * does not jump. */
-function ComposerShell(props: { phone: boolean }) {
+function ComposerShell(props: { phone: boolean }): JSX.Element {
   const c = colors();
   const type = textFaces();
-  const height = () =>
+  const height = (): number =>
     type("body").prose +
     editorPad.top +
     editorPad.bottom +
@@ -274,7 +290,7 @@ function ComposerBody(
     store: ReturnType<typeof openComposerDraft>;
     origin: string;
   },
-) {
+): JSX.Element {
   const host = useHost();
   const c = colors();
   const { store, origin } = props;
@@ -282,17 +298,17 @@ function ComposerBody(
 
   const phone = (): boolean => props.layout === "phone";
   const switching = signal(false);
-  const composerWidth = signal<number | undefined>(undefined);
-  const cardWidth = signal<number | undefined>(undefined);
+  const composerWidth = signal<number | undefined>();
+  const cardWidth = signal<number | undefined>();
   const dictationOpen = signal(false);
   const expandedDetail = signal<SessionPillKind | "usage" | null>(null);
   const delivery = signal<"steer" | "queue">("steer");
 
-  const narrow = () =>
+  const narrow = (): boolean =>
     phone() ||
     (composerWidth() !== undefined && composerWidth()! < narrowStatusAt);
   const offline = (): boolean => phone() && host.disconnected();
-  const blocked = () => !!props.blocked || offline();
+  const blocked = (): boolean => !!props.blocked || offline();
 
   const members = computed(() =>
     props.members.map((member) => ({
@@ -302,7 +318,9 @@ function ComposerBody(
     })),
   );
   const addressable = computed((): AddressableAgent[] => {
-    if (props.addressable) return props.addressable;
+    if (props.addressable) {
+      return props.addressable;
+    }
     return props.members
       .filter((member) => host.deletedAgent(member.agentId) === undefined)
       .map((member) => ({
@@ -310,8 +328,8 @@ function ComposerBody(
         name: host.agent(member.agentId)?.name ?? member.agentId,
       }));
   });
-  const leader = () =>
-    props.leader
+  const leader = (): { id: string; name: string } | undefined =>
+    props.leader !== undefined && props.leader !== null && props.leader !== ""
       ? {
           id: props.leader,
           name: host.agentDisplay(props.leader)?.name ?? props.leader,
@@ -325,21 +343,29 @@ function ComposerBody(
     limit: 40,
   });
   let filesAsked = false;
-  function askFiles() {
-    if (filesAsked || !props.projectId) return;
+  function askFiles(): void {
+    if (filesAsked || props.projectId === undefined || props.projectId === "") {
+      return;
+    }
     filesAsked = true;
     void host
       .call<ProjectResults["files"]>("projects", "files", {
         projectId: props.projectId,
-        ...(props.directoryId ? { directoryId: props.directoryId } : {}),
+        ...(props.directoryId !== undefined && props.directoryId !== ""
+          ? { directoryId: props.directoryId }
+          : {}),
       })
-      .then((result) => files.set(result.files))
+      .then((result) => {
+        files.set(result.files);
+      })
       .catch(() => {
         filesAsked = false;
       });
   }
   const menuArtifacts = computed((): MenuArtifact[] => {
-    if (!host.can("artifacts.list")) return [];
+    if (!host.can("artifacts.list")) {
+      return [];
+    }
     return [...artifactsList.items()]
       .sort((a, b) => {
         const aLocal =
@@ -364,28 +390,35 @@ function ComposerBody(
         updatedAt: item.updatedAt,
       }));
   });
-  function describe(item: MenuItem) {
-    if (item.kind === "task") return item.label;
-    if (item.kind === "file") return uiText("projectFile");
-    if (item.kind === "artifact")
+  function describe(item: MenuItem): string {
+    if (item.kind === "task") {
+      return item.label;
+    }
+    if (item.kind === "file") {
+      return uiText("projectFile");
+    }
+    if (item.kind === "artifact") {
       return uiText("artifactMentionHint", {
         version: item.version,
         kind: artifactKindLabel(item.artifactKind),
       });
+    }
     const elsewhere = addressable().find(
       (agent) => agent.id === item.memberId,
     )?.busyIn;
-    if (elsewhere) return uiText("busyElsewhere", { chat: elsewhere });
+    if (elsewhere !== undefined && elsewhere !== "") {
+      return uiText("busyElsewhere", { chat: elsewhere });
+    }
     return uiText(item.hint ? "memberWorking" : "askForAReply");
   }
 
-  const mentionRefs = () =>
+  const mentionRefs = (): { id: string; label: string }[] =>
     addressable().map((agent) => ({
       id: agent.id,
       label: mentionLabel(agent, addressable()),
     }));
 
-  function stopConversation() {
+  function stopConversation(): void {
     void host.action(() =>
       host.call("conversations", "stop", { conversationId }),
     );
@@ -393,8 +426,8 @@ function ComposerBody(
 
   const outboxSignal = signal<
     ReturnType<typeof createComposerOutboxController> | undefined
-  >(undefined);
-  const slashSignal = signal<ComposerSlashState | undefined>(undefined);
+  >();
+  const slashSignal = signal<ComposerSlashState | undefined>();
   let selectSlashEntryRef: ((entry: SlashEntry) => void) | undefined;
 
   const editorHost = useComposerEditorHost({
@@ -418,14 +451,16 @@ function ComposerBody(
         current.editingQueued() ||
         current.heldQueue.isBusy() ||
         routingBlocked()
-      )
+      ) {
         return;
+      }
       const reply = props.latest;
       if (
         reply?.conversationId !== conversationId ||
         reply.agentId !== activeAgentId()
-      )
+      ) {
         return;
+      }
       return reply;
     },
     group: () => props.group,
@@ -440,27 +475,44 @@ function ComposerBody(
     files,
     artifacts: menuArtifacts,
     onFiles: askFiles,
-    onArtifacts: () => artifactsList.request(),
+    onArtifacts: () => {
+      artifactsList.request();
+    },
     tasks: () => host.tasks(),
     describe,
     onSubmit: () => outboxSignal()?.send(),
     escape: ({ isBlank }) => {
       // Overlays and open trays take Escape before a queued edit, recall or stop.
-      if (overlayShowing()) return undefined;
-      if (expandedDetail()) return () => expandedDetail.set(null);
-      if (dictationOpen()) return () => dictationOpen.set(false);
-      const currentOutbox = outboxSignal();
-      if (currentOutbox?.editingQueued())
-        return () => currentOutbox.cancelQueuedEdit();
-      const boxEmpty = isBlank();
-      if (boxEmpty && currentOutbox?.heldQueue.isBusy()) {
-        // Consume repeat Escape presses while a recall RPC is in flight so they never fall through to Stop.
-        return () => {};
+      if (overlayShowing()) {
+        return undefined;
       }
-      if (boxEmpty && currentOutbox?.heldQueue.canPullLatest()) {
+      if (expandedDetail()) {
+        return (): void => {
+          expandedDetail.set(null);
+        };
+      }
+      if (dictationOpen()) {
+        return (): void => {
+          dictationOpen.set(false);
+        };
+      }
+      const currentOutbox = outboxSignal();
+      if (currentOutbox?.editingQueued()) {
+        return (): void => {
+          currentOutbox.cancelQueuedEdit();
+        };
+      }
+      const boxEmpty = isBlank();
+      if (boxEmpty && currentOutbox?.heldQueue.isBusy() === true) {
+        // Consume repeat Escape presses while a recall RPC is in flight so they never fall through to Stop.
+        return (): void => {};
+      }
+      if (boxEmpty && currentOutbox?.heldQueue.canPullLatest() === true) {
         return () => void currentOutbox.heldQueue.pullLatest();
       }
-      if (props.writing && boxEmpty) return stopConversation;
+      if (props.writing && boxEmpty) {
+        return stopConversation;
+      }
       return undefined;
     },
     canPullHeld: () => Boolean(outboxSignal()?.heldQueue.canPullLatest()),
@@ -473,7 +525,9 @@ function ComposerBody(
       onMove: (delta) => slashSignal()?.moveSelection(delta),
       onPick: () => {
         const entry = slashSignal()?.activeEntry();
-        if (entry) selectSlashEntryRef?.(entry);
+        if (entry) {
+          selectSlashEntryRef?.(entry);
+        }
       },
       onEscape: () => slashSignal()?.dismiss(),
     },
@@ -487,7 +541,8 @@ function ComposerBody(
     return out.text();
   });
 
-  const namedOnly = () => props.group && props.addressable !== undefined;
+  const namedOnly = (): boolean =>
+    props.group && props.addressable !== undefined;
   const addressed = computed(
     (): Addressing | undefined => {
       editor.revision();
@@ -495,19 +550,25 @@ function ComposerBody(
     },
     { equals: sameAddressing },
   );
-  const kept = () => {
+  const kept = (): string[] => {
     const sticky = store.sticky();
     return sticky && sticky !== "everyone" ? sticky : [];
   };
   const target = computed(() => {
-    if (props.type === "project" && !props.group)
+    if (props.type === "project" && !props.group) {
       return {
         kind: "members" as const,
-        ids: props.leader ? [props.leader] : [],
+        ids:
+          props.leader !== undefined &&
+          props.leader !== null &&
+          props.leader !== ""
+            ? [props.leader]
+            : [],
         mentions: [],
         sticky: undefined,
         nameless: [],
       };
+    }
     const found = addressed();
     if (found) {
       const hold = kept();
@@ -532,35 +593,40 @@ function ComposerBody(
     };
   });
 
-  const nameless = () => target().nameless;
+  const nameless = (): never[] | NamelessMention[] => target().nameless;
   const unavailable = computed(() =>
     namedOnly()
       ? kept().filter((id) => !addressable().some((agent) => agent.id === id))
       : [],
   );
   const occupied = computed(() => {
-    if (!namedOnly()) return undefined;
+    if (!namedOnly()) {
+      return undefined;
+    }
     for (const agent of addressable()) {
-      if (!target().ids.includes(agent.id)) continue;
+      if (!target().ids.includes(agent.id)) {
+        continue;
+      }
       const chat =
         agent.busyIn ??
         (agent.id === props.leader ? props.busy?.name : undefined);
-      if (chat !== undefined)
+      if (chat !== undefined) {
         return { name: agent.name, chat, topic: agent.busyTopic };
+      }
     }
     return undefined;
   });
-  const names = () =>
+  const names = (): string =>
     target()
       .ids.map((id) => host.agent(id)?.name ?? id)
       .join(", ");
-  const waitsFor = () =>
+  const waitsFor = (): string =>
     members()
       .filter((member) => member.busy && target().ids.includes(member.id))
       .map((member) => member.name)
       .join(", ");
 
-  const joining = () => {
+  const joining = (): { id: string; name: string; busy: boolean }[] => {
     const targets = routeMessage(props.kind ?? "group", {
       members: addressable().map((agent) => agent.id),
       mentions: props.group ? target().mentions : [],
@@ -573,7 +639,7 @@ function ComposerBody(
   const sendMode = (): "steer" | "queue" =>
     joining().length > 0 && delivery() === "queue" ? "queue" : "steer";
 
-  const answering = () => {
+  const answering = (): MemberView | undefined => {
     if (namedOnly()) {
       const ids = target().ids;
       return ids.length === 1
@@ -589,13 +655,15 @@ function ComposerBody(
   const activeAgentId = computed(() => {
     if (namedOnly()) {
       const ids = target().ids;
-      if (ids.length === 1) return ids[0];
+      if (ids.length === 1) {
+        return ids[0];
+      }
       return ids.length === 0 ? (props.leader ?? undefined) : undefined;
     }
     return props.leader ?? props.members[0]?.agentId ?? undefined;
   });
 
-  const picker = () => {
+  const picker = (): AgentPicker | undefined => {
     const selection = props.agentPicker;
     return (selection?.kind === "temp" || selection?.kind === "task") &&
       !selection.allowSwitch
@@ -604,12 +672,15 @@ function ComposerBody(
   };
   const promptScope = computed((): PromptShortcutScope => {
     const id = activeAgentId();
-    const agent = id ? host.agent(id) : undefined;
+    const agent = id !== undefined && id !== "" ? host.agent(id) : undefined;
     const selection = props.agentPicker;
     const taskProject =
       selection?.kind === "task" ? selection.project : undefined;
     const projectId = props.projectId ?? taskProject?.id ?? null;
-    const project = projectId ? host.projectDisplay(projectId) : undefined;
+    const project =
+      projectId !== null && projectId !== ""
+        ? host.projectDisplay(projectId)
+        : undefined;
     const projectMachineId =
       project && "machineId" in project ? project.machineId : undefined;
     const machineId =
@@ -637,7 +708,7 @@ function ComposerBody(
   });
   slashSignal.set(slash);
 
-  function selectSlashEntry(entry: SlashEntry) {
+  function selectSlashEntry(entry: SlashEntry): void {
     if (entry.kind === "command") {
       editorHost.runProgrammaticEdit(() => {
         editor.clear();
@@ -653,7 +724,9 @@ function ComposerBody(
       editor.focus();
       return;
     }
-    if (entry.disabled) return;
+    if (entry.disabled) {
+      return;
+    }
     editorHost.setDocProgrammatically(
       chatText.read({
         text: entry.shortcut.prompt,
@@ -665,17 +738,26 @@ function ComposerBody(
   }
   selectSlashEntryRef = selectSlashEntry;
 
-  const state = () => out.state();
-  const routingBlocked = () =>
+  const state = (): {
+    blank: boolean;
+    uploading: number;
+    failed: number;
+    files: number;
+  } => out.state();
+  const routingBlocked = (): boolean =>
     switching() ||
-    props.missingDirectory ||
-    (props.type === "project" && !props.group && !props.leader) ||
+    (props.missingDirectory ?? false) ||
+    (props.type === "project" &&
+      !props.group &&
+      (props.leader === undefined ||
+        props.leader === null ||
+        props.leader === "")) ||
     (namedOnly() && !target().ids.length) ||
     nameless().length > 0 ||
     unavailable().length > 0 ||
     !!occupied() ||
     slash.goalUnavailable();
-  const sendable = () =>
+  const sendable = (): boolean =>
     !limits.tooLong() &&
     !state().blank &&
     !state().uploading &&
@@ -705,7 +787,9 @@ function ComposerBody(
     target,
     editor: () => editor,
     out,
-    flushDraft: (immediate) => draftPlugin.flush(immediate),
+    flushDraft: (immediate) => {
+      draftPlugin.flush(immediate);
+    },
     runProgrammaticEdit: editorHost.runProgrammaticEdit,
     clearEditorProgrammatically: editorHost.clearProgrammatically,
     setDocProgrammatically: editorHost.setDocProgrammatically,
@@ -720,7 +804,7 @@ function ComposerBody(
     conversationId,
     writable: () =>
       !blocked() &&
-      !props.missingDirectory &&
+      props.missingDirectory !== true &&
       !store.rewinding() &&
       !outbox.editingQueued() &&
       !outbox.heldQueue.isBusy() &&
@@ -736,10 +820,13 @@ function ComposerBody(
       !suggestion ||
       appliedWidgets.has(suggestion) ||
       suggestion.conversationId !== conversationId
-    )
+    ) {
       return;
+    }
     appliedWidgets.add(suggestion);
-    untracked(() => outbox.prepend(suggestion.text));
+    untracked(() => {
+      outbox.prepend(suggestion.text);
+    });
   });
   effect(() => {
     const selected = props.quote;
@@ -748,8 +835,9 @@ function ComposerBody(
       !selected ||
       quoted.has(selected) ||
       selected.conversationId !== conversationId
-    )
+    ) {
       return;
+    }
     quoted.add(selected);
     untracked(() =>
       editorHost.runProgrammaticEdit(() => quotes.append(selected.text)),
@@ -757,20 +845,26 @@ function ComposerBody(
   });
   effect(() => {
     const message = store.editing();
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     store.editing.set(undefined);
-    untracked(() => outbox.restore(message));
+    untracked(() => {
+      outbox.restore(message);
+    });
   });
   effect(() => {
     const message = store.retracting();
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     store.retracting.set(undefined);
     untracked(() => void outbox.handleRetracted(message));
   });
 
-  function toggleRecipient(id: string) {
+  function toggleRecipient(id: string): void {
     const selected =
-      namedOnly() && addressed()?.ids.length ? kept() : target().ids;
+      namedOnly() && Boolean(addressed()?.ids.length) ? kept() : target().ids;
     const next = selected.includes(id)
       ? selected.filter((entry) => entry !== id)
       : [...selected, id];
@@ -779,8 +873,8 @@ function ComposerBody(
 
   const pickFiles = () => void host.action(() => files$.pick(editor));
   const takesFiles = useFeatures().attachments;
-  const dictationAgentId = () =>
-    props.commandsEnabled &&
+  const dictationAgentId = (): string | undefined =>
+    props.commandsEnabled === true &&
     !blocked() &&
     props.members.length === 1 &&
     props.type !== "project" &&
@@ -789,19 +883,24 @@ function ComposerBody(
       ? props.members[0]?.agentId
       : undefined;
   effect(() => {
-    if (!dictationAgentId()) dictationOpen.set(false);
+    if ((dictationAgentId() ?? "") === "") {
+      dictationOpen.set(false);
+    }
   });
 
   const activeMember = computed(() => {
     const id = activeAgentId();
-    if (id) return props.members.find((m) => m.agentId === id);
+    if (id !== undefined && id !== "") {
+      return props.members.find((m) => m.agentId === id);
+    }
     return props.members.find((m) => activeReply(m.status)) ?? props.members[0];
   });
   const workingMember = computed(() =>
     props.members.find((m) => activeReply(m.status) && m.sessionId),
   );
-  const contextSessionId = () => activeMember()?.sessionId ?? undefined;
-  const rateSessionId = () =>
+  const contextSessionId = (): string | undefined =>
+    activeMember()?.sessionId ?? undefined;
+  const rateSessionId = (): string | undefined =>
     activeMember()?.sessionId ??
     (props.writing ? workingMember()?.sessionId : undefined) ??
     undefined;
@@ -816,17 +915,21 @@ function ComposerBody(
   effect(() => {
     const agent = activeAgentId();
     const session = contextSessionId();
-    if (agent !== shownAgent || session !== shownSession)
+    if (agent !== shownAgent || session !== shownSession) {
       expandedDetail.set(null);
+    }
     shownAgent = agent;
     shownSession = session;
   });
-  const toggleDetail = (kind: SessionPillKind) =>
+  const toggleDetail = (kind: SessionPillKind): void => {
     expandedDetail.set(expandedDetail() === kind ? null : kind);
+  };
 
-  const primaryActionDisabled = () => {
+  const primaryActionDisabled = (): boolean => {
     const editing = outbox.editingQueued();
-    if (!editing) return !sendable();
+    if (!editing) {
+      return !sendable();
+    }
     const heldMessage = props.held.find((m) => m.id === editing.messageId);
     const hasAttachments =
       Array.isArray(heldMessage?.data.attachments) &&
@@ -842,7 +945,9 @@ function ComposerBody(
   return (
     <View
       testID="conversation-composer"
-      onLayout={(event) => composerWidth.set(event.bounds.size.width)}
+      onLayout={(event) => {
+        composerWidth.set(event.bounds.size.width);
+      }}
       style={{
         position: "relative",
         // design-value: order inside the conversation, so the composer's popovers draw over the transcript
@@ -914,7 +1019,9 @@ function ComposerBody(
             tone="ghost"
             size={control.sm}
             labelVariant="caption"
-            onPress={() => outbox.cancelQueuedEdit()}
+            onPress={() => {
+              outbox.cancelQueuedEdit();
+            }}
           />
         </View>
       </If>
@@ -928,7 +1035,9 @@ function ComposerBody(
         conversationId={conversationId}
         phone={phone()}
         onPullBack={outbox.prepend}
-        onSettled={() => editor.focus()}
+        onSettled={() => {
+          editor.focus();
+        }}
       />
       <If
         when={
@@ -961,9 +1070,9 @@ function ComposerBody(
           names={names()}
           waitsFor={waitsFor()}
           sendMode={sendMode()}
-          onChangeMentions={(mentions) =>
-            store.edit({ sticky: mentions ? "everyone" : undefined })
-          }
+          onChangeMentions={(mentions) => {
+            store.edit({ sticky: mentions ? "everyone" : undefined });
+          }}
           onToggleRecipient={toggleRecipient}
         />
       </If>
@@ -1009,9 +1118,12 @@ function ComposerBody(
           <Each of={nameless()} key={(one) => `${one.id ?? ""}@${one.label}`}>
             {(one) => (
               <Label tone="warning" variant="small">
-                {uiText(one().id ? "mentionGone" : "mentionUnknown", {
-                  name: one().label,
-                })}
+                {uiText(
+                  (one().id ?? "") !== "" ? "mentionGone" : "mentionUnknown",
+                  {
+                    name: one().label,
+                  },
+                )}
               </Label>
             )}
           </Each>
@@ -1023,13 +1135,13 @@ function ComposerBody(
             agentId={id()}
             conversationId={conversationId}
             insert={(value) => {
-              editorHost.runProgrammaticEdit(() =>
+              editorHost.runProgrammaticEdit(() => {
                 editor.insert(
                   blocksOf(
                     chatText.read({ text: value, mentions: mentionRefs() }),
                   ),
-                ),
-              );
+                );
+              });
               editor.focus();
             }}
           />
@@ -1044,7 +1156,9 @@ function ComposerBody(
         details={details}
         kind={expandedDetail()}
         archived={props.blocked?.reason === "archived"}
-        onClose={() => expandedDetail.set(null)}
+        onClose={() => {
+          expandedDetail.set(null);
+        }}
         onOpenSubagent={props.onOpenSubagent}
       />
       <ComposerEditorCard
@@ -1068,7 +1182,9 @@ function ComposerBody(
             hasAgentPicker={Boolean(picker())}
             canDictation={Boolean(dictationAgentId())}
             dictationOpen={dictationOpen()}
-            onToggleDictation={() => dictationOpen.set(!dictationOpen())}
+            onToggleDictation={() => {
+              dictationOpen.set(!dictationOpen());
+            }}
             sendMode={
               joining().length > 0
                 ? {
@@ -1085,24 +1201,27 @@ function ComposerBody(
                 ? {
                     label: uiText("chatContext"),
                     detail: details.context()?.shortLabel,
-                    onSelect: () =>
+                    onSelect: () => {
                       expandedDetail.set(
                         expandedDetail() === "usage" ? null : "usage",
-                      ),
+                      );
+                    },
                   }
                 : undefined
             }
             onMention={() => {
-              if (blocked() || editor.composing()) return;
+              if (blocked() || editor.composing()) {
+                return;
+              }
               editor.focus();
-              editorHost.runProgrammaticEdit(() =>
+              editorHost.runProgrammaticEdit(() => {
                 editor.insert([
                   {
                     type: DOC_NODES.text,
-                    text: state().blank || /\s$/.test(text()) ? "@" : " @",
+                    text: state().blank || /\s$/u.test(text()) ? "@" : " @",
                   },
-                ]),
-              );
+                ]);
+              });
             }}
             canAttach={takesFiles()}
             onAttach={pickFiles}
@@ -1129,8 +1248,9 @@ function ComposerBody(
                   }
                   onSwitching={switching.set}
                   onChosen={(id) => {
-                    if (props.agentPicker?.kind === "chat")
+                    if (props.agentPicker?.kind === "chat") {
                       rememberChatAgent(id);
+                    }
                     editor.focus();
                   }}
                 />

@@ -1,7 +1,6 @@
-import type { LocalTheme } from "../../components/local-themes";
+import { type LocalTheme, parseThemeFile } from "../../components/local-themes";
 import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { Picker } from "nsh";
-import { parseThemeFile } from "../../components/local-themes";
 
 /**
  * A theme file into Appearance: read with the system's picker (every platform has one for
@@ -22,7 +21,9 @@ export async function pickThemeFile(): Promise<
     return undefined;
   }
   const file = picked[0]?.file;
-  if (!file) return undefined;
+  if (!file) {
+    return undefined;
+  }
   return parseThemeFile(await file.text());
 }
 

@@ -1,12 +1,26 @@
-import type { TextVariant } from "../../../components";
-import type { AgentRuntime } from "@yuki/client-contracts";
+import {
+  type TextVariant,
+  ActionItem,
+  ActionMenu,
+  Field,
+  Label,
+  row,
+  icon,
+  space,
+} from "../../../ui";
+
+import {
+  type AgentRuntime,
+  levelSupport,
+  type AgentRuntimeModel,
+} from "@yuki/client-contracts";
 import type { AgentForm } from "./form";
-import { levelSupport } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { ActionItem, ActionMenu, Field, Label, row } from "../../../components";
+
+import { View, type JSX } from "nsh";
+
 import { shownWhile } from "../../../ui/pending";
 import { Spinner } from "../../../ui/spinner";
-import { icon, space } from "../../../components/tokens";
+
 import { localizedText, uiText } from "../../../i18n";
 import { RuntimeHints } from "../runtimes/runtime-hints";
 import { reasonText } from "../runtimes/status";
@@ -24,7 +38,7 @@ const agentNameLimit = 100;
 export function AgentGeneral(props: {
   form: AgentForm;
   onRuntimes?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const {
     creating,
     stacked,
@@ -62,19 +76,25 @@ export function AgentGeneral(props: {
   } = props.form;
   const waiting = shownWhile(modelsLoading);
   // Use the shared reveal delay, but stop as soon as this runtime's ask settles.
-  const showSpinner = () => modelsLoading() && waiting();
+  const showSpinner = (): boolean => modelsLoading() && waiting();
   /**
    * A menu when this runtime has models, or when it has not answered yet and another
    * runtime already has a list: switching to the one still being asked spins this
    * box and does not turn that list into the free-text field.
    */
-  const arrived = () => selectedRuntime()?.models;
-  const showMenu = () =>
+  const arrived = (): AgentRuntimeModel[] | undefined =>
+    selectedRuntime()?.models;
+  const showMenu = (): boolean =>
     (arrived()?.length ?? 0) > 0 ||
     (modelsLoading() && arrived() === undefined && hasSelectableModels());
-  const modelInset = () =>
+  const modelInset = ():
+    | { paddingRight: number }
+    | { paddingRight?: undefined } =>
     showSpinner() ? { paddingRight: space[8] + icon.sm + space[8] } : {};
-  const modelWarningLink = (variant: TextVariant, tone: "ink" | "mutedInk") => {
+  const modelWarningLink = (
+    variant: TextVariant,
+    tone: "ink" | "mutedInk",
+  ): JSX.Element => {
     return (
       <If when={props.onRuntimes}>
         <View
@@ -98,7 +118,7 @@ export function AgentGeneral(props: {
       </If>
     );
   };
-  function modelWarning() {
+  function modelWarning(): JSX.Element {
     return (
       <If when={missingModel()}>
         <If
@@ -134,7 +154,7 @@ export function AgentGeneral(props: {
    * What the level picker has to say: a level the last model change cleared, a kept level the
    * model does not take (warnings), else why the model offers what it does.
    */
-  function thinkingHint() {
+  function thinkingHint(): JSX.Element {
     const level = thinking();
     const warning = thinkingCleared()
       ? uiText("thinkingCleared", { level: thinkingCleared()! })
@@ -167,7 +187,7 @@ export function AgentGeneral(props: {
    * Why a runtime cannot be picked, in a few words; its own words are under Details. In a
    * Leader's form one that cannot be a Leader is said so beside the ones that cannot run.
    */
-  const reasonOf = (id: string) => {
+  const reasonOf = (id: string): string | undefined => {
     const reason = runtimeReasonOf(id);
     if (reason === "unauthenticated" && hasProfilesFor(id)) {
       return canLeadHere(id as AgentRuntime)
@@ -181,7 +201,7 @@ export function AgentGeneral(props: {
         : uiText("leaderCantLead");
   };
   /** Why the runtime on screen cannot be a Leader, said in full under the field. */
-  function leaderWarning() {
+  function leaderWarning(): JSX.Element {
     return (
       <If when={!canLeadHere(runtime())}>
         <WarningLine outline text={uiText("leaderCantLeadReason")} />
@@ -226,7 +246,7 @@ export function AgentGeneral(props: {
         </EditorRow>
       </If>
       <If
-        when={!props.form.fixedMachine}
+        when={props.form.fixedMachine !== true}
         else={
           <EditorRow label={uiText("runsOn")} stack={stacked()}>
             <Label>
@@ -287,9 +307,13 @@ export function AgentGeneral(props: {
                 label={runtimeLabel(item())}
                 detail={reasonOf(item())}
                 // One that cannot run stays selectable only while it is the agent's own.
-                disabled={!!reasonOf(item()) && runtime() !== item()}
+                disabled={
+                  (reasonOf(item()) ?? "") !== "" && runtime() !== item()
+                }
                 checked={runtime() === item()}
-                onSelect={() => chooseRuntime(item())}
+                onSelect={() => {
+                  chooseRuntime(item());
+                }}
               />
             )}
           </Each>
@@ -314,7 +338,9 @@ export function AgentGeneral(props: {
             <ActionItem
               label={localizedText("Host default", "宿主默认账号")}
               checked={profileId() === null}
-              onSelect={() => chooseProfile(null)}
+              onSelect={() => {
+                chooseProfile(null);
+              }}
             />
             <Each of={availableProfiles()} key={(item) => item.id}>
               {(item) => (
@@ -326,7 +352,9 @@ export function AgentGeneral(props: {
                       : undefined
                   }
                   checked={profileId() === item().id}
-                  onSelect={() => chooseProfile(item().id)}
+                  onSelect={() => {
+                    chooseProfile(item().id);
+                  }}
                 />
               )}
             </Each>
@@ -356,9 +384,10 @@ export function AgentGeneral(props: {
             noCaret={showSpinner()}
             truncateValue={creating}
             value={
-              selectedRuntime()?.models.find(
+              (selectedRuntime()?.models.find(
                 (entry) => `${runtime()}:${entry.id}` === model(),
-              )?.name ||
+              )?.name ??
+                "") ||
               model() ||
               uiText("runtimeDefault")
             }
@@ -367,7 +396,9 @@ export function AgentGeneral(props: {
             <ActionItem
               label={uiText("runtimeDefault")}
               checked={!model()}
-              onSelect={() => chooseModel("")}
+              onSelect={() => {
+                chooseModel("");
+              }}
             />
             <Each
               of={selectedRuntime()?.models ?? []}
@@ -377,7 +408,9 @@ export function AgentGeneral(props: {
                 <ActionItem
                   label={entry().name}
                   checked={`${runtime()}:${entry().id}` === model()}
-                  onSelect={() => chooseModel(`${runtime()}:${entry().id}`)}
+                  onSelect={() => {
+                    chooseModel(`${runtime()}:${entry().id}`);
+                  }}
                 />
               )}
             </Each>
@@ -422,14 +455,18 @@ export function AgentGeneral(props: {
             <ActionItem
               label={uiText("modelDefault")}
               checked={!thinking()}
-              onSelect={() => chooseThinking(null)}
+              onSelect={() => {
+                chooseThinking(null);
+              }}
             />
             <Each of={levels().levels}>
               {(option) => (
                 <ActionItem
                   label={option()}
                   checked={thinking() === option()}
-                  onSelect={() => chooseThinking(option())}
+                  onSelect={() => {
+                    chooseThinking(option());
+                  }}
                 />
               )}
             </Each>

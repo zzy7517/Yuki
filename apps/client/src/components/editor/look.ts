@@ -1,7 +1,7 @@
-import type { TextStyle } from "nsh";
-import type { RichEditorStyles, TextViewStyles } from "nsh/base";
-import type { light, TextFace, TextVariant } from "../theme";
 import {
+  type light,
+  type TextFace,
+  type TextVariant,
   colors,
   fontFamily,
   Fonts,
@@ -9,8 +9,11 @@ import {
   textFaces,
   textSmoothing,
   textStyle,
-} from "../theme";
-import * as tokens from "../tokens";
+} from "../../ui";
+import type { TextStyle } from "nsh";
+import type { RichEditorStyles, TextViewStyles } from "nsh/base";
+
+import * as tokens from "../../ui/tokens";
 
 // The look of a text, said once for the editor (nsh `RichEditor`) and for the text shown
 // (nsh `TextView`). A plugin says it by part (`TextParts`, TextView's names); each side turns the
@@ -138,8 +141,9 @@ function splitText(style: TextStyle): {
 } {
   const box: Record<string, unknown> = {};
   const text: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(style))
+  for (const [key, value] of Object.entries(style)) {
     (TEXT_KEYS.has(key) ? text : box)[key] = value;
+  }
   return { box: box as TextStyle, text: text as TextStyle };
 }
 
@@ -152,11 +156,12 @@ export function partsOf(
   theme: TextTheme,
 ): TextParts {
   const parts: Record<string, TextStyle> = {};
-  for (const plugin of plugins)
+  for (const plugin of plugins) {
     for (const [key, value] of Object.entries(
       plugin.styles?.common?.(theme) ?? {},
     ))
       parts[key] = over(parts[key], value as TextStyle);
+  }
   return parts as TextParts;
 }
 
@@ -174,10 +179,13 @@ export function editorLook(
   const marks: Record<string, TextStyle> = {};
   for (const [part, style] of Object.entries(partsOf(plugins, theme))) {
     const key = part as keyof TextParts;
-    for (const node of EDITOR_NODES[key] ?? [])
+    for (const node of EDITOR_NODES[key] ?? []) {
       nodes[node] = over(nodes[node], style);
+    }
     const mark = EDITOR_MARKS[key];
-    if (mark) marks[mark] = over(marks[mark], style);
+    if (mark !== undefined && mark !== "") {
+      marks[mark] = over(marks[mark], style);
+    }
   }
   let own: Partial<RichEditorStyles> = {};
   const classes: Record<string, string> = {};
@@ -188,12 +196,15 @@ export function editorLook(
       classes: c,
       ...rest
     } = plugin.styles?.editor?.(theme) ?? {};
-    for (const [key, value] of Object.entries(c ?? {}))
+    for (const [key, value] of Object.entries(c ?? {})) {
       classes[key] = classes[key] ? `${classes[key]} ${value}` : value;
-    for (const [key, value] of Object.entries(n ?? {}))
+    }
+    for (const [key, value] of Object.entries(n ?? {})) {
       nodes[key] = over(nodes[key], value);
-    for (const [key, value] of Object.entries(m ?? {}))
+    }
+    for (const [key, value] of Object.entries(m ?? {})) {
       marks[key] = over(marks[key], value);
+    }
     own = { ...own, ...rest };
   }
   return { nodes, marks, own, classes };
@@ -250,10 +261,11 @@ export function viewLook(
     styles.codeBlock = box;
     styles.codeBlockCode = text;
   }
-  for (const plugin of plugins)
+  for (const plugin of plugins) {
     for (const [key, value] of Object.entries(
       plugin.styles?.view?.(theme) ?? {},
     ))
       styles[key] = over(styles[key] as object, value as object);
+  }
   return styles as TextViewStyles;
 }

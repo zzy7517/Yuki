@@ -1,7 +1,5 @@
-import type { JSX, ViewRef } from "nsh";
-import { View } from "nsh";
-import { colors, Label, row } from "../../../components";
-import { space } from "../../../components/tokens";
+import { colors, Label, row, space } from "../../../ui";
+import { type JSX, type ViewRef, View } from "nsh";
 
 /** A field beside its label. */
 const fieldWidth = 160;
@@ -13,16 +11,18 @@ export function EditorRow(props: {
   phone?: boolean;
   width?: number;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
       style={{
-        ...(props.stack ? { gap: props.phone ? space[8] : space[4] } : row),
+        ...(props.stack
+          ? { gap: props.phone === true ? space[8] : space[4] }
+          : row),
         minHeight: props.stack ? undefined : space[40],
-        paddingHorizontal: props.stack && !props.phone ? 0 : space[16],
-        paddingVertical: props.stack && !props.phone ? 0 : space[8],
-        borderBottomWidth: props.stack && !props.phone ? 0 : 1,
+        paddingHorizontal: props.stack && props.phone !== true ? 0 : space[16],
+        paddingVertical: props.stack && props.phone !== true ? 0 : space[8],
+        borderBottomWidth: props.stack && props.phone !== true ? 0 : 1,
         borderColor: c().border,
         columnGap: space[16],
       }}
@@ -49,6 +49,8 @@ export function EditorRow(props: {
 }
 
 /** The creator opens each step with its first field focused, as the design draws it. */
-export function focusOnOpen(node: ViewRef) {
-  setTimeout(() => node.focus(), 50);
+export function focusOnOpen(node: ViewRef): void {
+  setTimeout(() => {
+    node.focus();
+  }, 50);
 }

@@ -9,9 +9,8 @@ import {
   isValidLoopbackPort,
   type BrowserBackendMode,
 } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
-import { Button, colors, Field, Label, row } from "../../../components";
-import { control, space } from "../../../components/tokens";
+import { effect, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useBrowserHostBridge } from "../../../services/browser-host-bridge";
 import {
@@ -23,14 +22,23 @@ import {
   settingFieldStyle,
   StatusDot,
   ToggleSwitch,
+  Button,
+  colors,
+  Field,
+  Label,
+  row,
+  control,
+  space,
 } from "../../../ui";
 
 const labelFieldWidth = 220;
 const portFieldWidth = 112;
 
-export function DesktopBrowserNodeCard(props: { phone: boolean }) {
+export function DesktopBrowserNodeCard(props: { phone: boolean }): JSX.Element {
   const bridge = useBrowserHostBridge();
-  if (!bridge) return null;
+  if (!bridge) {
+    return null;
+  }
 
   const c = colors();
   const labelDraft = signal(bridge.label());
@@ -90,14 +98,14 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }) {
     return uiText("desktopBrowserToggleHint");
   };
 
-  function commitLabel() {
+  function commitLabel(): void {
     const trimmed = labelDraft().trim();
     if (trimmed !== bridge!.label()) {
       bridge!.updateConfig({ label: trimmed });
     }
   }
 
-  function commitPort() {
+  function commitPort(): void {
     const parsed = Number(portDraft().trim());
     if (!isValidLoopbackPort(parsed)) {
       portError.set(uiText("desktopBrowserPortInvalid"));
@@ -135,7 +143,9 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }) {
               testID="desktop-browser-toggle"
               label={uiText("desktopBrowserToggleLabel")}
               checked={bridge.enabled()}
-              onChange={(checked) => bridge.setEnabled(checked)}
+              onChange={(checked) => {
+                bridge.setEnabled(checked);
+              }}
             />
           </View>
         </SettingRow>
@@ -151,7 +161,9 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }) {
               { value: "managed", label: uiText("desktopBrowserModeManaged") },
               { value: "attach", label: uiText("desktopBrowserModeAttach") },
             ]}
-            onChange={(mode) => bridge.updateConfig({ mode })}
+            onChange={(mode) => {
+              bridge.updateConfig({ mode });
+            }}
           />
         </SettingRow>
 
@@ -169,7 +181,9 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }) {
                 invalid={portError() !== ""}
                 onChange={(value) => {
                   portDraft.set(value);
-                  if (portError()) portError.set("");
+                  if (portError()) {
+                    portError.set("");
+                  }
                 }}
                 onBlur={commitPort}
                 onSubmit={commitPort}
@@ -225,7 +239,9 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }) {
                   label={uiText("retry")}
                   tone="plain"
                   size={props.phone ? control.md : undefined}
-                  onPress={() => bridge.restart()}
+                  onPress={() => {
+                    bridge.restart();
+                  }}
                 />
               </View>
             </If>

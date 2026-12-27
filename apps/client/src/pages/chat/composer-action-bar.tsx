@@ -1,4 +1,3 @@
-import { computed, type JSX, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -8,10 +7,17 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
+  StatusDot,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import { computed, type JSX, View } from "nsh";
+
 import { MenuRow } from "../../ui/menu-frame";
-import { StatusDot } from "../../components/status-dot";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 
 const sendModeWidth = 280;
@@ -177,16 +183,22 @@ export interface ComposerActionBarProps {
  * Keeps `+`, model/agent picker, and the single primary CTA clear across desktop,
  * narrow split panes, and phones while folding secondary controls into `+`.
  */
-export function ComposerActionBar(props: ComposerActionBarProps) {
-  const controlSize = () => (props.phone ? control.lg : control.md);
+export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
+  const controlSize = (): 32 | 28 => (props.phone ? control.lg : control.md);
   // Running with nothing drafted: the primary button stops the reply directly.
   // Running with a draft: Send stays primary (steer/queue) and a secondary Stop sits beside it.
   // Reserve the inline-stop width budget whenever `writing && onStop` (not gated on `!blank`)
   // so typing the first character never shifts the bar or unmounts an open `+` overflow menu.
-  const primaryStop = () =>
-    !props.editingQueued && props.writing && props.blank && !!props.onStop;
-  const inlineStop = () =>
-    !props.editingQueued && props.writing && !props.blank && !!props.onStop;
+  const primaryStop = (): boolean =>
+    props.editingQueued !== true &&
+    props.writing &&
+    props.blank &&
+    !!props.onStop;
+  const inlineStop = (): boolean =>
+    props.editingQueued !== true &&
+    props.writing &&
+    !props.blank &&
+    !!props.onStop;
   const layout = computed(() =>
     resolveComposerBarLayout({
       width: props.width,
@@ -200,7 +212,7 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
       hasContextEntry: Boolean(props.contextEntry),
     }),
   );
-  const primarySendLabel = () =>
+  const primarySendLabel = (): string =>
     props.sendMode
       ? props.sendMode.value === "queue"
         ? uiText("sendModeQueue")
@@ -295,13 +307,17 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
                       label={uiText("sendModeSteer")}
                       detail={uiText("steerModeImmediate")}
                       checked={mode().value === "steer"}
-                      onSelect={() => mode().onChange("steer")}
+                      onSelect={() => {
+                        mode().onChange("steer");
+                      }}
                     />
                     <ActionItem
                       label={uiText("sendModeQueue")}
                       detail={uiText("queueModeNextTurn")}
                       checked={mode().value === "queue"}
-                      onSelect={() => mode().onChange("queue")}
+                      onSelect={() => {
+                        mode().onChange("queue");
+                      }}
                     />
                   </>
                 )}
@@ -347,7 +363,7 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
             accessibilityLabel={uiText("composerDictationToggle")}
             tooltip={uiText("composerDictationToggle")}
             tone="ghost"
-            labelTone={props.dictationOpen ? "ink" : "muted"}
+            labelTone={props.dictationOpen === true ? "ink" : "muted"}
             hoverTone="ink"
             selected={Boolean(props.dictationOpen)}
             size={controlSize()}
@@ -397,9 +413,11 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
           when={primaryStop()}
           else={
             <Button
-              label={props.editingQueued ? uiText("save") : uiText("send")}
+              label={
+                props.editingQueued === true ? uiText("save") : uiText("send")
+              }
               tooltip={
-                props.editingQueued
+                props.editingQueued === true
                   ? uiText("save")
                   : props.sendMode
                     ? `${primarySendLabel()} · ${
@@ -409,7 +427,7 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
                       }`
                     : uiText("send")
               }
-              icon={props.editingQueued ? "check" : "arrowUp"}
+              icon={props.editingQueued === true ? "check" : "arrowUp"}
               iconOnly
               size={control.lg}
               iconSize={icon.md}
@@ -445,9 +463,9 @@ export function SendModeMenu(props: {
   value: "steer" | "queue";
   name: string;
   onChange: (next: "steer" | "queue") => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const label = () =>
+  const label = (): string =>
     uiText(props.value === "queue" ? "sendModeQueue" : "sendModeSteer");
   return (
     <ActionMenu
@@ -466,7 +484,7 @@ export function SendModeMenu(props: {
       sheetTitle={uiText("sendModeLabel")}
       popupWidth={sendModeWidth}
       triggerStyle={{
-        height: props.phone ? control.lg : control.md,
+        height: props.phone === true ? control.lg : control.md,
         borderWidth: 0,
         paddingHorizontal: space[8],
         gap: space[4],
@@ -490,14 +508,18 @@ export function SendModeMenu(props: {
         tag={uiText("steerModeImmediate")}
         hint={uiText("sendModeSteerHint")}
         checked={props.value === "steer"}
-        onSelect={() => props.onChange("steer")}
+        onSelect={() => {
+          props.onChange("steer");
+        }}
       />
       <ModeOption
         label={uiText("sendModeQueue")}
         tag={uiText("queueModeNextTurn")}
         hint={uiText("sendModeQueueHint")}
         checked={props.value === "queue"}
-        onSelect={() => props.onChange("queue")}
+        onSelect={() => {
+          props.onChange("queue");
+        }}
       />
     </ActionMenu>
   );
@@ -509,7 +531,7 @@ function ModeOption(props: {
   hint: string;
   checked: boolean;
   onSelect: () => void;
-}) {
+}): JSX.Element {
   return (
     <MenuRow
       label={props.label}

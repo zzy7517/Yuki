@@ -1,15 +1,9 @@
+import { Button, Label, Palette, SafeArea, Screen, space } from "../../src/ui";
 import { Clipboard, mount, signal, View } from "nsh";
-import {
-  Button,
-  Label,
-  palette,
-  Palette,
-  SafeArea,
-  Screen,
-} from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { showToast } from "../../src/components/toast";
-import { space } from "../../src/components/tokens";
+
 import { uiText } from "../../src/i18n";
 
 function Fixture() {
@@ -20,13 +14,17 @@ function Fixture() {
   const refreshCount = signal(0);
 
   function save() {
-    if (saving()) return;
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     saveCount.update((n) => n + 1);
   }
 
   function refresh() {
-    if (refreshing()) return;
+    if (refreshing()) {
+      return;
+    }
     refreshing.set(true);
     refreshCount.update((n) => n + 1);
   }
@@ -37,9 +35,9 @@ function Fixture() {
   }
 
   function copyValue() {
-    void Clipboard.writeText("eta-secret-code").then(() =>
-      showToast({ title: uiText("copied") }),
-    );
+    void Clipboard.writeText("eta-secret-code").then(() => {
+      showToast({ title: uiText("copied") });
+    });
   }
 
   return (
@@ -53,7 +51,12 @@ function Fixture() {
               busy={saving()}
               onPress={save}
             />
-            <Button label="Finish save" onPress={() => saving.set(false)} />
+            <Button
+              label="Finish save"
+              onPress={() => {
+                saving.set(false);
+              }}
+            />
             <Label>{`saves:${saveCount()}`}</Label>
 
             <Button

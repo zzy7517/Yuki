@@ -1,12 +1,13 @@
+import { type Layout, Screen } from "../../src/ui";
 import type {
   MachineView,
   ProjectView,
   PromptShortcutView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { Layout } from "../../src/components";
+import { WireError } from "@yuki/client-transport";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Settings } from "../../src/pages/settings/settings";
 import { createHost, Host } from "../../src/services/host";
@@ -162,7 +163,9 @@ function Fixture() {
       let updated: PromptShortcutView | undefined;
       list.update((all) =>
         all.map((item) => {
-          if (item.id !== id) return item;
+          if (item.id !== id) {
+            return item;
+          }
           updated = {
             ...item,
             ...(data as Partial<PromptShortcutView>),

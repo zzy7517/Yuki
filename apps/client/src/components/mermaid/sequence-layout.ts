@@ -131,26 +131,36 @@ function charWidth(char: string, fontSize: number): number {
   const code = char.codePointAt(0) ?? 0;
   // CJK Unified Ideographs, punctuation, fullwidth forms, Hiragana/Katakana/Hangul.
   if (
-    (code >= 0x2e80 && code <= 0x9fff) ||
-    (code >= 0xac00 && code <= 0xd7af) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe30 && code <= 0xfe6f) ||
-    (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x3000 && code <= 0x303f)
+    (code >= 0x2e80 && code <= 0x9f_ff) ||
+    (code >= 0xac_00 && code <= 0xd7_af) ||
+    (code >= 0xf9_00 && code <= 0xfa_ff) ||
+    (code >= 0xfe_30 && code <= 0xfe_6f) ||
+    (code >= 0xff00 && code <= 0xff_60) ||
+    (code >= 0xff_e0 && code <= 0xff_e6) ||
+    (code >= 0x30_00 && code <= 0x30_3f)
   ) {
     return fontSize * 1.04;
   }
-  if (char === " " || char === "\t") return fontSize * 0.34;
-  if ("ilI1.,:;|!'`()[]{}".includes(char)) return fontSize * 0.38;
-  if ("mwMW@%#".includes(char)) return fontSize * 0.82;
-  if (code >= 0x41 && code <= 0x5a) return fontSize * 0.66;
+  if (char === " " || char === "\t") {
+    return fontSize * 0.34;
+  }
+  if ("ilI1.,:;|!'`()[]{}".includes(char)) {
+    return fontSize * 0.38;
+  }
+  if ("mwMW@%#".includes(char)) {
+    return fontSize * 0.82;
+  }
+  if (code >= 0x41 && code <= 0x5a) {
+    return fontSize * 0.66;
+  }
   return fontSize * 0.58;
 }
 
 export function estimateTextWidth(text: string, fontSize: number): number {
   let width = 0;
-  for (const ch of text) width += charWidth(ch, fontSize);
+  for (const ch of text) {
+    width += charWidth(ch, fontSize);
+  }
   return Math.ceil(width);
 }
 
@@ -183,13 +193,20 @@ function breakAfterIndex(
 ): number | undefined {
   const ch = chars[index]!;
   const next = chars[index + 1];
-  if (ch === " ") return index;
-  if (next && NO_LINE_START.has(next)) return undefined;
-  // Never split double hyphens like `--spec` or `--body`.
-  if (ch === "-" && (next === "-" || chars[index - 1] === "-"))
+  if (ch === " ") {
+    return index;
+  }
+  if (next && NO_LINE_START.has(next)) {
     return undefined;
+  }
+  // Never split double hyphens like `--spec` or `--body`.
+  if (ch === "-" && (next === "-" || chars[index - 1] === "-")) {
+    return undefined;
+  }
   // Prefer breaking before an opening bracket/paren tag such as `[模型]` or `（...`.
-  if (next === "[" || next === "（") return index + 1;
+  if (next === "[" || next === "（") {
+    return index + 1;
+  }
   if (
     ch === "/" ||
     ch === "-" ||
@@ -207,8 +224,8 @@ function breakAfterIndex(
   const code = ch.codePointAt(0) ?? 0;
   // Avoid splitting short bracketed Chinese tags like `[模型]` or `<答复>`.
   if (
-    code >= 0x2e80 &&
-    code <= 0x9fff &&
+    code >= 0x2e_80 &&
+    code <= 0x9f_ff &&
     chars[index - 1] !== "[" &&
     chars[index - 1] !== "<"
   ) {
@@ -240,8 +257,12 @@ export function wrapLabelText(
     let start = 0;
     while (start < chars.length) {
       // Skip leading spaces on wrapped continuation lines.
-      while (start < chars.length && chars[start] === " ") start++;
-      if (start >= chars.length) break;
+      while (start < chars.length && chars[start] === " ") {
+        start++;
+      }
+      if (start >= chars.length) {
+        break;
+      }
 
       let width = 0;
       let end = start;
@@ -250,7 +271,9 @@ export function wrapLabelText(
       while (end < chars.length) {
         const ch = chars[end]!;
         const nextWidth = width + charWidth(ch, fontSize);
-        if (nextWidth > budget && end > start) break;
+        if (nextWidth > budget && end > start) {
+          break;
+        }
         width = nextWidth;
         const candidate = breakAfterIndex(chars, end);
         if (candidate !== undefined && candidate > start) {
@@ -269,7 +292,9 @@ export function wrapLabelText(
       }
 
       const slice = chars.slice(start, end).join("").trim();
-      if (slice) result.push(slice);
+      if (slice) {
+        result.push(slice);
+      }
       start = end;
     }
   }
@@ -283,21 +308,31 @@ function collectParticipantRange(
 ): { min: number; max: number } | undefined {
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
-  const include = (id: string) => {
+  const include = (id: string): void => {
     const idx = indexById.get(id);
-    if (idx === undefined) return;
-    if (idx < min) min = idx;
-    if (idx > max) max = idx;
+    if (idx === undefined) {
+      return;
+    }
+    if (idx < min) {
+      min = idx;
+    }
+    if (idx > max) {
+      max = idx;
+    }
   };
-  const visit = (list: readonly SequenceItem[]) => {
+  const visit = (list: readonly SequenceItem[]): void => {
     for (const item of list) {
       if (item.type === "message") {
         include(item.from);
         include(item.to);
       } else if (item.type === "note") {
-        for (const id of item.participants) include(id);
+        for (const id of item.participants) {
+          include(id);
+        }
       } else {
-        for (const section of item.sections) visit(section.items);
+        for (const section of item.sections) {
+          visit(section.items);
+        }
       }
     }
   };
@@ -335,7 +370,7 @@ export function layoutSequenceDiagram(
 
   let cursorY = OUTER_PAD_Y;
   let titleY: number | undefined;
-  if (diagram.title) {
+  if (diagram.title !== undefined && diagram.title !== "") {
     titleY = cursorY;
     cursorY += TITLE_HEIGHT + 8;
   }
@@ -384,15 +419,19 @@ export function layoutSequenceDiagram(
 
   let minX = Math.min(...participants.map((p) => p.boxX));
   let maxX = Math.max(...participants.map((p) => p.boxX + p.boxWidth));
-  const trackBounds = (left: number, right: number) => {
-    if (left < minX) minX = left;
-    if (right > maxX) maxX = right;
+  const trackBounds = (left: number, right: number): void => {
+    if (left < minX) {
+      minX = left;
+    }
+    if (right > maxX) {
+      maxX = right;
+    }
   };
 
   cursorY = lifelineTop + 16;
   let counter = 0;
 
-  const placeMessage = (item: SequenceMessage) => {
+  const placeMessage = (item: SequenceMessage): void => {
     const fromIdx = indexById.get(item.from) ?? 0;
     const toIdx = indexById.get(item.to) ?? 0;
     const fromX = columnCenters[fromIdx]!;
@@ -481,7 +520,7 @@ export function layoutSequenceDiagram(
     cursorY = arrowY + MESSAGE_PAD_BOTTOM;
   };
 
-  const placeNote = (item: SequenceNote) => {
+  const placeNote = (item: SequenceNote): void => {
     const indices = item.participants
       .map((id) => indexById.get(id) ?? 0)
       .sort((a, b) => a - b);
@@ -528,7 +567,7 @@ export function layoutSequenceDiagram(
     cursorY = y + height + NOTE_MARGIN_Y;
   };
 
-  const placeBlock = (item: SequenceBlock, depth: number) => {
+  const placeBlock = (item: SequenceBlock, depth: number): void => {
     const blockStart = cursorY + BLOCK_MARGIN_Y;
     const range = collectParticipantRange(
       item.sections.flatMap((s) => s.items),
@@ -610,21 +649,30 @@ export function layoutSequenceDiagram(
         const right =
           Math.max(msg.fromX, msg.toX, msg.labelX + msg.labelWidth) +
           BLOCK_PAD_X;
-        if (left < frameLeft) frameLeft = left;
-        if (right > frameRight) frameRight = right;
+        if (left < frameLeft) {
+          frameLeft = left;
+        }
+        if (right > frameRight) {
+          frameRight = right;
+        }
       }
       for (let n = itemStartNotes; n < notes.length; n++) {
         const note = notes[n]!;
-        if (note.x - BLOCK_PAD_X < frameLeft) frameLeft = note.x - BLOCK_PAD_X;
-        if (note.x + note.width + BLOCK_PAD_X > frameRight)
+        if (note.x - BLOCK_PAD_X < frameLeft) {
+          frameLeft = note.x - BLOCK_PAD_X;
+        }
+        if (note.x + note.width + BLOCK_PAD_X > frameRight) {
           frameRight = note.x + note.width + BLOCK_PAD_X;
+        }
       }
       for (let b = itemStartBlocks; b < blocks.length; b++) {
         const nested = blocks[b]!;
-        if (nested.x - BLOCK_NEST_INSET < frameLeft)
+        if (nested.x - BLOCK_NEST_INSET < frameLeft) {
           frameLeft = nested.x - BLOCK_NEST_INSET;
-        if (nested.x + nested.width + BLOCK_NEST_INSET > frameRight)
+        }
+        if (nested.x + nested.width + BLOCK_NEST_INSET > frameRight) {
           frameRight = nested.x + nested.width + BLOCK_NEST_INSET;
+        }
       }
 
       cursorY += BLOCK_SECTION_PAD_BOTTOM;
@@ -659,11 +707,15 @@ export function layoutSequenceDiagram(
     cursorY += BLOCK_MARGIN_Y;
   };
 
-  const placeItems = (items: readonly SequenceItem[], depth: number) => {
+  const placeItems = (items: readonly SequenceItem[], depth: number): void => {
     for (const item of items) {
-      if (item.type === "message") placeMessage(item);
-      else if (item.type === "note") placeNote(item);
-      else placeBlock(item, depth);
+      if (item.type === "message") {
+        placeMessage(item);
+      } else if (item.type === "note") {
+        placeNote(item);
+      } else {
+        placeBlock(item, depth);
+      }
     }
   };
 
@@ -692,7 +744,9 @@ export function layoutSequenceDiagram(
     }
     for (const b of blocks) {
       b.x += shiftX;
-      for (const s of b.sections) s.labelX += shiftX;
+      for (const s of b.sections) {
+        s.labelX += shiftX;
+      }
     }
     maxX += shiftX;
   }
@@ -704,7 +758,9 @@ export function layoutSequenceDiagram(
   const height = Math.ceil(bottomBoxY + maxBoxHeight + OUTER_PAD_Y);
 
   return {
-    ...(diagram.title ? { title: diagram.title, titleY } : {}),
+    ...(diagram.title !== undefined && diagram.title !== ""
+      ? { title: diagram.title, titleY }
+      : {}),
     width,
     height,
     lifelineTop,
@@ -757,7 +813,9 @@ export function buildSequenceVectorSvg(
   // 2. Block section dividers.
   for (const block of layout.blocks) {
     for (const section of block.sections) {
-      if (section.dividerY === undefined) continue;
+      if (section.dividerY === undefined) {
+        continue;
+      }
       parts.push(
         `<line x1="${block.x}" y1="${section.dividerY}" x2="${block.x + block.width}" y2="${section.dividerY}" stroke="${palette.blockDivider}" stroke-width="1" stroke-dasharray="4 4"/>`,
       );
@@ -770,7 +828,7 @@ export function buildSequenceVectorSvg(
     y: number,
     dir: 1 | -1,
     head: SequenceArrowHead,
-  ) => {
+  ): string => {
     const tipX = x;
     const baseX = x - dir * 8;
     if (head === "cross") {

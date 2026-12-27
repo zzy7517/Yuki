@@ -1,12 +1,13 @@
+import { type Layout, Button } from "../../src/ui";
 import type {
   ConversationSummary,
   MessageView,
   SshHostView,
   TimelineSection,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import {
   ChatColumn,
   defaultChatWidth,
@@ -145,7 +146,7 @@ function Fixture() {
     scenario === "outline" || scenario === "no-outline"
       ? {
           messages: Array.from({ length: 80 }, (_, i) =>
-            message(i + 1, i % 2 ? "agent" : "user", "Message " + (i + 1)),
+            message(i + 1, i % 2 ? "agent" : "user", `Message ${i + 1}`),
           ),
           hasMore: false,
           held: [],
@@ -287,9 +288,9 @@ function Fixture() {
           noise: { sections: { n: tick }, revisions: {}, version: tick },
         },
       }));
-    }, 1_000);
+    }, 1000);
   }
-  const deliver = () =>
+  const deliver = () => {
     host.state.update((s) => ({
       ...s,
       targets: {
@@ -301,10 +302,13 @@ function Fixture() {
         },
       },
     }));
+  };
   // Inline insert (`conversations.send` with `into`), answered as the host does:
   // writes the user row with `data.into` into the timeline so it renders under the anchor.
   host.call = async <T,>(_target: string, action: string, args?: unknown) => {
-    if (action !== "send") return undefined as T;
+    if (action !== "send") {
+      return undefined as T;
+    }
     const payload = (args ?? {}) as {
       conversationId?: string;
       text?: string;
@@ -332,7 +336,9 @@ function Fixture() {
       const current = s.targets[`conversations.${id}`]?.sections?.timeline as
         | TimelineSection
         | undefined;
-      if (!current) return s;
+      if (!current) {
+        return s;
+      }
       return {
         ...s,
         targets: {

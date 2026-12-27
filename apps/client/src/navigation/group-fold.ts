@@ -18,7 +18,9 @@ const names: readonly GroupSectionName[] = ["working", "archived"];
 function entriesIn(raw: string): Record<string, boolean> {
   try {
     const saved: unknown = JSON.parse(raw);
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+      return {};
+    }
     const held = saved as Record<string, unknown>;
     return Object.fromEntries(
       names

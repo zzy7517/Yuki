@@ -1,12 +1,13 @@
+import { colors, border, opacity, radius, shadow, space } from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import { type DocNode, isBlankDoc } from "@yuki/client-contracts/composer-doc";
 import type {
   MenuArtifact,
   MenuItem,
   MenuMember,
   MenuTask,
 } from "@yuki/client-contracts/composer-menu";
-import { isBlankDoc } from "@yuki/client-contracts/composer-doc";
+
 import {
   effect,
   type JSX,
@@ -19,7 +20,7 @@ import {
 } from "nsh";
 import { defineExtension, focus, RichEditorPlugin } from "nsh/base";
 import { useFocusArea } from "../../app/focus-areas";
-import { colors } from "../../components";
+
 import {
   attachment,
   chatText,
@@ -30,15 +31,9 @@ import {
   serialize,
   submitKeys,
 } from "../../components/editor";
-import type { EditorHandle } from "../../components/editor/editor";
-import type { TextPlugin } from "../../components/editor/plugin";
-import {
-  border,
-  opacity,
-  radius,
-  shadow,
-  space,
-} from "../../components/tokens";
+
+import type { TextPlugin, EditorHandle } from "../../components/editor/plugin";
+
 import { uiText } from "../../i18n";
 import type { useHost } from "../../services/host";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
@@ -70,9 +65,15 @@ function queueRecallKey(options: {
   const arrowUp = new RichEditorPlugin("composerQueueRecall").captureKeys(
     ["ArrowUp"],
     () => {
-      if (!handle || handle.session.composing || handle.composing()) return;
-      if (!isSingleEmptyParagraph(handle.doc())) return;
-      if (options.canPull()) options.onPull();
+      if (!handle || handle.session.composing || handle.composing()) {
+        return;
+      }
+      if (!isSingleEmptyParagraph(handle.doc())) {
+        return;
+      }
+      if (options.canPull()) {
+        options.onPull();
+      }
     },
   );
   return {
@@ -109,7 +110,7 @@ function slashKeyPlugin(options: {
   onEscape: () => void;
 }): TextPlugin {
   let handle: EditorHandle | undefined;
-  const ready = () =>
+  const ready = (): boolean =>
     Boolean(
       handle &&
         !handle.session.composing &&
@@ -125,8 +126,9 @@ function slashKeyPlugin(options: {
       plugin: new RichEditorPlugin("composerSlashNav").captureKeys(
         ["ArrowUp", "ArrowDown"],
         (key) => {
-          if (ready() && options.canNavigate())
+          if (ready() && options.canNavigate()) {
             options.onMove(key === "ArrowUp" ? -1 : 1);
+          }
         },
       ),
     },
@@ -135,7 +137,9 @@ function slashKeyPlugin(options: {
       plugin: new RichEditorPlugin("composerSlashEnter").captureKeys(
         ["Enter"],
         () => {
-          if (ready() && options.canEnter()) options.onPick();
+          if (ready() && options.canEnter()) {
+            options.onPick();
+          }
         },
       ),
     },
@@ -144,7 +148,9 @@ function slashKeyPlugin(options: {
       plugin: new RichEditorPlugin("composerSlashTab").captureKeys(
         ["Tab"],
         () => {
-          if (ready() && options.canTab()) options.onPick();
+          if (ready() && options.canTab()) {
+            options.onPick();
+          }
         },
       ),
     },
@@ -153,7 +159,9 @@ function slashKeyPlugin(options: {
       plugin: new RichEditorPlugin("composerSlashEscape").captureKeys(
         ["Escape"],
         () => {
-          if (ready() && options.canEscape()) options.onEscape();
+          if (ready() && options.canEscape()) {
+            options.onEscape();
+          }
         },
       ),
     },
@@ -230,13 +238,15 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   const limits = limit();
   const out = serialize(uploads);
   const quotes = quote();
-  const canFocus = () =>
+  const canFocus = (): boolean =>
     options.active() && !options.deferFocus() && !options.blocked();
   const suggestion = replySuggestion(host, () =>
     canFocus() ? options.suggestionSource() : undefined,
   );
   const draftPlugin = draft({
-    save: (doc) => store.edit({ doc }),
+    save: (doc) => {
+      store.edit({ doc });
+    },
     flush: () => void store.flush(),
   });
   const typingGuard = useComposerTypingGuard({
@@ -251,7 +261,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
 
   let programmaticEditDepth = 0;
 
-  const isBlank = () => out.state().blank && out.state().files === 0;
+  const isBlank = (): boolean => out.state().blank && out.state().files === 0;
 
   const editor = chatText.createEditor({
     doc: untracked(() => store.doc()),
@@ -295,12 +305,16 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     }
   }
 
-  function clearProgrammatically() {
-    runProgrammaticEdit(() => editor.clear());
+  function clearProgrammatically(): void {
+    runProgrammaticEdit(() => {
+      editor.clear();
+    });
   }
 
-  function setDocProgrammatically(doc: DocNode) {
-    runProgrammaticEdit(() => editor.setDoc(doc));
+  function setDocProgrammatically(doc: DocNode): void {
+    runProgrammaticEdit(() => {
+      editor.setDoc(doc);
+    });
   }
 
   // Sync typing & IME activity into the shared guard without introducing any controlled round-trip.
@@ -313,7 +327,9 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   let lastRevision = untracked(editor.revision);
   effect(() => {
     const rev = editor.revision();
-    if (rev === lastRevision) return;
+    if (rev === lastRevision) {
+      return;
+    }
     lastRevision = rev;
     if (
       programmaticEditDepth === 0 &&
@@ -326,28 +342,38 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   // Guard editor focus when an approval/question card arrives while typing or composing.
   effect(() => {
     const defer = options.deferFocus();
-    untracked(() =>
+    untracked(() => {
       typingGuard.onDeferFocusChange(
         defer,
         () => {
-          if (options.active() && !options.blocked()) editor.focus();
+          if (options.active() && !options.blocked()) {
+            editor.focus();
+          }
         },
         editor.focused,
-      ),
-    );
+      );
+    });
   });
 
   // Flush debounced draft writes when leaving the editor or switching away from this chat.
   let wasFocused = untracked(editor.focused);
   effect(() => {
     const nowFocused = editor.focused();
-    if (wasFocused && !nowFocused) untracked(() => draftPlugin.flush());
+    if (wasFocused && !nowFocused) {
+      untracked(() => {
+        draftPlugin.flush();
+      });
+    }
     wasFocused = nowFocused;
   });
   let wasActive = untracked(options.active);
   effect(() => {
     const nowActive = options.active();
-    if (wasActive && !nowActive) untracked(() => draftPlugin.flush());
+    if (wasActive && !nowActive) {
+      untracked(() => {
+        draftPlugin.flush();
+      });
+    }
     wasActive = nowActive;
   });
 
@@ -355,19 +381,27 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   // would reach).
   let asks = untracked(() => store.clearing());
   effect(() => {
-    if (store.clearing() === asks) return;
+    if (store.clearing() === asks) {
+      return;
+    }
     asks = store.clearing();
-    untracked(() => clearProgrammatically());
+    untracked(() => {
+      clearProgrammatically();
+    });
   });
 
   // Central tabs keep their editors mounted. Only the visible one owns the composer stop.
   effect(() => {
-    if (!options.active()) return;
+    if (!options.active()) {
+      return;
+    }
     untracked(() => {
       useFocusArea({
         id: "composer",
         focus: () => {
-          if (canFocus()) editor.focus();
+          if (canFocus()) {
+            editor.focus();
+          }
         },
         focused: () => editor.focused(),
       });
@@ -378,8 +412,9 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   const resume = untracked(() => !isBlankDoc(editor.doc()));
   const initialFocus =
     (untracked(options.autoFocus) || resume) && untracked(canFocus);
-  if (initialFocus && untracked(options.autoFocus) && resume)
+  if (initialFocus && untracked(options.autoFocus) && resume) {
     editor.session.run(focus("end"));
+  }
 
   // Closing the last extra tab removes its focus target. Preserve roving focus
   // while any tabs remain and never summon the phone keyboard on return.
@@ -388,19 +423,24 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     const open = Boolean(options.hasTaskTabs?.());
     const returning = hadTabs && !open;
     hadTabs = open;
-    if (!returning) return;
-    const restore = () => {
+    if (!returning) {
+      return;
+    }
+    const restore = (): void => {
       if (
-        !options.hasTaskTabs?.() &&
+        options.hasTaskTabs?.() !== true &&
         options.autoFocus() &&
         canFocus() &&
         !overlayShowing()
-      )
+      ) {
         editor.focus();
+      }
     };
     if (platform.os === "web") {
       const timer = setTimeout(restore, 0);
-      return () => clearTimeout(timer);
+      return (): void => {
+        clearTimeout(timer);
+      };
     }
     queueMicrotask(restore);
   });
@@ -431,7 +471,7 @@ export function ComposerEditorCard(props: {
   initialFocus: boolean;
   onCardWidth?: (width: number) => void;
   actions: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const hintHeight = signal<number>();
   return (
@@ -459,11 +499,15 @@ export function ComposerEditorCard(props: {
           editor={props.editor}
           label={uiText("message")}
           placeholder={
-            props.suggestion
+            props.suggestion !== undefined && props.suggestion !== ""
               ? ""
               : uiText("messageWithCount", { name: props.name })
           }
-          minHeight={props.suggestion ? hintHeight() : undefined}
+          minHeight={
+            props.suggestion !== undefined && props.suggestion !== ""
+              ? hintHeight()
+              : undefined
+          }
           editable={props.editable}
           autoFocus={props.initialFocus}
           maxHeight={

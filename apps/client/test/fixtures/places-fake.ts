@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   CloneView,
@@ -11,7 +12,7 @@ import type {
   ProjectView,
   SshHostView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { signal } from "nsh";
 import { sshFakeHost } from "./ssh-fake";
 
@@ -91,16 +92,23 @@ const refOf = (path: string, machineId: string | undefined): PlaceRef => ({
 function resolvePath(typed: string, machineId: string | undefined): string {
   const home = homeOf(machineId);
   let path = typed.trim();
-  if (path === "~" || path.startsWith("~/")) path = home + path.slice(1);
-  if (path === "") path = home;
+  if (path === "~" || path.startsWith("~/")) {
+    path = home + path.slice(1);
+  }
+  if (path === "") {
+    path = home;
+  }
   const absolute = path.startsWith("/");
   const parts = (absolute ? path : `${home}/${path}`)
     .split("/")
     .filter((part) => part !== "" && part !== ".");
   const out: string[] = [];
   for (const part of parts) {
-    if (part === "..") out.pop();
-    else out.push(part);
+    if (part === "..") {
+      out.pop();
+    } else {
+      out.push(part);
+    }
   }
   return `/${out.join("/")}`;
 }
@@ -142,7 +150,7 @@ function listingOf(path: string, machineId: string | undefined): PlaceListing {
                 .slice(homeOf(machineId).length + 1)
                 .split("/")
                 .map((_, at, all) => ({
-                  name: all[at]!,
+                  name: expectPresent(all[at]),
                   path: `${homeOf(machineId)}/${all.slice(0, at + 1).join("/")}`,
                 })),
             ]
@@ -150,7 +158,7 @@ function listingOf(path: string, machineId: string | undefined): PlaceListing {
               .split("/")
               .filter(Boolean)
               .map((_, at, all) => ({
-                name: all[at]!,
+                name: expectPresent(all[at]),
                 path: `/${all.slice(0, at + 1).join("/")}`,
               }));
   return {
@@ -214,7 +222,7 @@ const projectAt = (path: string, machineId?: string): ProjectView =>
     path,
     display: displayOf(path, machineId),
     name:
-      (path.split("/").at(-1) ?? path)[0]!.toUpperCase() +
+      expectPresent((path.split("/").at(-1) ?? path)[0]).toUpperCase() +
       (path.split("/").at(-1) ?? path).slice(1),
     kind: "project",
     ownerAgentId: null,
@@ -280,9 +288,9 @@ export function placesFakeHost(variant: string) {
     for (const project of projects) {
       project.directories = [project.name.toLowerCase(), "sdk"].map(
         (name, position) => ({
-          id: "dir-" + name,
-          path: LOCAL + "/" + name,
-          display: "~/" + name,
+          id: `dir-${name}`,
+          path: `${LOCAL}/${name}`,
+          display: `~/${name}`,
           name,
           git: true,
           position,
@@ -291,7 +299,7 @@ export function placesFakeHost(variant: string) {
           updatedAt: now,
         }),
       );
-      project.primaryDirectoryId = project.directories[0]!.id;
+      project.primaryDirectoryId = expectPresent(project.directories[0]).id;
     }
   }
   const clones = signal<CloneView[]>([]);
@@ -404,11 +412,12 @@ export function placesFakeHost(variant: string) {
   };
   publish();
   publishTalks();
-  const log = (target: string, action: string, args: unknown) =>
+  const log = (target: string, action: string, args: unknown) => {
     calls.update((lines) => [
       ...lines,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
+  };
   let addCalls = 0;
   host.call = (async <T>(target: string, action: string, args?: unknown) => {
     const input = (args ?? {}) as Record<string, string>;
@@ -430,9 +439,12 @@ export function placesFakeHost(variant: string) {
       log(target, action, args);
       // With "resolve-slow" in the URL, the machine takes a moment to answer, long enough to
       // see that nothing is to be pressed meanwhile.
-      if (variant.includes("resolve-slow"))
-        await new Promise((done) => setTimeout(done, 400));
-      const path = resolvePath(input.path!, input.machineId);
+      if (variant.includes("resolve-slow")) {
+        await new Promise((done) => {
+          setTimeout(done, 400);
+        });
+      }
+      const path = resolvePath(expectPresent(input.path), input.machineId);
       const node = tree[path];
       return {
         ...refOf(path, input.machineId),
@@ -445,16 +457,18 @@ export function placesFakeHost(variant: string) {
       const path = input.path
         ? resolvePath(input.path, input.machineId)
         : homeOf(input.machineId);
-      if (tree[path] === undefined)
+      if (tree[path] === undefined) {
         throw new WireError("server", "not_found", {
           code: "not_found",
           params: { path },
         });
-      if (input.machineId === "m-nas")
+      }
+      if (input.machineId === "m-nas") {
         throw new WireError("server", "offline", {
           code: "offline",
           params: {},
         });
+      }
       // With "drops" in the URL, `lab` is away while its connection is down (the fixture takes
       // it down): nothing of it can be listed until the connection is back.
       if (variant.includes("drops") && input.machineId === "m-lab") {
@@ -464,11 +478,12 @@ export function placesFakeHost(variant: string) {
           }
         ).sshHosts.sections.list;
         const lab = hosts.find((one) => one.machineId === "m-lab");
-        if (lab?.connection?.status !== "connected")
+        if (lab?.connection?.status !== "connected") {
           throw new WireError("server", "offline", {
             code: "offline",
             params: {},
           });
+        }
       }
       return listingOf(path, input.machineId) as T;
     }
@@ -478,9 +493,10 @@ export function placesFakeHost(variant: string) {
     }
     if (target === "places" && action === "clone") {
       log(target, action, args);
-      if (variant.includes("clone-exists"))
+      if (variant.includes("clone-exists")) {
         throw new WireError("server", "exists", { code: "exists", params: {} });
-      if (variant.includes("clone-auth"))
+      }
+      if (variant.includes("clone-auth")) {
         throw new WireError("server", "auth", {
           code: "auth",
           params: {
@@ -488,17 +504,18 @@ export function placesFakeHost(variant: string) {
               "fatal: could not read from 'https://example.com/user/repo.git': authentication failed",
           },
         });
+      }
       const name =
         input.name ||
-        input
-          .url!.split("/")
-          .at(-1)!
-          .replace(/\.git$/, "");
-      const destination = `${input.parent!.replace(/\/+$/, "")}/${name}`;
+        expectPresent(expectPresent(input.url).split("/").at(-1)).replace(
+          /\.git$/u,
+          "",
+        );
+      const destination = `${expectPresent(input.parent).replace(/\/+$/u, "")}/${name}`;
       const clone: CloneView = {
         id: "c1",
         machineId: input.machineId ?? "m-studio",
-        repo: input.url!,
+        repo: expectPresent(input.url),
         target: refOf(destination, input.machineId),
         status: "running",
         progress: null,
@@ -573,17 +590,19 @@ export function placesFakeHost(variant: string) {
     ) {
       log(target, action, args);
       // The requested CLI cannot run on this host.
-      if (variant.includes("refuse-runtime-unavailable"))
+      if (variant.includes("refuse-runtime-unavailable")) {
         throw new WireError("server", "Codex cannot run on m-lab", {
           code: "runtime_not_on_machine",
           params: { runtime: input.runtime, machineId: input.machineId },
         });
-      if (variant.includes("refuse-fixed"))
+      }
+      if (variant.includes("refuse-fixed")) {
         throw new WireError("server", "an agent's machine does not change", {
           code: "machine_fixed",
           params: { agentId: "a-lab", machineId: "m-lab" },
         });
-      if (variant.includes("refuse-unknown-runtime"))
+      }
+      if (variant.includes("refuse-unknown-runtime")) {
         throw new WireError(
           "server",
           `that SSH host has no runtime ${input.runtime}`,
@@ -595,15 +614,17 @@ export function placesFakeHost(variant: string) {
             },
           },
         );
+      }
     }
     if (target === "agents" && action === "runtimes") {
       log(target, action, args);
       // With "refuse-agent-runtime" in the URL, the machine asked is not connected.
-      if (variant.includes("refuse-agent-runtime"))
+      if (variant.includes("refuse-agent-runtime")) {
         throw new WireError("server", "machine not connected", {
           code: "machine_offline",
           params: { machineId: input.machineId },
         });
+      }
       // What an SSH machine says of itself: only what it has, by ids of its own.
       const info = (
         id: string,
@@ -625,8 +646,10 @@ export function placesFakeHost(variant: string) {
               ]
             : [],
       });
-      if (variant.includes("runtimes-none")) return { runtimes: [] } as T;
-      if (variant.includes("runtimes-odd"))
+      if (variant.includes("runtimes-none")) {
+        return { runtimes: [] } as T;
+      }
+      if (variant.includes("runtimes-odd")) {
         return {
           runtimes: [
             info("claude", "Claude Code", "missing"),
@@ -634,33 +657,40 @@ export function placesFakeHost(variant: string) {
             info("scripted", "Scripted", "available"),
           ],
         } as T;
-      if (variant.includes("runtimes-claude"))
+      }
+      if (variant.includes("runtimes-claude")) {
         return {
           runtimes: [
             info("claude", "Claude Code", "available"),
             info("kimi", "Kimi", "available"),
           ],
         } as T;
+      }
       return {} as T;
     }
     if (target === "projects" && action === "scanNested") {
       log(target, action, args);
       // With "scan-unsupported" in the URL, the host says it cannot look through a host's
       // folders yet, as the third phase's did before its scan was there.
-      if (variant.includes("scan-unsupported") && input.machineId !== undefined)
+      if (
+        variant.includes("scan-unsupported") &&
+        input.machineId !== undefined
+      ) {
         throw new WireError("server", "unsupported", {
           code: "unsupported",
           params: {},
         });
-      if (input.machineId === "m-nas")
+      }
+      if (input.machineId === "m-nas") {
         throw new WireError("server", "not_connected", {
           code: "not_connected",
           params: {},
         });
-      const path = resolvePath(input.path!, input.machineId);
-      await new Promise((done) =>
-        setTimeout(done, variant.includes("scan-slow") ? 1500 : 60),
-      );
+      }
+      const path = resolvePath(expectPresent(input.path), input.machineId);
+      await new Promise((done) => {
+        setTimeout(done, variant.includes("scan-slow") ? 1500 : 60);
+      });
       return (scans[path] ?? {
         itself: false,
         repositories: [],
@@ -669,14 +699,15 @@ export function placesFakeHost(variant: string) {
     }
     if (target === "conversations" && action === "create") {
       log(target, action, args);
-      if (variant.includes("group-fail"))
+      if (variant.includes("group-fail")) {
         throw new WireError("server", "other", {
           code: "other",
           params: { detail: "that machine runs no agent yet" },
         });
+      }
       // The third phase's refusals, each as the host's own words for the logs and the code for
       // the client to say.
-      if (variant.includes("refuse-other"))
+      if (variant.includes("refuse-other")) {
         throw new WireError(
           "server",
           "agent a-lab is on m-lab, the project on m-studio",
@@ -685,16 +716,18 @@ export function placesFakeHost(variant: string) {
             params: { agentId: "a-lab", machineId: "m-lab" },
           },
         );
+      }
       if (
         variant.includes("refuse-offline") ||
         variant.includes("refuse-unknown")
-      )
+      ) {
         throw new WireError("server", "machine not connected", {
           code: "machine_offline",
           params: {
             machineId: variant.includes("refuse-unknown") ? "m-nope" : "m-lab",
           },
         });
+      }
       const made: ConversationSummary = {
         id: `c-${conversations().length + 1}`,
         projectId: input.projectId ?? `home-${input.agentIds?.[0] ?? "agent"}`,
@@ -718,23 +751,29 @@ export function placesFakeHost(variant: string) {
     if (target === "projects" && action === "add") {
       log(target, action, args);
       addCalls += 1;
-      if (variant.includes("second-add-fail") && addCalls === 2)
+      if (variant.includes("second-add-fail") && addCalls === 2) {
         throw new WireError("server", "offline", {
           code: "machine_offline",
           params: { machineId: input.machineId ?? "m-studio" },
         });
-      if (!variant.includes("second-add-fail") && variant.includes("add-fail"))
+      }
+      if (
+        !variant.includes("second-add-fail") &&
+        variant.includes("add-fail")
+      ) {
         throw new WireError("server", "not_directory", {
           code: "not_directory",
           params: { path: input.path },
         });
-      const path = resolvePath(input.path!, input.machineId);
+      }
+      const path = resolvePath(expectPresent(input.path), input.machineId);
       // A clone's folder is there once the clone is done, though the tree never heard of it.
-      if (tree[path] === undefined && !path.startsWith(`${LOCAL}/clones/`))
+      if (tree[path] === undefined && !path.startsWith(`${LOCAL}/clones/`)) {
         throw new WireError("server", "not_found", {
           code: "not_found",
           params: { path },
         });
+      }
       const existed = projects.some(
         (one) =>
           one.path === path &&
@@ -746,7 +785,9 @@ export function placesFakeHost(variant: string) {
             one.path === path &&
             one.machineId === (input.machineId ?? "m-studio"),
         ) ?? projectAt(path, input.machineId);
-      if (!existed) projects = [...projects, project];
+      if (!existed) {
+        projects = [...projects, project];
+      }
       publish();
       return { project, existed } as T;
     }
@@ -760,17 +801,19 @@ export function placesFakeHost(variant: string) {
     }
     if (target === "projects" && action === "createFresh") {
       log(target, action, args);
-      if (input.name!.includes("/"))
+      if (expectPresent(input.name).includes("/")) {
         throw new WireError("server", "name_invalid", {
           code: "name_invalid",
           params: { name: input.name },
         });
-      if (variant.includes("create-fail"))
+      }
+      if (variant.includes("create-fail")) {
         throw new WireError("server", "target_not_empty", {
           code: "target_not_empty",
           params: { name: input.name },
         });
-      const path = `${resolvePath(input.parent!, input.machineId)}/${input.name}`;
+      }
+      const path = `${resolvePath(expectPresent(input.parent), input.machineId)}/${input.name}`;
       const project = projectAt(path, input.machineId);
       projects = [...projects, project];
       publish();

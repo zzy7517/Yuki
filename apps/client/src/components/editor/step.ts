@@ -1,5 +1,4 @@
-import type { RichCommand } from "nsh/base";
-import { chain, setMeta } from "nsh/base";
+import { type RichCommand, chain, setMeta } from "nsh/base";
 
 /**
  * `command` as an undo step of its own: a paste, a block put in or unfolded is undone alone, not

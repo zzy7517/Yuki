@@ -1,3 +1,4 @@
+import { Button } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -9,7 +10,7 @@ import type {
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { SubscriptionBar } from "../../src/app/subscription-bar";
-import { Button } from "../../src/components";
+
 import { createHost, Host } from "../../src/services/host";
 
 function makeSubscription(
@@ -151,8 +152,8 @@ function Fixture() {
         },
       ],
       machineConfigs: [
-        { machineId: "dev", lastUsedAt: 1_000 },
-        { machineId: "gpu", lastUsedAt: 2_000 },
+        { machineId: "dev", lastUsedAt: 1000 },
+        { machineId: "gpu", lastUsedAt: 2000 },
       ],
     },
     {
@@ -243,7 +244,7 @@ function Fixture() {
     },
   ] as unknown as ConversationSummary[];
 
-  const publish = () =>
+  const publish = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -273,6 +274,7 @@ function Fixture() {
         },
       },
     }));
+  };
 
   publish();
 
@@ -283,10 +285,10 @@ function Fixture() {
   ) => {
     refreshes.update((list) => [
       ...list,
-      `${args.machineId}:${args.source ?? "all"}:${args.force ? "force" : "bg"}`,
+      `${args.machineId}:${args.source ?? "all"}:${args.force === true ? "force" : "bg"}`,
     ]);
     if (
-      args.force &&
+      args.force === true &&
       args.machineId === "gpu" &&
       args.source === "antigravity"
     ) {
@@ -294,9 +296,15 @@ function Fixture() {
       publish();
       return gpuSub;
     }
-    if (args.machineId === "dev") return devSub;
-    if (args.machineId === "gpu") return gpuSub;
-    if (args.machineId === "offline-box") return offlineSub;
+    if (args.machineId === "dev") {
+      return devSub;
+    }
+    if (args.machineId === "gpu") {
+      return gpuSub;
+    }
+    if (args.machineId === "offline-box") {
+      return offlineSub;
+    }
     return localSub;
   }) as typeof host.call;
 
@@ -355,21 +363,39 @@ function Fixture() {
           <Button label="Elsewhere" onPress={() => {}} />
           <Button
             label="Git project"
-            onPress={() => scenario.set("git-project")}
+            onPress={() => {
+              scenario.set("git-project");
+            }}
           />
-          <Button label="Git task" onPress={() => scenario.set("git-task")} />
+          <Button
+            label="Git task"
+            onPress={() => {
+              scenario.set("git-task");
+            }}
+          />
           <Button
             label="Git offline checkout"
-            onPress={() => scenario.set("git-offline-checkout")}
+            onPress={() => {
+              scenario.set("git-offline-checkout");
+            }}
           />
           <Button
             label="Local project"
-            onPress={() => scenario.set("local-project")}
+            onPress={() => {
+              scenario.set("local-project");
+            }}
           />
-          <Button label="Free chat" onPress={() => scenario.set("free-chat")} />
+          <Button
+            label="Free chat"
+            onPress={() => {
+              scenario.set("free-chat");
+            }}
+          />
           <Button
             label="Global leader"
-            onPress={() => scenario.set("global-leader")}
+            onPress={() => {
+              scenario.set("global-leader");
+            }}
           />
           <Text>{`refreshes:${refreshes().join(",")}`}</Text>
         </View>

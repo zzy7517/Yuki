@@ -4,16 +4,20 @@ import { readStored } from "../../services/stored";
 /** The agent last used to open a chat, on this device. */
 const key = "yuki.last-chat-agent.v1";
 
-const remembered = signal<string | undefined>(undefined);
+const remembered = signal<string | undefined>();
 let loaded = false;
 let chosen = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void readStored(key)
     .then((raw) => {
-      if (chosen || !raw) return;
+      if (chosen || raw === null || raw === "") {
+        return;
+      }
       remembered.set(raw);
     })
     .catch(() => {});

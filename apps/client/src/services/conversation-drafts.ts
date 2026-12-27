@@ -42,8 +42,12 @@ export function registerConversationDraft(
   const key = keyOf(origin, input.id);
   const existing = drafts.get(key);
   if (existing) {
-    if (input.summary) existing.summary = input.summary;
-    if (input.workspaceTask) existing.workspaceTask = input.workspaceTask;
+    if (input.summary) {
+      existing.summary = input.summary;
+    }
+    if (input.workspaceTask) {
+      existing.workspaceTask = input.workspaceTask;
+    }
     return existing;
   }
   const entry: ConversationDraftRef = {
@@ -61,7 +65,9 @@ export function getConversationDraft(
   origin: string | undefined,
   id: string | undefined,
 ): ConversationDraftRef | undefined {
-  if (!origin || !id) return undefined;
+  if (origin === undefined || origin === "" || id === undefined || id === "") {
+    return undefined;
+  }
   return drafts.get(keyOf(origin, id));
 }
 
@@ -86,14 +92,18 @@ export function markConversationDraftAccepted(
   id: string | undefined,
 ): void {
   const entry = getConversationDraft(origin, id);
-  if (entry) entry.accepted = true;
+  if (entry) {
+    entry.accepted = true;
+  }
 }
 
 export function forgetConversationDraft(
   origin: string | undefined,
   id: string | undefined,
 ): void {
-  if (!origin || !id) return;
+  if (origin === undefined || origin === "" || id === undefined || id === "") {
+    return;
+  }
   drafts.delete(keyOf(origin, id));
 }
 
@@ -102,7 +112,11 @@ export function clearAcceptedConversationDraft(
   origin: string | undefined,
   id: string | undefined,
 ): void {
-  if (!origin || !id) return;
+  if (origin === undefined || origin === "" || id === undefined || id === "") {
+    return;
+  }
   const entry = getConversationDraft(origin, id);
-  if (entry?.accepted) drafts.delete(keyOf(origin, id));
+  if (entry?.accepted === true) {
+    drafts.delete(keyOf(origin, id));
+  }
 }

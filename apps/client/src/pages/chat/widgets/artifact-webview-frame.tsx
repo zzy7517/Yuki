@@ -7,14 +7,6 @@
  *   accumulate unbounded OS WebView processes.
  */
 import {
-  parseArtifactAnchor,
-  type ArtifactAnchor,
-  type ArtifactPageRequest,
-} from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { WebViewRef } from "nsh";
-import { cleanup, colorScheme, effect, signal, View, WebView } from "nsh";
-import {
   Button,
   colors,
   fontFamily,
@@ -24,8 +16,25 @@ import {
   monoFontFamily,
   row,
   Screen as useScreen,
-} from "../../../components";
-import { space } from "../../../components/tokens";
+  space,
+} from "../../../ui";
+import {
+  parseArtifactAnchor,
+  type ArtifactAnchor,
+  type ArtifactPageRequest,
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-transport";
+import {
+  type WebViewRef,
+  cleanup,
+  colorScheme,
+  effect,
+  signal,
+  View,
+  WebView,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../../../i18n";
 import { clearArtifactKv } from "../../../services/artifacts";
 import { useHost } from "../../../services/host";
@@ -38,7 +47,7 @@ import {
 } from "./artifact-webview";
 
 const STREAM_INTERVAL = 120;
-const STARTUP_TIMEOUT_MS = 8_000;
+const STARTUP_TIMEOUT_MS = 8000;
 const MAX_ACTIVE_HTML_WEBVIEWS_DESKTOP = 3;
 const MAX_ACTIVE_HTML_WEBVIEWS_PHONE = 1;
 
@@ -46,9 +55,11 @@ const MAX_ACTIVE_HTML_WEBVIEWS_PHONE = 1;
 const htmlLruOrder: string[] = [];
 const htmlLruVersion = signal(0);
 
-function touchHtmlLru(instanceId: string, cap: number) {
+function touchHtmlLru(instanceId: string, cap: number): void {
   const index = htmlLruOrder.indexOf(instanceId);
-  if (index >= 0) htmlLruOrder.splice(index, 1);
+  if (index >= 0) {
+    htmlLruOrder.splice(index, 1);
+  }
   htmlLruOrder.push(instanceId);
   while (htmlLruOrder.length > cap) {
     htmlLruOrder.shift();
@@ -56,7 +67,7 @@ function touchHtmlLru(instanceId: string, cap: number) {
   htmlLruVersion.update((n) => n + 1);
 }
 
-function releaseHtmlLru(instanceId: string) {
+function releaseHtmlLru(instanceId: string): void {
   const index = htmlLruOrder.indexOf(instanceId);
   if (index >= 0) {
     htmlLruOrder.splice(index, 1);
@@ -82,18 +93,18 @@ export function ArtifactWebViewFrame(props: {
   active?: () => boolean;
   reloadKey?: () => number;
   onDraft?: (text: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
   const screen = useScreen();
   const instanceId = `${props.mode}:${props.artifactId}:${crypto.randomUUID()}`;
-  const newToken = () =>
+  const newToken = (): string =>
     Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
   let token = newToken();
-  const html = () =>
+  const html = (): string =>
     props.mode === "svg"
       ? artifactSvgDocument(token)
       : artifactHtmlDocument(token, host.can("artifacts.resource"));
@@ -120,7 +131,9 @@ export function ArtifactWebViewFrame(props: {
 
   // Keep this HTML WebView in the LRU while active (desktop: 3, phone: 1).
   effect(() => {
-    if (props.mode !== "html") return;
+    if (props.mode !== "html") {
+      return;
+    }
     const cap =
       screen() === "phone"
         ? MAX_ACTIVE_HTML_WEBVIEWS_PHONE
@@ -134,36 +147,44 @@ export function ArtifactWebViewFrame(props: {
     clearTimeout(handoffTimer);
     clearTimeout(startup);
     clearTimeout(timer);
-    if (props.mode === "html") releaseHtmlLru(instanceId);
+    if (props.mode === "html") {
+      releaseHtmlLru(instanceId);
+    }
   });
 
-  const mounted = () =>
+  const mounted = (): boolean =>
     props.mode !== "html" ||
     props.active === undefined ||
     props.active() ||
     isInHtmlLru(instanceId);
 
-  function armTimeout() {
+  function armTimeout(): void {
     clearTimeout(startup);
     startup = setTimeout(() => {
-      if (!ready() && mounted()) problem.set(true);
+      if (!ready() && mounted()) {
+        problem.set(true);
+      }
     }, STARTUP_TIMEOUT_MS);
   }
 
-  function reload() {
-    if (handoffTimer !== undefined) return;
+  function reload(): void {
+    if (handoffTimer !== undefined) {
+      return;
+    }
     if (
       ready() &&
-      sent?.final &&
+      sent?.final === true &&
       props.mode === "html" &&
       host.can("artifacts.runtime")
     ) {
       handoffTimer = setTimeout(resetInstance, 800);
       post({ kind: "handoff" });
-    } else resetInstance();
+    } else {
+      resetInstance();
+    }
   }
 
-  function resetInstance() {
+  function resetInstance(): void {
     clearTimeout(handoffTimer);
     handoffTimer = undefined;
     token = newToken();
@@ -213,22 +234,24 @@ export function ArtifactWebViewFrame(props: {
     }
   });
 
-  function post(message: object) {
+  function post(message: object): void {
     frame?.postMessage(JSON.stringify({ token, message }));
   }
 
-  const kvEnabled = () =>
+  const kvEnabled = (): boolean =>
     props.mode === "html" &&
     host.can("artifacts.kvGet") &&
     host.can("artifacts.kvSet") &&
     host.can("artifacts.kvList") &&
     (host.can("artifacts.kvClear") || host.can("artifacts.kvDelete"));
 
-  function draw(reset = false) {
+  function draw(reset = false): void {
     const code = props.code();
     if (props.mode === "svg") {
       const bg = props.svgBackground?.() ?? "light";
-      if (!reset && sent?.code === code && sent.bg === bg) return;
+      if (!reset && sent?.code === code && sent.bg === bg) {
+        return;
+      }
       sent = { code, final: true, bg };
       post({ kind: "svg", svg: code, bg });
       return;
@@ -240,8 +263,9 @@ export function ArtifactWebViewFrame(props: {
       sent?.code === code &&
       sent.final === final &&
       sent.version === version
-    )
+    ) {
       return;
+    }
     // Remount the WebView on finalized version switches so scripts run in a clean JS realm
     // without const/let redeclaration errors or leaked timers from the previous version.
     if (
@@ -258,7 +282,9 @@ export function ArtifactWebViewFrame(props: {
   }
 
   effect(() => {
-    if (!ready() || !mounted()) return;
+    if (!ready() || !mounted()) {
+      return;
+    }
     if (props.mode === "html") {
       const canKv = kvEnabled();
       if (configSent !== canKv) {
@@ -301,7 +327,9 @@ export function ArtifactWebViewFrame(props: {
       draw();
       return;
     }
-    if (!code) return;
+    if (!code) {
+      return;
+    }
     const isStreaming = props.streaming?.() ?? false;
     if (!isStreaming) {
       clearTimeout(timer);
@@ -316,11 +344,13 @@ export function ArtifactWebViewFrame(props: {
   });
 
   effect(() => {
-    if (ready() && props.mode === "html")
+    if (ready() && props.mode === "html") {
       post({
         kind: "annotate",
-        enabled: host.can("artifacts.comments") && !!props.annotating?.(),
+        enabled:
+          host.can("artifacts.comments") && props.annotating?.() === true,
       });
+    }
   });
 
   async function handleKv(
@@ -328,14 +358,18 @@ export function ArtifactWebViewFrame(props: {
     op: string,
     key?: string,
     value?: unknown,
-  ) {
+  ): Promise<void> {
     const myAttempt = attempt();
-    const reply = (payload: object) => {
-      if (disposed || attempt() !== myAttempt) return;
+    const reply = (payload: object): void => {
+      if (disposed || attempt() !== myAttempt) {
+        return;
+      }
       post(payload);
     };
     try {
-      if (!kvEnabled()) throw new Error("KV storage is unavailable");
+      if (!kvEnabled()) {
+        throw new Error("KV storage is unavailable");
+      }
       // Bind writes to the document actually displayed, never the newest props or a page-supplied field.
       const versioned = host.can("artifacts.page");
       const expectedVersion = versioned ? sent?.version : undefined;
@@ -344,14 +378,17 @@ export function ArtifactWebViewFrame(props: {
         (!ready() ||
           expectedVersion === undefined ||
           handoffTimer !== undefined)
-      )
+      ) {
         throw new Error("Page is not ready");
+      }
       const writeTarget =
         expectedVersion === undefined
           ? { artifactId: props.artifactId }
           : { artifactId: props.artifactId, expectedVersion };
       if (op === "get") {
-        if (typeof key !== "string") throw new Error("Invalid key");
+        if (typeof key !== "string") {
+          throw new Error("Invalid key");
+        }
         const res = await host.call("artifacts", "kvGet", {
           artifactId: props.artifactId,
           key,
@@ -362,7 +399,9 @@ export function ArtifactWebViewFrame(props: {
           value: res.found ? res.value : null,
         });
       } else if (op === "set") {
-        if (typeof key !== "string") throw new Error("Invalid key");
+        if (typeof key !== "string") {
+          throw new Error("Invalid key");
+        }
         await host.call("artifacts", "kvSet", {
           ...writeTarget,
           key,
@@ -370,7 +409,9 @@ export function ArtifactWebViewFrame(props: {
         });
         reply({ kind: "kv-result", reqId, value: true });
       } else if (op === "delete") {
-        if (typeof key !== "string") throw new Error("Invalid key");
+        if (typeof key !== "string") {
+          throw new Error("Invalid key");
+        }
         if (!host.can("artifacts.kvDelete")) {
           throw new Error("KV delete is unavailable");
         }
@@ -395,7 +436,7 @@ export function ArtifactWebViewFrame(props: {
     }
   }
 
-  async function connected() {
+  async function connected(): Promise<void> {
     const current = attempt();
     const version = props.version?.();
     const artifactId = props.artifactId;
@@ -408,7 +449,9 @@ export function ArtifactWebViewFrame(props: {
         const config = enabled
           ? await host.call("artifacts", "runtime", { artifactId, version })
           : undefined;
-        if (disposed || current !== attempt() || !mounted()) return;
+        if (disposed || current !== attempt() || !mounted()) {
+          return;
+        }
         if (version !== props.version?.()) {
           resetInstance();
           return;
@@ -423,7 +466,9 @@ export function ArtifactWebViewFrame(props: {
         });
         hotState = undefined;
       } catch {
-        if (!disposed && current === attempt()) problem.set(true);
+        if (!disposed && current === attempt()) {
+          problem.set(true);
+        }
         return;
       }
     }
@@ -436,13 +481,16 @@ export function ArtifactWebViewFrame(props: {
     kind: "page" | "resource",
     reqId: string,
     payload: Record<string, unknown>,
-  ) {
+  ): Promise<void> {
     const version = sent?.version;
-    if (version === undefined || !ready() || handoffTimer !== undefined) return;
+    if (version === undefined || !ready() || handoffTimer !== undefined) {
+      return;
+    }
     const current = attempt();
-    const reply = (answer: object) => {
-      if (!disposed && current === attempt() && sent?.version === version)
+    const reply = (answer: object): void => {
+      if (!disposed && current === attempt() && sent?.version === version) {
         post({ kind: "rpc-result", reqId, ...answer });
+      }
     };
     const artifactId = props.artifactId;
     try {
@@ -482,8 +530,10 @@ export function ArtifactWebViewFrame(props: {
     }
   }
 
-  function receive({ data }: { data: string }) {
-    if (disposed || data.length > 4 * 1024 * 1024) return;
+  function receive({ data }: { data: string }): void {
+    if (disposed || data.length > 4 * 1024 * 1024) {
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
@@ -501,7 +551,9 @@ export function ArtifactWebViewFrame(props: {
           value?: unknown;
         })
       | null;
-    if (message?.token !== token) return;
+    if (message?.token !== token) {
+      return;
+    }
     if (message.kind === "ready") {
       void connected();
     } else if (message.kind === "handoff" && handoffTimer !== undefined) {
@@ -518,7 +570,7 @@ export function ArtifactWebViewFrame(props: {
       resetInstance();
     } else if (
       message.kind === "anchor" &&
-      props.annotating?.() &&
+      props.annotating?.() === true &&
       host.can("artifacts.comments") &&
       sent?.version === props.version?.()
     ) {
@@ -534,7 +586,9 @@ export function ArtifactWebViewFrame(props: {
       message.text.length <= 8192
     ) {
       const text = message.text.trim();
-      if (text) props.onDraft?.(text);
+      if (text) {
+        props.onDraft?.(text);
+      }
     } else if (
       message.kind === "kv" &&
       typeof message.reqId === "string" &&
@@ -589,7 +643,9 @@ export function ArtifactWebViewFrame(props: {
                 frame = node;
               }}
               onMessage={receive}
-              onError={() => problem.set(true)}
+              onError={() => {
+                problem.set(true);
+              }}
             />
           )}
         </Each>

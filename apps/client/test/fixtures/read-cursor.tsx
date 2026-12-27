@@ -1,10 +1,12 @@
+import { Button, Label } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   ConversationSummary,
   MessageView,
   TimelineSection,
 } from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
-import { Button, Label } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -51,8 +53,9 @@ const summary = signal<ConversationSummary>({
 function seed(tall: boolean): MessageView[] {
   const count = tall ? 28 : 2;
   const rows: MessageView[] = [message(1, "ping")];
-  for (let seq = 2; seq < count; seq++)
+  for (let seq = 2; seq < count; seq++) {
     rows.push(message(seq, `Earlier ${seq}`));
+  }
   rows.push(message(count, "Hello from Ada"));
   return rows;
 }
@@ -107,7 +110,7 @@ function Fixture(props: { tall: boolean }) {
     return undefined as T;
   };
   function arrive() {
-    const seq = messages().at(-1)!.seq + 1;
+    const seq = expectPresent(messages().at(-1)).seq + 1;
     const next = message(seq, `Reply ${seq}`);
     messages.update((list) => [...list, next]);
     summary.update((row) => ({

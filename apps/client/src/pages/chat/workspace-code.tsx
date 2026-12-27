@@ -1,3 +1,13 @@
+import {
+  type TextFace,
+  colors,
+  densityDefaults,
+  Fonts,
+  monoFontFamily,
+  textFaces,
+  textSmoothing,
+} from "../../ui";
+
 import type { WorkspaceFileView } from "@yuki/client-contracts";
 import {
   cleanup,
@@ -6,6 +16,7 @@ import {
   signal,
   untracked,
   type ViewStyle,
+  type JSX,
 } from "nsh";
 import {
   Editor,
@@ -15,14 +26,7 @@ import {
   type EditorRef,
   type EditorStyles,
 } from "nsh/base";
-import {
-  colors,
-  densityDefaults,
-  Fonts,
-  monoFontFamily,
-  textFaces,
-  textSmoothing,
-} from "../../components/theme";
+
 import { uiText } from "../../i18n";
 import {
   enterCodeEditorFocus,
@@ -33,10 +37,15 @@ import type { CodeLocation } from "./workspace-state";
 import { baseName } from "./workspace-tree";
 
 /** How many lines a text has: one more than its line breaks. */
-function linesOf(text: string) {
+function linesOf(text: string): number {
   let lines = 1;
-  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1))
+  for (
+    let at = text.indexOf("\n");
+    at !== -1;
+    at = text.indexOf("\n", at + 1)
+  ) {
     lines++;
+  }
   return lines;
 }
 
@@ -74,11 +83,11 @@ export function WorkspaceCode(props: {
   /** The editor takes the focus when it is made. */
   autoFocus?: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const density = densityDefaults();
-  const face = () => textFaces()(density().text);
+  const face = (): TextFace => textFaces()(density().text);
   const text = computed(props.value);
   // The cited line, from 0. A reference may name a line the file no longer has, and for a line
   // past the end the editor keeps its place and logs a warning.
@@ -120,7 +129,9 @@ export function WorkspaceCode(props: {
   });
   effect(() => {
     const now = text();
-    if (now === known) return;
+    if (now === known) {
+      return;
+    }
     known = now;
     made.update((count) => count + 1);
   });
@@ -144,7 +155,7 @@ export function WorkspaceCode(props: {
       reveal(editor, location);
     }
   });
-  const opened = (ref: EditorRef) => {
+  const opened = (ref: EditorRef): void => {
     const replaced = made() > 0;
     // A view opens on the line a reference named, else where the reader last was in this file.
     // Under a text set from elsewhere they keep that place and not the caret: it was in words
@@ -156,10 +167,15 @@ export function WorkspaceCode(props: {
       reveal(ref, location);
     } else if (!replaced && initial !== undefined) {
       ref.goToLine(initial);
-      if (props.autoFocus) ref.focus();
-    } else if (back !== undefined && back > 0)
+      if (props.autoFocus === true) {
+        ref.focus();
+      }
+    } else if (back !== undefined && back > 0) {
       ref.goToLine(Math.min(back, last));
-    if (replaced && focused) ref.focus();
+    }
+    if (replaced && focused) {
+      ref.focus();
+    }
   };
   // The neutral parts take the palette's colours; the syntax colours are the editor's own,
   // light or dark as the app is.
@@ -178,7 +194,9 @@ export function WorkspaceCode(props: {
       {() => (
         <Editor
           ref={(ref) => {
-            if (!ref || ref === editor) return;
+            if (!ref || ref === editor) {
+              return;
+            }
             editor = ref;
             opened(ref);
           }}
@@ -210,14 +228,20 @@ export function WorkspaceCode(props: {
               : undefined
           }
           onScroll={({ offset, size }) => {
-            if (!props.state) return;
+            if (!props.state) {
+              return;
+            }
             const version = made();
             const box = editor?.caretBounds();
-            if (!box) return;
+            if (!box) {
+              return;
+            }
             // The row that, put in the middle of the view, shows the reader the same lines
             // again: what the next visit, and a replaced text, open on.
             void box.then((caret) => {
-              if (!caret || !alive || version !== made()) return;
+              if (!caret || !alive || version !== made()) {
+                return;
+              }
               props.state?.rememberPlace(
                 Math.round(
                   (offset.y + (size.height - caret.bounds.size.height) / 2) /

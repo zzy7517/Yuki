@@ -4,11 +4,17 @@ import {
   type TaskBoardSettings,
 } from "@yuki/client-contracts";
 import { type JSX, type Signal, signal, View } from "nsh";
-import { Label, row } from "../../components";
-import { space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { createFieldValidation, Field, FormField } from "../../ui";
+import {
+  createFieldValidation,
+  Field,
+  FormField,
+  Label,
+  row,
+  space,
+} from "../../ui";
 
 /** Keep the editable part wider than a long prefix, even on a phone. */
 const prefixMaxWidth = "40%";

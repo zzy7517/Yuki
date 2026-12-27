@@ -1,6 +1,3 @@
-import type { BoardTaskDetail } from "@yuki/client-contracts";
-import type { TaskDetailState } from "./task-detail-state";
-import { View } from "nsh";
 import {
   Button,
   colors,
@@ -10,8 +7,16 @@ import {
   Label,
   row,
   Selectable,
-} from "../../components";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import type { BoardTaskDetail } from "@yuki/client-contracts";
+import type { TaskDetailState } from "./task-detail-state";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { StatusOptions, TaskMenu } from "./menu";
 import { statusName, TaskGlyph, tones } from "./status";
@@ -47,54 +52,68 @@ export function StatusSelect(props: {
    * one thing to do here.
    */
   quiet?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const { change, changing, status, statusError } = props.state;
-  const emphasized = () => statusEmphasis.has(props.item.status);
-  const plain = () => !!props.compact && !emphasized();
-  const ink = () => (emphasized() ? tones[props.item.status] : "ink");
+  const emphasized = (): boolean => statusEmphasis.has(props.item.status);
+  const plain = (): boolean => props.compact === true && !emphasized();
+  const ink = ():
+    | "ink"
+    | "muted"
+    | "faint"
+    | "blue"
+    | "green"
+    | "warning"
+    | "red" => (emphasized() ? tones[props.item.status] : "ink");
   /** A change on its way: the trigger already shows it (`change`), only a second one waits. */
   const busy = changing;
   /** In the conversation panel: a 24px trigger with 12px glyphs. */
   const dense = inCompact();
-  const open = () => {
+  const open = (): void => {
     statusError.set("");
     status.set(true);
   };
   /** The status itself; on a phone it opens the page's "Change status" sheet (`TaskDetailDialogs`). */
-  const Trigger = (trigger: { pressable?: boolean }) => {
+  const Trigger = (trigger: { pressable?: boolean }): JSX.Element => {
     const pressable = trigger.pressable;
     return (
       <View
-        role={pressable ? "button" : undefined}
+        role={pressable === true ? "button" : undefined}
         accessibilityLabel={uiText("changeStatus")}
         accessibilityValue={{ text: statusName(props.item.status) }}
         accessibilityState={{ busy: busy() }}
         disabled={busy()}
-        onPress={pressable ? open : undefined}
+        onPress={pressable === true ? open : undefined}
         hoverStyle={
-          props.quiet && !busy() ? { backgroundColor: c().selected } : undefined
+          props.quiet === true && !busy()
+            ? { backgroundColor: c().selected }
+            : undefined
         }
         focusVisibleStyle={
-          pressable || props.quiet ? focusRing(c(), "inset") : undefined
+          pressable === true || props.quiet === true
+            ? focusRing(c(), "inset")
+            : undefined
         }
         style={{
           ...row,
-          height: pressable
-            ? control.touch
-            : plain() || dense()
-              ? control.sm
-              : control.md,
+          height:
+            pressable === true
+              ? control.touch
+              : plain() || dense()
+                ? control.sm
+                : control.md,
           minWidth:
-            pressable || plain() || props.quiet ? undefined : selectWidth,
+            pressable === true || plain() || props.quiet === true
+              ? undefined
+              : selectWidth,
           maxWidth: "100%",
           paddingHorizontal: space[8],
-          marginLeft: props.quiet ? -space[8] : undefined,
-          borderRadius: props.quiet ? radius.sm : radius.md,
+          marginLeft: props.quiet === true ? -space[8] : undefined,
+          borderRadius: props.quiet === true ? radius.sm : radius.md,
           gap: space[4],
-          borderWidth: props.quiet ? 0 : 1,
+          borderWidth: props.quiet === true ? 0 : 1,
           borderColor: c().border,
-          backgroundColor: props.quiet ? undefined : c().surface,
+          backgroundColor: props.quiet === true ? undefined : c().surface,
           cursor: busy() ? "default" : "pointer",
         }}
       >
@@ -110,7 +129,7 @@ export function StatusSelect(props: {
           tone={ink()}
           lines={1}
           style={
-            plain() || props.quiet || pressable
+            plain() || props.quiet === true || pressable === true
               ? undefined
               : { flex: 1, minWidth: 0 }
           }
@@ -131,7 +150,7 @@ export function StatusSelect(props: {
         alignItems: props.align === "end" ? "flex-end" : "flex-start",
         gap: space[4],
         minWidth: 0,
-        flexShrink: props.quiet ? 0 : 1,
+        flexShrink: props.quiet === true ? 0 : 1,
       }}
     >
       <If when={!props.state.phone()} else={<Trigger pressable />}>
@@ -141,7 +160,9 @@ export function StatusSelect(props: {
           caption={uiText("changeStatus")}
           dense
           open={status()}
-          onOpenChange={(next) => (next ? open() : status.set(false))}
+          onOpenChange={(next) => {
+            next ? open() : status.set(false);
+          }}
           trigger={<Trigger />}
         >
           <StatusOptions
@@ -152,7 +173,7 @@ export function StatusSelect(props: {
           />
         </TaskMenu>
       </If>
-      <If when={!props.compact && statusError()}>
+      <If when={props.compact !== true && statusError()}>
         {(message) => (
           <View style={{ ...row, gap: space[4], maxWidth: menuWidth }}>
             <Selectable style={{ flex: 1, minWidth: 0 }}>

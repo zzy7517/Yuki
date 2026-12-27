@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test as registerTest } from "nsh/test";
 
 // nsh awaits async test bodies even though its generated declaration only says void.
@@ -123,8 +124,8 @@ test("dispatch options support named agents and installed runtimes per host via 
   // The task tab bar starts on the primary machine, above the global controls.
   expect(app.shows("id:task-host-scope")).toBe(true);
   expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
-  expect(app.layout("role:tab[MacBook]")!.y).toBeLessThan(
-    app.layout("text:Task follow-up")!.y,
+  expect(expectPresent(app.layout("role:tab[MacBook]")).y).toBeLessThan(
+    expectPresent(app.layout("text:Task follow-up")).y,
   );
 
   // 1. Add a named agent on MacBook: only MacBook's Ada is shown, not Dev Linux's Bob.

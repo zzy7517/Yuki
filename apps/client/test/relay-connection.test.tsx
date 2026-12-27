@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
 import {
@@ -144,12 +145,12 @@ test("Connection hides .relay.yuki.invalid for relay-only offers, retries safely
   expect(appLost.texts().join("\n")).not.toContain(".relay.yuki.invalid");
 
   // First 5s poll while Relay is down stays on the lost screen.
-  await appLost.clock!.runFor(5_100);
+  await expectPresent(appLost.clock).runFor(5100);
   expect(appLost.shows("text:connected:none")).toBe(true);
 
   // Once Relay /up returns "ok", the next 5s poll automatically triggers onConnect(initial).
   relayHealthy = true;
-  await appLost.clock!.runFor(5_100);
+  await expectPresent(appLost.clock).runFor(5100);
   await appLost.waitFor(
     `text:connected:${initial.origin}|relay:${initial.relay.url}`,
   );

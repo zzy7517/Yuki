@@ -1,9 +1,5 @@
-import type { JSX } from "nsh";
-import type { IconName } from "../../ui/icons";
-import { Image, signal, Text, View } from "nsh";
-import { canHover } from "../../ui/pointer";
-import { Icon } from "../../ui/text";
 import {
+  Icon,
   colors,
   focusRing,
   fontFamily,
@@ -11,8 +7,16 @@ import {
   monoFontFamily,
   row,
   textFaces,
-} from "../theme";
-import { icon, opacity, radius, space } from "../tokens";
+  icon,
+  opacity,
+  radius,
+  space,
+} from "../../ui";
+import { type JSX, Image, signal, Text, View } from "nsh";
+import type { IconName } from "../../ui/icons";
+
+import { canHover } from "../../ui/pointer";
+
 import { uiText } from "../../i18n";
 import { LineRoom } from "./room";
 
@@ -54,13 +58,18 @@ export function Chip(props: {
   onRemove?: () => void;
   removeLabel?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
   const room = LineRoom();
   const hovered = signal(false);
-  const text = (color: string, value: string, weight = 400, shrink = 0) => (
+  const text = (
+    color: string,
+    value: string,
+    weight = 400,
+    shrink = 0,
+  ): JSX.Element => (
     <Text
       style={{
         flexShrink: shrink,
@@ -76,13 +85,17 @@ export function Chip(props: {
       {value}
     </Text>
   );
-  const removable = () =>
-    !!props.onRemove && (!canHover || hovered() || !!props.selected);
+  const removable = (): boolean =>
+    !!props.onRemove && (!canHover || hovered() || props.selected === true);
   return (
     <View
       copyText={props.copyText}
-      onMouseEnter={() => hovered.set(true)}
-      onMouseLeave={() => hovered.set(false)}
+      onMouseEnter={() => {
+        hovered.set(true);
+      }}
+      onMouseLeave={() => {
+        hovered.set(false);
+      }}
       style={{
         ...row,
         gap: space[4],
@@ -92,20 +105,24 @@ export function Chip(props: {
             : chipMaxWidth,
         overflow: "hidden",
         height: type("small").line + 4,
-        paddingLeft: props.thumbnail ? space[2] : space[4],
+        paddingLeft:
+          props.thumbnail !== undefined && props.thumbnail !== ""
+            ? space[2]
+            : space[4],
         paddingRight: removable() ? space[2] : space[8],
         marginHorizontal: 1,
         borderRadius: radius.sm,
         borderWidth: 1,
-        borderColor: props.selected
-          ? c().ink
-          : props.tone === "red"
-            ? c().red
-            : props.tone === "warning"
-              ? c().warning
-              : c().strong,
+        borderColor:
+          props.selected === true
+            ? c().ink
+            : props.tone === "red"
+              ? c().red
+              : props.tone === "warning"
+                ? c().warning
+                : c().strong,
         backgroundColor: props.tone === "red" ? c().surface : c().selected,
-        opacity: props.dim ? opacity.muted : 1,
+        opacity: props.dim === true ? opacity.muted : 1,
       }}
     >
       <View
@@ -133,14 +150,24 @@ export function Chip(props: {
             }}
           />
         </If>
-        <If when={!props.thumbnail && props.icon}>
+        <If
+          when={
+            (props.thumbnail === undefined || props.thumbnail === "") &&
+            props.icon
+          }
+        >
           <Icon name={props.icon!} size={icon.sm} tone="muted" />
         </If>
         <If when={props.kind}>
           {text(c().muted, props.kind!)}
           {text(c().faint, "·")}
         </If>
-        {text(c().ink, props.label, props.kind ? 600 : 400, 1)}
+        {text(
+          c().ink,
+          props.label,
+          props.kind !== undefined && props.kind !== "" ? 600 : 400,
+          1,
+        )}
         <If when={props.detail}>{text(c().faint, props.detail!)}</If>
         <If when={props.status}>
           {text(
@@ -208,11 +235,11 @@ export function Chip(props: {
 const PREVIEW_LINES = 12;
 
 /** The first lines of a folded paste, over it on hover. */
-export function PastePreview(props: { text: string }) {
+export function PastePreview(props: { text: string }): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
-  const lines = () => props.text.split("\n");
+  const lines = (): string[] => props.text.split("\n");
   return (
     <View style={{ maxWidth: previewMaxWidth, padding: space[8] }}>
       <Text
@@ -243,12 +270,12 @@ export function MentionChip(props: {
   accessibilityLabel: string;
   /** Where the text is shown: a press opens the member. */
   onPress?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
   const hovered = signal(false);
-  const chip = () => (
+  const chip = (): JSX.Element => (
     <Text
       style={{
         fontFamily: fontFamily(fonts().interface),
@@ -258,13 +285,14 @@ export function MentionChip(props: {
         paddingHorizontal: space[4],
         borderRadius: radius.sm,
         borderWidth: 1,
-        borderColor: props.selected || hovered() ? c().strong : c().border,
+        borderColor:
+          props.selected === true || hovered() ? c().strong : c().border,
       }}
     >
       {`@${props.label}`}
     </Text>
   );
-  const copyText = () => `@${props.label}`;
+  const copyText = (): string => `@${props.label}`;
   return (
     <If
       when={props.onPress}
@@ -282,8 +310,12 @@ export function MentionChip(props: {
         accessibilityLabel={props.accessibilityLabel}
         copyText={copyText()}
         onPress={props.onPress}
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
+        onMouseEnter={() => {
+          hovered.set(true);
+        }}
+        onMouseLeave={() => {
+          hovered.set(false);
+        }}
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{ cursor: "pointer" }}
       >

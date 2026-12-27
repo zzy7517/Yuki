@@ -1,10 +1,16 @@
 import type { McpServerView } from "@yuki/client-contracts";
-import type { JSX, TextStyle } from "nsh";
-import { computed, openUrl, signal, View, windowSize } from "nsh";
-import { SmoothScroll } from "../../../ui/smooth-scroll";
+import {
+  type JSX,
+  type TextStyle,
+  computed,
+  openUrl,
+  signal,
+  View,
+  windowSize,
+} from "nsh";
+
 import { useLibraryEffects } from "../library/controller";
-import { colors, Fonts, monoFontFamily, row } from "../../../components/theme";
-import { border, icon, space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { useHost } from "../../../services/host";
@@ -19,9 +25,17 @@ import {
   Segmented,
   SettingRow,
   ToggleSwitch,
+  SmoothScroll,
+  colors,
+  Fonts,
+  monoFontFamily,
+  row,
+  border,
+  icon,
+  space,
 } from "../../../ui";
-import type { ChipAgent } from "../library/agent-chips";
-import { AgentChips } from "../library/agent-chips";
+import { type ChipAgent, AgentChips } from "../library/agent-chips";
+
 import { SignInBox } from "./sign-in";
 import {
   type Draft,
@@ -59,7 +73,7 @@ export function ServerForm(props: {
   onSaved?: (servers: McpServerView[]) => void;
   onClose: () => void;
   onRemove?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const { notify, online } = useLibraryEffects();
   const existing = props.existing;
@@ -68,17 +82,20 @@ export function ServerForm(props: {
   );
   const mode = signal<"form" | "json">("form");
   const json = signal("");
-  const problem = signal<ServerEditProblem | undefined>(undefined);
+  const problem = signal<ServerEditProblem | undefined>();
   const saving = signal(false);
   const hasExplicitName = signal(draft().name.trim() !== "");
-  const formHeight = () =>
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2) -
     (props.phone ? footerRoomPhone : footerRoom);
-  const stdio = () => draft().transport === "stdio";
+  const stdio = (): boolean => draft().transport === "stdio";
   const fonts = Fonts();
   const c = colors();
-  const mono = () => ({ fontFamily: monoFontFamily(fonts()) });
-  const taken = () => props.taken.filter((name) => name !== existing?.name);
+  const mono = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
+  const taken = (): string[] =>
+    props.taken.filter((name) => name !== existing?.name);
   const missing = (): KeyValue | undefined =>
     problem() === "required" ? missingValue(draft()) : undefined;
 
@@ -87,12 +104,13 @@ export function ServerForm(props: {
   };
   const setLaunch = (patch: Partial<Draft>): void => {
     const next = { ...draft(), ...patch };
-    if (!hasExplicitName())
+    if (!hasExplicitName()) {
       next.name = suggestName(
         next.transport === "stdio"
           ? [next.command, next.args].join(" ")
           : next.url,
       );
+    }
     draft.set(next);
   };
   const setRows = (kind: "env" | "headers", rows: KeyValue[]): void => {
@@ -101,7 +119,9 @@ export function ServerForm(props: {
 
   const importedServers = computed(() => readServers(json()));
   const switchTo = (next: "form" | "json"): void => {
-    if (next === mode()) return;
+    if (next === mode()) {
+      return;
+    }
     if (next === "json") {
       json.set(editorJson(draft(), existing));
     } else {
@@ -118,7 +138,9 @@ export function ServerForm(props: {
   };
 
   async function save(): Promise<void> {
-    if (!online() || saving()) return;
+    if (!online() || saving()) {
+      return;
+    }
     const writes = serverWrites(
       draft(),
       taken(),
@@ -148,8 +170,12 @@ export function ServerForm(props: {
 
   const nameField = createFieldValidation(() => {
     const trimmed = draft().name.trim();
-    if (!nameOk(trimmed)) return uiText("mcpNameRule");
-    if (taken().includes(trimmed)) return uiText("mcpNameTaken");
+    if (!nameOk(trimmed)) {
+      return uiText("mcpNameRule");
+    }
+    if (taken().includes(trimmed)) {
+      return uiText("mcpNameTaken");
+    }
     return undefined;
   });
   const urlField = createFieldValidation(() =>
@@ -202,13 +228,13 @@ export function ServerForm(props: {
               { value: "sse", label: uiText("mcpSse") },
             ]}
             value={draft().transport}
-            onChange={(value) =>
+            onChange={(value) => {
               setLaunch(
                 value === "stdio"
                   ? { transport: value }
                   : { transport: value, direct: false },
-              )
-            }
+              );
+            }}
           />
         </View>
       </FormField>
@@ -238,7 +264,9 @@ export function ServerForm(props: {
             <KeyValueEditor
               label={uiText("mcpHeaders")}
               rows={draft().headers}
-              onChange={(rows) => setRows("headers", rows)}
+              onChange={(rows) => {
+                setRows("headers", rows);
+              }}
             />
             <MissingValue row={missing()} />
           </>
@@ -272,20 +300,26 @@ export function ServerForm(props: {
               value={draft().args}
               placeholder="-y @example/server"
               style={mono()}
-              onChange={(value) => setLaunch({ args: value })}
+              onChange={(value) => {
+                setLaunch({ args: value });
+              }}
             />
           </FormField>
           <KeyValueEditor
             label={uiText("mcpEnv")}
             rows={draft().env}
-            onChange={(rows) => setRows("env", rows)}
+            onChange={(rows) => {
+              setRows("env", rows);
+            }}
           />
           <MissingValue row={missing()} />
           <SettingRow name={uiText("mcpDirect")} hint={uiText("mcpDirectHint")}>
             <ToggleSwitch
               label={uiText("mcpDirect")}
               checked={draft().direct}
-              onChange={(value) => set({ direct: value })}
+              onChange={(value) => {
+                set({ direct: value });
+              }}
             />
           </SettingRow>
         </>
@@ -294,7 +328,9 @@ export function ServerForm(props: {
         <ToggleSwitch
           label={uiText("mcpEnabled")}
           checked={draft().enabled}
-          onChange={(value) => set({ enabled: value })}
+          onChange={(value) => {
+            set({ enabled: value });
+          }}
         />
       </SettingRow>
       <If when={props.agents.length > 0}>
@@ -304,8 +340,15 @@ export function ServerForm(props: {
             agents={props.agents}
             ticked={draft().agents}
             blocked={(id) => {
-              if (!existing?.diffRuntimes?.length) return undefined;
-              if (draft().name.trim() !== existing.name) return undefined;
+              if (
+                existing?.diffRuntimes?.length === undefined ||
+                !Boolean(existing?.diffRuntimes?.length)
+              ) {
+                return undefined;
+              }
+              if (draft().name.trim() !== existing.name) {
+                return undefined;
+              }
               const target = props.agents.find((agent) => agent.id === id);
               if (!id.startsWith("runtime:")) {
                 const person = host.agent(id);
@@ -331,7 +374,9 @@ export function ServerForm(props: {
               return undefined;
             }}
             all
-            onChange={(ticked) => set({ agents: ticked })}
+            onChange={(ticked) => {
+              set({ agents: ticked });
+            }}
           />
         </View>
       </If>
@@ -341,7 +386,9 @@ export function ServerForm(props: {
           value={draft().about}
           placeholder={uiText("mcpAboutPlaceholder")}
           maxLength={200}
-          onChange={(value) => set({ about: value })}
+          onChange={(value) => {
+            set({ about: value });
+          }}
         />
       </FormField>
       <If when={existing !== undefined && existing.transport !== "stdio"}>
@@ -450,7 +497,7 @@ export function ServerForm(props: {
 }
 
 /** The line a value the server cannot run without is still missing from. */
-function MissingValue(props: { row: KeyValue | undefined }) {
+function MissingValue(props: { row: KeyValue | undefined }): JSX.Element {
   return (
     <If when={props.row}>
       {(row) => (
@@ -473,14 +520,15 @@ export function KeyValueEditor(props: {
   label: string;
   rows: readonly KeyValue[];
   onChange: (rows: KeyValue[]) => void;
-}) {
+}): JSX.Element {
   const edit = (at: number, patch: Partial<KeyValue>): void => {
     const next = props.rows.map((one, index) =>
       index === at ? { ...one, ...patch } : { ...one },
     );
     const last = next[next.length - 1];
-    if (last === undefined || last.name !== "" || last.value !== "")
+    if (last === undefined || last.name !== "" || last.value !== "") {
       next.push(noLine());
+    }
     props.onChange(next);
   };
   const remove = (at: number): void => {
@@ -488,13 +536,15 @@ export function KeyValueEditor(props: {
     props.onChange(next.length === 0 ? [noLine()] : next);
   };
   const fonts = Fonts();
-  const mono = () => ({ fontFamily: monoFontFamily(fonts()) });
+  const mono = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
   return (
     <View style={{ gap: space[4] }}>
       <Label variant="caption">{props.label}</Label>
       <Each of={props.rows} key={(one) => one.id}>
         {(one) => {
-          const at = () =>
+          const at = (): number =>
             props.rows.findIndex((other) => other.id === one().id);
           return (
             <View style={{ ...row, gap: space[4], alignItems: "center" }}>
@@ -503,7 +553,9 @@ export function KeyValueEditor(props: {
                 value={one().name}
                 placeholder={uiText("mcpKeyName")}
                 style={{ ...mono(), flex: 1 } as TextStyle}
-                onChange={(value) => edit(at(), { name: value })}
+                onChange={(value) => {
+                  edit(at(), { name: value });
+                }}
               />
               <Field
                 label={`${props.label}: ${uiText("mcpKeyValue")}${one().name === "" ? "" : ` ${one().name}`}`}
@@ -515,7 +567,9 @@ export function KeyValueEditor(props: {
                 }
                 invalid={one().required === true && one().value === ""}
                 style={{ ...mono(), flex: 2 } as TextStyle}
-                onChange={(value) => edit(at(), { value })}
+                onChange={(value) => {
+                  edit(at(), { value });
+                }}
               />
               <Button
                 label={uiText("mcpRemoveLine", { name: one().name })}
@@ -525,7 +579,9 @@ export function KeyValueEditor(props: {
                 size={icon.lg}
                 iconSize={icon.md}
                 disabled={one().name === "" && one().value === ""}
-                onPress={() => remove(at())}
+                onPress={() => {
+                  remove(at());
+                }}
               />
             </View>
           );

@@ -1,9 +1,10 @@
+import { Button, Label, row, control, space } from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
-import { effect, untracked, View } from "nsh";
+import { effect, untracked, View, type JSX } from "nsh";
 import { focus } from "nsh/base";
 import { useFocusArea } from "../../app/focus-areas";
-import { Button, Label, row } from "../../components";
+
 import {
   chatText,
   draft,
@@ -11,7 +12,7 @@ import {
   serialize,
   submitKeys,
 } from "../../components/editor";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
@@ -28,14 +29,16 @@ export function RewindComposer(props: {
     | ((message: MessageView, text: string) => Promise<boolean>)
     | undefined;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const entry = props.entry;
   const { message, sending } = entry;
   const out = serialize();
   const limits = limit();
-  const cancel = () => {
-    if (!sending()) props.onClose();
+  const cancel = (): void => {
+    if (!sending()) {
+      props.onClose();
+    }
   };
   const editor = chatText.createEditor({
     doc:
@@ -58,21 +61,27 @@ export function RewindComposer(props: {
       out,
     ],
   });
-  const canFocus = () => props.active && !props.blocked && !sending();
-  if (untracked(canFocus)) editor.session.run(focus("end"));
+  const canFocus = (): boolean => props.active && !props.blocked && !sending();
+  if (untracked(canFocus)) {
+    editor.session.run(focus("end"));
+  }
   effect(() => {
-    if (!props.active) return;
-    untracked(() =>
+    if (!props.active) {
+      return;
+    }
+    untracked(() => {
       useFocusArea({
         id: "composer",
         focus: () => {
-          if (canFocus()) editor.focus();
+          if (canFocus()) {
+            editor.focus();
+          }
         },
         focused: () => editor.focused(),
-      }),
-    );
+      });
+    });
   });
-  const canSend = () =>
+  const canSend = (): boolean =>
     !props.blocked &&
     !!props.onRewind &&
     !sending() &&
@@ -80,12 +89,16 @@ export function RewindComposer(props: {
     !limits.tooLong() &&
     !out.state().blank &&
     host.status() === "open";
-  async function submit() {
+  async function submit(): Promise<void> {
     const rewind = props.onRewind;
-    if (!rewind || !canSend()) return;
+    if (!rewind || !canSend()) {
+      return;
+    }
     sending.set(true);
     try {
-      if (await rewind(message, out.read().text)) props.onClose();
+      if (await rewind(message, out.read().text)) {
+        props.onClose();
+      }
     } finally {
       sending.set(false);
     }

@@ -1,12 +1,8 @@
-import type { JSX } from "nsh";
-import { cleanup, signal, View } from "nsh";
-import { SmoothScroll } from "../../../components";
-import { runtimeLogo } from "../../../components/runtime-logos";
-import { LetterBox } from "../section";
-import { AgentFace } from "../../../components/agent-face";
-import { canHover, touchScreen } from "../../../ui/pointer";
-import { colors, focusRing, row } from "../../../components/theme";
 import {
+  SmoothScroll,
+  colors,
+  focusRing,
+  row,
   avatar,
   control,
   icon,
@@ -14,15 +10,24 @@ import {
   radius,
   space,
   weight,
-} from "../../../components/tokens";
-import { uiText } from "../../../i18n";
-import { Popover } from "../../../ui/popover";
-import { createPressable } from "../../../ui/behaviors";
-import { Icon, Label } from "../../../ui/text";
+  Popover,
+  Icon,
+  Label,
+} from "../../../ui";
+import { type JSX, cleanup, signal, View } from "nsh";
 
-export function TargetFace(props: { id: string; size?: number }) {
-  const runtime = () => props.id.slice(8);
-  const faceSize = () => props.size ?? avatar.sm;
+import { runtimeLogo } from "../../../components/runtime-logos";
+import { LetterBox } from "../section";
+import { AgentFace } from "../../../components/agent-face";
+import { canHover, touchScreen } from "../../../ui/pointer";
+
+import { uiText } from "../../../i18n";
+
+import { createPressable } from "../../../ui/behaviors";
+
+export function TargetFace(props: { id: string; size?: number }): JSX.Element {
+  const runtime = (): string => props.id.slice(8);
+  const faceSize = (): number => props.size ?? avatar.sm;
   return (
     <If
       when={props.id.startsWith("runtime:")}
@@ -54,7 +59,9 @@ export function withoutTarget(
   target: ChipAgent,
   ids: readonly string[],
 ): string[] {
-  return ids.filter((id) => id !== target.id && !target.legacy?.includes(id));
+  return ids.filter(
+    (id) => id !== target.id && target.legacy?.includes(id) !== true,
+  );
 }
 
 /** Preserve ticked ids that do not belong to any managed target (e.g. hidden uninstalled or blocked targets). */
@@ -99,8 +106,8 @@ const sharePopupMaxHeight = 280;
 export function ActiveRuntimeIcons(props: {
   agents: readonly ChipAgent[];
 }): JSX.Element {
-  const shown = () => props.agents.slice(0, MAX_ROW_ICONS);
-  const extra = () => Math.max(0, props.agents.length - MAX_ROW_ICONS);
+  const shown = (): ChipAgent[] => props.agents.slice(0, MAX_ROW_ICONS);
+  const extra = (): number => Math.max(0, props.agents.length - MAX_ROW_ICONS);
   return (
     <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
       <Each of={shown()} key={(agent) => agent.id}>
@@ -136,17 +143,19 @@ export function RowShareControl(props: {
     | undefined;
 }): JSX.Element {
   const c = colors();
-  const isRuntimeMode = () =>
+  const isRuntimeMode = (): boolean =>
     props.agents.some((agent) => agent.id.startsWith("runtime:"));
 
   const triggerLabel = (): string => {
-    if (props.activeAgents.length === 0) return uiText("libraryShareAgents");
+    if (props.activeAgents.length === 0) {
+      return uiText("libraryShareAgents");
+    }
     return props.activeAgents.map((agent) => agent.name).join(", ");
   };
 
   // `nsh/base` `Popover` already toggles its trigger on press via `onOpenChange`; only attach
   // our own `onPress` in the closed fallback branch so clicking the open trigger never double-fires.
-  const trigger = (closedFallback: boolean) => (
+  const trigger = (closedFallback: boolean): JSX.Element => (
     <View
       testID={props.triggerTestID}
       role="button"
@@ -157,14 +166,16 @@ export function RowShareControl(props: {
       }}
       onPress={
         closedFallback
-          ? () => {
-              if (props.disabled) return;
+          ? (): void => {
+              if (props.disabled === true) {
+                return;
+              }
               props.onOpenChange(true);
             }
           : undefined
       }
       hoverStyle={
-        canHover && !props.disabled
+        canHover && props.disabled !== true
           ? { backgroundColor: c().selectedSoft }
           : undefined
       }
@@ -179,8 +190,8 @@ export function RowShareControl(props: {
         justifyContent: "center",
         alignItems: "center",
         backgroundColor: props.open ? c().selected : undefined,
-        opacity: props.disabled ? opacity.disabled : 1,
-        cursor: props.disabled ? "default" : "pointer",
+        opacity: props.disabled === true ? opacity.disabled : 1,
+        cursor: props.disabled === true ? "default" : "pointer",
         flexShrink: 0,
       }}
     >
@@ -194,11 +205,21 @@ export function RowShareControl(props: {
   );
 
   const hintOf = (state: ShareTargetState): string | undefined => {
-    if (state.locked === "native") return uiText("mcpNativeSource");
-    if (state.locked === "shared") return uiText("librarySharedDir");
-    if (state.locked === "diff") return uiText("mcpDiffTag");
-    if (state.blocked !== undefined) return state.blocked;
-    if (state.error !== undefined) return uiText("mcpSyncFailed");
+    if (state.locked === "native") {
+      return uiText("mcpNativeSource");
+    }
+    if (state.locked === "shared") {
+      return uiText("librarySharedDir");
+    }
+    if (state.locked === "diff") {
+      return uiText("mcpDiffTag");
+    }
+    if (state.blocked !== undefined) {
+      return state.blocked;
+    }
+    if (state.error !== undefined) {
+      return uiText("mcpSyncFailed");
+    }
     return undefined;
   };
 
@@ -230,10 +251,10 @@ export function RowShareControl(props: {
         <SmoothScroll style={{ maxHeight: sharePopupMaxHeight }}>
           <Each of={props.agents} key={(agent) => agent.id}>
             {(agent) => {
-              const state = () => props.stateOf(agent());
-              const blocked = () =>
+              const state = (): ShareTargetState => props.stateOf(agent());
+              const blocked = (): boolean =>
                 props.disabled === true || state().blocked !== undefined;
-              const hint = () => hintOf(state());
+              const hint = (): string | undefined => hintOf(state());
               const rowLabel = (): string => {
                 const base = agent().name;
                 const extra = hint();
@@ -250,7 +271,9 @@ export function RowShareControl(props: {
                   }}
                   onPress={() => {
                     const st = state();
-                    if (props.disabled || st.blocked !== undefined) return;
+                    if (props.disabled === true || st.blocked !== undefined) {
+                      return;
+                    }
                     if (st.locked !== undefined) {
                       props.onLocked?.(agent(), st.locked);
                       return;
@@ -336,11 +359,15 @@ export function AgentChip(props: {
   why?: string | undefined;
   testID?: string | undefined;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const blocked = () => props.disabled === true || props.why !== undefined;
+  const blocked = (): boolean =>
+    props.disabled === true || props.why !== undefined;
   const press = createPressable({
-    label: () => (props.why ? `${props.label}: ${props.why}` : props.label),
+    label: () =>
+      props.why !== undefined && props.why !== ""
+        ? `${props.label}: ${props.why}`
+        : props.label,
     disabled: blocked,
     selected: () => props.selected,
     hoverBackground: () => (props.selected ? undefined : c().selected),
@@ -361,17 +388,17 @@ export function AgentChip(props: {
       style={{
         ...row,
         height: space[24],
-        width: props.compact ? space[24] : undefined,
-        justifyContent: props.compact ? "center" : undefined,
-        paddingLeft: props.compact ? 0 : space[4],
-        paddingRight: props.compact ? 0 : space[8],
+        width: props.compact === true ? space[24] : undefined,
+        justifyContent: props.compact === true ? "center" : undefined,
+        paddingLeft: props.compact === true ? 0 : space[4],
+        paddingRight: props.compact === true ? 0 : space[8],
         gap: space[4],
         borderWidth: 1,
         borderColor: props.selected ? c().ink : c().strong,
         borderRadius: radius.sm,
         backgroundColor: props.selected
           ? c().selected
-          : props.compact
+          : props.compact === true
             ? c().surface
             : undefined,
         opacity: blocked() ? opacity.disabled : 1,
@@ -384,14 +411,17 @@ export function AgentChip(props: {
         {() => (
           <View
             style={{
-              opacity: props.compact && !props.selected ? opacity.disabled : 1,
+              opacity:
+                props.compact === true && !props.selected
+                  ? opacity.disabled
+                  : 1,
             }}
           >
             <TargetFace id={props.face ?? ""} />
           </View>
         )}
       </If>
-      <If when={!props.compact}>
+      <If when={props.compact !== true}>
         <Label
           variant="small"
           weight={props.selected ? weight.strong : weight.regular}
@@ -420,19 +450,23 @@ export function AgentChips(props: {
 }): JSX.Element {
   const expanded = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const collapse = () => {
+  const collapse = (): void => {
     clearTimeout(timer);
     expanded.set(false);
   };
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+  });
 
-  const able = () =>
+  const able = (): ChipAgent[] =>
     props.agents.filter((agent) => props.blocked?.(agent.id) === undefined);
-  const everyone = () =>
+  const everyone = (): boolean =>
     able().length > 0 &&
     able().every((agent) => assignedTo(agent, props.ticked));
-  const toggle = (target: ChipAgent) => {
-    if (props.disabled) return;
+  const toggle = (target: ChipAgent): void => {
+    if (props.disabled === true) {
+      return;
+    }
     props.onChange(
       assignedTo(target, props.ticked)
         ? withoutTarget(target, props.ticked)
@@ -442,22 +476,25 @@ export function AgentChips(props: {
   return (
     <View
       onMouseEnter={() => {
-        if (props.compact && canHover)
-          timer = setTimeout(() => expanded.set(true), 180);
+        if (props.compact === true && canHover) {
+          timer = setTimeout(() => {
+            expanded.set(true);
+          }, 180);
+        }
       }}
       onMouseLeave={collapse}
       style={{
         flexDirection: "row",
         flexWrap: "wrap",
         alignItems: "center",
-        gap: props.compact ? 0 : space[4],
+        gap: props.compact === true ? 0 : space[4],
       }}
     >
       <If when={props.all && props.agents.length > 1}>
         <AgentChip
           testID={props.id?.("all")}
           label={uiText("libraryEveryAgent")}
-          disabled={props.disabled || able().length === 0}
+          disabled={(props.disabled ?? false) || able().length === 0}
           selected={everyone()}
           onPress={() => {
             const managed = able();
@@ -475,12 +512,12 @@ export function AgentChips(props: {
           <View
             style={{
               marginLeft:
-                props.compact &&
+                props.compact === true &&
                 canHover &&
                 !expanded() &&
                 agent().id !== props.agents[0]?.id
                   ? -space[8]
-                  : props.compact
+                  : props.compact === true
                     ? space[4]
                     : 0,
             }}
@@ -493,7 +530,9 @@ export function AgentChips(props: {
               label={agent().name}
               selected={assignedTo(agent(), props.ticked)}
               why={props.blocked?.(agent().id)}
-              onPress={() => toggle(agent())}
+              onPress={() => {
+                toggle(agent());
+              }}
             />
           </View>
         )}

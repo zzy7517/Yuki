@@ -1,11 +1,8 @@
+import { Icon, hint, colors, type light, motion, passing, icon } from "../ui";
 import type { BoardTaskStatus } from "@yuki/client-contracts";
 import { effect, Image, signal, View, type JSX } from "nsh";
 import { uiText } from "../i18n";
-import { Icon } from "../ui/text";
-import { hint } from "../ui/tooltip";
-import { colors, type light } from "./theme";
-import { motion, passing } from "./motion";
-import { icon } from "./tokens";
+
 import { sidebarStatusColor } from "./status-dot";
 
 /** Single authoritative tone table per BoardTaskStatus: text/glyph tone and progress bar tone. */

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const IMG_1 = "7a0d3f0e-0000-4000-8000-000000000011";
@@ -48,7 +49,9 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
     const bottom = app.layout(lower);
     expect(top).not.toBeNull();
     expect(bottom).not.toBeNull();
-    if (top && bottom) expect(top.y + top.height).toBeLessThanOrEqual(bottom.y);
+    if (top && bottom) {
+      expect(top.y + top.height).toBeLessThanOrEqual(bottom.y);
+    }
   };
   const checkOrder = () => {
     expectAbove(
@@ -60,7 +63,7 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
     expectAbove("text:Check this third screenshot", imgMixLabel);
   };
   const checkLiveProcess = async (summary: string) => {
-    await app.waitFor("id:process-window >> text:" + summary);
+    await app.waitFor(`id:process-window >> text:${summary}`);
     checkOrder();
     expect(app.count("label:View more")).toBe(1);
     expect(app.shows("id:process-window >> label:Stop")).toBe(true);
@@ -77,8 +80,8 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
   expectAbove(imgMixLabel, "id:process-window");
 
   // Pure-image insert is not an empty bubble: both chips have non-zero size.
-  expect(app.layout(img1Label)!.width).toBeGreaterThan(20);
-  expect(app.layout(img2Label)!.width).toBeGreaterThan(20);
+  expect(expectPresent(app.layout(img1Label)).width).toBeGreaterThan(20);
+  expect(expectPresent(app.layout(img2Label)).width).toBeGreaterThan(20);
 
   // Clicking pure-image thumbnail opens lightbox with the exact image and navigates to the second.
   await app.press(img1Label);
@@ -104,7 +107,9 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
   await app.press("label:Toggle mode");
   await app.waitFor("id:picture-card");
   expect(app.count("id:picture-card")).toBe(3);
-  expect(app.layout(img1Label)!.height).toBeGreaterThanOrEqual(96);
+  expect(expectPresent(app.layout(img1Label)).height).toBeGreaterThanOrEqual(
+    96,
+  );
   await app.press("label:Toggle mode");
   await app.waitUntil(() => app.count("id:picture-card") === 0);
 
@@ -138,11 +143,17 @@ for (const scenario of ["reopen", "reopen-legacy"] as const) {
     });
     await app.waitFor("text:All sidebar updates are complete.");
     await app.waitFor(img1Label);
-    const leaderY = app.layout("text:Leader follow-up scope from 21:46")!.y;
-    const text1Y = app.layout("text:First inserted text")!.y;
-    const img1Y = app.layout(img1Label)!.y;
-    const mixedY = app.layout("text:Check this third screenshot")!.y;
-    const answerY = app.layout("text:All sidebar updates are complete.")!.y;
+    const leaderY = expectPresent(
+      app.layout("text:Leader follow-up scope from 21:46"),
+    ).y;
+    const text1Y = expectPresent(app.layout("text:First inserted text")).y;
+    const img1Y = expectPresent(app.layout(img1Label)).y;
+    const mixedY = expectPresent(
+      app.layout("text:Check this third screenshot"),
+    ).y;
+    const answerY = expectPresent(
+      app.layout("text:All sidebar updates are complete."),
+    ).y;
     expect(leaderY).toBeLessThan(text1Y);
     expect(text1Y).toBeLessThan(img1Y);
     expect(img1Y).toBeLessThan(mixedY);

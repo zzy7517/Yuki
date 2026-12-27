@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { logoSource } from "../src/components/model-logos";
 import { runtimeLogo } from "../src/components/runtime-logos";
@@ -75,7 +76,7 @@ test("Retry asks the machine again with fresh: true", async () => {
     locale: "en-US",
     urlScheme: "yuki://fixture/editor",
   });
-  const calls = () => app.texts()[0]!.split("\n");
+  const calls = () => expectPresent(app.texts()[0]).split("\n");
   expect(calls()).toContain(
     'agents.runtimes {"runtime":"opencode","machineId":"m-primary"}',
   );
@@ -132,8 +133,9 @@ for (const [width, height] of sizes) {
       "OpenCode, Probe timed out (30s)",
       "Antigravity, Not signed in",
       "Gemini CLI, Probe failed",
-    ])
+    ]) {
       expect(app.count(`label:${runtime}`)).toBeGreaterThan(0);
+    }
     // Uninstalled runtimes are hidden across all hosts.
     expect(app.count("label:Pi, Not installed")).toBe(0);
     expect(texts).not.toContain("Pi");
@@ -269,16 +271,17 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
 });
 
 test("Orca runtime logos keep their own colours or take the theme ink", () => {
-  const claude = runtimeLogo("claude", "Claude Code")!;
+  const claude = expectPresent(runtimeLogo("claude", "Claude Code"));
   expect(decodeURIComponent(String(logoSource(claude, "#ffffff")))).toContain(
     'fill="#D97757"',
   );
   for (const id of ["codex", "pi", "opencode", "grok"]) {
-    const mark = runtimeLogo(id, id)!;
-    for (const ink of ["#ffffff", "#000000"])
+    const mark = expectPresent(runtimeLogo(id, id));
+    for (const ink of ["#ffffff", "#000000"]) {
       expect(decodeURIComponent(String(logoSource(mark, ink)))).toContain(
         `fill="${ink}"`,
       );
+    }
   }
   for (const id of [
     "vibe",
@@ -289,8 +292,9 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
     "acp.kimi",
   ]) {
     const mark = runtimeLogo(id, id);
-    if (!mark || typeof mark === "string")
+    if (!mark || typeof mark === "string") {
       throw new Error(`Missing asset for ${id}`);
+    }
     expect(mark.size.width).toBe(mark.size.height);
     expect(mark.size.width).toBeGreaterThan(0);
     expect(logoSource(mark, "#ffffff")).toBe(mark);
@@ -304,7 +308,7 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
 });
 
 test("monochrome logoSource strips hardcoded Claude orange and inverted badge fills", () => {
-  const claude = runtimeLogo("claude", "Claude Code")!;
+  const claude = expectPresent(runtimeLogo("claude", "Claude Code"));
   const muted = "#64646b";
   const claudeMono = decodeURIComponent(
     String(logoSource(claude, muted, { monochrome: true })),
@@ -312,7 +316,7 @@ test("monochrome logoSource strips hardcoded Claude orange and inverted badge fi
   expect(claudeMono).not.toContain("#D97757");
   expect(claudeMono).toContain(`fill="${muted}"`);
 
-  const droid = runtimeLogo("acp.droid", "Droid")!;
+  const droid = expectPresent(runtimeLogo("acp.droid", "Droid"));
   const droidMono = decodeURIComponent(
     String(logoSource(droid, muted, { monochrome: true })),
   );
@@ -429,18 +433,20 @@ test("host selection limits runtimes and account requests to the selected machin
   });
   expect(app.accessibility("label:View hosts")?.role).toBe("tablist");
   expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(true);
-  const local = app.layout("role:tab[studio]")!;
-  const remote = app.layout("role:tab[gpu-box]")!;
+  const local = expectPresent(app.layout("role:tab[studio]"));
+  const remote = expectPresent(app.layout("role:tab[gpu-box]"));
   expect(remote.y).toBe(local.y);
   expect(remote.x).toBeGreaterThan(local.x);
   expect(remote.y + remote.height).toBeLessThanOrEqual(
-    app.layout("label:Claude Code, Available >> nth=0")!.y,
+    expectPresent(app.layout("label:Claude Code, Available >> nth=0")).y,
   );
   await app.press("role:tab[gpu-box]");
   expect(app.accessibility("role:tab[gpu-box]")?.selected).toBe(true);
   expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(false);
   expect(app.count("text:gpu-box")).toBe(1);
-  expect(app.layout("label:Check again")!.y).toBeLessThan(remote.y);
+  expect(expectPresent(app.layout("label:Check again")).y).toBeLessThan(
+    remote.y,
+  );
   expect(app.count("label:Claude Code, Available")).toBe(1);
   expect(app.count("label:Pi, Not installed")).toBe(0);
   await app.press("label:Claude Code, Available");

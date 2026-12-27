@@ -1,12 +1,18 @@
-import type { ViewRef, ViewStyle } from "nsh";
+import { type ViewRef, type ViewStyle, keymap, View, type JSX } from "nsh";
 import type { IconName } from "./icons";
-import type { light, TextVariant } from "./theme";
-import { keymap, View } from "nsh";
+import {
+  type light,
+  type TextVariant,
+  colors,
+  densityDefaults,
+  row,
+} from "./theme";
+
 import { pickerTarget } from "./element-picker";
 import { touchSlop } from "./pointer";
 import { shownWhile } from "./pending";
 import { Spinner, SpinningIcon } from "./spinner";
-import { colors, densityDefaults, row } from "./theme";
+
 import { icon, opacity, radius, shadow, sheen, space, weight } from "./tokens";
 import { useText } from "../i18n";
 import { createPressable } from "./behaviors";
@@ -62,13 +68,13 @@ export function Button(props: {
   onPress: () => void;
   onPressDown?: () => void;
   onPressUp?: () => void;
-}) {
+}): JSX.Element {
   const color = colors();
   const density = densityDefaults();
-  const size = () => props.size ?? density().button;
+  const size = (): number => props.size ?? density().button;
   const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
-  const primary = () => props.tone === "primary";
-  const ghost = () => props.tone === "ghost";
+  const primary = (): boolean => props.tone === "primary";
+  const ghost = (): boolean => props.tone === "ghost";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     disabled: () => Boolean(props.disabled),
@@ -78,26 +84,33 @@ export function Button(props: {
     focusRingKind: props.focusRingKind,
     hoverBackground: () => (primary() ? color().ink : color().selected),
     pressedStyle: () => pressed(),
-    onPress: () => props.onPress(),
+    onPress: () => {
+      props.onPress();
+    },
     onPressDown: () => props.onPressDown?.(),
     onPressUp: () => props.onPressUp?.(),
   });
   /** The fill and line a press takes: a primary button's ground one step off the resting one,
    * the others' line at its strongest. */
   const pressed = (): ViewStyle | undefined => {
-    if (props.exit || ghost()) return undefined;
-    if (primary())
+    if (props.exit === true || ghost()) {
+      return undefined;
+    }
+    if (primary()) {
       return {
         backgroundColor: color().mutedInk,
         borderColor: color().mutedInk,
       };
+    }
     return { borderColor: color().ink };
   };
-  const waiting = shownWhile(() => !!props.busy && !props.spinIcon);
+  const waiting = shownWhile(
+    () => props.busy === true && props.spinIcon !== true,
+  );
   /** The shortcut's key as this platform writes it; nsh throws on a keystroke it does not know. */
-  const shortcutLabel = () =>
+  const shortcutLabel = (): string | undefined =>
     props.shortcut === undefined ? undefined : keymap.label(props.shortcut);
-  const iconSize = () => props.iconSize ?? density().buttonIcon;
+  const iconSize = (): number => props.iconSize ?? density().buttonIcon;
   const textTone = () =>
     primary()
       ? "buttonInk"
@@ -135,18 +148,19 @@ export function Button(props: {
         flexShrink: 0,
         height: size(),
         minWidth: size(),
-        paddingHorizontal: props.iconOnly ? space[4] : space[8],
+        paddingHorizontal: props.iconOnly === true ? space[4] : space[8],
         borderWidth: ghost() ? 0 : 1,
-        borderColor: props.selected
-          ? color().ink
-          : primary()
-            ? color().brand
-            : color().border,
+        borderColor:
+          props.selected === true
+            ? color().ink
+            : primary()
+              ? color().brand
+              : color().border,
         // A primary button's ground is the brand: one of the three places it shows (DESIGN §3).
         // A ghost button is bare text on whatever it sits on.
         backgroundColor: primary()
           ? color().brand
-          : props.selected
+          : props.selected === true
             ? color().selected
             : ghost()
               ? undefined
@@ -158,11 +172,13 @@ export function Button(props: {
         backgroundImage: primary() ? sheen : undefined,
         boxShadow: primary()
           ? shadow().primary
-          : ghost() || props.selected
+          : ghost() || props.selected === true
             ? undefined
             : shadow().control,
         opacity:
-          props.disabled && props.dimDisabled !== false ? opacity.disabled : 1,
+          props.disabled === true && props.dimDisabled !== false
+            ? opacity.disabled
+            : 1,
         cursor: press.interactive() ? "pointer" : "default",
         ...press.fade(),
         ...props.style,
@@ -189,19 +205,19 @@ export function Button(props: {
         >
           <SpinningIcon
             name={props.icon!}
-            running={!!props.busy}
+            running={props.busy === true}
             tone={textTone()}
             size={iconSize()}
             testID={props.iconTestID}
           />
         </If>
       </If>
-      <If when={!props.iconOnly}>
+      <If when={props.iconOnly !== true}>
         <Label
           variant={props.labelVariant ?? "small"}
           weight={
             props.labelWeight ??
-            (props.selected ? weight.strong : weight.regular)
+            (props.selected === true ? weight.strong : weight.regular)
           }
           tone={textTone()}
           style={{
@@ -258,7 +274,7 @@ interface NavigationButtonProps {
   style?: ViewStyle;
 }
 
-export function BackButton(props: NavigationButtonProps) {
+export function BackButton(props: NavigationButtonProps): JSX.Element {
   const text = useText();
   return (
     <Button
@@ -276,7 +292,7 @@ export function BackButton(props: NavigationButtonProps) {
   );
 }
 
-export function CloseButton(props: NavigationButtonProps) {
+export function CloseButton(props: NavigationButtonProps): JSX.Element {
   const text = useText();
   return (
     <Button

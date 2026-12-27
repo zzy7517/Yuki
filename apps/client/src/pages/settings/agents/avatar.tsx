@@ -1,3 +1,12 @@
+import {
+  Button,
+  Label,
+  row,
+  motion,
+  avatar,
+  control,
+  space,
+} from "../../../ui";
 import type { AgentResults } from "@yuki/client-contracts";
 import {
   AnimatedValue,
@@ -7,8 +16,9 @@ import {
   signal,
   untracked,
   View,
+  type JSX,
 } from "nsh";
-import { Button, Label, row } from "../../../components";
+
 import { AgentFace } from "../../../components/agent-face";
 import {
   avatarOf,
@@ -16,9 +26,9 @@ import {
   pictureDataUrl,
   runtimeSeed,
 } from "../../../components/avatar-custom";
-import { motion } from "../../../components/motion";
+
 import { showToast } from "../../../components/toast";
-import { avatar, control, space } from "../../../components/tokens";
+
 import { localizedText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
@@ -33,7 +43,7 @@ const avatarFieldWidth = 300;
 /** Preview an explicit change immediately. The host keeps the saved avatar and its history. */
 export function createAvatarDraw(agentId: string) {
   const host = useHost();
-  const saved = () => host.agent(agentId)?.avatarSeed ?? "";
+  const saved = (): string => host.agent(agentId)?.avatarSeed ?? "";
   /** The avatar being saved; null once the host's agent wears it, or could not take it. */
   const pending = signal<string | null>(null);
   /** The last avatar the host said it saved. */
@@ -41,16 +51,19 @@ export function createAvatarDraw(agentId: string) {
   const failure = signal("");
   const opacity = new AnimatedValue(1);
 
-  const worn = () => pending() ?? saved();
+  const worn = (): string => pending() ?? saved();
   // Saved, and the host's agent has it: the host's answer is the avatar from then on.
   effect(() => {
     const next = pending();
-    if (next !== null && confirmed() === next && saved() === next)
+    if (next !== null && confirmed() === next && saved() === next) {
       pending.set(null);
+    }
   });
 
-  function wear(next: string) {
-    if (next === worn()) return;
+  function wear(next: string): void {
+    if (next === worn()) {
+      return;
+    }
     failure.set("");
     pending.set(next);
     if (!reduceMotion()) {
@@ -66,10 +79,14 @@ export function createAvatarDraw(agentId: string) {
         avatarSeed: next,
       })
       .then(
-        () => confirmed.set(next),
+        () => {
+          confirmed.set(next);
+        },
         (problem: unknown) => {
           // A later avatar has taken its place: that one's answer settles it.
-          if (untracked(pending) !== next) return;
+          if (untracked(pending) !== next) {
+            return;
+          }
           pending.set(null);
           failure.set(problemText(problem));
         },
@@ -85,13 +102,19 @@ export function AvatarRow(props: {
   draw: AvatarDraw;
   stacked: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const draw = props.draw;
-  const kind = () => avatarOf(draw.worn()).kind;
+  const kind = ():
+    | "default"
+    | "initial"
+    | "image"
+    | "runtime"
+    | "char"
+    | "pattern" => avatarOf(draw.worn()).kind;
   const buttonSize = props.phone ? control.touch : control.sm;
 
   /** A picture of the user's own, scaled down by the picker to what an avatar needs. */
-  async function choosePicture() {
+  async function choosePicture(): Promise<void> {
     const unreadable = localizedText(
       "The picture could not be read",
       "没能读取这张图片",
@@ -102,7 +125,9 @@ export function AvatarRow(props: {
         quality: 0.85,
       });
       const image = picked[0];
-      if (!image) return;
+      if (!image) {
+        return;
+      }
       // The web picker can return undecodable bytes with zero dimensions.
       if (!image.size.width || !image.size.height) {
         showToast({ title: unreadable, tone: "red" });
@@ -159,7 +184,9 @@ export function AvatarRow(props: {
           tone="ghost"
           size={buttonSize}
           disabled={kind() === "default" || kind() === "runtime"}
-          onPress={() => draw.wear(runtimeSeed)}
+          onPress={() => {
+            draw.wear(runtimeSeed);
+          }}
         />
       </View>
     </EditorRow>

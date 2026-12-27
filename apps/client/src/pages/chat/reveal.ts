@@ -1,5 +1,5 @@
-import type { ViewStyle } from "nsh";
-import { computed, signal } from "nsh";
+import { type ViewStyle, computed, signal } from "nsh";
+
 import { canHover } from "../../ui/pointer";
 
 /**
@@ -35,10 +35,18 @@ export function createReveal(props: { narrow?: () => boolean }) {
   );
   return {
     shown,
-    onMouseEnter: () => hovered.set(canHover),
-    onMouseLeave: () => hovered.set(false),
-    onFocusIn: () => focused.set(true),
-    onFocusOut: () => focused.set(false),
+    onMouseEnter: () => {
+      hovered.set(canHover);
+    },
+    onMouseLeave: () => {
+      hovered.set(false);
+    },
+    onFocusIn: () => {
+      focused.set(true);
+    },
+    onFocusOut: () => {
+      focused.set(false);
+    },
   };
 }
 

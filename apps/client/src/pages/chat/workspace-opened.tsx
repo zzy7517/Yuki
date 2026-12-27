@@ -3,10 +3,22 @@
  * changed (`workspace-diff.tsx`) and its words where it does not (`workspace-editor.tsx`), with
  * the way back to the list.
  */
-import { Scroll, View } from "nsh";
-import { Button, grow, Icon, Label, row } from "../../components";
+import {
+  Button,
+  grow,
+  Icon,
+  Label,
+  row,
+  control,
+  icon,
+  space,
+  weight,
+  Segmented,
+} from "../../ui";
+import { Scroll, View, type JSX } from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
-import { control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   type AnnotationState,
@@ -17,7 +29,7 @@ import { DiffCounts, type DiffState, WorkspaceDiff } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
-import { Segmented } from "../../ui/tabs";
+
 import { baseName, countsOf } from "./workspace-tree";
 
 export type OpenedState = DiffState &
@@ -39,13 +51,15 @@ export type OpenedState = DiffState &
 export function OpenedFile(props: {
   state: OpenedState;
   onOpenCenter?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const state = props.state;
   const at = state.opened;
   const problem = state.openedFailure;
-  function move(offset: number) {
+  function move(offset: number): void {
     const group = state.review();
-    if (!group) return;
+    if (!group) {
+      return;
+    }
     const { items } = group;
     const index = (group.index + offset + items.length) % items.length;
     void state.openChange(items[index]!, { items, index });
@@ -80,8 +94,9 @@ export function OpenedFile(props: {
                     };
                   })}
                   onChange={(value) => {
-                    if (Number(value) !== group().index)
+                    if (Number(value) !== group().index) {
                       move(Number(value) - group().index);
+                    }
                   }}
                 />
               </Scroll>
@@ -107,7 +122,9 @@ export function OpenedFile(props: {
           size={control.md}
           iconSize={icon.md}
           iconTestID="workspace-back"
-          onPress={() => state.back()}
+          onPress={() => {
+            state.back();
+          }}
         />
         <Icon name="file" size={icon.md} tone="muted" />
         <Label
@@ -134,7 +151,7 @@ export function OpenedFile(props: {
           />
         </If>
       </View>
-      <If when={state.review() || at()?.committed || state.diff()}>
+      <If when={state.review() || (at()?.committed ?? "") || state.diff()}>
         <View
           style={{
             ...row,
@@ -145,9 +162,11 @@ export function OpenedFile(props: {
         >
           <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
             {uiText(
-              at()?.committed ? "workspaceBranchChanges" : "workspaceWorking",
+              (at()?.committed ?? "") !== ""
+                ? "workspaceBranchChanges"
+                : "workspaceWorking",
             ) +
-              (at()?.committed
+              ((at()?.committed ?? "") !== ""
                 ? " · " + state.activeStatus()?.comparison?.target
                 : "")}
           </Label>
@@ -160,10 +179,12 @@ export function OpenedFile(props: {
                   iconOnly
                   tone="ghost"
                   size={control.sm}
-                  onPress={() => move(-1)}
+                  onPress={() => {
+                    move(-1);
+                  }}
                 />
                 <Label variant="caption" mono>
-                  {group().index + 1 + "/" + group().items.length}
+                  {`${group().index + 1}/${group().items.length}`}
                 </Label>
                 <Button
                   label={uiText("workspaceNextFile")}
@@ -171,7 +192,9 @@ export function OpenedFile(props: {
                   iconOnly
                   tone="ghost"
                   size={control.sm}
-                  onPress={() => move(1)}
+                  onPress={() => {
+                    move(1);
+                  }}
                 />
               </>
             )}
@@ -185,7 +208,7 @@ export function OpenedFile(props: {
         lines={1}
         style={{ paddingHorizontal: space[12], paddingBottom: space[4] }}
       >
-        {(at()?.from ? at()?.from + " → " : "") + at()?.path}
+        {((at()?.from ?? "") !== "" ? at()?.from + " → " : "") + at()?.path}
       </Label>
       <If
         when={

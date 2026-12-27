@@ -1,7 +1,5 @@
-import type { JSX, ViewStyle } from "nsh";
-import { View } from "nsh";
-import { Label, row } from "../../components";
-import { space, weight } from "../../components/tokens";
+import { Label, row, space, weight } from "../../ui";
+import { type JSX, type ViewStyle, View } from "nsh";
 
 /** Comfortable reading column width for Settings forms and lists (includes 16px card margins). */
 export const settingsColumnWidth = 768;
@@ -19,17 +17,18 @@ export function SettingsPageContainer(props: {
   testID?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <View
       testID={props.testID}
       style={{
         width: "100%",
-        maxWidth: props.wide ? settingsWideColumnWidth : settingsColumnWidth,
+        maxWidth:
+          props.wide === true ? settingsWideColumnWidth : settingsColumnWidth,
         alignSelf: "center",
-        paddingHorizontal: props.phone ? 0 : space[16],
-        paddingTop: props.phone ? space[12] : space[16],
-        paddingBottom: props.phone ? space[24] : space[32],
+        paddingHorizontal: props.phone === true ? 0 : space[16],
+        paddingTop: props.phone === true ? space[12] : space[16],
+        paddingBottom: props.phone === true ? space[24] : space[32],
         ...props.style,
       }}
     >
@@ -48,12 +47,12 @@ export function SettingsPageHeader(props: {
   description?: string;
   phone?: boolean;
   actions?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <View
       style={{
         paddingHorizontal: space[16],
-        paddingBottom: props.phone ? space[12] : space[16],
+        paddingBottom: props.phone === true ? space[12] : space[16],
         gap: space[4],
         flexShrink: 0,
       }}

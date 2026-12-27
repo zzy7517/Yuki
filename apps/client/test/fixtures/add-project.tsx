@@ -1,4 +1,5 @@
-import type { Layout } from "../../src/components";
+import { type Layout, Button, Screen } from "../../src/ui";
+
 import {
   effect,
   keymap,
@@ -9,7 +10,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { AddProjectDialog } from "../../src/pages/projects/add/add-project-dialog";
 import { AddProjectMenu } from "../../src/pages/projects/add/add-project-menu";
@@ -29,7 +30,9 @@ function Fixture() {
   // not buttons: the dialog the app opens covers the window, and nsh 0.9 refuses a press on a
   // view it covers, as a finger there would not reach one.
   effect(() => {
-    if (!variant.includes("drops")) return;
+    if (!variant.includes("drops")) {
+      return;
+    }
     const drop = keymap.bind(
       "d",
       () => void host.call("sshHosts", "disconnect", { hostId: "s-lab" }),
@@ -49,7 +52,9 @@ function Fixture() {
   const width = windowSize().width;
   const layout = (): Layout =>
     width < 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
-  const onAdded = (id: string) => added.update((all) => [...all, id]);
+  const onAdded = (id: string) => {
+    added.update((all) => [...all, id]);
+  };
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
@@ -63,7 +68,12 @@ function Fixture() {
             trigger={{}}
             onAdded={onAdded}
           />
-          <Button label="Add a project" onPress={() => started.set(true)} />
+          <Button
+            label="Add a project"
+            onPress={() => {
+              started.set(true);
+            }}
+          />
           <Text>{`Added: ${added().join(",")}`}</Text>
         </View>
       </Screen.Provider>
@@ -71,7 +81,9 @@ function Fixture() {
         <AddProjectDialog
           layout={layout()}
           empty
-          onClose={() => started.set(false)}
+          onClose={() => {
+            started.set(false);
+          }}
           onAdded={(id) => {
             started.set(false);
             onAdded(id);

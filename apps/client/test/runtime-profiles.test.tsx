@@ -68,7 +68,9 @@ test("AgentEditor offers isolated account profiles and passes profileId to agent
       .texts()[0]
       ?.split("\n")
       .find((entry) => entry.startsWith("agents.resolveRuntime "));
-    if (!line) return false;
+    if (line === undefined || line === "") {
+      return false;
+    }
     const args = JSON.parse(line.slice("agents.resolveRuntime ".length));
     return args.profileId === "11111111-1111-4111-8111-111111111111";
   });
@@ -97,7 +99,9 @@ test("SubscriptionBar renders per-profile readings with profile labels and sends
           entry.startsWith("subscription.refresh ") &&
           entry.includes('"force":true'),
       );
-    if (!line) return false;
+    if (line === undefined || line === "") {
+      return false;
+    }
     const args = JSON.parse(line.slice("subscription.refresh ".length));
     return (
       args.machineId === "m-primary" &&

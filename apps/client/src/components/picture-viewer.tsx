@@ -1,16 +1,31 @@
-import type { JSX } from "nsh";
-import { Image, keymap, Scroll, signal, View, windowSize } from "nsh";
+import {
+  NativeDialog,
+  Tooltip,
+  Button,
+  CloseButton,
+  Regular,
+  screenInsets,
+  Label,
+  colors,
+  fill,
+  Fonts,
+  monoFontFamily,
+  row,
+  Screen,
+  border,
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+} from "../ui";
+import { type JSX, Image, keymap, Scroll, signal, View, windowSize } from "nsh";
+
 import { uiText } from "../i18n";
-import { NativeDialog } from "../ui/dialog";
-import { Tooltip } from "../ui/tooltip";
+
 import { createDismissable } from "../ui/behaviors";
-import { Button, CloseButton } from "../ui/button";
+
 import { noWindowChrome, WindowChrome } from "../ui/desktop-frame";
-import { Regular } from "../ui/density";
-import { screenInsets } from "../ui/safe-area";
-import { Label } from "../ui/text";
-import { colors, fill, Fonts, monoFontFamily, row, Screen } from "./theme";
-import { border, control, icon, radius, shadow, space } from "./tokens";
 
 /** The viewer's top bar. */
 const headerHeight = { desktop: 40, phone: 44 } as const;
@@ -83,20 +98,21 @@ function PictureImage(props: {
   maxWidth: number;
   maxHeight: number;
   actual?: boolean;
-}) {
+}): JSX.Element {
   const size = signal(
     validSize(props.picture.size) ?? sizes.get(props.picture.key),
   );
-  const maxW = () => Math.max(1, Math.floor(props.maxWidth));
-  const maxH = () => Math.max(1, Math.floor(props.maxHeight));
-  const box = () => {
+  const maxW = (): number => Math.max(1, Math.floor(props.maxWidth));
+  const maxH = (): number => Math.max(1, Math.floor(props.maxHeight));
+  const box = (): { width: number; height: number } => {
     const known = size();
-    if (!known)
+    if (!known) {
       return {
         width: Math.min(fallbackWidth, maxW()),
         height: Math.min(fallbackHeight, maxH()),
       };
-    return props.actual ? known : fit(known, maxW(), maxH());
+    }
+    return props.actual === true ? known : fit(known, maxW(), maxH());
   };
   return (
     <If
@@ -127,14 +143,19 @@ function PictureImage(props: {
           accessibilityLabel={props.picture.caption}
           style={{
             ...box(),
-            ...(props.actual ? {} : { maxWidth: maxW(), maxHeight: maxH() }),
+            ...(props.actual === true
+              ? {}
+              : { maxWidth: maxW(), maxHeight: maxH() }),
             objectFit: "contain",
           }}
           onLoad={(event) => {
             const loaded = validSize(event.size);
-            if (!loaded) return;
-            if (!validSize(props.picture.size))
+            if (!loaded) {
+              return;
+            }
+            if (!validSize(props.picture.size)) {
               sizes.set(props.picture.key, loaded);
+            }
             size.set(loaded);
           }}
         />
@@ -143,7 +164,7 @@ function PictureImage(props: {
   );
 }
 
-function PictureCaption(props: { children: string }) {
+function PictureCaption(props: { children: string }): JSX.Element {
   const fonts = Fonts();
   return (
     <Label
@@ -174,9 +195,12 @@ export function picturePreview(
   /** How long the pointer rests before it shows (shown text waits 300ms). */
   delay = 200,
 ): JSX.Element {
-  const outer = () => Math.min(windowSize().width * 0.9, size ?? 720);
-  const width = () => outer() - 10;
-  const height = () => (size ? size * 0.75 : windowSize().height * 0.7);
+  const outer = (): number => Math.min(windowSize().width * 0.9, size ?? 720);
+  const width = (): number => outer() - 10;
+  const height = (): number =>
+    size !== undefined && Boolean(size)
+      ? size * 0.75
+      : windowSize().height * 0.7;
   return (
     <Tooltip
       delay={delay}
@@ -205,11 +229,13 @@ export function Lightbox(props: {
   pictures: () => readonly ViewedPicture[];
   index: () => number | undefined;
   onIndex: (index: number | undefined) => void;
-}) {
-  const activeIndex = () => {
+}): JSX.Element {
+  const activeIndex = (): number | undefined => {
     const i = props.index();
     const len = props.pictures().length;
-    if (i === undefined || i < 0 || len === 0) return undefined;
+    if (i === undefined || i < 0 || len === 0) {
+      return undefined;
+    }
     return Math.min(i, len - 1);
   };
   return (
@@ -237,21 +263,24 @@ export function PictureStage(props: {
   fallbackWidth?: () => number;
   fallbackHeight?: () => number;
   testID?: string;
-}) {
+}): JSX.Element {
   const localActual = signal(false);
-  const actual = () => (props.actual ? props.actual() : localActual());
-  const toggleActual = () => {
-    if (props.onToggleActual) props.onToggleActual();
-    else localActual.update((was) => !was);
+  const actual = (): boolean => (props.actual ? props.actual() : localActual());
+  const toggleActual = (): void => {
+    if (props.onToggleActual) {
+      props.onToggleActual();
+    } else {
+      localActual.update((was) => !was);
+    }
   };
   const stage = signal({ width: 0, height: 0 });
-  const pad = () => props.inset ?? 0;
-  const availWidth = () => {
+  const pad = (): number => props.inset ?? 0;
+  const availWidth = (): number => {
     const raw =
       stage().width > 0 ? stage().width : (props.fallbackWidth?.() ?? 0);
     return Math.max(1, raw - pad() * 2);
   };
-  const availHeight = () => {
+  const availHeight = (): number => {
     const raw =
       stage().height > 0 ? stage().height : (props.fallbackHeight?.() ?? 0);
     return Math.max(1, raw - pad() * 2);
@@ -264,17 +293,21 @@ export function PictureStage(props: {
       accessibilityLabel={props.picture().caption}
       accessibilityState={{ selected: actual() }}
       focusable={false}
-      onLayout={(event) =>
+      onLayout={(event) => {
         stage.set({
           width: event.bounds.size.width,
           height: event.bounds.size.height,
-        })
-      }
+        });
+      }}
       onPress={toggleActual}
       onPanEnd={(event) => {
-        if (!props.onSwipe || actual() || event.cancelled) return;
+        if (!props.onSwipe || actual() || event.cancelled) {
+          return;
+        }
         const { x, y } = event.translation;
-        if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) return;
+        if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) {
+          return;
+        }
         props.onSwipe(x < 0 ? 1 : -1);
       }}
       style={{
@@ -323,33 +356,49 @@ function LightboxDialog(props: {
   pictures: () => readonly ViewedPicture[];
   index: () => number;
   onIndex: (index: number | undefined) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const layout = Screen();
   const insets = screenInsets();
   const actual = signal(false);
-  const count = () => props.pictures().length;
-  const picture = () => props.pictures()[props.index()]!;
+  const count = (): number => props.pictures().length;
+  const picture = (): ViewedPicture => props.pictures()[props.index()]!;
   let closed = false;
-  const close = () => {
-    if (closed) return;
+  const close = (): void => {
+    if (closed) {
+      return;
+    }
     closed = true;
     props.onIndex(undefined);
   };
-  const step = (by: number) => {
+  const step = (by: number): void => {
     const next = props.index() + by;
-    if (next < 0 || next >= count()) return;
+    if (next < 0 || next >= count()) {
+      return;
+    }
     actual.set(false);
     props.onIndex(next);
   };
   createDismissable({ onDismiss: close });
   keymap.bind(
-    { left: () => step(-1), right: () => step(1) },
+    {
+      left: () => {
+        step(-1);
+      },
+      right: () => {
+        step(1);
+      },
+    },
     { when: "always" },
   );
-  const phone = () => layout() === "phone" || windowSize().width < 600;
-  const tablet = () => !phone() && windowSize().width < 1200;
-  const margin = () => {
+  const phone = (): boolean => layout() === "phone" || windowSize().width < 600;
+  const tablet = (): boolean => !phone() && windowSize().width < 1200;
+  const margin = (): {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  } => {
     const win = windowSize();
     const safe = insets();
     const base = phone()
@@ -369,12 +418,13 @@ function LightboxDialog(props: {
       right: Math.min(safe.right + base, Math.max(safe.right, capX)),
     };
   };
-  const bar = () => (phone() ? headerHeight.phone : headerHeight.desktop);
-  const stageFallbackWidth = () =>
+  const bar = (): 40 | 44 =>
+    phone() ? headerHeight.phone : headerHeight.desktop;
+  const stageFallbackWidth = (): number =>
     Math.max(1, windowSize().width - margin().left - margin().right);
-  const stageFallbackHeight = () =>
+  const stageFallbackHeight = (): number =>
     Math.max(1, windowSize().height - margin().top - margin().bottom - bar());
-  const title = () =>
+  const title = (): string =>
     uiText("pictureTitle", {
       index: props.index() + 1,
       count: count(),
@@ -389,7 +439,9 @@ function LightboxDialog(props: {
       accessibilityDescription={uiText("pictureHint")}
       style={fill}
       onOpenChange={({ open }) => {
-        if (!open) close();
+        if (!open) {
+          close();
+        }
       }}
     >
       <WindowChrome.Provider value={() => noWindowChrome}>
@@ -450,14 +502,18 @@ function LightboxDialog(props: {
                   tone="ghost"
                   labelVariant="caption"
                   disabled={props.index() === 0}
-                  onPress={() => step(-1)}
+                  onPress={() => {
+                    step(-1);
+                  }}
                 />
                 <Button
                   label={uiText("next")}
                   tone="ghost"
                   labelVariant="caption"
                   disabled={props.index() === count() - 1}
-                  onPress={() => step(1)}
+                  onPress={() => {
+                    step(1);
+                  }}
                 />
               </If>
               <CloseButton
@@ -482,8 +538,12 @@ function LightboxDialog(props: {
                 inset={phone() ? space[8] : space[16]}
                 fallbackWidth={stageFallbackWidth}
                 fallbackHeight={stageFallbackHeight}
-                onToggleActual={() => actual.update((was) => !was)}
-                onSwipe={(delta) => step(delta)}
+                onToggleActual={() => {
+                  actual.update((was) => !was);
+                }}
+                onSwipe={(delta) => {
+                  step(delta);
+                }}
               />
             </View>
           </View>

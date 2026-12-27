@@ -1,4 +1,3 @@
-import { computed, View } from "nsh";
 import {
   colors,
   focusRing,
@@ -8,10 +7,15 @@ import {
   row,
   Screen,
   SmoothScroll,
-} from "../../components";
-import { hoverFade } from "../../components/motion";
-import { StatusDot } from "../../components/status-dot";
-import { icon, radius, space, weight } from "../../components/tokens";
+  hoverFade,
+  StatusDot,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import { computed, View, type JSX } from "nsh";
+
 import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
 import {
@@ -20,14 +24,14 @@ import {
   type useSettingsOverview,
 } from "./overview";
 
-export function settingsGroup(name: SettingsSection) {
+export function settingsGroup(name: SettingsSection): string {
   return uiText(sectionDescriptor(name).group);
 }
 
 export function useSectionTitle() {
   const host = useHost();
   const text = useText();
-  return (name: SettingsSection) =>
+  return (name: SettingsSection): string =>
     name === "Agents" && host.can("agents.resolveRuntime")
       ? uiText("leader")
       : text(sectionDescriptor(name).title);
@@ -43,7 +47,7 @@ export function SettingsNavigation(props: {
   available: ReturnType<typeof useSettingsOverview>["available"];
   summary: ReturnType<typeof useSettingsOverview>["summary"];
   onSelect: (section: SettingsSection) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const layout = Screen();
   const sectionTitle = useSectionTitle();
@@ -56,7 +60,9 @@ export function SettingsNavigation(props: {
   });
   // The design writes warnings in the warning ink and errors in muted ink
   // next to a red square: red is only for the mark.
-  const summaryTone = (section: SettingsSection) => {
+  const summaryTone = (
+    section: SettingsSection,
+  ): "warning" | "mutedInk" | "muted" => {
     const tone = props.summary(section).tone;
     return tone === "red" ? "mutedInk" : (tone ?? "muted");
   };
@@ -106,8 +112,11 @@ export function SettingsNavigation(props: {
               </View>
               <Each of={group().entries} key={(item) => item.name}>
                 {(item) => {
-                  const selected = () => props.current === item().name;
-                  const itemSummary = () => props.summary(item().name);
+                  const selected = (): boolean => props.current === item().name;
+                  const itemSummary = (): {
+                    text: string;
+                    tone?: "warning" | "red";
+                  } => props.summary(item().name);
                   return (
                     <View
                       role="button"
@@ -115,7 +124,9 @@ export function SettingsNavigation(props: {
                       accessibilityState={{
                         selected: selected(),
                       }}
-                      onPress={() => props.onSelect(item().name)}
+                      onPress={() => {
+                        props.onSelect(item().name);
+                      }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={{
                         backgroundColor: selected()

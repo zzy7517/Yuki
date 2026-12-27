@@ -1,14 +1,22 @@
-import type {
-  ClipboardInput,
-  DocNode,
-} from "@yuki/client-contracts/composer-doc";
-import type { ViewStyle } from "nsh";
-import type { RichEditorFile, RichEditorSession, RichNodeJSON } from "nsh/base";
-import type { TextPlugin } from "./plugin";
-import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
-import { classifyClipboard } from "@yuki/client-contracts/composer-doc";
-import { cleanup, Clipboard, computed, effect, signal, View } from "nsh";
+import { colors, densityDefaults } from "../../ui";
 import {
+  type ClipboardInput,
+  type DocNode,
+  classifyClipboard,
+} from "@yuki/client-contracts/composer-doc";
+import {
+  type ViewStyle,
+  cleanup,
+  Clipboard,
+  computed,
+  effect,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+import {
+  type RichEditorFile,
+  type RichNodeJSON,
   createRichEditor,
   defineExtension,
   insertContent,
@@ -17,8 +25,11 @@ import {
   RichEditorPlugin,
   setMeta,
 } from "nsh/base";
+import type { TextPlugin, EditorHandle } from "./plugin";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
+
 import { uiText } from "../../i18n";
-import { colors, densityDefaults } from "../theme";
+
 import { nameOfUri, readUri } from "./local-file";
 import { baseText, editorLook, useTextTheme } from "./look";
 import { asRich, markdownToDoc } from "./markdown";
@@ -36,46 +47,6 @@ import { selectionMade, shownSelection } from "../../ui/shown-selection";
 interface EditorProfile {
   plugins: TextPlugin[];
   doc?: DocNode | null;
-}
-
-/** The editor the composer, description field and popover hold: the session and its signals. */
-export interface EditorHandle {
-  session: RichEditorSession;
-  /** Moves with every change of the document. */
-  revision: () => number;
-  /** An input method is composing (its text is not in the document yet). */
-  composing: () => boolean;
-  focused: () => boolean;
-  /** The editor box's width, for overlays that must stay inside it. */
-  width: () => number;
-  /** Moves each time the text is laid out again (blocks' boxes, `nodeRect`, are new). */
-  laidOut: () => number;
-  has: (name: string) => boolean;
-  /** Formatted text (a `rich` plugin is on). */
-  rich: boolean;
-  /** Sends files where a plugin takes them (the attachment plugin); false where none does. */
-  addFiles: (files: File[]) => boolean;
-  /** The document, as JSON. */
-  doc: () => DocNode;
-  /** Empties the document (after sending: one undoable change). */
-  clear: () => void;
-  /** Puts `doc` in place of the document. */
-  setDoc: (doc: DocNode) => void;
-  /** Puts blocks in where the caret is (`at` omitted) or at a position (0: before everything). */
-  insert: (blocks: DocNode[], at?: number) => void;
-  /** Calls `listener` on each change of the document; returns what stops it. */
-  onChange: (listener: () => void) => () => void;
-  focus: () => void;
-  /** Called by `Editor`. */
-  view: {
-    composing: (value: boolean) => void;
-    focused: (value: boolean) => void;
-    width: (value: number) => void;
-    laidOut: () => void;
-    pasteFiles: (files: RichEditorFile[], uris: string[]) => void;
-    dropFiles: (uris: string[]) => void;
-  };
-  plugins: TextPlugin[];
 }
 
 function fileOf(file: RichEditorFile): File {
@@ -101,8 +72,9 @@ export function createEditor(profile: EditorProfile): EditorHandle {
       if (
         clipboard.html.includes("data-pm-slice") &&
         clipboard.html.includes("data-yuki")
-      )
+      ) {
         return false;
+      }
       return route({ text: clipboard.text, html: clipboard.html });
     },
   );
@@ -115,7 +87,9 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     ["Mod-c"],
     () => {
       const shown = shownSelection();
-      if (shown) void Clipboard.writeText(shown.read()).catch(() => {});
+      if (shown) {
+        void Clipboard.writeText(shown.read()).catch(() => {});
+      }
     },
   );
   effect(() => {
@@ -146,9 +120,12 @@ export function createEditor(profile: EditorProfile): EditorHandle {
   });
   function route(input: ClipboardInput): boolean {
     const action = classifyClipboard(input, { files: takesFiles, rich });
-    if (action.kind === "nothing") return true;
-    for (const plugin of plugins)
-      if (plugin.editor?.paste?.(action, self.handle!)) return true;
+    if (action.kind === "nothing") {
+      return true;
+    }
+    for (const plugin of plugins) {
+      if (plugin.editor?.paste?.(action, self.handle!) === true) return true;
+    }
     if (action.kind === "markdown") {
       // Markdown, formatted: its blocks where the caret is, one undo step.
       const doc = markdownToDoc({ text: action.text });
@@ -163,9 +140,9 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     }
     return true;
   }
-  const addFiles = (files: File[]) =>
+  const addFiles = (files: File[]): boolean =>
     plugins.some((plugin) => plugin.editor?.files?.(files, self.handle!));
-  async function filesFromUris(uris: string[]) {
+  async function filesFromUris(uris: string[]): Promise<File[]> {
     const files: File[] = [];
     for (const uri of uris) {
       const name = nameOfUri(uri);
@@ -216,9 +193,12 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     rich,
     addFiles,
     doc: readDoc,
-    clear: () =>
-      session.setContent({ type: "doc", content: [{ type: "paragraph" }] }),
-    setDoc: (doc) => session.setContent(asRich(doc)),
+    clear: () => {
+      session.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+    },
+    setDoc: (doc) => {
+      session.setContent(asRich(doc));
+    },
     insert: (blocks, at) =>
       void session.run(
         at === undefined
@@ -226,24 +206,35 @@ export function createEditor(profile: EditorProfile): EditorHandle {
           : insertContentAt(at, blocks.map(asRich)),
       ),
     onChange: (listener) => session.on("revision", listener),
-    focus: () => session.focus(),
+    focus: () => {
+      session.focus();
+    },
     view: {
-      composing: (value) => composing.set(value),
-      focused: (value) => focused.set(value),
-      width: (value) => width.set(value),
-      laidOut: () => laidOut.set(laidOut() + 1),
+      composing: (value) => {
+        composing.set(value);
+      },
+      focused: (value) => {
+        focused.set(value);
+      },
+      width: (value) => {
+        width.set(value);
+      },
+      laidOut: () => {
+        laidOut.set(laidOut() + 1);
+      },
       pasteFiles(files, uris) {
-        void (async () => {
+        void (async (): Promise<void> => {
           // A picture beside text (Word, Excel, a web page) is a copy of the text: the editor
           // reports only the files, so the text is read back from the clipboard to decide.
           let text = "";
           if (
             !uris.length &&
             files.every((file) => file.mime.startsWith("image/"))
-          )
+          ) {
             text = await Clipboard.hasText()
               .then((has) => (has ? Clipboard.readText() : ""))
               .catch(() => "");
+          }
           const action = classifyClipboard(
             {
               text,
@@ -255,25 +246,33 @@ export function createEditor(profile: EditorProfile): EditorHandle {
             },
             { files: takesFiles, rich },
           );
-          if (action.kind === "files")
+          if (action.kind === "files") {
             addFiles([...files.map(fileOf), ...(await filesFromUris(uris))]);
-          else route({ text });
+          } else {
+            route({ text });
+          }
         })();
       },
       dropFiles(uris) {
-        if (takesFiles) void filesFromUris(uris).then(addFiles);
+        if (takesFiles) {
+          void filesFromUris(uris).then(addFiles);
+        }
       },
     },
   };
   self.handle = handle;
-  session.on("revision", ({ revision: value }) => revision.set(value));
+  session.on("revision", ({ revision: value }) => {
+    revision.set(value);
+  });
   session.on("selectionUpdate", () => {
     const { type, anchor, head } = session.selection;
     ownSelection.set(type === "text" && anchor === head ? 0 : selectionMade());
   });
   const stops = plugins.map((plugin) => plugin.editor?.setup?.(handle));
   cleanup(() => {
-    for (const stop of stops) stop?.();
+    for (const stop of stops) {
+      stop?.();
+    }
   });
   return handle;
 }
@@ -300,13 +299,18 @@ export function Editor(props: {
   /** The text's role; the density's (`body` in regular) by default. */
   variant?: "body" | "small";
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   const density = densityDefaults();
   const theme = useTextTheme();
   /** The plugins' styles, over one another in their order. */
   const looks = computed(() => editorLook(props.editor.plugins, theme()));
-  const pad = () => props.padding ?? { top: 8, bottom: 8, left: 8, right: 8 };
+  const pad = (): {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  } => props.padding ?? { top: 8, bottom: 8, left: 8, right: 8 };
   const editor = props.editor;
   const room = signal(0);
   const layers = editor.plugins.filter((plugin) => plugin.editor?.contentLayer);
@@ -332,16 +336,24 @@ export function Editor(props: {
           placeholder={props.placeholder}
           editable={props.editable ?? true}
           autoFocus={props.autoFocus}
-          onFocus={() => editor.view.focused(true)}
-          onBlur={() => editor.view.focused(false)}
-          onCompositionChange={({ composing }) =>
-            editor.view.composing(composing)
-          }
-          onPasteFiles={({ paste }) =>
-            editor.view.pasteFiles(paste.files, paste.uris)
-          }
-          onFileDrop={({ uris }) => editor.view.dropFiles(uris)}
-          onContentSizeChange={() => editor.view.laidOut()}
+          onFocus={() => {
+            editor.view.focused(true);
+          }}
+          onBlur={() => {
+            editor.view.focused(false);
+          }}
+          onCompositionChange={({ composing }) => {
+            editor.view.composing(composing);
+          }}
+          onPasteFiles={({ paste }) => {
+            editor.view.pasteFiles(paste.files, paste.uris);
+          }}
+          onFileDrop={({ uris }) => {
+            editor.view.dropFiles(uris);
+          }}
+          onContentSizeChange={() => {
+            editor.view.laidOut();
+          }}
           contentLayer={
             layers.length ? (
               <Each of={layers}>
@@ -357,7 +369,7 @@ export function Editor(props: {
             root: {
               maxHeight: props.maxHeight,
               minHeight: props.minHeight,
-              overflow: props.clip ? "hidden" : undefined,
+              overflow: props.clip === true ? "hidden" : undefined,
             },
             content: {
               paddingTop: pad().top,

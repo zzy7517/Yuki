@@ -64,17 +64,17 @@ export type MermaidParseResult =
   | { ok: false; reason: "empty" | "unsupported" | "syntax" };
 
 const PARTICIPANT_RE =
-  /^(?:create\s+)?(participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$/i;
-const NOTE_RE = /^note\s+(over|left\s+of|right\s+of)\s+([^:]+?)\s*:\s*(.*)$/i;
+  /^(?:create\s+)?(participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$/iu;
+const NOTE_RE = /^note\s+(over|left\s+of|right\s+of)\s+([^:]+?)\s*:\s*(.*)$/iu;
 const ARROW_RE =
-  /^(.+?)\s*(<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\))([+-]?)\s*(.+)$/;
-const BLOCK_START_RE = /^(alt|opt|loop|par|critical|break|rect)(?:\s+(.*))?$/i;
-const BLOCK_DIVIDER_RE = /^(else|and|option)(?:\s+(.*))?$/i;
-const ACTIVATE_RE = /^(activate|deactivate)\s+([^\s]+)$/i;
-const DESTROY_RE = /^destroy\s+([^\s]+)$/i;
-const TITLE_RE = /^title(?:\s*:\s*|\s+)(.+)$/i;
-const BOX_RE = /^box(?:\s+.*)?$/i;
-const LINK_RE = /^links?\s+/i;
+  /^(.+?)\s*(<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\))([+-]?)\s*(.+)$/u;
+const BLOCK_START_RE = /^(alt|opt|loop|par|critical|break|rect)(?:\s+(.*))?$/iu;
+const BLOCK_DIVIDER_RE = /^(else|and|option)(?:\s+(.*))?$/iu;
+const ACTIVATE_RE = /^(activate|deactivate)\s+([^\s]+)$/iu;
+const DESTROY_RE = /^destroy\s+([^\s]+)$/iu;
+const TITLE_RE = /^title(?:\s*:\s*|\s+)(.+)$/iu;
+const BOX_RE = /^box(?:\s+.*)?$/iu;
+const LINK_RE = /^links?\s+/iu;
 
 const VALID_DIVIDER: Record<SequenceBlockOperator, string | undefined> = {
   alt: "else",
@@ -87,23 +87,31 @@ const VALID_DIVIDER: Record<SequenceBlockOperator, string | undefined> = {
 };
 
 function stripFrontmatter(source: string): { title?: string; body: string } {
-  const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
   let index = 0;
-  while (index < lines.length && !lines[index]!.trim()) index++;
-  if (lines[index]?.trim() !== "---") return { body: source };
+  while (index < lines.length && !lines[index]!.trim()) {
+    index++;
+  }
+  if (lines[index]?.trim() !== "---") {
+    return { body: source };
+  }
   let end = index + 1;
   let title: string | undefined;
   while (end < lines.length && lines[end]!.trim() !== "---") {
-    const match = /^title\s*:\s*(.+)$/i.exec(lines[end]!.trim());
-    if (match) title = match[1]!.trim().replace(/^["']|["']$/g, "");
+    const match = /^title\s*:\s*(.+)$/iu.exec(lines[end]!.trim());
+    if (match) {
+      title = match[1]!.trim().replace(/^["']|["']$/gu, "");
+    }
     end++;
   }
-  if (end >= lines.length) return { body: source };
+  if (end >= lines.length) {
+    return { body: source };
+  }
   return { title, body: lines.slice(end + 1).join("\n") };
 }
 
 function unescapeBreak(text: string): string {
-  return text.replace(/<br\s*\/?>/gi, "\n").trim();
+  return text.replaceAll(/<br\s*\/?>/giu, "\n").trim();
 }
 
 /**
@@ -113,10 +121,12 @@ function unescapeBreak(text: string): string {
  */
 export function parseMermaid(source: string): MermaidParseResult {
   const trimmed = source.trim();
-  if (!trimmed) return { ok: false, reason: "empty" };
+  if (!trimmed) {
+    return { ok: false, reason: "empty" };
+  }
 
   const { title: frontmatterTitle, body } = stripFrontmatter(trimmed);
-  const rawLines = body.split(/\r?\n/);
+  const rawLines = body.split(/\r?\n/u);
 
   let start = 0;
   while (start < rawLines.length) {
@@ -127,10 +137,12 @@ export function parseMermaid(source: string): MermaidParseResult {
     }
     break;
   }
-  if (start >= rawLines.length) return { ok: false, reason: "empty" };
+  if (start >= rawLines.length) {
+    return { ok: false, reason: "empty" };
+  }
 
   const header = rawLines[start]!.trim();
-  if (!/^sequenceDiagram(?:\s|$)/.test(header)) {
+  if (!/^sequenceDiagram(?:\s|$)/u.test(header)) {
     return { ok: false, reason: "unsupported" };
   }
 
@@ -181,9 +193,11 @@ export function parseMermaid(source: string): MermaidParseResult {
 
   for (let i = start + 1; i < rawLines.length; i++) {
     const line = rawLines[i]!.trim();
-    if (!line || line.startsWith("%%")) continue;
+    if (!line || line.startsWith("%%")) {
+      continue;
+    }
 
-    if (/^autonumber$/i.test(line)) {
+    if (/^autonumber$/iu.test(line)) {
       autonumber = true;
       continue;
     }
@@ -199,8 +213,10 @@ export function parseMermaid(source: string): MermaidParseResult {
       continue;
     }
 
-    if (/^end$/i.test(line)) {
-      if (stack.length === 0) return { ok: false, reason: "syntax" };
+    if (/^end$/iu.test(line)) {
+      if (stack.length === 0) {
+        return { ok: false, reason: "syntax" };
+      }
       stack.pop();
       continue;
     }
@@ -208,7 +224,9 @@ export function parseMermaid(source: string): MermaidParseResult {
     const dividerMatch = BLOCK_DIVIDER_RE.exec(line);
     if (dividerMatch) {
       const top = stack[stack.length - 1];
-      if (!top || top.kind !== "block") return { ok: false, reason: "syntax" };
+      if (!top || top.kind !== "block") {
+        return { ok: false, reason: "syntax" };
+      }
       const keyword = dividerMatch[1]!.toLowerCase();
       if (VALID_DIVIDER[top.block.operator] !== keyword) {
         return { ok: false, reason: "syntax" };
@@ -272,7 +290,7 @@ export function parseMermaid(source: string): MermaidParseResult {
 
     const noteMatch = NOTE_RE.exec(line);
     if (noteMatch) {
-      const rawPlacement = noteMatch[1]!.toLowerCase().replace(/\s+/g, " ");
+      const rawPlacement = noteMatch[1]!.toLowerCase().replaceAll(/\s+/gu, " ");
       const placement: SequenceNotePlacement =
         rawPlacement === "left of"
           ? "left"
@@ -283,11 +301,15 @@ export function parseMermaid(source: string): MermaidParseResult {
         .split(",")
         .map((id) => id.trim())
         .filter(Boolean);
-      if (ids.length === 0) return { ok: false, reason: "syntax" };
+      if (ids.length === 0) {
+        return { ok: false, reason: "syntax" };
+      }
       if (placement !== "over" && ids.length !== 1) {
         return { ok: false, reason: "syntax" };
       }
-      for (const id of ids) ensureParticipant(id);
+      for (const id of ids) {
+        ensureParticipant(id);
+      }
       currentItems().push({
         type: "note",
         placement,
@@ -298,17 +320,23 @@ export function parseMermaid(source: string): MermaidParseResult {
     }
 
     const colonIndex = line.indexOf(":");
-    if (colonIndex < 0) return { ok: false, reason: "syntax" };
+    if (colonIndex < 0) {
+      return { ok: false, reason: "syntax" };
+    }
     const lhs = line.slice(0, colonIndex).trim();
     const messageText = unescapeBreak(line.slice(colonIndex + 1));
     const arrowMatch = ARROW_RE.exec(lhs);
-    if (!arrowMatch) return { ok: false, reason: "syntax" };
+    if (!arrowMatch) {
+      return { ok: false, reason: "syntax" };
+    }
 
     const from = arrowMatch[1]!.trim();
     const arrow = arrowMatch[2]!;
     const suffix = arrowMatch[3]!;
     const to = arrowMatch[4]!.trim();
-    if (!from || !to) return { ok: false, reason: "syntax" };
+    if (!from || !to) {
+      return { ok: false, reason: "syntax" };
+    }
 
     ensureParticipant(from);
     ensureParticipant(to);
@@ -322,7 +350,9 @@ export function parseMermaid(source: string): MermaidParseResult {
         : "open";
     const activation =
       suffix === "+" ? "activate" : suffix === "-" ? "deactivate" : undefined;
-    if (autonumber) stepNumber++;
+    if (autonumber) {
+      stepNumber++;
+    }
 
     currentItems().push({
       type: "message",
@@ -337,7 +367,9 @@ export function parseMermaid(source: string): MermaidParseResult {
     });
   }
 
-  if (stack.length > 0) return { ok: false, reason: "syntax" };
+  if (stack.length > 0) {
+    return { ok: false, reason: "syntax" };
+  }
   if (participants.length === 0 || rootItems.length === 0) {
     return { ok: false, reason: "syntax" };
   }
@@ -346,7 +378,7 @@ export function parseMermaid(source: string): MermaidParseResult {
     ok: true,
     kind: "sequence",
     diagram: {
-      ...(title ? { title } : {}),
+      ...(title !== undefined && title !== "" ? { title } : {}),
       autonumber,
       participants,
       items: rootItems,

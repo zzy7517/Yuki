@@ -1,8 +1,7 @@
-import type { JSX, ViewStyle } from "nsh";
+import { type JSX, type ViewStyle, View } from "nsh";
 import type { IconName } from "./icons";
-import type { light } from "./theme";
-import { View } from "nsh";
-import { colors, row } from "./theme";
+import { type light, colors, row } from "./theme";
+
 import { border, icon, layer, shadow, space } from "./tokens";
 import { Icon, Label } from "./text";
 
@@ -58,25 +57,25 @@ export function Banner(props: {
   action?: JSX.Element;
   children?: JSX.Element;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const tone = () => props.tone ?? "neutral";
+  const tone = (): BannerTone => props.tone ?? "neutral";
   const spec = () => toneStyles[tone()];
   const iconName = () =>
-    props.phone || props.icon === false
+    props.phone === true || props.icon === false
       ? undefined
       : (props.icon ?? spec().defaultIcon);
-  const urgent = () =>
-    props.polite
+  const urgent = (): boolean =>
+    props.polite === true
       ? false
       : (props.alert ?? (tone() === "danger" || tone() === "warning"));
   return (
     <View
       testID={props.testID}
       role={urgent() ? "alert" : undefined}
-      accessibilityLiveRegion={props.polite ? "polite" : undefined}
+      accessibilityLiveRegion={props.polite === true ? "polite" : undefined}
       style={{
-        ...(props.floating
+        ...(props.floating === true
           ? {
               position: "absolute",
               top: 0,
@@ -86,10 +85,13 @@ export function Banner(props: {
               boxShadow: shadow().float,
             }
           : {}),
-        ...(props.phone && !props.floating
+        ...(props.phone === true && props.floating !== true
           ? { flexDirection: "column", alignItems: "stretch" }
           : { ...row, alignItems: "center" }),
-        paddingVertical: props.phone && props.floating ? space[12] : space[8],
+        paddingVertical:
+          props.phone === true && props.floating === true
+            ? space[12]
+            : space[8],
         paddingHorizontal: space[16],
         gap: space[8],
         flexShrink: 0,

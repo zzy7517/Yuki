@@ -1,5 +1,4 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/island-navigation.tsx";
 
@@ -24,7 +23,9 @@ async function launch(
     height,
     locale: "en-US",
     platform: options?.platform ?? "web",
-    ...(options?.urlScheme ? { urlScheme: options.urlScheme } : {}),
+    ...(options?.urlScheme !== undefined && options?.urlScheme !== ""
+      ? { urlScheme: options.urlScheme }
+      : {}),
     ...(options?.storage ? { storage: options.storage } : {}),
   });
   await app.waitFor("id:island-capsule");

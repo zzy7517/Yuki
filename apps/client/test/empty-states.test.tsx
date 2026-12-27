@@ -1,6 +1,5 @@
+import { light, motion } from "../src/ui";
 import { expect, open, test } from "nsh/test";
-import { light } from "../src/components/theme";
-import { motion } from "../src/components/motion";
 
 // One region in its three states (#378): never "No tasks yet" while the list is on its way or did
 // not come; what a search found nothing for keeps the search.

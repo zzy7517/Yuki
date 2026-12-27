@@ -1,11 +1,5 @@
-import type {
-  MachineView,
-  ScheduleRunView,
-  ScheduleView,
-} from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { signal, View } from "nsh";
 import {
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -19,17 +13,30 @@ import {
   row,
   Selectable,
   SmoothScroll,
-} from "../../components";
+  icon,
+  radius,
+  space,
+  weight,
+  Badge,
+  Empty,
+  Segmented,
+} from "../../ui";
+import type {
+  MachineView,
+  ScheduleRunView,
+  ScheduleView,
+} from "@yuki/client-contracts";
+
+import { signal, View, type JSX } from "nsh";
+
 import { ListSkeleton } from "../../components/loading-skeleton";
 import { showToast } from "../../components/toast";
-import { icon, radius, space, weight } from "../../components/tokens";
+
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { shortDateTime } from "../../services/time-format";
 import { useLoadState } from "../../services/load-status";
-import { Badge } from "../../ui/badge";
-import { Empty } from "../../ui/empty";
-import { Segmented } from "../../ui/tabs";
+
 import { ScheduleFormModal } from "./schedule-form";
 
 type Bucket = "runnable" | "ended";
@@ -43,25 +50,26 @@ function formatClock(ms: number | null): string {
 export function Schedules(props: {
   layout: Layout;
   onOpenConversation: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
 
   follow(() => "schedules");
   const load = useLoadState({ targets: () => ["schedules"] });
   const bucket = signal<Bucket>("runnable");
   const formOpen = signal(false);
-  const editing = signal<ScheduleView | undefined>(undefined);
-  const runsFor = signal<ScheduleView | undefined>(undefined);
+  const editing = signal<ScheduleView | undefined>();
+  const runsFor = signal<ScheduleView | undefined>();
   const runsList = signal<ScheduleRunView[]>([]);
   const runsLoading = signal(false);
   const busyId = signal("");
 
-  const machines = () => host.list<MachineView>("machines");
-  const allSchedules = () => host.list<ScheduleView>("schedules");
-  const visibleSchedules = () =>
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
+  const allSchedules = (): ScheduleView[] =>
+    host.list<ScheduleView>("schedules");
+  const visibleSchedules = (): ScheduleView[] =>
     allSchedules().filter((entry) =>
       bucket() === "runnable"
         ? entry.status !== "completed"
@@ -72,17 +80,25 @@ export function Schedules(props: {
     host.projectDisplay(projectId)?.name ?? projectId;
 
   const agentName = (schedule: ScheduleView): string => {
-    if (schedule.agentId) {
+    if (schedule.agentId !== null && schedule.agentId !== "") {
       const found = host.agent(schedule.agentId);
-      if (found) return found.name;
+      if (found) {
+        return found.name;
+      }
     }
     return schedule.runtimeId ?? uiText("schedulesFieldAgentDefault");
   };
 
   const creatorBadgeLabel = (schedule: ScheduleView): string => {
-    if (schedule.createdByAgentId) {
+    if (
+      schedule.createdByAgentId !== undefined &&
+      schedule.createdByAgentId !== null &&
+      schedule.createdByAgentId !== ""
+    ) {
       const found = host.agent(schedule.createdByAgentId);
-      if (found) return uiText("schedulesCreatedByAgent", { name: found.name });
+      if (found) {
+        return uiText("schedulesCreatedByAgent", { name: found.name });
+      }
     }
     return uiText("schedulesCreatedByAgentUnknown");
   };
@@ -95,25 +111,25 @@ export function Schedules(props: {
     return found !== undefined && found.kind !== "primary";
   };
 
-  function openCreate() {
+  function openCreate(): void {
     editing.set(undefined);
     formOpen.set(true);
   }
 
-  function openEdit(schedule: ScheduleView) {
+  function openEdit(schedule: ScheduleView): void {
     editing.set(schedule);
     formOpen.set(true);
   }
 
   let runsRequestSeq = 0;
 
-  function closeRuns() {
+  function closeRuns(): void {
     runsRequestSeq += 1;
     runsFor.set(undefined);
     runsLoading.set(false);
   }
 
-  async function openRuns(schedule: ScheduleView) {
+  async function openRuns(schedule: ScheduleView): Promise<void> {
     const seq = ++runsRequestSeq;
     runsFor.set(schedule);
     runsList.set([]);
@@ -125,8 +141,12 @@ export function Schedules(props: {
           limit: 50,
         }),
       );
-      if (seq !== runsRequestSeq) return;
-      if (result) runsList.set(result.runs);
+      if (seq !== runsRequestSeq) {
+        return;
+      }
+      if (result) {
+        runsList.set(result.runs);
+      }
     } finally {
       if (seq === runsRequestSeq) {
         runsLoading.set(false);
@@ -134,8 +154,10 @@ export function Schedules(props: {
     }
   }
 
-  async function togglePause(schedule: ScheduleView) {
-    if (busyId() !== "") return;
+  async function togglePause(schedule: ScheduleView): Promise<void> {
+    if (busyId() !== "") {
+      return;
+    }
     busyId.set(schedule.id);
     try {
       const action = schedule.status === "paused" ? "resume" : "pause";
@@ -156,8 +178,10 @@ export function Schedules(props: {
     }
   }
 
-  async function runNow(schedule: ScheduleView) {
-    if (busyId() !== "") return;
+  async function runNow(schedule: ScheduleView): Promise<void> {
+    if (busyId() !== "") {
+      return;
+    }
     busyId.set(schedule.id);
     try {
       const result = await host.action(() =>
@@ -171,8 +195,10 @@ export function Schedules(props: {
     }
   }
 
-  async function remove(schedule: ScheduleView) {
-    if (busyId() !== "") return;
+  async function remove(schedule: ScheduleView): Promise<void> {
+    if (busyId() !== "") {
+      return;
+    }
     busyId.set(schedule.id);
     try {
       const result = await host.action(() =>
@@ -187,16 +213,18 @@ export function Schedules(props: {
   }
 
   function statusBadge(status: ScheduleView["status"]) {
-    if (status === "active")
+    if (status === "active") {
       return {
         label: uiText("schedulesStatusActive"),
         tone: "green" as const,
       };
-    if (status === "paused")
+    }
+    if (status === "paused") {
       return {
         label: uiText("schedulesStatusPaused"),
         tone: "warning" as const,
       };
+    }
     return {
       label: uiText("schedulesStatusCompleted"),
       tone: "neutral" as const,
@@ -232,7 +260,9 @@ export function Schedules(props: {
             { value: "runnable", label: uiText("schedulesBucketRunnable") },
             { value: "ended", label: uiText("schedulesBucketEnded") },
           ]}
-          onChange={(next) => bucket.set(next)}
+          onChange={(next) => {
+            bucket.set(next);
+          }}
         />
       </View>
 
@@ -263,9 +293,9 @@ export function Schedules(props: {
                   <Each of={visibleSchedules()} key={(item) => item.id}>
                     {(item) => {
                       const badge = () => statusBadge(item().status);
-                      const title = () =>
+                      const title = (): string =>
                         item().name.trim() !== "" ? item().name : item().prompt;
-                      const metaLine = () => {
+                      const metaLine = (): string => {
                         const parts = [
                           projectName(item().projectId),
                           agentName(item()),
@@ -282,7 +312,7 @@ export function Schedules(props: {
                         }
                         return parts.join(" · ");
                       };
-                      const timingLine = () => {
+                      const timingLine = (): string => {
                         const parts: string[] = [];
                         const lastRunAt = item().lastRunAt;
                         if (lastRunAt !== null) {
@@ -391,7 +421,9 @@ export function Schedules(props: {
                               <If when={host.can("schedules.update")}>
                                 <ActionItem
                                   label={uiText("schedulesActionEdit")}
-                                  onSelect={() => openEdit(item())}
+                                  onSelect={() => {
+                                    openEdit(item());
+                                  }}
                                 />
                               </If>
                               <If when={host.can("schedules.delete")}>
@@ -436,7 +468,9 @@ export function Schedules(props: {
         <ScheduleFormModal
           layout={props.layout}
           editing={editing()}
-          onClose={() => formOpen.set(false)}
+          onClose={() => {
+            formOpen.set(false);
+          }}
         />
       </If>
 
@@ -464,13 +498,13 @@ export function Schedules(props: {
                   >
                     <Each of={runsList()} key={(run) => run.id}>
                       {(run) => {
-                        const tone = () =>
+                        const tone = (): "blue" | "green" | "red" =>
                           run().status === "succeeded"
                             ? ("green" as const)
                             : run().status === "failed"
                               ? ("red" as const)
                               : ("blue" as const);
-                        const statusLabel = () =>
+                        const statusLabel = (): string =>
                           run().status === "succeeded"
                             ? uiText("schedulesRunSucceeded")
                             : run().status === "failed"
@@ -510,7 +544,11 @@ export function Schedules(props: {
                               <Selectable>
                                 <Label
                                   variant="caption"
-                                  tone={run().error ? "red" : "mutedInk"}
+                                  tone={
+                                    (run().error ?? "") !== ""
+                                      ? "red"
+                                      : "mutedInk"
+                                  }
                                 >
                                   {run().error ?? run().output ?? ""}
                                 </Label>
@@ -524,8 +562,9 @@ export function Schedules(props: {
                                   onPress={() => {
                                     const convId = run().conversationId;
                                     closeRuns();
-                                    if (convId)
+                                    if (convId !== null && convId !== "") {
                                       props.onOpenConversation(convId);
+                                    }
                                   }}
                                 />
                               </View>

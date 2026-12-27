@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, type App, type Clock } from "nsh/test";
 import { manualClock, test } from "./async-test";
 
@@ -94,7 +95,7 @@ test("the retries giving up does not throw the workspace away", async () => {
   const app = await started();
   await app.press("Greet");
   await app.press("Drop");
-  await app.clock!.runFor(120_000);
+  await expectPresent(app.clock).runFor(120_000);
   expect(app.shows("text:Paused yes")).toBe(true);
   expect(app.shows("text:Workspace")).toBe(true);
 });
@@ -103,7 +104,7 @@ test("waking up and reconnecting keeps the workspace on screen", async () => {
   const app = await started();
   await app.press("Greet");
   await app.press("Drop");
-  await app.clock!.runFor(120_000);
+  await expectPresent(app.clock).runFor(120_000);
   await app.press("Wake");
   // The wire starts over, so the app is not connected at this instant.
   expect(app.shows("text:Workspace")).toBe(true);

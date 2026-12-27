@@ -9,7 +9,9 @@ import { templates } from "./catalog";
 export function templateLinkId(
   url: string | null | undefined,
 ): string | undefined {
-  if (!url) return undefined;
+  if (url === undefined || url === null || url === "") {
+    return undefined;
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -18,17 +20,22 @@ export function templateLinkId(
   }
   let id: string | null = null;
   if (parsed.protocol === "yuki:") {
-    const action = parsed.hostname || parsed.pathname.replace(/^\/+/, "");
-    if (action === "template") id = parsed.searchParams.get("id");
-  } else if (parsed.protocol === "http:" || parsed.protocol === "https:")
+    const action = parsed.hostname || parsed.pathname.replace(/^\/+/u, "");
+    if (action === "template") {
+      id = parsed.searchParams.get("id");
+    }
+  } else if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     id = parsed.searchParams.get("template");
-  return id && templates.some((template) => template.id === id)
+  }
+  return id !== null &&
+    id !== "" &&
+    templates.some((template) => template.id === id)
     ? id
     : undefined;
 }
 
 /** A template a link asked for, until the workspace opens the gallery on it. */
-export const requestedTemplate = signal<string | undefined>(undefined);
+export const requestedTemplate = signal<string | undefined>();
 
 /**
  * On the web, the template the page's address names (`?template=<id>`), taken out of the address
@@ -36,9 +43,13 @@ export const requestedTemplate = signal<string | undefined>(undefined);
  */
 export function takeTemplateFromPage(): string | undefined {
   const current = UrlScheme.url();
-  if (platform.os !== "web" || !current) return undefined;
+  if (platform.os !== "web" || current === null || current === "") {
+    return undefined;
+  }
   const url = new URL(current);
-  if (!url.searchParams.has("template")) return undefined;
+  if (!url.searchParams.has("template")) {
+    return undefined;
+  }
   url.searchParams.delete("template");
   UrlScheme.setUrl(url.href);
   return templateLinkId(current);

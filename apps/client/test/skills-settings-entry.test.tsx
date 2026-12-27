@@ -96,8 +96,9 @@ for (const [layout, width, height] of [
       "Conflict",
       "Update ready",
       "Folder gone",
-    ])
+    ]) {
       expect(app.texts()).toContain(text);
+    }
     // No trace of the market on the pane.
     expect(app.texts()).not.toContain("Plugin sources");
 
@@ -110,8 +111,9 @@ for (const [layout, width, height] of [
       "All",
       "Ada",
       "Bob",
-    ])
+    ]) {
       expect(app.texts()).toContain(text);
+    }
 
     if (phone) {
       await app.press("label:Back");

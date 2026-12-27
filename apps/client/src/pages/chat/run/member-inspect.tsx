@@ -1,18 +1,24 @@
-import type { MessageView } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
-import { colors, grow, Label, row } from "../../../components";
-import { AgentFace } from "../../../components/agent-face";
-import { CloseButton } from "../../../ui/button";
 import {
+  colors,
+  grow,
+  Label,
+  row,
+  CloseButton,
   avatar,
   control,
   icon,
   space,
   weight,
-} from "../../../components/tokens";
+  Segmented,
+} from "../../../ui";
+import type { MessageView } from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
+
+import { AgentFace } from "../../../components/agent-face";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { Segmented } from "../../../ui/tabs";
+
 import { MemberContext } from "./member-context";
 import { MemberRun } from "./member-run";
 
@@ -31,11 +37,11 @@ export function MemberInspect(props: {
   hideContext?: boolean;
   reply?: MessageView;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const tab = signal<InspectTab>("trace");
-  const tabs = () => (
+  const tabs = (): JSX.Element => (
     <View testID="inspect-tabs">
       <Segmented
         options={[
@@ -52,7 +58,7 @@ export function MemberInspect(props: {
   return (
     <View style={grow}>
       {/* On a phone the page header holds the title and Back; the tabs sit under it. */}
-      <If when={props.phone && !props.hideContext}>
+      <If when={props.phone && props.hideContext !== true}>
         <View
           style={{
             ...row,
@@ -65,14 +71,16 @@ export function MemberInspect(props: {
         </View>
       </If>
       <If
-        when={!props.hideContext && tab() === "context"}
+        when={props.hideContext !== true && tab() === "context"}
         else={
           <MemberRun
             session={props.session}
             agentId={props.agentId}
             phone={props.phone}
             reply={props.reply}
-            tabs={props.phone || props.hideContext ? undefined : tabs()}
+            tabs={
+              props.phone || props.hideContext === true ? undefined : tabs()
+            }
             onClose={props.onClose}
           />
         }

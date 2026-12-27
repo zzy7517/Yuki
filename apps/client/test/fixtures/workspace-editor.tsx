@@ -1,8 +1,9 @@
+import { Compact, Palette, Screen } from "../../src/ui";
 import type {
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import {
   colorScheme,
   keymap,
@@ -14,7 +15,7 @@ import {
   windowSize,
   type Signal,
 } from "nsh";
-import { Compact, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import type { FileReference } from "../../src/pages/chat/workspace-links";
 import { WorkspacePanel } from "../../src/pages/chat/workspace-panel";
 import { createHost, Host } from "../../src/services/host";
@@ -95,7 +96,7 @@ function put(
 
 /** The text of a file as the panel edits it: its lines joined, and a line break at the end iff it has one. */
 export function words(file: WorkspaceFileView) {
-  return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
+  return file.lines.join("\n") + (file.edit?.finalNewline === true ? "\n" : "");
 }
 
 put(
@@ -156,19 +157,27 @@ host.state.update((state) => ({
 }));
 
 const sent = signal<string[]>([]);
-const say = (what: string) => sent.update((all) => [...all, what]);
+const say = (what: string) => {
+  sent.update((all) => [...all, what]);
+};
 
 host.call = (async (
   _target: string,
   action: string,
   args: { path: string; version?: string; text?: string },
 ) => {
-  if (action === "status") return status;
-  if (action === "tree") return { files: [...disk.keys()], truncated: false };
+  if (action === "status") {
+    return status;
+  }
+  if (action === "tree") {
+    return { files: [...disk.keys()], truncated: false };
+  }
   if (action === "file") {
     const file = disk.get(args.path);
     say(`file ${args.path}`);
-    if (!file) throw new Error("no such file");
+    if (!file) {
+      throw new Error("no such file");
+    }
     return file;
   }
   if (action === "save") {
@@ -187,7 +196,7 @@ host.call = (async (
     say(`saved ${args.path} ${JSON.stringify(text)}`);
     return disk.get(args.path);
   }
-  if (action === "diff")
+  if (action === "diff") {
     return {
       path: args.path,
       from: null,
@@ -198,6 +207,7 @@ host.call = (async (
       minus: 0,
       hunks: [],
     };
+  }
   return undefined;
 }) as typeof host.call;
 
@@ -210,7 +220,13 @@ function Fixture(props: { pane: number }) {
       : windowSize().width < 1200
         ? "tablet"
         : "desktop";
-  keymap.bind("enter", () => say("enter taken"), { when: "notEditing" });
+  keymap.bind(
+    "enter",
+    () => {
+      say("enter taken");
+    },
+    { when: "notEditing" },
+  );
   function workspace() {
     return (
       <WorkspacePanel
@@ -238,18 +254,20 @@ function Fixture(props: { pane: number }) {
         <Palette.Provider value={() => palette(colorScheme())}>
           <Compact>
             <View style={{ flexDirection: "row", height: 40, padding: 4 }}>
-              {action("Cite app.ts:200", () =>
-                pending.set({ path: "src/app.ts", line: 200 }),
-              )}
-              {action("Cite app.ts:1", () =>
-                pending.set({ path: "src/app.ts", line: 1 }),
-              )}
-              {action("Change notes.md on disk", () =>
+              {action("Cite app.ts:200", () => {
+                pending.set({ path: "src/app.ts", line: 200 });
+              })}
+              {action("Cite app.ts:1", () => {
+                pending.set({ path: "src/app.ts", line: 1 });
+              })}
+              {action("Change notes.md on disk", () => {
                 put("src/notes.md", ["# Notes", "", "- changed by the agent"], {
                   finalNewline: false,
-                }),
-              )}
-              {action("Toggle panel", () => open.set(!open()))}
+                });
+              })}
+              {action("Toggle panel", () => {
+                open.set(!open());
+              })}
               <Text testID="sent">{`Sent: ${sent().join(", ")}`}</Text>
             </View>
             <If when={open()}>

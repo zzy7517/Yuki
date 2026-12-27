@@ -6,7 +6,7 @@ import {
   type WorkspaceDiffView,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { uiText } from "../../i18n";
 import type { RefusalNames } from "../../services/machine-refusal";
 import { problemText } from "../../services/problem-text";

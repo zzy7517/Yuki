@@ -1,6 +1,6 @@
 import { mount, Text, View } from "nsh";
-import { colors } from "../../src/components";
-import { hint, Tooltip } from "../../src/ui";
+
+import { hint, Tooltip, colors } from "../../src/ui";
 
 function App() {
   const c = colors();

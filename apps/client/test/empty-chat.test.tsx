@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/empty-chat.tsx";
@@ -40,12 +41,16 @@ test("on a phone the switch is a 44 point target and stays on screen", async () 
   const composer = app.layout("id:conversation-composer");
   expect(box).toBeTruthy();
   expect(composer).toBeTruthy();
-  expect(box!.height).toBeGreaterThanOrEqual(44);
-  expect(box!.width).toBeGreaterThanOrEqual(44);
-  expect(box!.x).toBeGreaterThanOrEqual(0);
-  expect(box!.x + box!.width).toBeLessThanOrEqual(390);
-  expect(box!.y).toBeGreaterThanOrEqual(composer!.y);
-  expect(box!.y + box!.height).toBeLessThanOrEqual(
-    composer!.y + composer!.height,
+  expect(expectPresent(box).height).toBeGreaterThanOrEqual(44);
+  expect(expectPresent(box).width).toBeGreaterThanOrEqual(44);
+  expect(expectPresent(box).x).toBeGreaterThanOrEqual(0);
+  expect(expectPresent(box).x + expectPresent(box).width).toBeLessThanOrEqual(
+    390,
+  );
+  expect(expectPresent(box).y).toBeGreaterThanOrEqual(
+    expectPresent(composer).y,
+  );
+  expect(expectPresent(box).y + expectPresent(box).height).toBeLessThanOrEqual(
+    expectPresent(composer).y + expectPresent(composer).height,
   );
 });

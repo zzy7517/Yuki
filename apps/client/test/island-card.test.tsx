@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // The line at the top of the window (docs/DESIGN.md §17): unread tasks and unread group chats.
@@ -18,8 +19,8 @@ async function island(shape: "busy" | "quiet" | "one" = "busy") {
 test("the line is centered on the window and tall enough for its text", async () => {
   const app = await island();
   await app.waitFor("id:island-capsule");
-  const line = app.layout("id:island")!;
-  const capsule = app.layout("id:island-capsule")!;
+  const line = expectPresent(app.layout("id:island"));
+  const capsule = expectPresent(app.layout("id:island-capsule"));
   const mid = capsule.x + capsule.width / 2;
   expect(Math.abs(mid - (line.x + line.width / 2))).toBeLessThan(2);
   expect(line.width).toBeGreaterThan(900);
@@ -103,7 +104,7 @@ test("a phone keeps the line under its top bar, off the field a reply is typed i
     urlScheme: "yuki://fixture/phone",
   });
   await app.waitFor("id:island-capsule");
-  expect(app.layout("id:island-capsule")!.y).toBeLessThan(200);
+  expect(expectPresent(app.layout("id:island-capsule")).y).toBeLessThan(200);
   await app.press("id:island-capsule");
   await app.waitFor("id:island-card");
   expect(app.texts()).toContain("Write the island");

@@ -4,7 +4,7 @@ import {
   MARKET_WATCH_LIMIT,
   type MarketInterval,
 } from "@yuki/client-contracts";
-import { createStoredSignal } from "../../services/stored";
+import { createStoredSignal, type StoredSignal } from "../../services/stored";
 
 interface Watchlist {
   symbols: string[];
@@ -27,8 +27,9 @@ export function parseWatchlist(raw: string): Watchlist | undefined {
     typeof value !== "object" ||
     !("symbols" in value) ||
     !Array.isArray(value.symbols)
-  )
+  ) {
     return undefined;
+  }
   const symbols = [
     ...new Set(
       value.symbols.filter(
@@ -54,7 +55,7 @@ export function parseWatchlist(raw: string): Watchlist | undefined {
   };
 }
 
-export function watchlistFor(host: string) {
+export function watchlistFor(host: string): StoredSignal<Watchlist> {
   return createStoredSignal<Watchlist>({
     key: `yuki.market-watch.${host}`,
     initial,
@@ -64,9 +65,11 @@ export function watchlistFor(host: string) {
 
 export function matchingSymbols(symbols: string[], query: string): string[] {
   const term = query.trim().toUpperCase();
-  if (!term) return symbols;
+  if (!term) {
+    return symbols;
+  }
   const exact = term.endsWith("USDT") ? term : `${term}USDT`;
-  const rank = (symbol: string) =>
+  const rank = (symbol: string): 1 | 2 | 0 =>
     symbol === exact ? 0 : symbol.startsWith(term) ? 1 : 2;
   return symbols
     .filter((symbol) => symbol.includes(term))

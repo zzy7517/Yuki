@@ -1,10 +1,19 @@
-import type { SshHostResults, SshHostView } from "@yuki/client-contracts";
-import { cleanup, effect, signal, View } from "nsh";
-import { dialogWidth, Modal, SmoothScroll } from "../../../components";
-import { space } from "../../../components/tokens";
+import type {
+  SshHostResults,
+  SshHostView,
+  SshRemoteInfo,
+} from "@yuki/client-contracts";
+import { cleanup, effect, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { Descriptions } from "../../../ui";
+import {
+  Descriptions,
+  dialogWidth,
+  Modal,
+  SmoothScroll,
+  space,
+} from "../../../ui";
 import { MachineResourcePanel } from "../machines/machine-resources";
 
 /**
@@ -12,7 +21,9 @@ import { MachineResourcePanel } from "../machines/machine-resources";
  * host's log names it; anything else (a version) as it is.
  */
 const shortDigest = (value: string | undefined): string | undefined =>
-  value && /^[0-9a-f]{40,}$/.test(value) ? value.slice(0, 7) : value;
+  value !== undefined && value !== "" && /^[0-9a-f]{40,}$/u.test(value)
+    ? value.slice(0, 7)
+    : value;
 
 /** A machine's own name for its system, which it writes lowercase ("linux", "darwin"), as a name. */
 const capitalized = (word: string): string =>
@@ -38,14 +49,14 @@ export function SshDetailsDialog(props: {
   phone: boolean;
   onTask?: (id: string, returnToPage?: boolean) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   /** The fresh host view returned by `sshHosts.details`, when available. */
-  const kept = signal<SshHostView | undefined>(undefined);
-  const remote = () =>
+  const kept = signal<SshHostView | undefined>();
+  const remote = (): SshRemoteInfo | null | undefined =>
     kept()?.connection?.remote ?? props.item.connection?.remote;
-  const info = () => kept() ?? props.item;
+  const info = (): SshHostView => kept() ?? props.item;
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -65,10 +76,14 @@ export function SshDetailsDialog(props: {
       .call<SshHostResults["details"]>("sshHosts", "details", { hostId: id })
       .then(
         (value) => {
-          if (current && alive) kept.set(value.host);
+          if (current && alive) {
+            kept.set(value.host);
+          }
         },
         () => {
-          if (current && alive) kept.set(undefined);
+          if (current && alive) {
+            kept.set(undefined);
+          }
         },
       );
   });

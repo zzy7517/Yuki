@@ -1,17 +1,10 @@
-import type { SkillProbeView, SkillView } from "@yuki/client-contracts";
-import type { TextStyle } from "nsh";
-import { signal, View, windowSize } from "nsh";
-import {
-  colors,
-  Fonts,
-  grow,
-  monoFontFamily,
-  row,
-  SmoothScroll,
-  textFaces,
-  textStyle,
-} from "../../../components";
-import { control, icon, space, weight } from "../../../components/tokens";
+import type {
+  SkillProbeView,
+  SkillView,
+  SkillCandidateView,
+} from "@yuki/client-contracts";
+import { type TextStyle, signal, View, windowSize, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -21,6 +14,18 @@ import {
   Field,
   Label,
   Modal,
+  colors,
+  Fonts,
+  grow,
+  monoFontFamily,
+  row,
+  SmoothScroll,
+  textFaces,
+  textStyle,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../../ui";
 import {
   FolderBrowser,
@@ -45,7 +50,7 @@ export function AddSkillDialog(props: {
   /** The skill to open once it is added, when one was. */
   onAdded: (skills: SkillView[]) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const online = LibraryOnline();
   const c = colors();
@@ -53,13 +58,13 @@ export function AddSkillDialog(props: {
   const fonts = Fonts();
   const where = signal("");
   const looking = signal(false);
-  const found = signal<SkillProbeView | undefined>(undefined);
+  const found = signal<SkillProbeView | undefined>();
   const chosen = signal<string[]>([]);
   const adding = signal(false);
-  const failure = signal<SkillFailure | undefined>(undefined);
+  const failure = signal<SkillFailure | undefined>();
   /** The folder browser stands in for the form while a folder is walked to. */
   const browsing = signal(false);
-  const formHeight = () =>
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
   /** A path or an address is machine text: the field takes the monospace face. */
   const field = (): TextStyle => ({
@@ -69,13 +74,16 @@ export function AddSkillDialog(props: {
     paddingHorizontal: space[12],
     borderColor: c().strong,
   });
-  const candidates = () => found()?.candidates ?? [];
-  const fresh = () => candidates().filter((one) => !one.inLibrary);
-  const busy = () => looking() || adding();
+  const candidates = (): SkillCandidateView[] => found()?.candidates ?? [];
+  const fresh = (): SkillCandidateView[] =>
+    candidates().filter((one) => !one.inLibrary);
+  const busy = (): boolean => looking() || adding();
 
   async function look(): Promise<void> {
     const text = where().trim();
-    if (!online() || text === "" || busy()) return;
+    if (!online() || text === "" || busy()) {
+      return;
+    }
     looking.set(true);
     failure.set(undefined);
     try {
@@ -94,8 +102,9 @@ export function AddSkillDialog(props: {
 
   async function add(): Promise<void> {
     const probe = found();
-    if (!online() || busy() || probe === undefined || chosen().length === 0)
+    if (!online() || busy() || probe === undefined || chosen().length === 0) {
       return;
+    }
     adding.set(true);
     failure.set(undefined);
     try {
@@ -103,11 +112,13 @@ export function AddSkillDialog(props: {
         from: probe.from,
         keys: chosen(),
       });
-      if (result.skills.length === 0)
+      if (result.skills.length === 0) {
         failure.set({
           text: result.failed.map((one) => one.why).join("; "),
         });
-      else props.onAdded(result.skills);
+      } else {
+        props.onAdded(result.skills);
+      }
     } catch (problem) {
       failure.set(skillFailure(problem));
     } finally {
@@ -149,7 +160,7 @@ export function AddSkillDialog(props: {
       />
     </View>
   );
-  const form = () => (
+  const form = (): JSX.Element => (
     <>
       <SmoothScroll
         style={props.phone ? grow : { maxHeight: formHeight() }}
@@ -174,7 +185,9 @@ export function AddSkillDialog(props: {
                 icon="folder"
                 label={uiText("apChooseFolder")}
                 size={props.phone ? space[48] : space[32]}
-                onPress={() => browsing.set(true)}
+                onPress={() => {
+                  browsing.set(true);
+                }}
               />
             </If>
             <Button
@@ -208,7 +221,9 @@ export function AddSkillDialog(props: {
                       disabled={one().inLibrary || adding()}
                       size={icon.md}
                       style={{ minHeight: space[32], gap: space[8] }}
-                      onChange={(on) => toggle(one().key, on)}
+                      onChange={(on) => {
+                        toggle(one().key, on);
+                      }}
                     >
                       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
                         <Label
@@ -269,7 +284,9 @@ export function AddSkillDialog(props: {
             where.set(folder.path);
             browsing.set(false);
           }}
-          onCancel={() => browsing.set(false)}
+          onCancel={() => {
+            browsing.set(false);
+          }}
         />
       </If>
     </Modal>
@@ -281,8 +298,8 @@ function shortWhere(from: SkillProbeView["from"]): string {
   return from.kind === "folder"
     ? from.path
     : from.url
-        .replace(/[?#].*$/, "")
-        .replace(/\.git$/i, "")
+        .replace(/[?#].*$/u, "")
+        .replace(/\.git$/iu, "")
         .split("/")
         .slice(-2)
         .join("/") || from.url;

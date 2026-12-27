@@ -2,8 +2,8 @@ import type { TextViewBlock, TextViewDocument } from "nsh/base";
 
 export const MERMAID_NODE = "mermaid";
 
-const MERMAID_FENCE_RE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid(?:\s|$)/im;
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
+const MERMAID_FENCE_RE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid(?:\s|$)/imu;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/u;
 
 /** Fast cheap check for whether Markdown contains a Mermaid fenced code block. */
 export function hasMermaidFence(markdown: string): boolean {
@@ -15,18 +15,24 @@ export function hasMermaidFence(markdown: string): boolean {
  * (e.g. while an assistant reply is still streaming).
  */
 export function hasUnclosedMermaidFence(markdown: string): boolean {
-  if (!hasMermaidFence(markdown)) return false;
-  const lines = markdown.split(/\r?\n/);
+  if (!hasMermaidFence(markdown)) {
+    return false;
+  }
+  const lines = markdown.split(/\r?\n/u);
   let openFence: { char: string; length: number; mermaid: boolean } | undefined;
   for (const line of lines) {
     if (!openFence) {
       const match = FENCE_OPEN_RE.exec(line);
-      if (!match) continue;
+      if (!match) {
+        continue;
+      }
       const marker = match[1]!;
       const info = match[2]!.trim();
       // Backtick fences cannot contain backticks in their info string (CommonMark §4.5).
-      if (marker[0] === "`" && info.includes("`")) continue;
-      const language = info.split(/\s+/)[0]?.toLowerCase() ?? "";
+      if (marker[0] === "`" && info.includes("`")) {
+        continue;
+      }
+      const language = info.split(/\s+/u)[0]?.toLowerCase() ?? "";
       openFence = {
         char: marker[0]!,
         length: marker.length,
@@ -37,7 +43,7 @@ export function hasUnclosedMermaidFence(markdown: string): boolean {
     const trimmed = line.trim();
     if (
       trimmed.startsWith(openFence.char.repeat(openFence.length)) &&
-      /^[`~]+$/.test(trimmed) &&
+      /^[`~]+$/u.test(trimmed) &&
       trimmed[0] === openFence.char
     ) {
       openFence = undefined;
@@ -57,7 +63,9 @@ function isMermaidCodeBlock(block: TextViewBlock): boolean {
 export function documentHasMermaid(document: TextViewDocument): boolean {
   const walk = (blocks: readonly TextViewBlock[]): boolean =>
     blocks.some((block) => {
-      if (isMermaidCodeBlock(block)) return true;
+      if (isMermaidCodeBlock(block)) {
+        return true;
+      }
       switch (block.type) {
         case "blockquote":
         case "details":
@@ -82,20 +90,25 @@ export function transformMermaidDocument(
   document: TextViewDocument,
   options?: { incompleteLast?: boolean },
 ): TextViewDocument {
-  if (!documentHasMermaid(document)) return document;
+  if (!documentHasMermaid(document)) {
+    return document;
+  }
   let totalMermaid = 0;
-  const count = (blocks: readonly TextViewBlock[]) => {
+  const count = (blocks: readonly TextViewBlock[]): void => {
     for (const block of blocks) {
-      if (isMermaidCodeBlock(block)) totalMermaid++;
-      else if (block.type === "blockquote" || block.type === "details")
+      if (isMermaidCodeBlock(block)) {
+        totalMermaid++;
+      } else if (block.type === "blockquote" || block.type === "details") {
         count(block.children);
-      else if (block.type === "list")
+      } else if (block.type === "list") {
         for (const item of block.items) count(item.children);
+      }
     }
   };
   count(document.blocks);
-  if (document.footnotes)
+  if (document.footnotes) {
     for (const note of document.footnotes) count(note.children);
+  }
 
   let seen = 0;
   const walk = (blocks: readonly TextViewBlock[]): TextViewBlock[] =>
@@ -109,7 +122,9 @@ export function transformMermaidDocument(
           name: MERMAID_NODE,
           text: block.code,
           attributes: {
-            ...(block.meta ? { meta: block.meta } : {}),
+            ...(block.meta !== undefined && block.meta !== ""
+              ? { meta: block.meta }
+              : {}),
             ...(incomplete ? { incomplete: "true" } : {}),
           },
         };

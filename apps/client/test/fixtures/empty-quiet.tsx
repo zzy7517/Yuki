@@ -1,14 +1,16 @@
 import { mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { EmptyState } from "../../src/components/empty-state";
-import { Empty } from "../../src/ui";
+import { Empty, Button } from "../../src/ui";
 
 // An empty state at each size, and what a failure keeps. The buttons at the top choose what the
 // regions hold: nothing (two ways out are offered, one is drawn) or a failure with its raw problem.
 function Fixture() {
   const mode = signal<"empty" | "failed">("empty");
   const presses = signal(0);
-  const count = () => presses.set(presses() + 1);
+  const count = () => {
+    presses.set(presses() + 1);
+  };
   const actions = [
     { label: "First way out", onPress: count },
     { label: "Second way out", onPress: count },
@@ -22,8 +24,18 @@ function Fixture() {
   return (
     <View style={{ flex: 1 }}>
       <View style={{ flexDirection: "row" }}>
-        <Button label="Set empty" onPress={() => mode.set("empty")} />
-        <Button label="Set failed" onPress={() => mode.set("failed")} />
+        <Button
+          label="Set empty"
+          onPress={() => {
+            mode.set("empty");
+          }}
+        />
+        <Button
+          label="Set failed"
+          onPress={() => {
+            mode.set("failed");
+          }}
+        />
         <Text>{`presses:${presses()}`}</Text>
       </View>
       <View style={{ flexDirection: "row", flex: 1 }}>

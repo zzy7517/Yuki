@@ -1,25 +1,30 @@
 import type { RunBlock } from "@yuki/client-contracts";
-import type { JSX, ScrollRef } from "nsh";
-import { signal, View } from "nsh";
+import { type JSX, type ScrollRef, signal, View } from "nsh";
+
+import { Markdown } from "../../components";
+
+import { uiText } from "../../i18n";
 import {
+  Disclosure,
+  Selectable,
   Caption,
   colors,
   Label,
-  Markdown,
   SmoothScroll,
-} from "../../components";
-import { border, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { Disclosure, Selectable } from "../../ui";
+  border,
+  space,
+} from "../../ui";
 import { ToolCallCard } from "./run/tool-trace-step";
 
-export function ProcessStep(props: { value: RunBlock }) {
+export function ProcessStep(props: { value: RunBlock }): JSX.Element {
   const tool = () => (props.value.type === "tool" ? props.value : undefined);
   // A list recycles a step's view for another step: what was opened is kept
   // for the step it was opened on.
-  const opened = signal<string | undefined>(undefined);
-  const expanded = () => opened() === props.value.id;
-  const toggle = () => opened.set(expanded() ? undefined : props.value.id);
+  const opened = signal<string | undefined>();
+  const expanded = (): boolean => opened() === props.value.id;
+  const toggle = (): void => {
+    opened.set(expanded() ? undefined : props.value.id);
+  };
   return (
     <If
       when={tool()}
@@ -49,12 +54,14 @@ export function ProcessStep(props: { value: RunBlock }) {
 }
 
 /** Private reasoning stays folded even when the reader opens the work log. */
-function Thought(props: { id: string; text: string }) {
+function Thought(props: { id: string; text: string }): JSX.Element {
   const c = colors();
-  const opened = signal<string | undefined>(undefined);
-  const open = () => opened() === props.id;
-  const setOpen = (next: boolean) => opened.set(next ? props.id : undefined);
-  const label = () => uiText("runThinking");
+  const opened = signal<string | undefined>();
+  const open = (): boolean => opened() === props.id;
+  const setOpen = (next: boolean): void => {
+    opened.set(next ? props.id : undefined);
+  };
+  const label = (): string => uiText("runThinking");
   return (
     <View>
       <Disclosure.Root open={open} onOpenChange={setOpen}>
@@ -92,7 +99,7 @@ function Thought(props: { id: string; text: string }) {
 export function ProcessWindow(props: {
   height: number;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   let scroll: ScrollRef | undefined;
   let pinned = true;
   let lastOffset = 0;
@@ -107,20 +114,23 @@ export function ProcessWindow(props: {
       onScroll={(event) => {
         const distance =
           event.contentSize.height - event.offset.y - event.size.height;
-        if (distance < 16) pinned = true;
-        else if (
+        if (distance < 16) {
+          pinned = true;
+        } else if (
           event.offset.y < lastOffset ||
           event.contentSize.height <= lastContentHeight
-        )
+        ) {
           pinned = false;
+        }
         lastOffset = event.offset.y;
         lastContentHeight = event.contentSize.height;
       }}
     >
       <View
         onLayout={(event) => {
-          if (pinned)
+          if (pinned) {
             scroll?.scrollTo({ y: event.bounds.size.height, animated: false });
+          }
         }}
       >
         {props.children}

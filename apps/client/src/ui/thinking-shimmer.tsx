@@ -1,5 +1,12 @@
-import type { TextStyle } from "nsh";
-import { createMotion, effect, reduceMotion, View } from "nsh";
+import {
+  type TextStyle,
+  createMotion,
+  effect,
+  reduceMotion,
+  View,
+  type JSX,
+} from "nsh";
+
 import type { TextVariant } from "./theme";
 import { Label } from "./text";
 
@@ -16,7 +23,7 @@ export function ThinkingShimmer(props: {
   variant?: TextVariant;
   lines?: number;
   style?: TextStyle;
-}) {
+}): JSX.Element {
   const pulse = createMotion();
   effect(() => {
     if (props.active === false || reduceMotion()) {

@@ -1,3 +1,5 @@
+import { Button, Screen, type Layout } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import {
   sanitizeGitRemote,
   type AgentView,
@@ -6,9 +8,9 @@ import {
   type ProjectView,
   type SshHostView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { Button, Screen, type Layout } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { AddProjectMenu } from "../../src/pages/projects/add/add-project-menu";
 import { ProjectDetail } from "../../src/pages/projects/project-detail";
@@ -206,8 +208,9 @@ const agents: AgentView[] = [
 
 function Fixture() {
   const calls = signal<string[]>([]);
-  const log = (name: string, args: unknown) =>
+  const log = (name: string, args: unknown) => {
     calls.update((prev) => [...prev, `${name} ${JSON.stringify(args)}`]);
+  };
 
   let currentProjects: ProjectView[] = [];
   const openProjectId = signal("");
@@ -286,7 +289,7 @@ function Fixture() {
         name?: string;
         repos: { remoteUrl: string; defaultBranch?: string | null }[];
       };
-      const first = sanitizeGitRemote(input.repos[0]!.remoteUrl);
+      const first = sanitizeGitRemote(expectPresent(input.repos[0]).remoteUrl);
       if (!first.ok) {
         throw new WireError("server", first.reason, { code: first.code });
       }
@@ -296,7 +299,7 @@ function Fixture() {
         machineId: null,
         path: "",
         display: first.canonicalKey,
-        name: input.name || first.repoName,
+        name: (input.name ?? "") || first.repoName,
         kind: "project",
         ownerAgentId: null,
         archived: false,
@@ -312,7 +315,7 @@ function Fixture() {
             name: first.repoName,
             remoteUrl: first.remoteUrl,
             canonicalKey: first.canonicalKey,
-            defaultBranch: input.repos[0]!.defaultBranch ?? null,
+            defaultBranch: expectPresent(input.repos[0]).defaultBranch ?? null,
             createdAt: now,
             updatedAt: now,
           },
@@ -352,8 +355,12 @@ function Fixture() {
             : p,
         ),
       );
-      const updated = currentProjects.find((p) => p.id === input.projectId)!;
-      const repo = updated.repos!.find((r) => r.id === input.repoId)!;
+      const updated = expectPresent(
+        currentProjects.find((p) => p.id === input.projectId),
+      );
+      const repo = expectPresent(
+        expectPresent(updated.repos).find((r) => r.id === input.repoId),
+      );
       return { project: updated, repo } as never;
     }
     if (target === "projects" && action === "listRemoteBranches") {
@@ -435,7 +442,7 @@ function Fixture() {
           id: `dir-${machineId}`,
           machineId,
           path: input.path,
-          display: input.path.replace(/^\/home\/[^/]+/, "~"),
+          display: input.path.replace(/^\/home\/[^/]+/u, "~"),
           name: "yuki",
           git: true,
           position: 0,
@@ -457,7 +464,9 @@ function Fixture() {
             : p,
         ),
       );
-      const updated = currentProjects.find((p) => p.id === input.projectId)!;
+      const updated = expectPresent(
+        currentProjects.find((p) => p.id === input.projectId),
+      );
       return { project: updated, checkout } as never;
     }
     if (target === "places" && action === "capabilities") {
@@ -495,12 +504,16 @@ function Fixture() {
               iconOnly={false}
               tone="primary"
               trigger={{}}
-              onAdded={(id) => openProjectId.set(id)}
+              onAdded={(id) => {
+                openProjectId.set(id);
+              }}
             />
             <If when={opened()}>
               <Button
                 label="Open new task"
-                onPress={() => newTaskOpen.set(true)}
+                onPress={() => {
+                  newTaskOpen.set(true);
+                }}
               />
             </If>
           </View>
@@ -511,12 +524,16 @@ function Fixture() {
                   layout={layout()}
                   project={project()}
                   taskId=""
-                  onBack={() => openProjectId.set("")}
+                  onBack={() => {
+                    openProjectId.set("");
+                  }}
                   onOpenTask={() => {}}
                   onRelatedTask={() => {}}
                   onCloseTask={() => {}}
                   onLeaveTasks={() => {}}
-                  onCreateTask={() => newTaskOpen.set(true)}
+                  onCreateTask={() => {
+                    newTaskOpen.set(true);
+                  }}
                   onOpenConversation={() => {}}
                   onNewTopic={() => {}}
                 />
@@ -529,7 +546,9 @@ function Fixture() {
                 phone={layout() === "phone"}
                 projectId={project().id}
                 onOpen={() => {}}
-                onClose={() => newTaskOpen.set(false)}
+                onClose={() => {
+                  newTaskOpen.set(false);
+                }}
               />
             )}
           </If>

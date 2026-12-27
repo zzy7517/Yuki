@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { createHost, Host } from "../../src/services/host";
 
@@ -128,7 +129,7 @@ function Fixture() {
     { id: "bob", name: "Bob" },
     { id: "cy", name: "Cy" },
   ];
-  const state = (bobName: string) =>
+  const state = (bobName: string) => {
     host.state.update((s) => ({
       ...s,
       status: "open",
@@ -164,12 +165,18 @@ function Fixture() {
         },
       },
     }));
+  };
   state("Bob");
   const noop = () => {};
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <Button label="Rename Bob" onPress={() => state("Bea")} />
+        <Button
+          label="Rename Bob"
+          onPress={() => {
+            state("Bea");
+          }}
+        />
         <ConversationTimeline
           title="Group"
           accessible

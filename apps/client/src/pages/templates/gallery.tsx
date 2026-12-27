@@ -1,35 +1,39 @@
 import type { AgentResults, AgentView } from "@yuki/client-contracts";
-import type { ScrollRef } from "nsh";
-import type { AgentTemplate } from "./template";
-import { computed, signal, View } from "nsh";
+import { type ScrollRef, computed, signal, View, type JSX } from "nsh";
 import {
-  Button,
-  colors,
-  Field,
-  grow,
-  Label,
-  Markdown,
-  Modal,
-  row,
-  SmoothScroll,
-  textFaces,
-  textStyle,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { BackButton } from "../../ui/button";
-import { avatar, control, icon, space } from "../../components/tokens";
-import { localizedText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { ModelSelect } from "../../components/host-model-picker";
-import { useModels } from "../../services/models";
-import { SearchField } from "../../ui";
-import { templates, templateSource } from "./catalog";
-import {
+  type AgentTemplate,
   fillTemplate,
   findTemplates,
   placeholdersOf,
   templateCategories,
 } from "./template";
+
+import { Markdown } from "../../components";
+import { AgentFace } from "../../components/agent-face";
+
+import { localizedText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { ModelSelect } from "../../components/host-model-picker";
+import { useModels } from "../../services/models";
+import {
+  SearchField,
+  Button,
+  colors,
+  Field,
+  grow,
+  Label,
+  Modal,
+  row,
+  SmoothScroll,
+  textFaces,
+  textStyle,
+  BackButton,
+  avatar,
+  control,
+  icon,
+  space,
+} from "../../ui";
+import { templates, templateSource } from "./catalog";
 
 /** A row of the template list, fixed so the list can scroll to one by its index. */
 const rowHeight = 52;
@@ -50,7 +54,7 @@ interface TemplateGalleryProps {
   onCreated: (agent: AgentView) => void;
 }
 
-const categoryName = (category: string) =>
+const categoryName = (category: string): string =>
   localizedText(category, templateCategories[category] ?? category);
 
 /**
@@ -59,13 +63,13 @@ const categoryName = (category: string) =>
  * gives, which the reader reads before anything is made; Import makes the agent with those
  * instructions, its name in place of `{NAME}` and the other placeholders as filled in.
  */
-export function TemplateGallery(props: TemplateGalleryProps) {
+export function TemplateGallery(props: TemplateGalleryProps): JSX.Element {
   const c = colors();
   const host = useHost();
   const type = textFaces();
   const models = useModels();
   const query = signal("");
-  const category = signal<string | undefined>(undefined);
+  const category = signal<string | undefined>();
   const known = templates.some((template) => template.id === props.initialId);
   const chosenId = signal<string | undefined>(
     known ? props.initialId : undefined,
@@ -85,17 +89,19 @@ export function TemplateGallery(props: TemplateGalleryProps) {
       (props.phone ? undefined : list[0])
     );
   });
-  const chosenModel = () => model() || models()[0]?.id || "";
+  const chosenModel = (): string => model() || models()[0]?.id || "";
 
-  function choose(template: AgentTemplate) {
+  function choose(template: AgentTemplate): void {
     chosenId.set(template.id);
     name.set("");
     values.set({});
     error.set("");
   }
-  async function create(template: AgentTemplate) {
+  async function create(template: AgentTemplate): Promise<void> {
     const agentName = name().trim() || template.name;
-    if (busy() || !chosenModel()) return;
+    if (busy() || !chosenModel()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     try {
@@ -134,7 +140,7 @@ export function TemplateGallery(props: TemplateGalleryProps) {
     borderColor: c().border,
   });
 
-  function toolbar() {
+  function toolbar(): JSX.Element {
     return (
       <View
         style={{
@@ -148,7 +154,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
           label={localizedText("Search templates", "搜索模版")}
           placeholder={localizedText("Search templates", "搜索模版")}
           value={query()}
-          onChange={(value) => query.set(value)}
+          onChange={(value) => {
+            query.set(value);
+          }}
           inputStyle={fieldStyle()}
         />
         <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
@@ -156,9 +164,11 @@ export function TemplateGallery(props: TemplateGalleryProps) {
             label={localizedText("All", "全部")}
             tone="ghost"
             size={control.sm}
-            selected={!category()}
+            selected={(category() ?? "") === ""}
             style={{ paddingHorizontal: space[8] }}
-            onPress={() => category.set(undefined)}
+            onPress={() => {
+              category.set(undefined);
+            }}
           />
           <Each of={Object.keys(templateCategories)} key={(item) => item}>
             {(item) => (
@@ -168,9 +178,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
                 size={control.sm}
                 selected={category() === item()}
                 style={{ paddingHorizontal: space[8] }}
-                onPress={() =>
-                  category.set(category() === item() ? undefined : item())
-                }
+                onPress={() => {
+                  category.set(category() === item() ? undefined : item());
+                }}
               />
             )}
           </Each>
@@ -181,15 +191,16 @@ export function TemplateGallery(props: TemplateGalleryProps) {
 
   let listScroll: ScrollRef | undefined;
   /** The template a link opened on, brought into the list's view (rows are `rowHeight` tall). */
-  function revealInitial() {
+  function revealInitial(): void {
     const index = shown().findIndex(
       (template) => template.id === props.initialId,
     );
-    if (index > 2)
+    if (index > 2) {
       listScroll?.scrollTo({ y: (index - 2) * rowHeight, animated: false });
+    }
   }
 
-  function list() {
+  function list(): JSX.Element {
     return (
       <SmoothScroll
         ref={(node) => {
@@ -216,7 +227,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
                 accessibilityState={{
                   selected: chosen()?.id === template().id,
                 }}
-                onPress={() => choose(template())}
+                onPress={() => {
+                  choose(template());
+                }}
                 hoverStyle={{ backgroundColor: c().surface }}
                 style={{
                   ...row,
@@ -245,7 +258,7 @@ export function TemplateGallery(props: TemplateGalleryProps) {
     );
   }
 
-  function points(title: string, items: string[]) {
+  function points(title: string, items: string[]): JSX.Element {
     return (
       <If when={items.length}>
         <View style={{ gap: space[4] }}>
@@ -258,8 +271,8 @@ export function TemplateGallery(props: TemplateGalleryProps) {
     );
   }
 
-  function detail(template: AgentTemplate) {
-    const agentName = () => name().trim() || template.name;
+  function detail(template: AgentTemplate): JSX.Element {
+    const agentName = (): string => name().trim() || template.name;
     return (
       <SmoothScroll
         style={grow}
@@ -272,7 +285,7 @@ export function TemplateGallery(props: TemplateGalleryProps) {
               {template.name}
             </Label>
             <Label variant="small" tone="muted">
-              {template.note
+              {template.note !== undefined && template.note !== ""
                 ? `${categoryName(template.category)} · ${template.note}`
                 : categoryName(template.category)}
             </Label>
@@ -319,7 +332,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
             label={localizedText("Name", "名字")}
             placeholder={template.name}
             value={name()}
-            onChange={(value) => name.set(value)}
+            onChange={(value) => {
+              name.set(value);
+            }}
             style={fieldStyle()}
           />
           <If when={placeholdersOf(template.instructions).length}>
@@ -335,9 +350,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
                   label={key()}
                   placeholder={`{${key()}}`}
                   value={values()[key()] ?? ""}
-                  onChange={(value) =>
-                    values.set({ ...values(), [key()]: value })
-                  }
+                  onChange={(value) => {
+                    values.set({ ...values(), [key()]: value });
+                  }}
                   style={fieldStyle()}
                 />
               )}
@@ -392,7 +407,7 @@ export function TemplateGallery(props: TemplateGalleryProps) {
   }
 
   /** The chosen template's detail, made again for another one (and scrolled back to its top). */
-  function chosenDetail() {
+  function chosenDetail(): JSX.Element {
     return (
       <Each of={chosen() ? [chosen()!] : []} key={(template) => template.id}>
         {(template) => detail(template())}
@@ -447,9 +462,9 @@ export function TemplateGallery(props: TemplateGalleryProps) {
               size={control.touch}
               iconSize={icon.md}
               disabled={busy()}
-              onPress={() =>
-                chosen() ? chosenId.set(undefined) : props.onClose()
-              }
+              onPress={() => {
+                chosen() ? chosenId.set(undefined) : props.onClose();
+              }}
             />
             <Label weight={600} lines={1} style={{ flex: 1 }}>
               {chosen()?.name ?? localizedText("Agent templates", "智能体模版")}

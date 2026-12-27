@@ -1,5 +1,5 @@
-import type { JSX } from "nsh";
-import { View } from "nsh";
+import { type JSX, View } from "nsh";
+
 import { touchScreen } from "./pointer";
 import { StatusDot } from "./status-dot";
 import { colors, focusRing, row } from "./theme";
@@ -19,9 +19,9 @@ export function TimelineItem(props: {
   onOpen: () => void;
   openLabel?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
-  const meta = () =>
+  const meta = (): string =>
     [
       props.status === props.title ? undefined : props.status,
       props.time,
@@ -59,7 +59,9 @@ export function TimelineItem(props: {
           role="button"
           accessibilityLabel={props.openLabel ?? props.title}
           accessibilityDescription={[
-            props.openLabel ? props.title : undefined,
+            props.openLabel !== undefined && props.openLabel !== ""
+              ? props.title
+              : undefined,
             meta(),
             props.detail,
           ]

@@ -1,3 +1,5 @@
+import { grow, Label, Screen, space } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   BoardTaskView,
@@ -7,8 +9,7 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import { mount, Storage, View } from "nsh";
-import { grow, Label, Screen } from "../../src/components";
-import { space } from "../../src/components/tokens";
+
 import { ChatList } from "../../src/navigation/chat-list";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host, relativeTime } from "../../src/services/host";
@@ -227,23 +228,23 @@ function Fixture(props: { mode: string; showRefs: boolean }) {
     ...extra,
   });
   const inboxItems: InboxItemView[] = [
-    item("q1", times[0], inbox[0]!.prompt, "question", {
+    item("q1", times[0], expectPresent(inbox[0]).prompt, "question", {
       messageId: "q1",
       conversationId: "c1",
       actorAgentId: "ada",
     }),
-    item("q2", times[1], inbox[1]!.prompt, "question", {
+    item("q2", times[1], expectPresent(inbox[1]).prompt, "question", {
       messageId: "q2",
       conversationId: "c2",
       actorAgentId: "bo",
     }),
-    item("t1", times[2], tasks[0]!.title, "review", {
+    item("t1", times[2], expectPresent(tasks[0]).title, "review", {
       taskId: "t1",
       number: 481,
       status: "in_review",
       conversationId: "c3",
     }),
-    item("t2", times[3], tasks[1]!.title, "review", {
+    item("t2", times[3], expectPresent(tasks[1]).title, "review", {
       taskId: "t2",
       number: 482,
       status: "in_review",

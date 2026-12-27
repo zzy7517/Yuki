@@ -1,6 +1,6 @@
 import { mount, View } from "nsh";
-import { colors } from "../../src/components";
-import { Badge, dotSize, StatusDot } from "../../src/ui";
+
+import { Badge, dotSize, StatusDot, colors } from "../../src/ui";
 
 function App() {
   const c = colors();

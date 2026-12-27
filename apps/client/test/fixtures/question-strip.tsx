@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   ConversationSummary,
   HistoryResult,
@@ -68,7 +69,7 @@ const question = (
   createdAt: number,
 ): InteractionView => ({
   id,
-  sessionId: replyId ? "s-ada" : "s-task",
+  sessionId: replyId !== null && replyId !== "" ? "s-ada" : "s-task",
   questionId: id,
   agentId: "Ada",
   conversationId: "group",
@@ -105,7 +106,7 @@ function Fixture() {
                 question("q-early", "m4", "Bring the IME fix along?", 1),
                 question("q-six", "m6", "Tag it as a prerelease?", 2),
               ];
-  const seed = (asked: InteractionView[]) =>
+  const seed = (asked: InteractionView[]) => {
     host.state.update((s) => ({
       ...s,
       status: "open",
@@ -187,10 +188,11 @@ function Fixture() {
           : {}),
       },
     }));
+  };
   seed(questions);
   host.address.set({ origin: "http://example.invalid" });
   if (scenario === "position") {
-    const cache = createChatCache(host.address()!);
+    const cache = createChatCache(expectPresent(host.address()));
     host.chatCache = () => cache;
     cache.identify("fixture");
     cache.rememberPosition("group", { id: "m4", offset: 0 });
@@ -215,13 +217,17 @@ function Fixture() {
         afterSeq?: number;
       };
       request.set(
-        aroundMessageId
-          ? "Around " + aroundMessageId
-          : afterSeq
+        aroundMessageId !== undefined && aroundMessageId !== ""
+          ? `Around ${aroundMessageId}`
+          : afterSeq !== undefined && Boolean(afterSeq)
             ? "After " + afterSeq
             : "Before " + beforeSeq,
       );
-      if (scenario === "older" && beforeSeq) {
+      if (
+        scenario === "older" &&
+        beforeSeq !== undefined &&
+        Boolean(beforeSeq)
+      ) {
         // Two new rows push 11 and 12 out of the live window while the page is in flight.
         messages = [...messages.slice(2), message(41), message(42)];
         seed(questions);

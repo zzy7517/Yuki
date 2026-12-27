@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/beta-settings.tsx";
@@ -166,8 +167,8 @@ test("phone layout renders Chinese Beta labels and switches hosts from the host 
   await app.waitFor("text:Rust 构建加速（huacnlee/cargo）");
   await app.waitFor("id:layerfs-m-local >> label:安装并启用");
 
-  expect(app.layout("role:tab[MacBook]")!.y).toBeLessThan(
-    app.layout("id:layerfs-m-local")!.y,
+  expect(expectPresent(app.layout("role:tab[MacBook]")).y).toBeLessThan(
+    expectPresent(app.layout("id:layerfs-m-local")).y,
   );
   expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
   // Host tab switches directly to dev without leaving Beta.
@@ -233,28 +234,24 @@ test("a view filter never chooses a Beta target, and editing never changes the f
 });
 
 for (const withSsh of [true, false]) {
-  test(
-    "single non-pending machine skips both tab bars with SSH add " + withSsh,
-    async () => {
-      const app = await open(fixture, {
-        width: 1200,
-        height: 1040,
-        locale: "en-US",
-        urlScheme:
-          "yuki://fixture/single-full-dynamic" + (withSsh ? "-with-ssh" : ""),
-      });
-      await app.waitFor("id:layerfs-m-local");
-      expect(app.shows("label:Edit host")).toBe(false);
-      await app.press("label:Workspaces");
-      await app.waitFor("label:Scan connected hosts");
-      expect(app.shows("label:View hosts")).toBe(false);
-      await app.press("label:Beta");
-      await app.press("label:Toggle machines");
-      expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
-      expect(app.shows("id:layerfs-m-local")).toBe(true);
-      app.dispose();
-    },
-  );
+  test(`single non-pending machine skips both tab bars with SSH add ${withSsh}`, async () => {
+    const app = await open(fixture, {
+      width: 1200,
+      height: 1040,
+      locale: "en-US",
+      urlScheme: `yuki://fixture/single-full-dynamic${withSsh ? "-with-ssh" : ""}`,
+    });
+    await app.waitFor("id:layerfs-m-local");
+    expect(app.shows("label:Edit host")).toBe(false);
+    await app.press("label:Workspaces");
+    await app.waitFor("label:Scan connected hosts");
+    expect(app.shows("label:View hosts")).toBe(false);
+    await app.press("label:Beta");
+    await app.press("label:Toggle machines");
+    expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+    expect(app.shows("id:layerfs-m-local")).toBe(true);
+    app.dispose();
+  });
 }
 
 test("removed filter waits for explicit recovery and a service switch clears both selections", async () => {
@@ -342,7 +339,7 @@ test("old hosts without machine libraries keep the host library even after choos
   });
   await app.press("id:beta-host-chooser >> label:dev");
   for (const section of ["Skills", "MCP servers"]) {
-    await app.press("label:" + section);
+    await app.press(`label:${section}`);
     expect(app.shows("label:Edit host")).toBe(false);
     expect(app.shows("text:Choose a host")).toBe(false);
   }

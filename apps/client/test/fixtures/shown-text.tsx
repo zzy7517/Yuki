@@ -1,6 +1,7 @@
+import { Label } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
-import { Label } from "../../src/components";
+
 import { chatText } from "../../src/components/editor";
 import { AttachmentFiles } from "../../src/services/attachment-files";
 import { Appearance } from "../../src/pages/settings/appearance";
@@ -50,7 +51,7 @@ const sent: MessageView = {
         id: "f1",
         name: "spec.pdf",
         contentType: "application/pdf",
-        size: 86016,
+        size: 86_016,
       },
     ],
   },
@@ -83,7 +84,9 @@ function Fixture() {
   const saved = signal("");
   // Saving is the app's (a download, the share sheet): here it says what it was asked for.
   const files = {
-    save: async (file: { id: string }) => saved.set(file.id),
+    save: async (file: { id: string }) => {
+      saved.set(file.id);
+    },
     busy: () => undefined,
     writer: () => null,
   } as never;
@@ -104,7 +107,9 @@ function Fixture() {
       onWidgetDraft={() => {}}
       onTask={() => {}}
       onReadDraft={() => {}}
-      onMember={(id) => opened.set(id)}
+      onMember={(id) => {
+        opened.set(id);
+      }}
       registerAction={() => () => {}}
     />
   );
@@ -134,11 +139,11 @@ function Fixture() {
               <View
                 role="button"
                 accessibilityLabel="More"
-                onPress={() =>
+                onPress={() => {
                   streamed.set(
                     `${streamed()}\n\n- step one\n- step two\n\n\`\`\`ts\nconst a`,
-                  )
-                }
+                  );
+                }}
               >
                 <Label>More</Label>
               </View>

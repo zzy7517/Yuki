@@ -3,7 +3,13 @@ import { ProjectWorkSummary } from "./project-work";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
+
+import { canHover, touchScreen } from "../ui/pointer";
+
+import { uiText } from "../i18n";
 import {
+  hint,
+  UnreadPill,
   ActionItem,
   ActionMenu,
   Button,
@@ -12,22 +18,17 @@ import {
   Icon,
   Label,
   row,
-} from "../components";
-import { canHover, touchScreen } from "../ui/pointer";
-import { hoverFade } from "../components/motion";
-import { StatusDot } from "../components/status-dot";
-import {
+  hoverFade,
+  StatusDot,
   control,
   icon,
   opacity,
   radius,
   space,
   weight,
-} from "../components/tokens";
-import { uiText } from "../i18n";
-import { hint, UnreadPill } from "../ui";
+} from "../ui";
 import { foldProjects } from "./group-sort-preference";
-import { signal, View } from "nsh";
+import { signal, View, type JSX } from "nsh";
 
 /**
  * Making a chat. No project: a free chat with the default agent. With one: a topic of that
@@ -36,7 +37,7 @@ import { signal, View } from "nsh";
 export type CreateChat = (projectId?: string, onCancel?: () => void) => void;
 export type ListDrag = ReturnType<typeof groupRowsDrag>;
 
-export function RunningChats(props: { count?: number }) {
+export function RunningChats(props: { count?: number }): JSX.Element {
   const c = colors();
   return (
     <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
@@ -56,7 +57,7 @@ function FoldArrow(props: {
   open: boolean;
   name: string;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -72,8 +73,8 @@ function FoldArrow(props: {
       hoverStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c())}
       style={{
-        width: props.phone ? control.touch : control.sm,
-        height: props.phone ? control.touch : control.sm,
+        width: props.phone === true ? control.touch : control.sm,
+        height: props.phone === true ? control.touch : control.sm,
         borderRadius: radius.sm,
         alignItems: "center",
         justifyContent: "center",
@@ -104,23 +105,27 @@ export function ProjectHeading(props: {
   drag: ListDrag;
   onCreate: CreateChat;
   onManageProject?: (projectId: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const id = () => props.folder.id;
-  const draggable = () => canHover;
+  const id = (): string => props.folder.id;
+  const draggable = (): boolean => canHover;
   const held = props.drag.gesture(id());
-  const topicLabel = () =>
+  const topicLabel = (): string =>
     uiText("newTopicIn", {
       project: props.folder.name,
     });
-  const fold = () => foldProjects([id()], props.open, props.direct);
-  const location = () =>
-    props.direct
+  const fold = (): void => {
+    foldProjects([id()], props.open, props.direct);
+  };
+  const location = (): string | undefined =>
+    props.direct === true
       ? projectChatLocation(props.folder.project)
       : props.folder.project?.display;
-  const face = () => (
+  const face = (): JSX.Element => (
     <View
-      ref={(node) => props.drag.register(id(), node)}
+      ref={(node) => {
+        props.drag.register(id(), node);
+      }}
       accessibilityLabel={props.folder.name}
       tooltip={hint(location(), c)}
       onPressDown={held.onPressDown}
@@ -171,9 +176,9 @@ export function ProjectHeading(props: {
   );
   const hovered = signal(false);
   const focused = signal(false);
-  const showCreate = () =>
+  const showCreate = (): boolean =>
     !canHover || touchScreen || props.selected || hovered() || focused();
-  const topic = () => (
+  const topic = (): JSX.Element => (
     <Button
       label={topicLabel()}
       tooltip={topicLabel()}
@@ -184,25 +189,36 @@ export function ProjectHeading(props: {
       style={{ opacity: showCreate() ? 1 : 0 }}
       iconTestID={`sidebar-new-topic-${id()}`}
       tone="ghost"
-      onPress={() => props.onCreate(id())}
+      onPress={() => {
+        props.onCreate(id());
+      }}
     />
   );
   return (
     <View
       testID={`project-heading-${id()}`}
-      onMouseEnter={() => hovered.set(true)}
-      onMouseLeave={() => hovered.set(false)}
-      onFocusIn={() => focused.set(true)}
-      onFocusOut={() => focused.set(false)}
+      onMouseEnter={() => {
+        hovered.set(true);
+      }}
+      onMouseLeave={() => {
+        hovered.set(false);
+      }}
+      onFocusIn={() => {
+        focused.set(true);
+      }}
+      onFocusOut={() => {
+        focused.set(false);
+      }}
       style={{
         ...row,
-        height: props.phone
-          ? control.touch
-          : props.work
-            ? space[48]
-            : space[32],
+        height:
+          props.phone === true
+            ? control.touch
+            : props.work
+              ? space[48]
+              : space[32],
         flexShrink: 0,
-        ...(props.phone
+        ...(props.phone === true
           ? {
               paddingLeft: space[12],
               paddingRight: space[16] - (control.sm - icon.sm) / 2,
@@ -237,7 +253,7 @@ export function ProjectHeading(props: {
         />
       </If>
       {face()}
-      <If when={props.direct || props.open}>{topic()}</If>
+      <If when={(props.direct ?? false) || props.open}>{topic()}</If>
       <If when={props.onManageProject}>
         <ActionMenu
           label={uiText("projectActions")}
@@ -245,16 +261,18 @@ export function ProjectHeading(props: {
           icon="more"
           iconSize={icon.sm}
           triggerStyle={{
-            minWidth: props.phone ? control.touch : control.sm,
-            width: props.phone ? control.touch : control.sm,
-            height: props.phone ? control.touch : control.sm,
+            minWidth: props.phone === true ? control.touch : control.sm,
+            width: props.phone === true ? control.touch : control.sm,
+            height: props.phone === true ? control.touch : control.sm,
             paddingHorizontal: 0,
             opacity: showCreate() ? 1 : 0,
           }}
         >
           <ActionItem
             label={uiText("newTopicIn", { project: props.folder.name })}
-            onSelect={() => props.onCreate(id())}
+            onSelect={() => {
+              props.onCreate(id());
+            }}
           />
           <ActionItem
             label={uiText("manageProject")}

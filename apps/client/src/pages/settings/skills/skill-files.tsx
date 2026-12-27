@@ -1,19 +1,16 @@
 import type { SkillFileView } from "@yuki/client-contracts";
-import type { JSX, TextStyle } from "nsh";
-import { effect, signal, untracked, View, windowSize } from "nsh";
 import {
-  colors,
-  Fonts,
-  grow,
-  monoFontFamily,
-  row,
-  SmoothScroll,
-  textFaces,
-  textStyle,
-} from "../../../components";
+  type JSX,
+  type TextStyle,
+  effect,
+  signal,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
+
 import { canHover } from "../../../ui/pointer";
-import { hoverFade } from "../../../components/motion";
-import { control, icon, space, weight } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -24,6 +21,19 @@ import {
   Label,
   Modal,
   SettingCell,
+  colors,
+  Fonts,
+  grow,
+  monoFontFamily,
+  row,
+  SmoothScroll,
+  textFaces,
+  textStyle,
+  hoverFade,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../../ui";
 import { createPressable } from "../../../ui/behaviors";
 import { createLatestRequest } from "../library/controller";
@@ -48,18 +58,25 @@ export function SkillFiles(props: {
   onRead: (path: string) => void;
 }): JSX.Element {
   const host = useHost();
-  const files = signal<readonly SkillFileView[] | undefined>(undefined);
+  const files = signal<readonly SkillFileView[] | undefined>();
   const open = (path: string): void => {
-    if (path === "SKILL.md" && props.onEdit !== undefined) props.onEdit();
-    else props.onRead(path);
+    if (path === "SKILL.md" && props.onEdit !== undefined) {
+      props.onEdit();
+    } else {
+      props.onRead(path);
+    }
   };
   effect(() => {
     const id = props.skillId;
     untracked(
       () =>
         void host.call("skills", "files", { id }).then(
-          (result) => files.set(result.files),
-          () => files.set([]),
+          (result) => {
+            files.set(result.files);
+          },
+          () => {
+            files.set([]);
+          },
         ),
     );
   });
@@ -71,7 +88,9 @@ export function SkillFiles(props: {
             <FileRow
               file={one()}
               edited={props.onEdit !== undefined && one().path === "SKILL.md"}
-              onOpen={() => open(one().path)}
+              onOpen={() => {
+                open(one().path);
+              }}
             />
           )}
         </Each>
@@ -93,7 +112,7 @@ function FileRow(props: {
   /** It is the skill's own file, which is edited, not only read. */
   edited: boolean;
   onOpen: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const press = createPressable({ onPress: props.onOpen });
   return (
@@ -146,8 +165,8 @@ export function FileViewer(props: {
   const type = textFaces();
   const fonts = Fonts();
   const text = signal("");
-  const failure = signal<SkillFailure | undefined>(undefined);
-  const bodyHeight = () =>
+  const failure = signal<SkillFailure | undefined>();
+  const bodyHeight = (): number =>
     Math.min(viewerHeight, windowSize().height - space[64] * 3);
   const readRequest = createLatestRequest();
   effect(() => {
@@ -155,12 +174,16 @@ export function FileViewer(props: {
     const token = readRequest.next();
     void host.call("skills", "readFile", { id: skillId, path }).then(
       (result) => {
-        if (!readRequest.isLatest(token)) return;
+        if (!readRequest.isLatest(token)) {
+          return;
+        }
         failure.set(undefined);
         text.set(result.text);
       },
       (problem: unknown) => {
-        if (!readRequest.isLatest(token)) return;
+        if (!readRequest.isLatest(token)) {
+          return;
+        }
         failure.set(skillFailure(problem));
       },
     );

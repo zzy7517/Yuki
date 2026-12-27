@@ -3,8 +3,13 @@
  * collapsible filter toggled from the header. It needs no git: a plain folder's files are
  * listed as a repository's, and each opens on its words (`workspace-state.ts`'s `open`).
  */
-import { cleanup, computed, effect, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, View, type JSX } from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+
+import { uiText } from "../../i18n";
 import {
+  SearchField,
   Button,
   colors,
   focusRing,
@@ -12,19 +17,21 @@ import {
   Label,
   row,
   Screen,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { control, icon, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { SearchField } from "../../ui";
+  control,
+  icon,
+  space,
+  weight,
+  Segmented,
+  hint,
+} from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import {
   bindWorkspaceShortcut,
   shortcutHint,
 } from "../../ui/behaviors/workspace-shortcuts";
-import { Segmented } from "../../ui/tabs";
+
 import { createCodeSearch, SearchResults } from "./workspace-search";
-import { hint } from "../../ui/tooltip";
+
 import { failedWords, readingWords } from "./workspace-failure";
 import {
   type ListState,
@@ -62,18 +69,20 @@ function PathRow(props: {
   depth: number;
   onOpen: (path: string) => void;
   onPrefetch?: ((path: string) => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   const layout = Screen();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancelPrefetch = () => {
+  const cancelPrefetch = (): void => {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
   };
-  const schedulePrefetch = () => {
-    if (!props.onPrefetch) return;
+  const schedulePrefetch = (): void => {
+    if (!props.onPrefetch) {
+      return;
+    }
     cancelPrefetch();
     const targetPath = props.path;
     timer = setTimeout(() => {
@@ -116,7 +125,7 @@ export function FilesPane(props: {
   onOpenCenter?:
     | ((path: string, line?: number, column?: number) => void)
     | undefined;
-}) {
+}): JSX.Element {
   const state = props.state;
   const c = colors();
   const tree = computed(() => treeOf(state.shown().map((path) => ({ path }))));
@@ -146,13 +155,17 @@ export function FilesPane(props: {
       });
     }
   });
-  const searchVisible = () => searchOpen() || state.query().length > 0;
-  const heading = () => {
-    if (props.repoTitle) return props.repoTitle;
-    const raw = (props.repoPath ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const searchVisible = (): boolean => searchOpen() || state.query().length > 0;
+  const heading = (): string => {
+    if (props.repoTitle !== undefined && props.repoTitle !== "") {
+      return props.repoTitle;
+    }
+    const raw = (props.repoPath ?? "")
+      .replaceAll("\\", "/")
+      .replace(/\/+$/u, "");
     return raw ? baseName(raw) || raw : uiText("workspaceFilesTab");
   };
-  const closeSearch = () => {
+  const closeSearch = (): void => {
     search.clear();
     contents.set(false);
     state.query.set("");
@@ -173,7 +186,11 @@ export function FilesPane(props: {
         }}
       >
         <View
-          tooltip={props.repoPath ? hint(props.repoPath, c) : undefined}
+          tooltip={
+            props.repoPath !== undefined && props.repoPath !== ""
+              ? hint(props.repoPath, c)
+              : undefined
+          }
           style={{ flex: 1, minWidth: 0 }}
         >
           <Label variant="small" weight={weight.strong} lines={1}>
@@ -198,8 +215,11 @@ export function FilesPane(props: {
           expanded={searchVisible()}
           iconTestID="workspace-files-search"
           onPress={() => {
-            if (searchVisible()) closeSearch();
-            else searchOpen.set(true);
+            if (searchVisible()) {
+              closeSearch();
+            } else {
+              searchOpen.set(true);
+            }
           }}
         />
         <Button
@@ -355,7 +375,7 @@ function FilesSearchBar(props: {
   value: string;
   onChange: (value: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   createDismissable({ onDismiss: props.onClose });
   return (
     <View

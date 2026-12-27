@@ -64,7 +64,7 @@ function row(extra: Partial<InboxItemView>): InboxItemView {
 }
 
 test("the inbox count skips archived rows and rows still snoozed", () => {
-  const now = 1_000;
+  const now = 1000;
   expect(
     inboxOpenUnread(
       [
@@ -100,8 +100,12 @@ test("openInboxRow routes a task-execution draft to its owning task instead of o
     openInboxRow(
       taskDraft,
       [taskDraft, otherTask],
-      (id) => openedTasks.push(id),
-      (id) => openedChats.push(id),
+      (id) => {
+        openedTasks.push(id);
+      },
+      (id) => {
+        openedChats.push(id);
+      },
     ),
   ).toBe(true);
   expect(openedTasks).toEqual(["task-owner"]);
@@ -114,9 +118,9 @@ test("openInboxRow routes a task-execution draft to its owning task instead of o
 
   // Without an onTask handler, a task-execution draft must never fall back to onConversation.
   expect(
-    openInboxRow(taskDraft, [taskDraft], undefined, (id) =>
-      openedChats.push(id),
-    ),
+    openInboxRow(taskDraft, [taskDraft], undefined, (id) => {
+      openedChats.push(id);
+    }),
   ).toBe(false);
   expect(openedChats).toEqual([]);
 });
@@ -139,8 +143,12 @@ test("openInboxRow routes non-task draft, schedule, and report rows to their con
     openInboxRow(
       draft,
       [draft],
-      (id) => openedTasks.push(id),
-      (id) => openedChats.push(id),
+      (id) => {
+        openedTasks.push(id);
+      },
+      (id) => {
+        openedChats.push(id);
+      },
     ),
   ).toBe(true);
   expect(openedTasks).toEqual([]);

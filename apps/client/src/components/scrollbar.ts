@@ -1,8 +1,6 @@
+import { type light, motion, radius, scrollbar } from "../ui";
 import type { ScrollbarTheme } from "nsh/base";
 import type { ViewStyle } from "nsh";
-import type { light } from "./theme";
-import { motion } from "./motion";
-import { radius, scrollbar } from "./tokens";
 
 /**
  * The look of every scroll bar in the app, in a palette's colours (DESIGN §8). It is given to

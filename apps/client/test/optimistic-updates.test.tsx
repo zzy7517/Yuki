@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/optimistic-updates.tsx";
@@ -23,10 +24,10 @@ test("archive restore hides row optimistically with zero layout shift, brings it
   const app = await openMode("archive");
   await app.waitFor("text:Archived cleanup");
 
-  const oldChat0 = app.layout("text:Old chat")!;
+  const oldChat0 = expectPresent(app.layout("text:Old chat"));
   const checkArchiveStable = () => {
     expectNoInlineStatus(app);
-    expect(app.layout("text:Old chat")!.y).toBe(oldChat0.y);
+    expect(expectPresent(app.layout("text:Old chat")).y).toBe(oldChat0.y);
   };
 
   await app.press("label:Mode: succeed"); // fail mode
@@ -34,7 +35,7 @@ test("archive restore hides row optimistically with zero layout shift, brings it
   // Immediately hidden optimistically without shifting the section above/around.
   expect(app.texts()).not.toContain("Archived cleanup");
   checkArchiveStable();
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   checkArchiveStable();
 
   // Failure restores it and offers Retry via toast.
@@ -50,7 +51,7 @@ test("archive restore hides row optimistically with zero layout shift, brings it
   await app.press("id:toast >> label:Retry");
   expect(app.texts()).not.toContain("Archived cleanup");
   checkArchiveStable();
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   checkArchiveStable();
   await app.press("label:Resolve");
   expect(app.texts()).not.toContain("Archived cleanup");

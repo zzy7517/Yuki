@@ -3,10 +3,10 @@
  * and toggles visibility with `display` so switching tabs preserves scroll position, unsaved
  * file edits, terminal output buffer, and composer drafts.
  */
+import { grow } from "../../ui";
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { grow } from "../../components";
+import { type JSX, View } from "nsh";
+
 import { CenterArtifactTabView } from "./center-artifact-tab";
 import { CenterBrowserTabView } from "./center-browser-tab";
 import { CenterChangesTabView } from "./center-changes-tab";
@@ -31,11 +31,11 @@ export function CenterTabBody(props: {
   taskId?: string | undefined;
   workspaceTarget?: () => WorkspaceTarget | undefined;
   onArtifactDraftPrompt?: (text: string) => void;
-}) {
+}): JSX.Element {
   return (
     <Each of={props.controller.tabs()} key={(tab) => tab.id}>
       {(tab) => {
-        const active = () => props.controller.activeId() === tab().id;
+        const active = (): boolean => props.controller.activeId() === tab().id;
         return (
           <View
             style={{

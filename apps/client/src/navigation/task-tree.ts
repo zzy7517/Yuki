@@ -7,10 +7,10 @@ import {
 } from "@yuki/client-contracts";
 import { compareGroupNames } from "./group-sort";
 
-export const running = (task: BoardTaskView) =>
+export const running = (task: BoardTaskView): boolean =>
   (task.status === "in_progress" || task.status === "later") &&
   isExecutingRunStatus(task.runStatus);
-export const problem = (task: BoardTaskView) =>
+export const problem = (task: BoardTaskView): boolean =>
   task.status === "blocked" ||
   (task.status === "in_progress" && task.runStatus === "failed");
 
@@ -39,9 +39,13 @@ export function taskTree(
   for (const task of tasks) {
     if (
       task.archivedAt != null ||
-      (task.projectId && options.excluded.has(task.projectId))
-    )
+      (task.projectId !== undefined &&
+        task.projectId !== null &&
+        task.projectId !== "" &&
+        options.excluded.has(task.projectId))
+    ) {
       continue;
+    }
     nodes.set(task.id, {
       task,
       children: [],
@@ -60,40 +64,57 @@ export function taskTree(
     const parent = nodes.get(
       node.task.parentId ?? node.task.originTaskId ?? "",
     );
-    if (parent && parent !== node) node.parent = parent;
+    if (parent && parent !== node) {
+      node.parent = parent;
+    }
   }
 
   // A later manual reparent can close a cycle with a legacy source edge.
   // Prefer the explicit tree. Resolve every chain only once.
   const settled = new Set<TaskBranch>();
   for (const node of nodes.values()) {
-    if (settled.has(node)) continue;
+    if (settled.has(node)) {
+      continue;
+    }
     const path = new Set<TaskBranch>();
     let at: TaskBranch | undefined = node;
     while (at && !settled.has(at)) {
       if (path.has(at)) {
         let cut = at;
-        while (cut.task.parentId && cut.parent && cut.parent !== at)
+        while (
+          cut.task.parentId !== undefined &&
+          cut.task.parentId !== null &&
+          cut.task.parentId !== "" &&
+          cut.parent &&
+          cut.parent !== at
+        ) {
           cut = cut.parent;
+        }
         delete cut.parent;
         break;
       }
       path.add(at);
       at = at.parent;
     }
-    for (const item of path) settled.add(item);
+    for (const item of path) {
+      settled.add(item);
+    }
   }
 
   // Walk bottom-up so a finished parent remains as context for any active
   // descendant.
   const roots: TaskBranch[] = [];
   for (const node of nodes.values()) {
-    if (node.parent) node.parent.children.push(node);
-    else roots.push(node);
+    if (node.parent) {
+      node.parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
   }
   const order = [...roots];
-  for (const node of order)
+  for (const node of order) {
     for (const child of node.children) order.push(child);
+  }
   const branches: TaskBranch[] = [];
   for (const node of order.reverse()) {
     const { task, parent } = node;
@@ -101,15 +122,19 @@ export function taskTree(
     node.children = node.children
       .filter((child) => child.visible)
       .sort((a, b) => a.task.number - b.task.number);
-    if (node.children.length) branches.push(node);
+    if (node.children.length) {
+      branches.push(node);
+    }
     node.visible =
       node.children.length > 0 ||
       (ended
         ? options.history
         : task.id === options.selected ||
           task.status !== "backlog" ||
-          !!task.parentId ||
-          !!task.originTaskId ||
+          (task.parentId !== undefined &&
+            task.parentId !== null &&
+            task.parentId !== "") ||
+          (task.originTaskId !== undefined && task.originTaskId !== "") ||
           options.backlog);
     if (parent && node.visible) {
       parent.activity = Math.max(parent.activity, node.activity);
@@ -135,25 +160,32 @@ export function taskTree(
 export function expandedTasks(
   roots: TaskBranch[],
   folded: ReadonlySet<string>,
-) {
+): BoardTaskView[] {
   const stack = [...roots].reverse();
   const items: BoardTaskView[] = [];
   while (stack.length) {
     const node = stack.pop();
-    if (!node) break;
+    if (!node) {
+      break;
+    }
     items.push(node.task);
-    if (!folded.has(node.task.id))
+    if (!folded.has(node.task.id)) {
       for (let i = node.children.length - 1; i >= 0; i--) {
         const child = node.children[i];
         if (child) stack.push(child);
       }
+    }
   }
   return items;
 }
 
-export function projectLabels(projects: readonly ProjectView[]) {
+export function projectLabels(
+  projects: readonly ProjectView[],
+): Map<string, string> {
   const counts = new Map<string, number>();
-  for (const p of projects) counts.set(p.name, (counts.get(p.name) ?? 0) + 1);
+  for (const p of projects) {
+    counts.set(p.name, (counts.get(p.name) ?? 0) + 1);
+  }
   return new Map(
     projects.map((p) => [
       p.id,

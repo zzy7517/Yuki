@@ -3,30 +3,15 @@ import type {
   SshHostResults,
   SshHostView,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { Layout } from "../../../components";
-import { signal, View } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  Button,
-  colors,
-  Field,
-  focusRing,
-  Icon,
-  Label,
-  row,
-  Selectable,
-} from "../../../components";
+import { type JSX, signal, View } from "nsh";
+
 import { EmptyState } from "../../../components/empty-state";
 import { MenuRule } from "../../../ui/menu-frame";
 import { canHover } from "../../../ui/pointer";
 import { shownWhile } from "../../../ui/pending";
-import { StatusDot } from "../../../components/status-dot";
+
 import { showToast } from "../../../components/toast";
-import { control, icon, space, weight } from "../../../components/tokens";
-import { createDataTable, DataTableToolbar } from "../../../ui/data-table";
-import { SearchField } from "../../../ui/search-field";
+
 import { uiText, useText } from "../../../i18n";
 import { compareByName } from "../../../services/agent-machine";
 import { useHost } from "../../../services/host";
@@ -40,7 +25,30 @@ import {
   useSshConnections,
   useSshSaid,
 } from "../../../services/ssh-hosts";
-import { ConfirmDialog, SettingCell, SettingGroup } from "../../../ui";
+import {
+  ConfirmDialog,
+  SettingCell,
+  SettingGroup,
+  type Layout,
+  ActionItem,
+  ActionMenu,
+  Button,
+  colors,
+  Field,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  Selectable,
+  StatusDot,
+  control,
+  icon,
+  space,
+  weight,
+  createDataTable,
+  DataTableToolbar,
+  SearchField,
+} from "../../../ui";
 import { emptyStyle } from "../section";
 import { MachineResourceSummary } from "../machines/machine-resources";
 import { ForgetKeyLine } from "./forget-key";
@@ -64,7 +72,7 @@ interface RowAction {
 
 /** What a row says beside the name: the address, and which key stands for the host. */
 function metaOf(item: SshHostView): JSX.Element {
-  const key = item.identityFile.split(/[\\/]/).at(-1) ?? item.identityFile;
+  const key = item.identityFile.split(/[\\/]/u).at(-1) ?? item.identityFile;
   return (
     <>
       <Label
@@ -89,7 +97,7 @@ function StatusWord(props: {
   word: string | undefined;
   tone: SshTone | undefined;
   running?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <If when={props.word}>
@@ -127,14 +135,14 @@ function SshHostRow(props: {
   item: SshHostView;
   keeps: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const testing = signal(false);
   const dialog = signal<"" | "edit" | "remove">("");
   const hovered = signal(false);
   const focused = signal(false);
-  const item = () => props.item;
+  const item = (): SshHostView => props.item;
   const status = () => sshStatus(item(), props.keeps);
   /** What the row says of the host: as it stood while a connection being brought up is still too young to be said of (DESIGN §12), then as it is. The button alone reads the host as it is, and is not to be pressed from the first moment. */
   const said = useSshSaid(item);
@@ -147,15 +155,15 @@ function SshHostRow(props: {
       ? (said.host().connection?.failure ?? undefined)
       : (said.host().lastTest?.failure ?? undefined);
   /** The menu's item, and the lane while a test is said to be under way. */
-  const testLabel = () =>
+  const testLabel = (): string =>
     uiText(testing() && testingShown() ? "sshTesting" : "sshTest");
   /** The lane says a connection is being tested in the place of the status. */
-  const lane = () =>
+  const lane = (): { word: string | undefined; tone: SshTone | undefined } =>
     testing() && testingShown()
       ? { word: testLabel(), tone: undefined }
       : { word: stood().word, tone: stood().tone };
   /** The button keeps its place (so the row does not move), and shows itself when the row is hovered or focused; one that takes the connection down, or says it is coming up, is always there. */
-  const shown = () =>
+  const shown = (): boolean =>
     status().verb === "disconnect" ||
     status().verb === "connecting" ||
     !canHover ||
@@ -163,24 +171,29 @@ function SshHostRow(props: {
     focused();
 
   /** Bring the connection up, or take it down; how it goes is read off the row afterwards. */
-  async function toggle() {
+  async function toggle(): Promise<void> {
     const verb = status().verb;
-    if (testing()) return;
-    if (verb === "disconnect" && host.can("sshHosts.disconnect"))
+    if (testing()) {
+      return;
+    }
+    if (verb === "disconnect" && host.can("sshHosts.disconnect")) {
       await host.action(() =>
         host.call("sshHosts", "disconnect", { hostId: item().id }),
       );
-    else if (
+    } else if (
       (verb === "connect" || verb === "reconnect" || verb === "retry") &&
       host.can("sshHosts.connect")
-    )
+    ) {
       await host.action(() =>
         host.call("sshHosts", "connect", { hostId: item().id }),
       );
+    }
   }
   /** Connect once; what came of it the row shows, and a toast says. */
-  async function test() {
-    if (testing()) return;
+  async function test(): Promise<void> {
+    if (testing()) {
+      return;
+    }
     testing.set(true);
     const result = await host.action(() =>
       host.call<SshHostResults["test"]>("sshHosts", "test", {
@@ -188,47 +201,62 @@ function SshHostRow(props: {
       }),
     );
     testing.set(false);
-    if (result === undefined) return;
+    if (result === undefined) {
+      return;
+    }
     const why = result.host.lastTest?.failure;
-    if (result.host.lastTest?.ok)
+    if (result.host.lastTest?.ok === true) {
       showToast({ title: uiText("sshTestOk"), tone: "green" });
-    else
+    } else {
       showToast({
         title: uiText("sshTestFailed"),
         ...(why ? { body: `${why.text} ${why.next}` } : {}),
         tone: "red",
       });
+    }
   }
   const actions = (): RowAction[] => {
     const out: RowAction[] = [];
-    if (host.can("sshHosts.test"))
+    if (host.can("sshHosts.test")) {
       out.push({
         label: testLabel(),
         // Said of a host that is up, or being brought up, by its connection already.
         disabled: testing() || status().ready || status().verb === "connecting",
         run: () => void test(),
       });
-    if (host.can("sshHosts.update"))
-      out.push({ label: uiText("sshEditDots"), run: () => dialog.set("edit") });
-    if (host.can("sshHosts.details"))
+    }
+    if (host.can("sshHosts.update")) {
+      out.push({
+        label: uiText("sshEditDots"),
+        run: () => {
+          dialog.set("edit");
+        },
+      });
+    }
+    if (host.can("sshHosts.details")) {
       out.push({
         label: uiText("sshDetails"),
         run: props.openDetails,
       });
-    if (host.can("sshHosts.remove"))
+    }
+    if (host.can("sshHosts.remove")) {
       out.push({
         label: uiText("sshRemoveDots"),
         apart: true,
-        run: () => dialog.set("remove"),
+        run: () => {
+          dialog.set("remove");
+        },
       });
+    }
     return out;
   };
-  const menuLabel = () => uiText("sshHostActions", { name: item().name });
-  const notes = () => sshConnectionNotes(said.host());
-  const canOpen = () => host.can("sshHosts.details");
+  const menuLabel = (): string =>
+    uiText("sshHostActions", { name: item().name });
+  const notes = (): string[] => sshConnectionNotes(said.host());
+  const canOpen = (): boolean => host.can("sshHosts.details");
 
   /** The status and the button, together at the end of the row's first line, so what is said under it has the whole width; on a phone, on a line of their own under it. */
-  const trailing = () => (
+  const trailing = (): JSX.Element => (
     <View style={{ ...row, gap: space[8], flexShrink: 0, marginLeft: "auto" }}>
       <StatusWord
         word={lane().word}
@@ -238,12 +266,12 @@ function SshHostRow(props: {
       {mainButton()}
     </View>
   );
-  const meta = () => (
+  const meta = (): JSX.Element => (
     <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
       {metaOf(item())}
     </View>
   );
-  const mainButton = () => (
+  const mainButton = (): JSX.Element => (
     <If when={status().verb !== "none"}>
       <View
         testID={`ssh-host-action-${item().id}`}
@@ -264,9 +292,9 @@ function SshHostRow(props: {
           tone="plain"
           size={control.sm}
           disabled={status().verb === "connecting"}
-          onPress={() =>
-            status().verb === "details" ? props.openDetails() : void toggle()
-          }
+          onPress={() => {
+            status().verb === "details" ? props.openDetails() : void toggle();
+          }}
         />
       </View>
     </If>
@@ -276,10 +304,18 @@ function SshHostRow(props: {
       <SettingCell style={{ position: "relative" }}>
         <View
           testID={`ssh-host-row-${item().id}`}
-          onFocusIn={() => focused.set(true)}
-          onFocusOut={() => focused.set(false)}
-          onMouseEnter={() => hovered.set(true)}
-          onMouseLeave={() => hovered.set(false)}
+          onFocusIn={() => {
+            focused.set(true);
+          }}
+          onFocusOut={() => {
+            focused.set(false);
+          }}
+          onMouseEnter={() => {
+            hovered.set(true);
+          }}
+          onMouseLeave={() => {
+            hovered.set(false);
+          }}
           style={{
             paddingLeft: space[16],
             paddingTop: space[12],
@@ -448,14 +484,18 @@ function SshHostRow(props: {
         <SshHostForm
           phone={props.phone}
           editing={item()}
-          onClose={() => dialog.set("")}
+          onClose={() => {
+            dialog.set("");
+          }}
         />
       </If>
       <If when={dialog() === "remove"}>
         <RemoveSshHost
           phone={props.phone}
           item={item()}
-          onClose={() => dialog.set("")}
+          onClose={() => {
+            dialog.set("");
+          }}
         />
       </If>
     </>
@@ -471,12 +511,14 @@ function RemoveSshHost(props: {
   item: SshHostView;
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   // A refusal is said where every action's is (`host.action`).
-  async function remove() {
-    if (busy()) return;
+  async function remove(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     const result = await host.action(() =>
       host.call<SshHostResults["remove"]>("sshHosts", "remove", {
@@ -484,7 +526,9 @@ function RemoveSshHost(props: {
       }),
     );
     busy.set(false);
-    if (result === undefined) return;
+    if (result === undefined) {
+      return;
+    }
     // What left the list with it, in the host's count (known only now): one, or more than one.
     showToast({
       title: uiText("sshHostForgotten", { name: props.item.name }),
@@ -527,7 +571,7 @@ function SshGroup(props: {
   onDetails: (id: string) => void;
   keeps: boolean;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <If when={props.hosts.length > 0}>
@@ -555,7 +599,9 @@ function SshGroup(props: {
       <Each of={props.hosts} key={(one) => one.id}>
         {(one) => (
           <SshHostRow
-            openDetails={() => props.onDetails(one().id)}
+            openDetails={() => {
+              props.onDetails(one().id);
+            }}
             item={one()}
             keeps={props.keeps}
             phone={props.phone}
@@ -571,16 +617,16 @@ export function SshHostsSection(props: {
   hosts: SshHostView[];
   onDetails: (id: string) => void;
   layout: Layout;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   const c = colors();
-  const hosts = () => props.hosts;
+  const hosts = (): SshHostView[] => props.hosts;
   const keeps = useSshConnections();
   const adding = signal(false);
   const syncing = signal(false);
   const filter = signal("");
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** What the filter leaves, by name or address. */
   const table = createDataTable({
     source: hosts,
@@ -590,19 +636,22 @@ export function SshHostsSection(props: {
   });
   const shown = table.rows;
   /** Every alias of the config not added yet, brought in at once; nothing to do is said too. */
-  async function sync() {
-    if (syncing() || !host.can("sshHosts.configHosts")) return;
+  async function sync(): Promise<void> {
+    if (syncing() || !host.can("sshHosts.configHosts")) {
+      return;
+    }
     syncing.set(true);
     const config = await host.action(() =>
       host.call<SshHostResults["configHosts"]>("sshHosts", "configHosts", {}),
     );
     const aliases = (config?.hosts ?? [])
-      .filter((one) => !one.alreadyAdded && !one.previouslyRemoved)
+      .filter((one) => !one.alreadyAdded && one.previouslyRemoved !== true)
       .map((one) => one.alias);
     if (config === undefined || aliases.length === 0) {
       syncing.set(false);
-      if (config !== undefined)
+      if (config !== undefined) {
         showToast({ title: uiText("sshAlreadyInSync"), tone: "blue" });
+      }
       return;
     }
     const result = await host.action(() =>
@@ -611,20 +660,21 @@ export function SshHostsSection(props: {
       }),
     );
     syncing.set(false);
-    if (result !== undefined)
+    if (result !== undefined) {
       showToast({
         title: uiText(result.added === 1 ? "sshSyncedOne" : "sshSynced", {
           count: result.added,
         }),
         tone: "green",
       });
+    }
   }
-  const tall = () => props.layout !== "desktop";
-  const actionSize = () => (tall() ? control.md : undefined);
-  const actionStyle = () =>
+  const tall = (): boolean => props.layout !== "desktop";
+  const actionSize = (): 28 | undefined => (tall() ? control.md : undefined);
+  const actionStyle = (): { paddingHorizontal: 12; gap: 4 } | undefined =>
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
   /** The page's two actions. A phone has not the width for them beside the title: they go under it. */
-  const actions = () => (
+  const actions = (): JSX.Element => (
     <>
       <If
         when={
@@ -647,12 +697,14 @@ export function SshHostsSection(props: {
           icon="plus"
           size={actionSize()}
           style={actionStyle()}
-          onPress={() => adding.set(true)}
+          onPress={() => {
+            adding.set(true);
+          }}
         />
       </If>
     </>
   );
-  const sshCountLabel = () =>
+  const sshCountLabel = (): string | undefined =>
     hosts().length > 0 && hosts().length < filterFrom
       ? uiText(hosts().length === 1 ? "sshHostsCountOne" : "sshHostsCount", {
           count: hosts().length,
@@ -735,7 +787,9 @@ export function SshHostsSection(props: {
               count={shown().length}
               total={hosts().length}
               query={filter()}
-              clear={() => filter.set("")}
+              clear={() => {
+                filter.set("");
+              }}
               order={table.order()}
               onSort={table.cycleOrder}
             />
@@ -788,7 +842,12 @@ export function SshHostsSection(props: {
         </If>
       </SettingGroup>
       <If when={adding()}>
-        <SshHostForm phone={phone()} onClose={() => adding.set(false)} />
+        <SshHostForm
+          phone={phone()}
+          onClose={() => {
+            adding.set(false);
+          }}
+        />
       </If>
     </>
   );

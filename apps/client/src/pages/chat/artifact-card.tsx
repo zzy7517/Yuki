@@ -10,19 +10,10 @@ import type {
   ArtifactSummary,
   MessageArtifactRef,
 } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { Button, colors, focusRing, Icon, Label, row } from "../../components";
+import { View, type JSX } from "nsh";
+
 import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { StatusDot } from "../../components/status-dot";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   artifactKindLabel,
@@ -32,14 +23,31 @@ import {
 import { canSaveFiles, createFileSaver } from "../../services/file-saver";
 import { useHost } from "../../services/host";
 import { fileSize } from "../../services/pictures";
-import { Badge, Card } from "../../ui";
+import {
+  Badge,
+  Card,
+  Button,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  hoverFade,
+  StatusDot,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
 
 export function ArtifactCard(props: {
   artifact: MessageArtifactRef;
   streaming?: boolean;
   deleted?: boolean;
   onOpen?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const saver = createFileSaver();
@@ -49,25 +57,29 @@ export function ArtifactCard(props: {
       .list<ArtifactSummary>("artifacts", "list")
       .find((entry) => entry.id === props.artifact.artifactId);
 
-  const latestVersion = () => liveSummary()?.currentVersion;
-  const hasNewer = () => {
+  const latestVersion = (): number | undefined => liveSummary()?.currentVersion;
+  const hasNewer = (): boolean => {
     const latest = latestVersion();
     return latest !== undefined && latest > props.artifact.version;
   };
-  const canCompare = () =>
-    !props.streaming &&
-    !props.deleted &&
+  const canCompare = (): boolean =>
+    props.streaming !== true &&
+    props.deleted !== true &&
     props.artifact.version > 1 &&
     host.can("artifacts.diff") &&
     props.onOpen !== undefined;
-  const canExport = () =>
-    !props.streaming &&
-    !props.deleted &&
+  const canExport = (): boolean =>
+    props.streaming !== true &&
+    props.deleted !== true &&
     canSaveFiles() &&
     host.address() !== null;
 
-  function openPreview(version: number | undefined = props.artifact.version) {
-    if (props.deleted || !props.onOpen) return;
+  function openPreview(
+    version: number | undefined = props.artifact.version,
+  ): void {
+    if (props.deleted === true || !props.onOpen) {
+      return;
+    }
     props.onOpen({
       artifactId: props.artifact.artifactId,
       title: props.artifact.title,
@@ -77,8 +89,10 @@ export function ArtifactCard(props: {
     });
   }
 
-  function openCompare() {
-    if (props.deleted || !props.onOpen) return;
+  function openCompare(): void {
+    if (props.deleted === true || !props.onOpen) {
+      return;
+    }
     props.onOpen({
       artifactId: props.artifact.artifactId,
       title: props.artifact.title,
@@ -89,7 +103,7 @@ export function ArtifactCard(props: {
     });
   }
 
-  function handleExport() {
+  function handleExport(): void {
     void downloadArtifactFile(host, saver, {
       artifactId: props.artifact.artifactId,
       version: props.artifact.version,
@@ -97,11 +111,14 @@ export function ArtifactCard(props: {
     });
   }
 
-  const metaLine = () => {
+  const metaLine = (): string => {
     const parts: string[] = [];
-    if (props.artifact.summary.trim())
+    if (props.artifact.summary.trim()) {
       parts.push(props.artifact.summary.trim());
-    if (props.artifact.size > 0) parts.push(fileSize(props.artifact.size));
+    }
+    if (props.artifact.size > 0) {
+      parts.push(fileSize(props.artifact.size));
+    }
     return parts.join(" · ");
   };
 
@@ -118,27 +135,34 @@ export function ArtifactCard(props: {
       }}
     >
       <View
-        role={props.deleted || !props.onOpen ? undefined : "button"}
+        role={props.deleted === true || !props.onOpen ? undefined : "button"}
         accessibilityLabel={
-          props.deleted || !props.onOpen
+          props.deleted === true || !props.onOpen
             ? undefined
             : `${props.artifact.title} ${uiText("artifactVersionTag", { version: props.artifact.version })}`
         }
         onPress={
-          props.deleted || !props.onOpen ? undefined : () => openPreview()
+          props.deleted === true || !props.onOpen
+            ? undefined
+            : (): void => {
+                openPreview();
+              }
         }
         hoverStyle={
-          canHover && !props.deleted && props.onOpen
+          canHover && props.deleted !== true && props.onOpen
             ? { backgroundColor: c().selectedSoft }
             : undefined
         }
         focusVisibleStyle={
-          !props.deleted && props.onOpen ? focusRing(c(), "inset") : undefined
+          props.deleted !== true && props.onOpen
+            ? focusRing(c(), "inset")
+            : undefined
         }
         style={{
           gap: space[4],
           borderRadius: radius.md,
-          cursor: !props.deleted && props.onOpen ? "pointer" : "default",
+          cursor:
+            props.deleted !== true && props.onOpen ? "pointer" : "default",
           ...hoverFade(),
         }}
       >
@@ -148,12 +172,12 @@ export function ArtifactCard(props: {
           <Icon
             name="artifact"
             size={icon.md}
-            tone={props.deleted ? "faint" : "ink"}
+            tone={props.deleted === true ? "faint" : "ink"}
           />
           <Label
             variant="small"
             weight={weight.medium}
-            tone={props.deleted ? "muted" : "ink"}
+            tone={props.deleted === true ? "muted" : "ink"}
             lines={1}
             style={{ flex: 1, minWidth: 0 }}
           >
@@ -186,14 +210,20 @@ export function ArtifactCard(props: {
           </Label>
         </If>
 
-        <If when={!props.streaming && !props.deleted && metaLine() !== ""}>
+        <If
+          when={
+            props.streaming !== true &&
+            props.deleted !== true &&
+            metaLine() !== ""
+          }
+        >
           <Label variant="caption" tone="muted" lines={2}>
             {metaLine()}
           </Label>
         </If>
       </View>
 
-      <If when={!props.deleted && !props.streaming}>
+      <If when={props.deleted !== true && props.streaming !== true}>
         <View
           style={{
             ...row,
@@ -215,7 +245,9 @@ export function ArtifactCard(props: {
                 size={control.sm}
                 labelVariant="caption"
                 labelTone="muted"
-                onPress={() => openPreview(undefined)}
+                onPress={() => {
+                  openPreview(undefined);
+                }}
               />
             </If>
           </View>
@@ -250,7 +282,9 @@ export function ArtifactCard(props: {
                 size={control.sm}
                 iconSize={icon.sm}
                 labelVariant="caption"
-                onPress={() => openPreview()}
+                onPress={() => {
+                  openPreview();
+                }}
               />
             </If>
           </View>

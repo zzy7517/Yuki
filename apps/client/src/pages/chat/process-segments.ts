@@ -1,5 +1,6 @@
+import { control } from "../../ui";
 import type { MessageView, RunBlock } from "@yuki/client-contracts";
-import { control } from "../../components/tokens";
+
 import type { ReplyContent } from "./conversation-policy";
 
 export const processRowHeight = control.md;
@@ -60,8 +61,10 @@ export function processPieces(
   // The insert belongs to the steer that cut the process, so it is emitted there: after the
   // process it ended, and before the one it started. An empty process is not emitted, and the
   // inserts that met on it stay in that gap.
-  const takeInsert = () => {
-    if (steerAt < insertCount) pieces.push({ type: "insert", index: steerAt });
+  const takeInsert = (): void => {
+    if (steerAt < insertCount) {
+      pieces.push({ type: "insert", index: steerAt });
+    }
     steerAt += 1;
   };
   for (const step of steps) {
@@ -69,20 +72,28 @@ export function processPieces(
       segment.steps.push(step);
       continue;
     }
-    if (segment.steps.length > 0) pieces.push({ type: "segment", segment });
+    if (segment.steps.length > 0) {
+      pieces.push({ type: "segment", segment });
+    }
     takeInsert();
     segment = { id: step.id, steps: [] };
   }
-  if (segment.steps.length > 0 || keepEmptyTail)
+  if (segment.steps.length > 0 || keepEmptyTail) {
     pieces.push({ type: "segment", segment });
-  if (steerAt >= insertCount) return pieces;
+  }
+  if (steerAt >= insertCount) {
+    return pieces;
+  }
   const extra: ProcessPiece[] = [];
-  for (let index = steerAt; index < insertCount; index++)
+  for (let index = steerAt; index < insertCount; index++) {
     extra.push({ type: "insert", index });
+  }
   const last = pieces.at(-1);
-  if (last?.type === "segment" && last.segment.steps.length === 0)
+  if (last?.type === "segment" && last.segment.steps.length === 0) {
     pieces.splice(pieces.length - 1, 0, ...extra);
-  else pieces.push(...extra);
+  } else {
+    pieces.push(...extra);
+  }
   return pieces;
 }
 
@@ -99,22 +110,32 @@ export function processFoldKeys(pieces: readonly RunFlowPiece[]): number[][] {
   let ordinal = 0;
   return pieces.map((piece) => {
     const keys: number[] = [];
-    if (piece.type !== "segment" || piece.segment.note) return keys;
+    if (
+      piece.type !== "segment" ||
+      (piece.segment.note !== undefined && piece.segment.note !== "")
+    ) {
+      return keys;
+    }
     let start = true;
     for (const step of piece.segment.steps) {
-      if (step.type === "text") start = true;
-      else if (start) {
+      if (step.type === "text") {
+        start = true;
+      } else if (start) {
         keys.push(ordinal++);
         start = false;
       }
     }
-    if (!keys.length) keys.push(ordinal++); // live, before the first step
+    if (!keys.length) {
+      keys.push(ordinal++);
+    } // live, before the first step
     return keys;
   });
 }
 
 function isCommentTaskCall(step: RunBlock): boolean {
-  if (step.type !== "tool" || step.status === "failed") return false;
+  if (step.type !== "tool" || step.status === "failed") {
+    return false;
+  }
   const bare = step.name.split("__").at(-1) ?? step.name;
   return bare === "comment_task";
 }
@@ -158,7 +179,7 @@ export function runFlowPieces(
   // Keep the current progress visible until an answer starts. Moving a note
   // into a different log on each new command would also move a reader's scroll
   // position. Completed sections before an insert can already be summarized.
-  const flushSegment = (live = false) => {
+  const flushSegment = (live = false): void => {
     const fold = hasAnswer || (keepEmptyTail && !live);
     if (fold && segment.steps.some((step) => step.type === "tool")) {
       pieces.push({ type: "segment", segment });
@@ -182,13 +203,16 @@ export function runFlowPieces(
         segment: { id: `note-${step.id}`, note: step.text, steps: [] },
       });
     }
-    if (group.steps.length || live)
+    if (group.steps.length || live) {
       pieces.push({ type: "segment", segment: group });
+    }
   };
 
   for (const step of steps) {
     if (step.type === "text") {
-      if (!step.text.trim()) continue;
+      if (!step.text.trim()) {
+        continue;
+      }
       // A task report is public even if a different answer follows finish_task.
       if (step === reportStep) {
         flushSegment();

@@ -1,21 +1,29 @@
-import type { ToolBlock } from "@yuki/client-contracts";
-import { computed, type JSX, View } from "nsh";
-import { Badge } from "../../../ui/badge";
-import { ToolPayload, ToolResult, toolIcon } from "./tool-result";
-import { colors, focusRing, Icon, Label, row } from "../../../components";
-import { canHover, touchScreen } from "../../../ui/pointer";
-import { Spinner } from "../../../ui/spinner";
 import {
+  Badge,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../../components/tokens";
+  DisclosureMark,
+  ThinkingShimmer,
+} from "../../../ui";
+import type { ToolBlock } from "@yuki/client-contracts";
+import { computed, type JSX, View } from "nsh";
+
+import { ToolPayload, ToolResult, toolIcon } from "./tool-result";
+
+import { canHover, touchScreen } from "../../../ui/pointer";
+import { Spinner } from "../../../ui/spinner";
+
 import { uiText } from "../../../i18n";
-import { DisclosureMark } from "../../../ui/disclosure";
-import { ThinkingShimmer } from "../../../ui/thinking-shimmer";
+
 import { toolDescription } from "./run-timing";
 
 /** Compact rows live inside the reasoning panel. The transcript also shows inputs and images. */
@@ -28,20 +36,20 @@ export function ToolCallCard(props: {
   compact?: boolean;
   first?: boolean;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
-  const hasPayload = () =>
+  const hasPayload = (): boolean =>
     props.tool.input !== undefined ||
     props.tool.output !== undefined ||
     props.tool.details !== undefined;
-  const expandable = () => !props.compact || hasPayload();
+  const expandable = (): boolean => props.compact !== true || hasPayload();
   return (
     <View
       style={
-        props.compact
+        props.compact === true
           ? undefined
           : {
-              marginTop: props.first ? 0 : space[4],
+              marginTop: props.first === true ? 0 : space[4],
               borderWidth: 1,
               borderColor: c().border,
               borderRadius: radius.lg,
@@ -60,7 +68,7 @@ export function ToolCallCard(props: {
       <If when={props.expanded && expandable()}>
         <View
           style={
-            props.compact
+            props.compact === true
               ? {
                   marginLeft: space[8],
                   paddingLeft: space[12],
@@ -88,7 +96,13 @@ export function ToolCallCard(props: {
           <If when={hasPayload()}>
             <ToolPayload tool={props.tool} />
           </If>
-          <If when={!hasPayload() && !props.tool.images?.length}>
+          <If
+            when={
+              !hasPayload() &&
+              (props.tool.images?.length === undefined ||
+                !Boolean(props.tool.images?.length))
+            }
+          >
             <Label variant="caption" tone="muted">
               {uiText("noRunDetails")}
             </Label>
@@ -106,22 +120,24 @@ function ToolTraceStep(props: {
   onToggle?: () => void;
   selected?: boolean;
   compact?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const title = computed(() => toolTitle(props.tool));
-  const duration = () => {
+  const duration = (): string => {
     const ms = props.durationMs;
-    if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
-    return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms";
+    if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
+      return "";
+    }
+    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
   };
-  const label = () =>
+  const label = (): string =>
     [title().name, title().detail].filter(Boolean).join(" · ");
-  const running = () => props.tool.status === "running";
-  const failed = () => props.tool.status === "failed";
-  const status = () =>
+  const running = (): boolean => props.tool.status === "running";
+  const failed = (): boolean => props.tool.status === "failed";
+  const status = (): string =>
     uiText(
       running()
-        ? props.compact
+        ? props.compact === true
           ? "inProgress"
           : "running"
         : failed()
@@ -149,17 +165,18 @@ function ToolTraceStep(props: {
         ...row,
         minHeight: touchScreen
           ? control.touch
-          : props.compact
+          : props.compact === true
             ? control.md
             : space[40],
-        paddingHorizontal: props.compact ? space[4] : space[12],
+        paddingHorizontal: props.compact === true ? space[4] : space[12],
         gap: space[8],
         cursor: props.onToggle ? "pointer" : "default",
-        backgroundColor: props.selected
-          ? c().selected
-          : props.compact
-            ? undefined
-            : c().surface,
+        backgroundColor:
+          props.selected === true
+            ? c().selected
+            : props.compact === true
+              ? undefined
+              : c().surface,
       }}
     >
       <View style={{ width: icon.sm }}>
@@ -228,7 +245,7 @@ function ToolTraceStep(props: {
           <Spinner size={icon.md} tone="ink" />
         </If>
       </View>
-      <If when={!props.compact}>
+      <If when={props.compact !== true}>
         <Badge
           size="caption"
           label={status()}
@@ -246,7 +263,7 @@ function ToolTraceStep(props: {
   );
 }
 
-function toolTitle(tool: ToolBlock) {
+function toolTitle(tool: ToolBlock): { name: string; detail: string } {
   if (
     tool.name === "esmrun" &&
     tool.details &&

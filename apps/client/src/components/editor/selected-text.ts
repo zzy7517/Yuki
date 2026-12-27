@@ -9,7 +9,7 @@ interface Piece {
   drawn?: boolean;
 }
 
-function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]) {
+function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]): void {
   for (const node of nodes) {
     switch (node.type) {
       case "text":
@@ -44,7 +44,7 @@ function blockPieces(
   nodes: readonly TextViewBlock[],
   out: Piece[],
   state: { hasList: boolean },
-) {
+): void {
   for (const node of nodes) {
     switch (node.type) {
       case "paragraph":
@@ -56,7 +56,9 @@ function blockPieces(
         break;
       case "list":
         state.hasList = true;
-        for (const item of node.items) blockPieces(item.children, out, state);
+        for (const item of node.items) {
+          blockPieces(item.children, out, state);
+        }
         break;
       case "codeBlock":
         out.push({ text: node.code });
@@ -90,7 +92,7 @@ function blockPieces(
 
 /** A list's marker as a platform's selection gives it: native tab markers (`\t•`, `\t1.`)
  * and Web line-start markers (`• `, `1. `). */
-const MARKER = /(?:^|\n)[ \t]*(?:[•◦▪‣]|\d+[.)])[ \t]+|\t(?:[•◦▪‣]|\d+[.)])/g;
+const MARKER = /(?:^|\n)[ \t]*(?:[•◦▪‣]|\d+[.)])[ \t]+|\t(?:[•◦▪‣]|\d+[.)])/gu;
 
 /**
  * `selected` (a selection's text, as a platform gives it) as it reads in `document`: what a block
@@ -113,45 +115,56 @@ export function selectedText(
   let text = "";
   pieces.forEach((piece, index) => {
     for (const char of piece.text) {
-      if (!/\s/.test(char)) {
+      if (!/\s/u.test(char)) {
         whole.push(char);
         from.push(text.length);
         to.push(text.length + char.length);
-        block.push(piece.drawn ? index : -1);
+        block.push(piece.drawn === true ? index : -1);
       }
       text += char;
     }
   });
-  const blockEnd = (at: number) => {
+  const blockEnd = (at: number): number => {
     let end = at;
-    while (end < whole.length && block[end] === block[at]) end++;
+    while (end < whole.length && block[end] === block[at]) {
+      end++;
+    }
     return end;
   };
   const find = (candidate: string): string | undefined => {
-    const wanted = [...candidate].filter((char) => !/\s/.test(char));
-    if (!wanted.length) return undefined;
+    const wanted = [...candidate].filter((char) => !/\s/u.test(char));
+    if (!wanted.length) {
+      return undefined;
+    }
     // Where `wanted` from `next` ends when matched from `at`: a drawn block matches whole, or is
     // passed over (the selection left it out).
     const match = (at: number, next: number): number | undefined => {
       while (next < wanted.length) {
-        if (at >= whole.length) return undefined;
+        if (at >= whole.length) {
+          return undefined;
+        }
         if (block[at]! >= 0) {
           const end = blockEnd(at);
           let read = next;
           let all = true;
-          for (let char = at; char < end; char++, read++)
+          for (let char = at; char < end; char++, read++) {
             if (whole[char] !== wanted[read]) {
               all = false;
               break;
             }
+          }
           if (all) {
             const found = match(end, read);
-            if (found !== undefined) return found;
+            if (found !== undefined) {
+              return found;
+            }
           }
           at = end;
           continue;
         }
-        if (whole[at] !== wanted[next]) return undefined;
+        if (whole[at] !== wanted[next]) {
+          return undefined;
+        }
         at++;
         next++;
       }
@@ -160,16 +173,21 @@ export function selectedText(
     for (let start = 0; start < whole.length; start++) {
       if (block[start]! >= 0) {
         // A selection starts in a drawn block only when it has all of it.
-        if (block[start - 1] === block[start]) continue;
+        if (block[start - 1] === block[start]) {
+          continue;
+        }
         const end = blockEnd(start);
         if (
           whole.slice(start, end).join("") !==
           wanted.slice(0, end - start).join("")
-        )
+        ) {
           continue;
+        }
       }
       const end = match(start, 0);
-      if (end !== undefined) return text.slice(from[start], to[end - 1]);
+      if (end !== undefined) {
+        return text.slice(from[start], to[end - 1]);
+      }
     }
     return undefined;
   };
@@ -177,7 +195,9 @@ export function selectedText(
     const stripped = selected.replace(MARKER, "");
     if (stripped !== selected) {
       const hit = find(stripped);
-      if (hit !== undefined) return hit;
+      if (hit !== undefined) {
+        return hit;
+      }
     }
   }
   return find(selected);

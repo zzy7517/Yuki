@@ -1,8 +1,11 @@
-import type { ViewRef } from "nsh";
-import { keymap, mount, signal, Text, View } from "nsh";
+import { type ViewRef, keymap, mount, signal, Text, View } from "nsh";
+
 import { Button } from "../../src/ui";
-import { CommandPalette } from "../../src/components/command-palette";
-import type { PaletteCommand } from "../../src/components/command-palette";
+import {
+  CommandPalette,
+  type PaletteCommand,
+} from "../../src/components/command-palette";
+
 import {
   createFocusAreas,
   FocusAreas,
@@ -28,14 +31,26 @@ function App() {
   const open = signal(false);
   const ran = signal("");
   const here = signal("");
-  const setHere = (id: string) => here.set(id);
+  const setHere = (id: string) => {
+    here.set(id);
+  };
   const panelShown = signal(true);
   const areas = createFocusAreas();
-  keymap.bind("mod+k", () => open.set(true), { when: "always" });
+  keymap.bind(
+    "mod+k",
+    () => {
+      open.set(true);
+    },
+    { when: "always" },
+  );
   keymap.bind(
     {
-      f6: () => areas.next(),
-      "shift+f6": () => areas.next(true),
+      f6: () => {
+        areas.next();
+      },
+      "shift+f6": () => {
+        areas.next(true);
+      },
     },
     { when: "always" },
   );
@@ -44,26 +59,42 @@ function App() {
       id: "search",
       label: "Search",
       icon: "search",
-      run: () => ran.set("ran search"),
+      run: () => {
+        ran.set("ran search");
+      },
     },
     {
       id: "settings",
       label: "Settings",
       icon: "settings",
-      run: () => ran.set("ran settings"),
+      run: () => {
+        ran.set("ran settings");
+      },
     },
     {
       id: "new-group",
       label: "New group",
       icon: "plus",
-      run: () => ran.set("ran new group"),
+      run: () => {
+        ran.set("ran new group");
+      },
     },
   ];
   return (
     <FocusAreas.Provider value={areas}>
       <View style={{ gap: 8, padding: 12 }}>
-        <Button label="Open palette" onPress={() => open.set(true)} />
-        <Button label="Hide panel" onPress={() => panelShown.set(false)} />
+        <Button
+          label="Open palette"
+          onPress={() => {
+            open.set(true);
+          }}
+        />
+        <Button
+          label="Hide panel"
+          onPress={() => {
+            panelShown.set(false);
+          }}
+        />
         <Area id="sidebar" here={here} setHere={setHere} />
         <Area id="timeline" here={here} setHere={setHere} />
         <Area id="composer" here={here} setHere={setHere} />
@@ -76,14 +107,20 @@ function App() {
         <CommandPalette
           open={open()}
           phone={false}
-          onClose={() => open.set(false)}
+          onClose={() => {
+            open.set(false);
+          }}
           groups={() => groups}
           tasks={() => tasks}
           commands={commands}
-          onGroup={(id) => ran.set("ran group " + id)}
-          onTask={(id) => ran.set("ran task " + id)}
+          onGroup={(id) => {
+            ran.set(`ran group ${id}`);
+          }}
+          onTask={(id) => {
+            ran.set(`ran task ${id}`);
+          }}
         />
-        <Text>{"focus:" + here()}</Text>
+        <Text>{`focus:${here()}`}</Text>
         <Text>{ran()}</Text>
       </View>
     </FocusAreas.Provider>
@@ -106,15 +143,19 @@ function Area(props: {
   });
   return (
     <View
-      ref={(ref) => node.set(ref)}
-      testID={"area:" + props.id}
+      ref={(ref) => {
+        node.set(ref);
+      }}
+      testID={`area:${props.id}`}
       role="region"
       focusable
       accessibilityLabel={props.id}
-      onFocusIn={() => props.setHere(props.id)}
+      onFocusIn={() => {
+        props.setHere(props.id);
+      }}
       style={{ padding: 4 }}
     >
-      <Text>{"area " + props.id}</Text>
+      <Text>{`area ${props.id}`}</Text>
     </View>
   );
 }

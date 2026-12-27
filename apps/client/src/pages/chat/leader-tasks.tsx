@@ -1,14 +1,28 @@
-import type { Layout } from "../../components";
-import { cleanup, computed, signal, View } from "nsh";
-import { colors, Label, row } from "../../components";
+import type { BoardTaskView } from "@yuki/client-contracts";
+
+import { cleanup, computed, signal, View, type JSX } from "nsh";
+
 import { canHover } from "../../ui/pointer";
-import { hoverFade, motion } from "../../components/motion";
+
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
 import {
   sidebarStatusColor,
   LinearStatusIcon,
+  type LinearStatusKind,
 } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { runtimeName } from "../../services/machine-refusal";
 import {
+  Disclosure,
+  Tooltip,
+  type Layout,
+  colors,
+  Label,
+  row,
+  hoverFade,
+  motion,
   border,
   control,
   icon,
@@ -16,11 +30,7 @@ import {
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { runtimeName } from "../../services/machine-refusal";
-import { Disclosure, Tooltip } from "../../ui";
+} from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { taskExecutorRuntime } from "../../services/task-facts";
 import { TaskPinMark } from "../tasks/priority-badge";
@@ -48,7 +58,7 @@ function GroupSection(props: {
   count: number;
   emphasized?: boolean;
   children: ReturnType<typeof View>;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View testID={`leader-tasks-group-${props.id}`} style={{ gap: space[4] }}>
@@ -75,7 +85,7 @@ function GroupSection(props: {
         style={{
           backgroundColor: c().surface,
           borderWidth: border.hair,
-          borderColor: props.emphasized ? c().strong : c().border,
+          borderColor: props.emphasized === true ? c().strong : c().border,
           borderRadius: radius.md,
           overflow: "hidden",
         }}
@@ -90,14 +100,18 @@ export function LeaderTasks(props: {
   layout?: Layout;
   partitions: LeaderTaskPartitions;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const now = signal(Date.now());
-  const tick = setInterval(() => now.set(Date.now()), 60_000);
-  cleanup(() => clearInterval(tick));
+  const tick = setInterval(() => {
+    now.set(Date.now());
+  }, 60_000);
+  cleanup(() => {
+    clearInterval(tick);
+  });
 
-  const busyTaskId = signal<string | undefined>(undefined);
+  const busyTaskId = signal<string | undefined>();
 
   const partitions = (): LeaderTaskPartitions => props.partitions;
   const projects = computed(
@@ -108,13 +122,13 @@ export function LeaderTasks(props: {
       ]),
   );
 
-  const hasLive = () => partitions().active > 0;
+  const hasLive = (): boolean => partitions().active > 0;
   const footerEntries = computed(() => [
     ...partitions().history,
     ...partitions().archived,
   ]);
-  const hasFooter = () => footerEntries().length > 0;
-  const footerLabel = () => {
+  const hasFooter = (): boolean => footerEntries().length > 0;
+  const footerLabel = (): string => {
     const done = partitions().history.length;
     const archived = partitions().archived.length;
     if (done > 0 && archived > 0) {
@@ -126,11 +140,15 @@ export function LeaderTasks(props: {
     return uiText("archived", { length: archived });
   };
 
-  function runHostAction(taskId: string, work: () => Promise<unknown>) {
-    if (busyTaskId() === taskId) return;
+  function runHostAction(taskId: string, work: () => Promise<unknown>): void {
+    if (busyTaskId() === taskId) {
+      return;
+    }
     busyTaskId.set(taskId);
     void host.action(work).finally(() => {
-      if (busyTaskId() === taskId) busyTaskId.set(undefined);
+      if (busyTaskId() === taskId) {
+        busyTaskId.set(undefined);
+      }
     });
   }
 
@@ -145,51 +163,71 @@ export function LeaderTasks(props: {
     switch (kind) {
       case "running":
       case "starting":
-        if (!hostOpen || !supportsInterrupt || !task.runId) return undefined;
+        if (
+          !hostOpen ||
+          !supportsInterrupt ||
+          task.runId === undefined ||
+          task.runId === null ||
+          task.runId === ""
+        ) {
+          return undefined;
+        }
         return {
           label: uiText("stop"),
           danger: true,
           busy,
-          run: () =>
+          run: () => {
             runHostAction(task.id, () =>
               host.call("tasks", "interrupt", {
                 taskId: task.id,
                 runId: task.runId!,
               }),
-            ),
+            );
+          },
         };
       case "review":
-        if (partitions().includesOtherStates) return undefined;
+        if (partitions().includesOtherStates) {
+          return undefined;
+        }
         return {
           label: uiText("leaderTaskActionReview"),
           danger: false,
           busy: false,
-          run: () => props.onTask(task.id),
+          run: () => {
+            props.onTask(task.id);
+          },
         };
       case "question":
         return {
           label: uiText("leaderTaskActionReply"),
           danger: false,
           busy: false,
-          run: () => props.onTask(task.id),
+          run: () => {
+            props.onTask(task.id);
+          },
         };
       case "blocked_decision":
         return {
           label: uiText("leaderTaskActionHandle"),
           danger: false,
           busy: false,
-          run: () => props.onTask(task.id),
+          run: () => {
+            props.onTask(task.id);
+          },
         };
       case "failed":
-        if (!hostOpen || !host.can("tasks.rerun")) return undefined;
+        if (!hostOpen || !host.can("tasks.rerun")) {
+          return undefined;
+        }
         return {
           label: uiText("retry"),
           danger: false,
           busy,
-          run: () =>
+          run: () => {
             runHostAction(task.id, () =>
               host.call("tasks", "rerun", { taskId: task.id }),
-            ),
+            );
+          },
         };
       default:
         return undefined;
@@ -312,22 +350,25 @@ export function LeaderTasks(props: {
   function Rows(propsRows: {
     entries: ClassifiedLeaderTask[];
     group: LeaderTaskGroup;
-  }) {
-    const isQuiet = () => propsRows.group === "queued";
-    const isHistory = () => propsRows.group === "history";
-    const titleTone = () => (isHistory() || isQuiet() ? "muted" : "mutedInk");
-    const titleWeight = () =>
+  }): JSX.Element {
+    const isQuiet = (): boolean => propsRows.group === "queued";
+    const isHistory = (): boolean => propsRows.group === "history";
+    const titleTone = (): "mutedInk" | "muted" =>
+      isHistory() || isQuiet() ? "muted" : "mutedInk";
+    const titleWeight = (): 500 | 400 =>
       isHistory() || isQuiet() ? weight.regular : weight.medium;
 
     return (
       <Each of={propsRows.entries} key={(entry) => entry.task.id}>
         {(entry, index) => {
-          const task = () => entry().task;
+          const task = (): BoardTaskView => entry().task;
           const hovered = signal(false);
           const actionHovered = signal(false);
           const runtime = computed(() => {
             const id = taskExecutorRuntime(task(), host.agentDisplay);
-            return id && runtimeHasMark(id) ? id : undefined;
+            return id !== undefined && id !== "" && runtimeHasMark(id)
+              ? id
+              : undefined;
           });
           const state = computed(() =>
             describeLeaderTaskState(entry(), {
@@ -336,12 +377,12 @@ export function LeaderTasks(props: {
             }),
           );
           const time = computed(() => formatLeaderTaskTime(entry(), now()));
-          const glyphKind = () => linearKindOf(entry().kind);
-          const detail = () =>
+          const glyphKind = (): LinearStatusKind => linearKindOf(entry().kind);
+          const detail = (): string =>
             [`#${task().number}`, projects().get(task().projectId ?? "")]
               .filter(Boolean)
               .join(" · ");
-          const fullLabel = () =>
+          const fullLabel = (): string =>
             [
               task().title,
               state().meaning,
@@ -351,7 +392,7 @@ export function LeaderTasks(props: {
             ]
               .filter(Boolean)
               .join(" · ");
-          const tooltipMeta = () =>
+          const tooltipMeta = (): string =>
             [
               state().meaning,
               detail(),
@@ -361,7 +402,7 @@ export function LeaderTasks(props: {
               .filter(Boolean)
               .join(" · ");
           const action = computed(() => microActionFor(entry()));
-          const showAction = () =>
+          const showAction = (): boolean =>
             canHover &&
             props.layout !== "phone" &&
             hovered() &&
@@ -369,7 +410,9 @@ export function LeaderTasks(props: {
           const press = createPressable({
             label: fullLabel,
             focusRingKind: "inset",
-            onPress: () => props.onTask(task().id),
+            onPress: () => {
+              props.onTask(task().id);
+            },
           });
 
           return (
@@ -386,7 +429,9 @@ export function LeaderTasks(props: {
                 />
               </If>
               <View
-                onMouseEnter={() => hovered.set(canHover)}
+                onMouseEnter={() => {
+                  hovered.set(canHover);
+                }}
                 onMouseLeave={() => {
                   hovered.set(false);
                   actionHovered.set(false);
@@ -563,7 +608,9 @@ export function LeaderTasks(props: {
                 <If when={showAction()}>
                   {() => {
                     const act = action();
-                    if (!act) return null;
+                    if (!act) {
+                      return null;
+                    }
                     return (
                       <View
                         testID={`leader-task-action-${task().id}`}
@@ -571,10 +618,16 @@ export function LeaderTasks(props: {
                         focusable={false}
                         accessibilityLabel={`${act.label} #${task().number}`}
                         accessibilityState={{ busy: act.busy }}
-                        onMouseEnter={() => actionHovered.set(true)}
-                        onMouseLeave={() => actionHovered.set(false)}
+                        onMouseEnter={() => {
+                          actionHovered.set(true);
+                        }}
+                        onMouseLeave={() => {
+                          actionHovered.set(false);
+                        }}
                         onPress={() => {
-                          if (!act.busy) act.run();
+                          if (!act.busy) {
+                            act.run();
+                          }
                         }}
                         style={{
                           position: "absolute",

@@ -1,30 +1,20 @@
-import type {
-  BoardTaskView,
-  ChatArchiveSettings,
-  ConversationSummary,
-  TaskBoardSettings,
-} from "@yuki/client-contracts";
 import {
+  type BoardTaskView,
+  type ChatArchiveSettings,
+  type ConversationSummary,
+  type TaskBoardSettings,
   CHAT_RETENTION_DAYS,
   DEFAULT_CHAT_RETENTION_DAYS,
   DEFAULT_TASK_ARCHIVE_DAYS,
   TASK_ARCHIVE_DAYS,
 } from "@yuki/client-contracts";
+
 import { computed, signal, View, type JSX } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  Button,
-  grow,
-  Icon,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
 import { shownWhile } from "../../ui/pending";
 import { showToast } from "../../components/toast";
-import { control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { conversationProjectNames } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
@@ -40,30 +30,48 @@ import {
   SettingGroup,
   SettingRow,
   settingTriggerStyle,
+  ActionItem,
+  ActionMenu,
+  Button,
+  grow,
+  Icon,
+  Label,
+  row,
+  SmoothScroll,
+  control,
+  icon,
+  space,
+  weight,
 } from "../../ui";
 import { SettingsPageContainer } from "./layout";
 import { EntityRow } from "./section";
 
-function ChatRetention() {
+function ChatRetention(): JSX.Element {
   const host = useHost();
   const saving = signal(false);
   const waiting = shownWhile(saving);
-  const days = () => {
+  const days = (): 90 | 7 | 30 | null => {
     const settings = host.section<ChatArchiveSettings>(
       "conversations",
       "archiveSettings",
     );
     return settings ? settings.deleteAfterDays : DEFAULT_CHAT_RETENTION_DAYS;
   };
-  const label = (value: ChatArchiveSettings["deleteAfterDays"]) => {
-    if (value === null) return uiText("chatRetentionNever");
+  const label = (value: ChatArchiveSettings["deleteAfterDays"]): string => {
+    if (value === null) {
+      return uiText("chatRetentionNever");
+    }
     const label = uiText("chatRetentionDays", { days: value });
     return value === DEFAULT_CHAT_RETENTION_DAYS
       ? uiText("autoArchiveDefault", { label })
       : label;
   };
-  async function save(deleteAfterDays: ChatArchiveSettings["deleteAfterDays"]) {
-    if (saving() || days() === deleteAfterDays) return;
+  async function save(
+    deleteAfterDays: ChatArchiveSettings["deleteAfterDays"],
+  ): Promise<void> {
+    if (saving() || days() === deleteAfterDays) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("conversations", "setArchiveSettings", { deleteAfterDays }),
@@ -98,7 +106,7 @@ function ChatRetention() {
   );
 }
 
-function archivedOn(chat: ConversationSummary) {
+function archivedOn(chat: ConversationSummary): string | undefined {
   return chat.archivedAt === undefined
     ? undefined
     : uiText("chatArchivedOn", {
@@ -109,14 +117,14 @@ function archivedOn(chat: ConversationSummary) {
 export function ArchiveSettings(props: {
   phone?: boolean;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const saving = signal(false);
-  const days = () => {
+  const days = (): 3 | 7 | 30 | null => {
     const stored = host.section<TaskBoardSettings>("tasks", "settings");
     return stored ? stored.archiveAfterDays : DEFAULT_TASK_ARCHIVE_DAYS;
   };
-  const dayLabel = (value: number | null) => {
+  const dayLabel = (value: number | null): string => {
     const label =
       value === null
         ? uiText("chatRetentionNever")
@@ -125,8 +133,12 @@ export function ArchiveSettings(props: {
       ? uiText("autoArchiveDefault", { label })
       : label;
   };
-  async function setDays(value: TaskBoardSettings["archiveAfterDays"]) {
-    if (saving() || value === days()) return;
+  async function setDays(
+    value: TaskBoardSettings["archiveAfterDays"],
+  ): Promise<void> {
+    if (saving() || value === days()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { archiveAfterDays: value }),
@@ -136,37 +148,42 @@ export function ArchiveSettings(props: {
   const conversations = computed(() =>
     host.conversations().filter((item) => item.archived),
   );
-  const canDelete = () => host.can("conversations.deleteArchived");
+  const canDelete = (): boolean => host.can("conversations.deleteArchived");
   const picked = signal(new Set<string>());
   const selected = computed(() =>
     conversations()
       .filter((chat) => picked().has(chat.id))
       .map((chat) => chat.id),
   );
-  const allPicked = () => selected().length === conversations().length;
-  const actionStyle = () =>
-    props.phone ? { paddingHorizontal: space[4] } : undefined;
-  function toggleAll() {
+  const allPicked = (): boolean => selected().length === conversations().length;
+  const actionStyle = (): { paddingHorizontal: 4 } | undefined =>
+    props.phone === true ? { paddingHorizontal: space[4] } : undefined;
+  function toggleAll(): void {
     picked.set(
       new Set(allPicked() ? [] : conversations().map((chat) => chat.id)),
     );
   }
-  function pick(id: string, checked: boolean) {
+  function pick(id: string, checked: boolean): void {
     const next = new Set(picked());
-    if (checked) next.add(id);
-    else next.delete(id);
+    if (checked) {
+      next.add(id);
+    } else {
+      next.delete(id);
+    }
     picked.set(next);
   }
   const confirming = signal<string[]>([]);
   const deleting = signal(false);
   const failure = signal("");
-  function closeDelete() {
+  function closeDelete(): void {
     confirming.set([]);
     failure.set("");
   }
-  async function deleteChats() {
+  async function deleteChats(): Promise<void> {
     const conversationIds = confirming();
-    if (!canDelete() || deleting() || !conversationIds.length) return;
+    if (!canDelete() || deleting() || !conversationIds.length) {
+      return;
+    }
     deleting.set(true);
     failure.set("");
     try {
@@ -174,28 +191,31 @@ export function ArchiveSettings(props: {
         conversationIds,
       });
       const remaining = new Set(picked());
-      for (const id of deleted) remaining.delete(id);
+      for (const id of deleted) {
+        remaining.delete(id);
+      }
       picked.set(remaining);
       closeDelete();
       const count = conversationIds.length - deleted.length;
-      if (count)
+      if (count) {
         showToast({ title: uiText("archivedChatsSkipped", { count }) });
+      }
     } catch (problem) {
       failure.set(problemText(problem, host.names));
     } finally {
       deleting.set(false);
     }
   }
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     host
       .list<BoardTaskView>("tasks", "archived")
       .filter((item) => item.archivedAt !== null);
   const tasksLoad = useLoadState({ targets: () => ["tasks"] });
-  const archiveTarget = () =>
+  const archiveTarget = (): "conversations" | "archivedConversations" =>
     host.archiveCounts() ? "archivedConversations" : "conversations";
   follow(archiveTarget);
   const conversationsLoad = useLoadState({ targets: () => [archiveTarget()] });
-  const restoreConversation = (id: string) => {
+  const restoreConversation = (id: string): void => {
     pick(id, false);
     void host
       .optimistic(id, { archived: false }, () =>
@@ -211,12 +231,14 @@ export function ArchiveSettings(props: {
           tone: "red",
           action: {
             label: uiText("retry"),
-            onPress: () => restoreConversation(id),
+            onPress: () => {
+              restoreConversation(id);
+            },
           },
         });
       });
   };
-  const restoreTask = (id: string) => {
+  const restoreTask = (id: string): void => {
     void host
       .optimistic(id, { archivedAt: null }, () =>
         host.call("tasks", "unarchive", { taskId: id }),
@@ -228,18 +250,21 @@ export function ArchiveSettings(props: {
           tone: "red",
           action: {
             label: uiText("retry"),
-            onPress: () => restoreTask(id),
+            onPress: () => {
+              restoreTask(id);
+            },
           },
         });
       });
   };
-  const archivedChatsTitle = () => {
-    const count = props.phone && allPicked() ? 0 : conversations().length;
+  const archivedChatsTitle = (): string => {
+    const count =
+      props.phone === true && allPicked() ? 0 : conversations().length;
     return count > 0
       ? `${uiText("archivedChats")} · ${count}`
       : uiText("archivedChats");
   };
-  const archivedTasksTitle = () =>
+  const archivedTasksTitle = (): string =>
     tasks().length > 0
       ? `${uiText("archivedTasks")} · ${tasks().length}`
       : uiText("archivedTasks");
@@ -294,7 +319,7 @@ export function ArchiveSettings(props: {
                   label={uiText(
                     allPicked() ? "deselectAllChats" : "selectAllChats",
                   )}
-                  size={props.phone ? control.md : control.sm}
+                  size={props.phone === true ? control.md : control.sm}
                   style={actionStyle()}
                   tone="ghost"
                   disabled={deleting()}
@@ -304,10 +329,12 @@ export function ArchiveSettings(props: {
                   label={uiText("deleteSelectedChats", {
                     count: selected().length,
                   })}
-                  size={props.phone ? control.md : control.sm}
+                  size={props.phone === true ? control.md : control.sm}
                   style={actionStyle()}
                   disabled={!selected().length || deleting()}
-                  onPress={() => confirming.set(selected())}
+                  onPress={() => {
+                    confirming.set(selected());
+                  }}
                 />
               </If>
             }
@@ -358,14 +385,16 @@ export function ArchiveSettings(props: {
                               alignItems: "center",
                               justifyContent: "center",
                             }}
-                            onChange={(checked) => pick(item().id, checked)}
+                            onChange={(checked) => {
+                              pick(item().id, checked);
+                            }}
                           />
-                        ) : props.phone ? undefined : (
+                        ) : props.phone === true ? undefined : (
                           <Icon name="archive" size={icon.md} tone="muted" />
                         )
                       }
                       meta={
-                        props.phone ? (
+                        props.phone === true ? (
                           <Label variant="small" tone="muted" lines={2}>
                             {[
                               item().workspaceTask
@@ -403,12 +432,16 @@ export function ArchiveSettings(props: {
                         <>
                           <ActionItem
                             label={uiText("restore")}
-                            onSelect={() => restoreConversation(item().id)}
+                            onSelect={() => {
+                              restoreConversation(item().id);
+                            }}
                           />
                           <If when={canDelete()}>
                             <ActionItem
                               label={uiText("deleteChat")}
-                              onSelect={() => confirming.set([item().id])}
+                              onSelect={() => {
+                                confirming.set([item().id]);
+                              }}
                             />
                           </If>
                         </>
@@ -451,7 +484,9 @@ export function ArchiveSettings(props: {
                 {(item) => (
                   <ArchivedTaskRow
                     task={item()}
-                    onRestore={() => restoreTask(item().id)}
+                    onRestore={() => {
+                      restoreTask(item().id);
+                    }}
                   />
                 )}
               </Each>
@@ -461,7 +496,7 @@ export function ArchiveSettings(props: {
       </SmoothScroll>
       <If when={canDelete() && confirming().length}>
         <ConfirmDialog
-          phone={!!props.phone}
+          phone={props.phone === true}
           title={uiText(
             confirming().length === 1 ? "deleteChatTitle" : "deleteChatsTitle",
             { count: confirming().length },
@@ -485,15 +520,20 @@ export function ArchiveSettings(props: {
 function ArchivedTaskRow(props: {
   task: BoardTaskView;
   onRestore: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const by = () => {
+  const by = (): string => {
     const who = props.task.archivedBy;
-    if (who === "auto") return uiText("archivedByAuto");
-    if (who === "user" || who == null) return uiText("archivedByUser");
+    if (who === "auto") {
+      return uiText("archivedByAuto");
+    }
+    if (who === "user" || who == null) {
+      return uiText("archivedByUser");
+    }
     return host.agentDisplay(who)?.name ?? uiText("taskDeletedAgent");
   };
-  const when = () => shortDate(props.task.archivedAt ?? props.task.updatedAt);
+  const when = (): string =>
+    shortDate(props.task.archivedAt ?? props.task.updatedAt);
   return (
     <SettingCell
       style={{

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { expect, open, test } from "nsh/test";
 
@@ -67,13 +68,19 @@ function below(
 ) {
   const a = app.layout(`text:${text}`);
   const b = app.layout(`text:${other}`);
-  if (!a || !b) return false;
+  if (!a || !b) {
+    return false;
+  }
   return Math.abs(a.y - b.y) < 2 ? a.x > b.x : a.y > b.y;
 }
 
 test("the reading column defaults to comfortable and respects a saved width", async () => {
   for (const stored of [undefined, "standard", "wide", "comfortable"]) {
-    const app = await page(stored ? { "yuki.chat.width": stored } : {});
+    const app = await page(
+      stored !== undefined && stored !== ""
+        ? { "yuki.chat.width": stored }
+        : {},
+    );
     expect(app.texts()).toContain(
       `Preferences: ${stored ?? "comfortable"} true`,
     );
@@ -138,8 +145,9 @@ test("one built-in theme pairs Light with Dark", async () => {
     "Linear",
     "Catppuccin",
     "Dracula",
-  ])
+  ]) {
     expect(app.shows(`label:${gone}`)).toBe(false);
+  }
   expect(app.shows("label:Light / Dark")).toBe(false);
   expect(
     app.viewStyle("label:Light >> id:theme-preview")?.backgroundColor,
@@ -180,7 +188,10 @@ test("single-mode themes preserve system preference and export only the availabl
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
   const json = app.texts().find((line) => line.includes('"base": "#fffaf3"'));
-  expect(Object.keys(JSON.parse(json!))).toEqual(["name", "light"]);
+  expect(Object.keys(JSON.parse(expectPresent(json)))).toEqual([
+    "name",
+    "light",
+  ]);
   await app.press("label:Close");
   await app.press("label:Light / Dark");
   await app.waitFor("text:Chosen: system default");
@@ -221,8 +232,9 @@ for (const id of ["sand", "win98", "xp"]) {
           await app.setColorScheme("light");
           await app.waitFor("text:Scheme: light");
         }
-        for (const [key, value] of Object.entries(storage))
+        for (const [key, value] of Object.entries(storage)) {
           expect(app.storage()[key]).toBe(value);
+        }
         storage = app.storage();
         app.dispose();
       }
@@ -285,7 +297,9 @@ test("removing a theme of the user's own takes it off the list, with a toast to 
   await app.press("id:toast >> label:Undo");
   await app.waitFor("label:Harbor");
   expect(
-    JSON.parse(app.storage()[storeKey]!).map((t: { name: string }) => t.name),
+    JSON.parse(expectPresent(app.storage()[storeKey])).map(
+      (t: { name: string }) => t.name,
+    ),
   ).toEqual(["Day", "Harbor"]);
 });
 
@@ -308,7 +322,7 @@ test("the theme file is shown to copy, and the dialog closes", async () => {
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
   const file = app.texts().find((t) => t.includes('"base": "#fdfdfc"'));
-  const exported = JSON.parse(file!);
+  const exported = JSON.parse(expectPresent(file));
   expect(exported.name).toBe("Light / Dark");
   expect(exported.dark.base).toBe("#131416");
   // The dialog's own close is the way out.
@@ -328,8 +342,9 @@ test("the fonts and the chat's settings are each one card under a title, each li
     "Comfortable adds side margins and limits text to 720 px.",
     "Compact shows the file's name; expanded shows the image.",
     "Jump between turns on the left after four prompts on larger screens.",
-  ])
+  ]) {
     expect(app.texts()).toContain(line);
+  }
   // Nothing is said about where a setting is kept, or how it works.
   expect(app.texts().join(" ")).not.toContain("Saved");
   expect(app.texts().join(" ")).not.toContain("hover");
@@ -345,8 +360,8 @@ test("the page says the same in Chinese, and on a phone", async () => {
   expect(app.shows("label:暖沙")).toBe(false);
   expect(app.shows("label:石墨灰")).toBe(false);
   expect(app.count("id:theme-preview")).toBe(2);
-  const light = app.layout("label:浅色 >> id:theme-preview")!;
-  const dark = app.layout("label:深色 >> id:theme-preview")!;
+  const light = expectPresent(app.layout("label:浅色 >> id:theme-preview"));
+  const dark = expectPresent(app.layout("label:深色 >> id:theme-preview"));
   expect(light.y).toBe(dark.y);
   expect(light.x + light.width).toBeLessThan(dark.x);
   expect(dark.clipped).toBe(false);
@@ -363,9 +378,11 @@ test("the page says the same in Chinese, and on a phone", async () => {
 test("phone theme previews fit two across and keep imported themes aligned", async () => {
   const app = await page({ phone: "1", [storeKey]: JSON.stringify(own) });
   await app.waitFor("label:Harbor");
-  const builtIn = app.layout("label:Light / Dark >> id:theme-preview")!;
-  const harbor = app.layout("label:Harbor >> id:theme-preview")!;
-  const day = app.layout("label:Day >> id:theme-preview")!;
+  const builtIn = expectPresent(
+    app.layout("label:Light / Dark >> id:theme-preview"),
+  );
+  const harbor = expectPresent(app.layout("label:Harbor >> id:theme-preview"));
+  const day = expectPresent(app.layout("label:Day >> id:theme-preview"));
   expect(builtIn.y).toBe(harbor.y);
   expect(builtIn.x + builtIn.width).toBeLessThan(harbor.x);
   expect(harbor.clipped).toBe(false);

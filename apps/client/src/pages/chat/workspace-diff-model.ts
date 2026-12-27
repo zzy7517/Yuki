@@ -32,8 +32,12 @@ export function rowsOfHunk(hunk: WorkspaceDiffHunk): DiffRow[] {
       sign: line.kind === "context" ? "" : line.kind === "add" ? "+" : "-",
       text: line.text,
     };
-    if (line.kind !== "add") old += 1;
-    if (line.kind !== "del") fresh += 1;
+    if (line.kind !== "add") {
+      old += 1;
+    }
+    if (line.kind !== "del") {
+      fresh += 1;
+    }
     return row;
   });
 }
@@ -45,8 +49,13 @@ export function hunkHeading(hunk: WorkspaceDiffHunk): string {
 
 /** Word comparison runs only for visible, short pairs. Keep the original string for layout and navigation. */
 export function inlineParts(line: DiffRow) {
-  if (!line.compare || line.text.length + line.compare.length > 2000)
+  if (
+    line.compare === undefined ||
+    line.compare === "" ||
+    line.text.length + line.compare.length > 2000
+  ) {
     return undefined;
+  }
   const removed = line.sign === "-";
   const changes = diffWordsWithSpace(
     removed ? line.text : line.compare,
@@ -54,9 +63,12 @@ export function inlineParts(line: DiffRow) {
     { maxEditLength: 256 },
   );
   if (
-    !changes?.some((part) => !part.added && !part.removed && part.value.trim())
-  )
+    changes?.some(
+      (part) => !part.added && !part.removed && part.value.trim(),
+    ) !== true
+  ) {
     return undefined;
+  }
   return changes.filter((part) => (removed ? !part.added : !part.removed));
 }
 
@@ -64,8 +76,11 @@ export function inlineParts(line: DiffRow) {
 export function columnsOf(text: string): number {
   let columns = 0;
   for (const character of text) {
-    if (character === "\t") columns += 8 - (columns % 8);
-    else columns += (character.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+    if (character === "\t") {
+      columns += 8 - (columns % 8);
+    } else {
+      columns += (character.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+    }
   }
   return columns;
 }
@@ -81,7 +96,10 @@ export type DiffPair = {
 };
 
 /** Each run of additions/deletions is one navigation stop, even inside a single Git hunk. */
-export function reviewRows(view: WorkspaceDiffView, split: boolean) {
+export function reviewRows(
+  view: WorkspaceDiffView,
+  split: boolean,
+): { hunks: { heading: string; pairs: DiffPair[] }[]; count: number } {
   let stop = -1;
   let index = 0;
   const hunks = view.hunks.map((hunk, hunkIndex) => {
@@ -107,7 +125,9 @@ export function reviewRows(view: WorkspaceDiffView, split: boolean) {
       }
       stop++;
       let end = i + 1;
-      while (end < rows.length && rows[end]!.sign) end++;
+      while (end < rows.length && rows[end]!.sign) {
+        end++;
+      }
       const block = rows.slice(i, end);
       const old = block.filter((r) => r.sign === "-");
       const fresh = block.filter((r) => r.sign === "+");
@@ -175,7 +195,9 @@ export function diffDrawingOf(
     both = {};
     drawings.set(view, both);
   }
-  if (split) return (both.split ??= draw(view, true));
+  if (split) {
+    return (both.split ??= draw(view, true));
+  }
   return (both.normal ??= draw(view, false));
 }
 
@@ -185,7 +207,7 @@ function draw(view: WorkspaceDiffView, split: boolean): DiffDrawing {
   const stops: number[] = [];
   let widest = "";
   let wide = 0;
-  const consider = (text: string) => {
+  const consider = (text: string): void => {
     const columns = columnsOf(text);
     if (columns > wide) {
       wide = columns;
@@ -196,9 +218,13 @@ function draw(view: WorkspaceDiffView, split: boolean): DiffDrawing {
     consider(hunk.heading);
     rows.push({ key: `h${rows.length}`, heading: hunk.heading });
     for (const pair of hunk.pairs) {
-      if (pair.anchor) stops[pair.stop] = rows.length;
+      if (pair.anchor) {
+        stops[pair.stop] = rows.length;
+      }
       const text = split ? (pair.left ?? pair.right)?.text : pair.left?.text;
-      if (text !== undefined) consider(text);
+      if (text !== undefined) {
+        consider(text);
+      }
       rows.push({ key: `r${rows.length}`, pair });
     }
   }
@@ -209,8 +235,12 @@ function draw(view: WorkspaceDiffView, split: boolean): DiffDrawing {
       continue;
     }
     const start = i;
-    while (rows[i]?.pair?.left?.sign === "") i++;
-    if (i - start < 6) continue;
+    while (rows[i]?.pair?.left?.sign === "") {
+      i++;
+    }
+    if (i - start < 6) {
+      continue;
+    }
     const head = rows[start - 1]?.heading !== undefined ? start : start + 2;
     const tail =
       i === rows.length || rows[i]?.heading !== undefined ? i : i - 2;
@@ -225,30 +255,42 @@ export function mapRow(
   fromIndex: number,
   toDrawing: DiffDrawing,
 ): number {
-  if (fromDrawing.rows.length === 0 || toDrawing.rows.length === 0) return 0;
+  if (fromDrawing.rows.length === 0 || toDrawing.rows.length === 0) {
+    return 0;
+  }
   const clamped = Math.max(0, Math.min(fromIndex, fromDrawing.rows.length - 1));
   const at = fromDrawing.rows[clamped];
-  if (!at) return 0;
+  if (!at) {
+    return 0;
+  }
   if (at.heading !== undefined) {
     let ordinal = 0;
-    for (let i = 0; i < clamped; i++)
+    for (let i = 0; i < clamped; i++) {
       if (fromDrawing.rows[i]?.heading !== undefined) ordinal++;
+    }
     let seen = 0;
     for (let i = 0; i < toDrawing.rows.length; i++) {
       if (toDrawing.rows[i]?.heading !== undefined) {
-        if (seen === ordinal) return i;
+        if (seen === ordinal) {
+          return i;
+        }
         seen++;
       }
     }
     return 0;
   }
   const pair = at.pair;
-  if (!pair) return 0;
+  if (!pair) {
+    return 0;
+  }
   for (let i = 0; i < toDrawing.rows.length; i++) {
     const candidate = toDrawing.rows[i]?.pair;
-    if (!candidate) continue;
-    if (candidate.target >= pair.target && candidate.stop >= pair.stop)
+    if (!candidate) {
+      continue;
+    }
+    if (candidate.target >= pair.target && candidate.stop >= pair.stop) {
       return i;
+    }
   }
   return Math.max(0, toDrawing.rows.length - 1);
 }

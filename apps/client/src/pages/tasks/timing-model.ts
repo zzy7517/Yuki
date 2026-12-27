@@ -20,11 +20,12 @@ function taskTiming(entry: ClassifiedLeaderTask, now: number) {
       start < task.createdAt ||
       end < start ||
       end > now
-    )
+    ) {
       return;
+    }
     return { start, end, duration: end - start };
   }
-  const live = !archived && task.archivedAt == null;
+  const live = archived !== true && task.archivedAt == null;
   const running =
     live &&
     isExecutingRunStatus(task.runStatus) &&
@@ -43,12 +44,17 @@ function taskTiming(entry: ClassifiedLeaderTask, now: number) {
     const end =
       period.end ?? (live && period.status === task.status ? now : undefined);
     const span = interval(period.start, end);
-    if (!span || span.start < (waits.at(-1)?.end ?? task.createdAt)) continue;
+    if (!span || span.start < (waits.at(-1)?.end ?? task.createdAt)) {
+      continue;
+    }
     const later = period.status === "later";
-    if (later) laterMs = (laterMs ?? 0) + span.duration;
-    else if (period.status === "in_review")
+    if (later) {
+      laterMs = (laterMs ?? 0) + span.duration;
+    } else if (period.status === "in_review") {
       reviewMs = (reviewMs ?? 0) + span.duration;
-    else continue;
+    } else {
+      continue;
+    }
     waits.push({ ...span, part: later ? "later" : "wait" });
   }
   return { run, waits, reviewMs, laterMs, pending };
@@ -59,7 +65,7 @@ function samples() {
   let count = 0;
   let longest = 0;
   return {
-    add(duration: number) {
+    add(duration: number): void {
       total += duration;
       count++;
       longest = Math.max(longest, duration);
@@ -86,15 +92,24 @@ export function timingStats(
   for (const entry of entries) {
     const { task } = entry;
     if (
-      entry.archived ||
+      entry.archived === true ||
       task.archivedAt != null ||
-      (task.subtasks?.total && !task.runsWithChildren)
-    )
+      (task.subtasks?.total !== undefined &&
+        Boolean(task.subtasks?.total) &&
+        task.runsWithChildren !== true)
+    ) {
       continue;
+    }
     const { run, reviewMs, laterMs, pending } = taskTiming(entry, now);
-    if (task.status === "later") laterCount++;
-    if (laterMs !== undefined) laterTotal = (laterTotal ?? 0) + laterMs;
-    if (pending) pendingCount++;
+    if (task.status === "later") {
+      laterCount++;
+    }
+    if (laterMs !== undefined) {
+      laterTotal = (laterTotal ?? 0) + laterMs;
+    }
+    if (pending) {
+      pendingCount++;
+    }
     if (
       run &&
       task.runStatus === "completed" &&
@@ -103,8 +118,11 @@ export function timingStats(
       runs.add(run.duration);
     }
     if (reviewMs !== undefined) {
-      if (pending) waiting.add(reviewMs);
-      else if (entry.kind === "done") accepted.add(reviewMs);
+      if (pending) {
+        waiting.add(reviewMs);
+      } else if (entry.kind === "done") {
+        accepted.add(reviewMs);
+      }
     }
   }
   return {
@@ -151,19 +169,26 @@ export function timingRows(
   for (const entry of entries) {
     const timing = taskTiming(entry, now);
     const id = executorOf(entry.task);
-    if (id && timing.pending && timing.reviewMs !== undefined) {
+    if (
+      id !== null &&
+      id !== "" &&
+      timing.pending &&
+      timing.reviewMs !== undefined
+    ) {
       const group = byExecutor.get(id) ?? { total: 0, count: 0 };
       group.total += timing.reviewMs;
       group.count++;
       byExecutor.set(id, group);
     }
     const group =
-      entry.archived || entry.task.archivedAt != null
+      entry.archived === true || entry.task.archivedAt != null
         ? "history"
         : entry.task.status === "later"
           ? "later"
           : entry.group;
-    if (group === "later" && entry.group === "running") laterRunning++;
+    if (group === "later" && entry.group === "running") {
+      laterRunning++;
+    }
     if (
       group === "running" &&
       timing.run &&
@@ -173,10 +198,14 @@ export function timingRows(
     }
     const first = counts[group]++ === 0;
     const folded = group === "later" && foldLater;
-    if (folded && !first) continue;
+    if (folded && !first) {
+      continue;
+    }
     if (!folded) {
       for (const span of [timing.run, ...timing.waits]) {
-        if (span) earliest = Math.min(earliest, span.start);
+        if (span) {
+          earliest = Math.min(earliest, span.start);
+        }
       }
     }
     groups[group].push({ entry, timing, group, first, folded });

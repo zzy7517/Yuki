@@ -5,12 +5,23 @@ import type {
   MemorySessionTranscript,
 } from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
-import { Button, colors, Label, Selectable } from "../../../components";
+
 import { EmptyState, type EmptyStatus } from "../../../components/empty-state";
-import { border, control, space, weight } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { Disclosure, SearchField } from "../../../ui";
+import {
+  Disclosure,
+  SearchField,
+  Button,
+  colors,
+  Label,
+  Selectable,
+  border,
+  control,
+  space,
+  weight,
+} from "../../../ui";
 import {
   boxStyle,
   formatShortDateTime,
@@ -26,7 +37,7 @@ const isToolEvent = (e: MemorySessionEvent): boolean =>
 
 const toolHeading = (e: MemorySessionEvent): string => {
   const name = e.toolName?.trim();
-  return name
+  return name !== undefined && name !== ""
     ? uiText(
         e.kind === "tool_call"
           ? "memoryBrowserToolCall"
@@ -60,7 +71,7 @@ function SessionRowCard(props: {
     >
       <View style={spreadRow}>
         <Label
-          variant={props.phone ? "body" : "small"}
+          variant={props.phone === true ? "body" : "small"}
           weight={weight.medium}
           lines={1}
           style={{ flex: 1, minWidth: 0 }}
@@ -117,9 +128,10 @@ export function MemorySessionsTab(props: {
     clearTimeout(timer);
   });
 
-  const btnSize = () => (props.phone ? control.touch : control.sm);
-  const canSearch = () => host.can("memory.searchSessions");
-  const canRead = () => host.can("memory.readSession");
+  const btnSize = (): 24 | 44 =>
+    props.phone === true ? control.touch : control.sm;
+  const canSearch = (): boolean => host.can("memory.searchSessions");
+  const canRead = (): boolean => host.can("memory.readSession");
 
   async function runSearch(raw: string): Promise<void> {
     const q = raw.trim();
@@ -138,14 +150,18 @@ export function MemorySessionsTab(props: {
         query: q,
         limit: 25,
       });
-      if (!closed && epoch === searchEpoch) hits.set(ans.hits);
+      if (!closed && epoch === searchEpoch) {
+        hits.set(ans.hits);
+      }
     } catch {
       if (!closed && epoch === searchEpoch) {
         hits.set(undefined);
         searchFailed.set(true);
       }
     } finally {
-      if (!closed && epoch === searchEpoch) searching.set(false);
+      if (!closed && epoch === searchEpoch) {
+        searching.set(false);
+      }
     }
   }
 
@@ -163,7 +179,9 @@ export function MemorySessionsTab(props: {
   }
 
   async function openSession(sessionId: string): Promise<void> {
-    if (closed || !canRead()) return;
+    if (closed || !canRead()) {
+      return;
+    }
     const epoch = (readerEpoch += 1);
     activeId.set(sessionId);
     transcript.set(undefined);
@@ -177,17 +195,28 @@ export function MemorySessionsTab(props: {
         fromSeq: 1,
         toSeq: PAGE_SIZE,
       });
-      if (!closed && epoch === readerEpoch) transcript.set(doc);
+      if (!closed && epoch === readerEpoch) {
+        transcript.set(doc);
+      }
     } catch {
-      if (!closed && epoch === readerEpoch) failed.set(true);
+      if (!closed && epoch === readerEpoch) {
+        failed.set(true);
+      }
     } finally {
-      if (!closed && epoch === readerEpoch) loading.set(false);
+      if (!closed && epoch === readerEpoch) {
+        loading.set(false);
+      }
     }
   }
 
   async function loadMore(): Promise<void> {
     const cur = transcript();
-    if (closed || !cur?.hasMore || cur.nextFromSeq === null || loadingMore()) {
+    if (
+      closed ||
+      cur?.hasMore !== true ||
+      cur.nextFromSeq === null ||
+      loadingMore()
+    ) {
       return;
     }
     const epoch = readerEpoch;
@@ -199,7 +228,9 @@ export function MemorySessionsTab(props: {
         fromSeq: cur.nextFromSeq,
         toSeq: cur.nextFromSeq + PAGE_SIZE - 1,
       });
-      if (closed || epoch !== readerEpoch) return;
+      if (closed || epoch !== readerEpoch) {
+        return;
+      }
       const seen = new Set(cur.events.map((e) => e.seq));
       transcript.set({
         ...next,
@@ -208,7 +239,9 @@ export function MemorySessionsTab(props: {
     } catch {
       // Keep already-loaded messages visible.
     } finally {
-      if (!closed && epoch === readerEpoch) loadingMore.set(false);
+      if (!closed && epoch === readerEpoch) {
+        loadingMore.set(false);
+      }
     }
   }
 
@@ -231,7 +264,9 @@ export function MemorySessionsTab(props: {
         fullTexts.set({ ...fullTexts(), [ev.id]: slice.text });
       }
     } finally {
-      if (!closed && epoch === readerEpoch) expandingId.set(null);
+      if (!closed && epoch === readerEpoch) {
+        expandingId.set(null);
+      }
     }
   }
 
@@ -286,7 +321,7 @@ export function MemorySessionsTab(props: {
                             "memoryBrowserSessionCount",
                             { count: item().eventCount },
                           )}`}
-                          snippet={item().summary?.trim() || undefined}
+                          snippet={(item().summary?.trim() ?? "") || undefined}
                           clickable={canRead()}
                           phone={props.phone}
                           onPress={() => void openSession(item().id)}
@@ -399,8 +434,9 @@ export function MemorySessionsTab(props: {
               <View style={{ gap: space[8] }}>
                 <Each of={transcript()?.events ?? []} key={(e) => String(e.id)}>
                   {(ev) => {
-                    const text = () => fullTexts()[ev().id] ?? ev().content;
-                    const expandBtn = () => (
+                    const text = (): string =>
+                      fullTexts()[ev().id] ?? ev().content;
+                    const expandBtn = (): JSX.Element => (
                       <If
                         when={
                           ev().hasFullText &&
@@ -441,7 +477,11 @@ export function MemorySessionsTab(props: {
                               </Label>
                             </View>
                             <Selectable>
-                              <Label variant={props.phone ? "body" : "small"}>
+                              <Label
+                                variant={
+                                  props.phone === true ? "body" : "small"
+                                }
+                              >
                                 {text()}
                               </Label>
                             </Selectable>
@@ -455,9 +495,10 @@ export function MemorySessionsTab(props: {
                               label={toolHeading(ev())}
                               style={{
                                 paddingHorizontal: space[12],
-                                minHeight: props.phone
-                                  ? control.touch
-                                  : space[32],
+                                minHeight:
+                                  props.phone === true
+                                    ? control.touch
+                                    : space[32],
                               }}
                             >
                               <View

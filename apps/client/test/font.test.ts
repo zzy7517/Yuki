@@ -1,10 +1,11 @@
-import { expect, open, test } from "nsh/test";
 import {
   fontFamily,
   monoFontFamily,
   monospaceFont,
   systemFont,
-} from "../src/components/theme";
+} from "../src/ui";
+import { expect, open, test } from "nsh/test";
+
 import { createLanguagePreference, useText } from "../src/i18n";
 
 const language = createLanguagePreference();

@@ -1,3 +1,5 @@
+import { type Layout, Button, Fonts, Palette } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRequestView,
   AgentRuntimeInfo,
@@ -12,10 +14,10 @@ import type {
   MessageView,
   ProjectView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { Layout } from "../../src/components";
-import type { JSX } from "nsh";
+import { WireError } from "@yuki/client-transport";
+import { palette } from "../../src/components";
 import {
+  type JSX,
   colorScheme,
   mount,
   signal,
@@ -25,7 +27,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button, palette, Fonts, Palette } from "../../src/components";
+
 import type { PaletteId } from "../../src/components/palettes";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Workspace } from "../../src/app/workspace";
@@ -85,7 +87,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -128,8 +130,9 @@ const agents: AgentView[] = [
       ]
     : []),
 ];
-if (address.includes("no-custom"))
+if (address.includes("no-custom")) {
   agents.splice(0, agents.length, ...agents.filter((one) => one.runtimeOnly));
+}
 // With "vibe-default" in the address the default agent is on Mistral Vibe, which the host says
 // cannot be a Leader (`canLead` false); with "vibe-only" it is the one ordinary agent. With
 // "passed-over" the host, asked for the first Leader unasked, passes that one by and names it.
@@ -138,15 +141,18 @@ const vibeWorker = agent("vibe", "Vibe Worker", {
   canLead: false,
   ...(address.includes("vibe-default") ? { isDefault: true } : {}),
 });
-if (address.includes("vibe-default")) agents.push(vibeWorker);
-if (address.includes("vibe-only"))
+if (address.includes("vibe-default")) {
+  agents.push(vibeWorker);
+}
+if (address.includes("vibe-only")) {
   agents.splice(
     0,
     agents.length,
-    agents[0]!,
+    expectPresent(agents[0]),
     ...agents.filter((one) => one.runtimeOnly),
     vibeWorker,
   );
+}
 // With "vibe-rows" in the address this computer's runtimes answer as the host does, each saying
 // whether it can be a Leader (`canLead`): Claude Code and Codex are not installed, Mistral Vibe
 // is and cannot be a Leader, and a runtime after it in the list can. A creator opened for a
@@ -184,8 +190,8 @@ const directory = (id: string, path: string) => ({
   id,
   machineId: primary,
   path,
-  display: "~" + path.slice(10),
-  name: path.split("/").pop()!,
+  display: `~${path.slice(10)}`,
+  name: expectPresent(path.split("/").pop()),
   git: true,
   position: 0,
   createdAt: 0,
@@ -203,7 +209,7 @@ const project = (
   kind: "project",
   ownerAgentId: null,
   archived: false,
-  directories: [directory("dir-" + id, `/workspace/${id}`)],
+  directories: [directory(`dir-${id}`, `/workspace/${id}`)],
   leaderAgentId: "ada",
   ...(legacy ? {} : { adhdMode: false }),
   shareReports: false,
@@ -217,7 +223,7 @@ const project = (
 const onDev = (id: string): Partial<ProjectView> => ({
   machineId: "m-dev",
   directories: [
-    { ...directory("dir-" + id, `/workspace/${id}`), machineId: "m-dev" },
+    { ...directory(`dir-${id}`, `/workspace/${id}`), machineId: "m-dev" },
   ],
 });
 
@@ -295,7 +301,7 @@ const info = (
   createdAt: 0,
   updatedAt: now,
   // A historical main chat is an ordinary chat of the agent that answered it.
-  ...(extra.isMain
+  ...(extra.isMain === true
     ? {
         directAgentId: "ada",
         abilities: {
@@ -306,7 +312,7 @@ const info = (
       }
     : {}),
   ...extra,
-  ...(extra.isMain && address.includes("non-main-direct")
+  ...(extra.isMain === true && address.includes("non-main-direct")
     ? { isMain: false }
     : {}),
 });
@@ -691,7 +697,7 @@ const tasks: BoardTaskView[] = [
           assigneeAgentId: "ben",
         },
         ...Array.from({ length: 6 }, (_, i) => ({
-          ...task("old-" + i, 410 + i, "Backlog " + i, "main-site", "site"),
+          ...task(`old-${i}`, 410 + i, `Backlog ${i}`, "main-site", "site"),
           status: "backlog" as const,
         })),
       ]
@@ -769,7 +775,9 @@ function Fixture(props: { skin: PaletteId }) {
   const host = createHost();
   const calls = signal<string[]>([]);
   const url = signal(UrlScheme.url() ?? "");
-  UrlScheme.on("change", () => url.set(UrlScheme.url() ?? ""));
+  UrlScheme.on("change", () => {
+    url.set(UrlScheme.url() ?? "");
+  });
   const longList = address.includes("long-list");
   const noProjects = address.includes("no-projects");
   const savedFreeInfo = info(
@@ -786,7 +794,7 @@ function Fixture(props: { skin: PaletteId }) {
           project("site", { mainConversationId: "main-site" }),
           ...(longList
             ? Array.from({ length: 30 }, (_, i) =>
-                project("workspace-" + (i + 10)),
+                project(`workspace-${i + 10}`),
               )
             : []),
           ...(leaderSync
@@ -877,8 +885,8 @@ function Fixture(props: { skin: PaletteId }) {
                 }),
                 ...Array.from({ length: 20 }, (_, i) =>
                   summary(freeInfo, freeMembers, {
-                    id: "notes-" + i,
-                    name: "Notes " + (i + 1),
+                    id: `notes-${i}`,
+                    name: `Notes ${i + 1}`,
                     lastMessageAt: now - (i + 1) * 60_000,
                     updatedAt: now - (i + 1) * 60_000,
                   }),
@@ -1009,12 +1017,14 @@ function Fixture(props: { skin: PaletteId }) {
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
   // `quota-empty`: the host exposes subscription refresh, but every machine has no readings yet.
-  if (quota && address.includes("quota-empty"))
+  if (quota && address.includes("quota-empty")) {
     quota = { ...quota, readings: [] };
+  }
   // `quota-unread`: Magpie's saved cards are there on the machine and could not be read, and
   // whether Magpie is there was never found out.
-  if (quota && address.includes("quota-unread"))
+  if (quota && address.includes("quota-unread")) {
     quota = { ...quota, magpieDetected: false, magpieUnread: true };
+  }
   if (address.includes("update-available")) {
     host.upgradeCheck.set({
       commit: "a1b2c3d",
@@ -1038,7 +1048,7 @@ function Fixture(props: { skin: PaletteId }) {
     });
   }
   let marketCharts = true;
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: address.includes("quota-offline") ? "reconnecting" : "open",
@@ -1171,12 +1181,13 @@ function Fixture(props: { skin: PaletteId }) {
         collaboration: target({ list: requests() }),
         ...Object.fromEntries(
           Object.entries(made()).map(([id, one]) => [
-            "conversations." + id,
+            `conversations.${id}`,
             target(one),
           ]),
         ),
       },
     }));
+  };
   sync();
   host.address.set({ origin: "http://example.invalid" });
   /** A chat the host made with a message: its row, its page, and (a main chat) the project's. */
@@ -1204,12 +1215,13 @@ function Fixture(props: { skin: PaletteId }) {
       ...all,
       summary(of, members, { lastSeq: 0, directoryIds }),
     ]);
-    if (isMain)
+    if (isMain) {
       projects.update((all) =>
         all.map((one) =>
           one.id === projectId ? { ...one, mainConversationId: id } : one,
         ),
       );
+    }
     made.update((all) => ({ ...all, [id]: sections(of, members, []) }));
     sync();
     return summary(of, members);
@@ -1225,8 +1237,10 @@ function Fixture(props: { skin: PaletteId }) {
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
     if (market && target === "marketWatch") {
-      if (action === "watch") return { ok: true } as T;
-      if (action === "quotes")
+      if (action === "watch") {
+        return { ok: true } as T;
+      }
+      if (action === "quotes") {
         return {
           quotes: [
             {
@@ -1240,12 +1254,16 @@ function Fixture(props: { skin: PaletteId }) {
           ],
           updatedAt: now,
         } as T;
-      if (action === "candles") return { candles: [] } as T;
+      }
+      if (action === "candles") {
+        return { candles: [] } as T;
+      }
       throw new Error(`Unexpected market operation ${action}`);
     }
-    if (vibeRows && target === "agents" && action === "runtimes")
+    if (vibeRows && target === "agents" && action === "runtimes") {
       return answerRuntimes(args) as T;
-    if (target === "taskWorkspace" && action === "sessionHistory" && history)
+    }
+    if (target === "taskWorkspace" && action === "sessionHistory" && history) {
       return {
         sessions: [
           {
@@ -1261,6 +1279,7 @@ function Fixture(props: { skin: PaletteId }) {
           },
         ],
       } as T;
+    }
     if (target === "taskWorkspace" && panel) {
       const path =
         args.directoryId === "dir-site"
@@ -1276,7 +1295,7 @@ function Fixture(props: { skin: PaletteId }) {
         plus: 1,
         minus: 1,
       };
-      if (action === "status")
+      if (action === "status") {
         return {
           isGit: true,
           path,
@@ -1286,9 +1305,11 @@ function Fixture(props: { skin: PaletteId }) {
           minus: 1,
           truncated: false,
         } as T;
-      if (action === "tree")
+      }
+      if (action === "tree") {
         return { files: ["README.md"], truncated: false } as T;
-      if (action === "diff")
+      }
+      if (action === "diff") {
         return {
           ...change,
           binary: false,
@@ -1307,7 +1328,8 @@ function Fixture(props: { skin: PaletteId }) {
             },
           ],
         } as T;
-      if (action === "file")
+      }
+      if (action === "file") {
         return {
           path: args.path,
           kind: "text",
@@ -1315,9 +1337,12 @@ function Fixture(props: { skin: PaletteId }) {
           truncated: false,
           edit: { version: "v1", finalNewline: true },
         } as T;
+      }
     }
     if (target === "projects" && action === "setRuntime") {
-      const project = projects().find((one) => one.id === args.projectId)!;
+      const project = expectPresent(
+        projects().find((one) => one.id === args.projectId),
+      );
       const next = {
         ...project,
         leaderAgentId: String(args.agentId ?? "ada"),
@@ -1340,12 +1365,13 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { agent: made } as T;
     }
-    if (target === "agents" && action === "resolveRuntime")
+    if (target === "agents" && action === "resolveRuntime") {
       return {
         agent:
           agents.find((one) => one.runtimeOnly && one.model === args.model) ??
           agents.find((one) => one.id === "internal"),
       } as T;
+    }
     if (target === "conversations" && action === "readMemory") {
       return {
         provider: "mastra",
@@ -1387,8 +1413,10 @@ function Fixture(props: { skin: PaletteId }) {
           (chat.projectEntryAgentId ?? chat.directAgentId) === agentId &&
           !chat.archived,
       );
-      if (there) return { conversation: there } as T;
-      const id = "worker-" + projectId + "-" + agentId;
+      if (there) {
+        return { conversation: there } as T;
+      }
+      const id = `worker-${projectId}-${agentId}`;
       const of = info(
         id,
         projectId,
@@ -1407,7 +1435,7 @@ function Fixture(props: { skin: PaletteId }) {
       made.update((all) => ({
         ...all,
         [id]: sections(of, peers, [
-          message(of.id, 1, "agent", agentId, "Private chat with " + agentId),
+          message(of.id, 1, "agent", agentId, `Private chat with ${agentId}`),
         ]),
       }));
       sync();
@@ -1443,7 +1471,7 @@ function Fixture(props: { skin: PaletteId }) {
         return { conversation: row } as T;
       }
       // "refuse-topic": the project's folders were changed elsewhere since this list was read.
-      if (address.includes("refuse-topic"))
+      if (address.includes("refuse-topic")) {
         throw new WireError("server", "not a folder of this project", {
           code: "directory_not_in_project",
           params: {
@@ -1452,15 +1480,17 @@ function Fixture(props: { skin: PaletteId }) {
             ),
           },
         });
+      }
       // A host answers `directory_not_in_project` for a folder that is not the project's.
       const known =
         projects().find((one) => one.id === args.projectId)?.directories ?? [];
-      for (const id of (args.directoryIds as string[] | undefined) ?? [])
+      for (const id of (args.directoryIds as string[] | undefined) ?? []) {
         if (!known.some((one) => one.id === id))
           throw new WireError("server", "not a folder of this project", {
             code: "directory_not_in_project",
             params: { directoryId: id },
           });
+      }
       const id = `new-topic${topics ? `-${topics + 1}` : ""}`;
       topics++;
       madeTopics.update((all) => [...all, id]);
@@ -1477,7 +1507,9 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "conversations" && action === "update") {
       // This host takes a topic's folders ("keep-folders" in the address: one that does not).
       const current = chats().find((one) => one.id === args.conversationId);
-      if (!current) throw new WireError("server", "no such chat");
+      if (!current) {
+        throw new WireError("server", "no such chat");
+      }
       const directories = Array.isArray(args.directoryIds)
         ? address.includes("keep-folders")
           ? current.directoryIds
@@ -1515,14 +1547,16 @@ function Fixture(props: { skin: PaletteId }) {
       const id = String(args.conversationId);
       const current = made()[id];
       if (
-        current?.info.directAgentId &&
+        current?.info.directAgentId !== undefined &&
+        current?.info.directAgentId !== "" &&
         args.expectedAgentId &&
         current.info.directAgentId !== args.expectedAgentId
-      )
+      ) {
         throw new WireError("server", "recipient changed", {
           code: "leader_changed",
           params: {},
         });
+      }
       if (current && current.info.type === "free") {
         const sentText = String(args.text ?? "").trim();
         const existing = current.timeline.messages;
@@ -1589,19 +1623,22 @@ function Fixture(props: { skin: PaletteId }) {
       return projects().find((one) => one.id === args.projectId) as T;
     }
     if (target === "conversations" && action === "ensureGlobalLeader") {
-      if (address.includes("passed-over") && !args.agentId)
+      if (address.includes("passed-over") && !args.agentId) {
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",
           params: { agentId: "vibe" },
         });
-      if (address.includes("global-home-pick") && !args.agentId)
+      }
+      if (address.includes("global-home-pick") && !args.agentId) {
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",
         });
-      if (address.includes("global-home-wait"))
+      }
+      if (address.includes("global-home-wait")) {
         await new Promise<void>((resolve) => {
           finishHome = resolve;
         });
+      }
       const of = info("global-ada", "home-ada", "Ada", freeAbilities, "free");
       chats.update((all) => [...all, summary(of, freeMembers)]);
       made.update((all) => ({
@@ -1624,7 +1661,7 @@ function Fixture(props: { skin: PaletteId }) {
     ) {
       const id = String(args.conversationId);
       const agentId = String(args.agentId);
-      const current = made()[id] ?? pages[id]!;
+      const current = made()[id] ?? expectPresent(pages[id]);
       const next = {
         ...current.info,
         stewardId: agentId,
@@ -1649,7 +1686,7 @@ function Fixture(props: { skin: PaletteId }) {
     }
     if (target === "conversations" && action === "resetContext") {
       // Without the scope agreed to, the host names what the clear would reach.
-      if (args.scope !== "project")
+      if (args.scope !== "project") {
         throw new WireError("server", "Confirm the scope first", {
           code: "shared_context_confirm",
           params: {
@@ -1659,23 +1696,26 @@ function Fixture(props: { skin: PaletteId }) {
                 : "main-site,topic-site",
           },
         });
+      }
       // "reset-busy": an agent of the chat is at work in another topic of the project.
-      if (address.includes("reset-busy"))
+      if (address.includes("reset-busy")) {
         throw new WireError(
           "server",
           "the agent is working in a chat of this project; stop it before clearing the context",
           { code: "busy", params: { conversationId: "main-site" } },
         );
+      }
       return { cleared: 2, conversations: ["main-site", "topic-site"] } as T;
     }
     if (target === "collaboration" && action === "cancel") {
       // Only a request that has not ended can be taken back.
       const one = requests().find((entry) => entry.id === args.requestId);
-      if (!one || (one.status !== "queued" && one.status !== "working"))
+      if (!one || (one.status !== "queued" && one.status !== "working")) {
         throw new WireError("server", "This request has ended", {
           code: "request_finished",
           params: { requestId: String(args.requestId) },
         });
+      }
       const now = Date.now();
       const taken = {
         ...one,
@@ -1689,8 +1729,9 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { request: taken } as T;
     }
-    if (target === "conversations" && action === "commands")
+    if (target === "conversations" && action === "commands") {
       return { commands: [], status: "ok" } as T;
+    }
     return {} as T;
   };
   const layout = (): Layout =>
@@ -1769,7 +1810,9 @@ function Fixture(props: { skin: PaletteId }) {
         </If>
         <Button
           label="Elsewhere: api main"
-          onPress={() => makeChat("new-main", "api", "api main", true)}
+          onPress={() => {
+            makeChat("new-main", "api", "api main", true);
+          }}
         />
         <If when={recent}>
           <Button

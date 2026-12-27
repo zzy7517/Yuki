@@ -8,6 +8,6 @@ export function marketChange(fraction: number): string {
   return `${sign}${(fraction * 100).toFixed(2)}%`;
 }
 
-export function changeTone(fraction: number) {
+export function changeTone(fraction: number): "red" | "green" | "muted" {
   return fraction < 0 ? "red" : fraction > 0 ? "green" : "muted";
 }

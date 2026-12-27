@@ -1,7 +1,7 @@
+import { colors, fill, focusRing, Label, row, border, space } from "../../ui";
 import type { MarketCandle, MarketInterval } from "@yuki/client-contracts";
-import { computed, Image, signal, View } from "nsh";
-import { colors, fill, focusRing, Label, row } from "../../components";
-import { border, space } from "../../components/tokens";
+import { computed, Image, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { clock24, shortMonthDay } from "../../services/time-format";
 import { createAdjustable } from "../../ui/behaviors";
@@ -26,7 +26,7 @@ export function MarketChart(props: {
   candles: MarketCandle[];
   interval: MarketInterval;
   compact: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const width = signal(initialPlotWidth);
   const axis = computed(() =>
@@ -34,13 +34,13 @@ export function MarketChart(props: {
       ? smallPriceAxisWidth
       : axisWidth,
   );
-  const height = () => (props.compact ? compactHeight : fullHeight);
+  const height = (): 176 | 228 => (props.compact ? compactHeight : fullHeight);
   const readoutWidth = (): "50%" | "25%" =>
     width() < narrowPlotWidth ? "50%" : "25%";
   const plot = computed(() => candlePlot(props.candles, width(), height()));
   const image = computed(() => candleImage(plot(), c()));
   const bars = () => plot().bars;
-  const newest = () => bars().length - 1;
+  const newest = (): number => bars().length - 1;
 
   // Keep a pinned candle by time when the feed rolls over. Hover temporarily overrides it.
   const pinned = signal<number | null>(null);
@@ -49,9 +49,10 @@ export function MarketChart(props: {
     const time = hover() ?? pinned();
     return time === null ? -1 : bars().findIndex((b) => b.candle.time === time);
   });
-  const index = () => (cursor() < 0 ? newest() : cursor());
+  const index = (): number => (cursor() < 0 ? newest() : cursor());
   const selected = computed(() => bars()[index()]);
-  const at = (x: number) => bars()[plot().indexAt(x)]?.candle.time ?? null;
+  const at = (x: number): number =>
+    bars()[plot().indexAt(x)]?.candle.time ?? null;
   const adjustable = createAdjustable({
     min: () => 0,
     max: newest,
@@ -67,7 +68,9 @@ export function MarketChart(props: {
   });
   const readout = computed(() => {
     const bar = selected()?.candle;
-    if (!bar) return [];
+    if (!bar) {
+      return [];
+    }
     return [
       `${uiText("marketOpen")} ${marketPrice(bar.open)}`,
       `${uiText("marketHigh")} ${marketPrice(bar.high)}`,
@@ -93,12 +96,17 @@ export function MarketChart(props: {
     const labels: string[] = [];
     for (let i = 0; i < count; i++) {
       const bar = bars()[Math.round((i * newest()) / Math.max(1, count - 1))];
-      if (!bar) continue;
+      if (!bar) {
+        continue;
+      }
       const at = bar.candle.time;
-      if (fullStamp) labels.push(stamp(at, props.interval));
-      else if (props.interval === "4H" || props.interval === "1D")
+      if (fullStamp) {
+        labels.push(stamp(at, props.interval));
+      } else if (props.interval === "4H" || props.interval === "1D") {
         labels.push(shortMonthDay(at));
-      else labels.push(clock24(at));
+      } else {
+        labels.push(clock24(at));
+      }
     }
     return labels;
   });
@@ -143,13 +151,18 @@ export function MarketChart(props: {
               text: [...readout(), volume()].join(", "),
             }}
             onLayout={({ bounds }) => {
-              if (bounds.size.width > 0)
+              if (bounds.size.width > 0) {
                 width.set(Math.round(bounds.size.width));
+              }
             }}
             onMouseMove={({ position }) => {
-              if (canHover) hover.set(at(position.x));
+              if (canHover) {
+                hover.set(at(position.x));
+              }
             }}
-            onMouseLeave={() => hover.set(null)}
+            onMouseLeave={() => {
+              hover.set(null);
+            }}
             onPress={({ position, clickCount }) => {
               const time = clickCount === 0 ? null : at(position.x);
               pinned.set(time === pinned() ? null : time);

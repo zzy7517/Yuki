@@ -1,4 +1,23 @@
 import {
+  Button,
+  Label,
+  Selectable,
+  colors,
+  focusRing,
+  row,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+  Badge,
+  CodeBlock,
+  CheckControl,
+  Segmented,
+  RowChevron,
+} from "../../ui";
+import {
   YUKI_OPENUI_LIBRARY,
   evaluateOpenUiProgram,
   isOpenUiAction,
@@ -6,8 +25,8 @@ import {
   type OpenUiAction,
   type OpenUiElement,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
 import {
+  type JSX,
   Clipboard,
   View,
   cleanup,
@@ -17,34 +36,16 @@ import {
   signal,
   untracked,
 } from "nsh";
-import {
-  Button,
-  Label,
-  Selectable,
-  SkeletonBar,
-  colors,
-  focusRing,
-  row,
-} from "../../components";
+
+import { SkeletonBar } from "../../components";
 import { showToast } from "../../components/toast";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import type { OpenReference } from "../../pages/chat/workspace-links";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { Badge } from "../../ui/badge";
-import { CodeBlock } from "../../ui/code-block";
-import { CheckControl } from "../../ui/selection-controls";
-import { Segmented } from "../../ui/tabs";
-import { RowChevron } from "../../ui/text";
+
 import {
   AnnotationCard,
   InlineDiffBlock,
@@ -62,7 +63,7 @@ import {
 } from "./model";
 
 const STREAM_INTERVAL_MS = 120;
-const MAX_DRAFT_CHARS = 8_192;
+const MAX_DRAFT_CHARS = 8192;
 const diffSkeletonHeight = 96;
 const tableCellMinWidth = 96;
 const CONTROL_CHAR = /[\x00-\x1f]/u;
@@ -144,7 +145,7 @@ function runAction(action: unknown, handlers: ActionHandlers): void {
         a.args[1] >= 1
           ? Math.trunc(a.args[1])
           : undefined;
-      if (path) {
+      if (path !== undefined && path !== "") {
         handlers.onOpenFile?.(line === undefined ? { path } : { path, line });
       }
       break;
@@ -189,7 +190,7 @@ function SectionNode(props: {
   collapsed: boolean;
   onToggle: () => void;
   children: () => JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -266,9 +267,9 @@ function ChecklistNode(props: {
   checkedMap: Readonly<Record<number, boolean>>;
   onToggleItem: (index: number, next: boolean) => void;
   onDraft?: (text: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const selectedItems = () =>
+  const selectedItems = (): string[] =>
     props.items.filter((_, idx) => Boolean(props.checkedMap[idx]));
 
   return (
@@ -294,7 +295,9 @@ function ChecklistNode(props: {
               label={item()}
               checked={Boolean(props.checkedMap[idx()])}
               size={icon.md}
-              onChange={(next) => props.onToggleItem(idx(), next)}
+              onChange={(next) => {
+                props.onToggleItem(idx(), next);
+              }}
             />
             <Label variant="small" style={{ flex: 1, minWidth: 0 }}>
               {item()}
@@ -305,7 +308,7 @@ function ChecklistNode(props: {
       <If when={Boolean(props.onDraft) && selectedItems().length > 0}>
         <View style={{ ...row, justifyContent: "flex-end" }}>
           <Button
-            label={props.submitLabel || uiText("openUiSendChecked")}
+            label={(props.submitLabel ?? "") || uiText("openUiSendChecked")}
             tone="primary"
             size={control.sm}
             onPress={() => {
@@ -336,7 +339,7 @@ export function OpenUiView(props: {
   onDraft?: (text: string) => void;
   onOpenFile?: OpenReference;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
 
@@ -417,7 +420,7 @@ export function OpenUiView(props: {
   const safeOpenFile: OpenReference | undefined = props.onOpenFile
     ? (ref) => {
         const clean = sanitizeWorkspacePath(ref.path);
-        if (clean) {
+        if (clean !== undefined && clean !== "") {
           props.onOpenFile?.(
             ref.line === undefined
               ? { path: clean }
@@ -444,13 +447,17 @@ export function OpenUiView(props: {
     },
   };
 
-  const canSaveArtifact = () =>
+  const canSaveArtifact = (): boolean =>
     !props.value.streaming &&
     Boolean(props.conversationId) &&
     host.can("artifacts.create");
 
-  async function saveAsArtifact() {
-    if (savingArtifact() || !props.conversationId) {
+  async function saveAsArtifact(): Promise<void> {
+    if (
+      savingArtifact() ||
+      props.conversationId === undefined ||
+      props.conversationId === ""
+    ) {
       return;
     }
     savingArtifact.set(true);
@@ -593,7 +600,7 @@ export function OpenUiView(props: {
       }
 
       case "Section": {
-        const isCollapsed = () =>
+        const isCollapsed = (): boolean =>
           sectionCollapsed()[nodePath] ?? p.collapsed === true;
         return (
           <SectionNode
@@ -603,12 +610,12 @@ export function OpenUiView(props: {
             }
             badge={typeof p.badge === "string" ? p.badge : undefined}
             collapsed={isCollapsed()}
-            onToggle={() =>
+            onToggle={() => {
               sectionCollapsed.set({
                 ...sectionCollapsed(),
                 [nodePath]: !isCollapsed(),
-              })
-            }
+              });
+            }}
           >
             {() => renderList(p.children, nodePath)}
           </SectionNode>
@@ -637,18 +644,21 @@ export function OpenUiView(props: {
         }
         const defaultId =
           typeof p.defaultTab === "string" ? p.defaultTab : (tabs[0]?.id ?? "");
-        const selectedId = () => activeTabs()[nodePath] ?? defaultId;
-        const currentTab = () =>
-          tabs.find((t) => t.id === selectedId()) ?? tabs[0];
+        const selectedId = (): string => activeTabs()[nodePath] ?? defaultId;
+        const currentTab = (): {
+          id: string;
+          label: string;
+          children: unknown;
+        } => tabs.find((t) => t.id === selectedId()) ?? tabs[0];
         return (
           <View style={{ gap: space[8] }}>
             <Segmented
               options={tabs.map((t) => ({ value: t.id, label: t.label }))}
               value={currentTab()?.id ?? ""}
               subtle
-              onChange={(next) =>
-                activeTabs.set({ ...activeTabs(), [nodePath]: next })
-              }
+              onChange={(next) => {
+                activeTabs.set({ ...activeTabs(), [nodePath]: next });
+              }}
             />
             <If when={currentTab()}>
               {(tab) => (
@@ -950,15 +960,15 @@ export function OpenUiView(props: {
               typeof p.submitLabel === "string" ? p.submitLabel : undefined
             }
             checkedMap={checklistState()[nodePath] ?? {}}
-            onToggleItem={(idx, next) =>
+            onToggleItem={(idx, next) => {
               checklistState.set({
                 ...checklistState(),
                 [nodePath]: {
                   ...(checklistState()[nodePath] ?? {}),
                   [idx]: next,
                 },
-              })
-            }
+              });
+            }}
             onDraft={props.onDraft}
           />
         );
@@ -985,7 +995,9 @@ export function OpenUiView(props: {
             label={String(p.label ?? "")}
             tone={tone}
             size={control.sm}
-            onPress={() => runAction(p.action, handlers)}
+            onPress={() => {
+              runAction(p.action, handlers);
+            }}
           />
         );
       }
@@ -1014,7 +1026,9 @@ export function OpenUiView(props: {
             tone="ghost"
             size={control.sm}
             labelVariant="caption"
-            onPress={() => stateOverrides.set({})}
+            onPress={() => {
+              stateOverrides.set({});
+            }}
           />
         </If>
         <Button
@@ -1026,7 +1040,9 @@ export function OpenUiView(props: {
           tone="ghost"
           size={control.sm}
           labelVariant="caption"
-          onPress={() => showSource.set(!showSource())}
+          onPress={() => {
+            showSource.set(!showSource());
+          }}
         />
         <If when={canSaveArtifact()}>
           <Button

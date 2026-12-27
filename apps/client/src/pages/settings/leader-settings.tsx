@@ -1,19 +1,22 @@
 import type { GlobalLeaderView } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { signal, View } from "nsh";
+import { type JSX, signal, View } from "nsh";
+
+import { localizedText, uiText } from "../../i18n";
+import { follow, useHost } from "../../services/host";
+import { unsupportedLeader } from "../../services/leader";
 import {
+  SettingCell,
+  SettingGroup,
+  SettingRow,
+  WarningLine,
   Button,
   Field,
   grow,
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { space } from "../../components/tokens";
-import { localizedText, uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
-import { unsupportedLeader } from "../../services/leader";
-import { SettingCell, SettingGroup, SettingRow, WarningLine } from "../../ui";
+  space,
+} from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 import { SettingsPageContainer } from "./layout";
 
@@ -22,17 +25,17 @@ const instructionsHeight = 160;
 export function LeaderSettings(props: {
   phone: boolean;
   header?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   follow(() => "conversations");
-  const leader = () =>
+  const leader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const saved = () =>
+  const saved = (): string =>
     host.section<string>("conversations", "leaderInstructions") ?? "";
   const draft = signal<string | undefined>();
   const busy = signal(false);
 
-  async function change(agentId: string) {
+  async function change(agentId: string): Promise<void> {
     const current = leader();
     busy.set(true);
     await host.action(() =>
@@ -47,14 +50,18 @@ export function LeaderSettings(props: {
     busy.set(false);
   }
 
-  async function save() {
+  async function save(): Promise<void> {
     const instructions = draft();
-    if (instructions === undefined) return;
+    if (instructions === undefined) {
+      return;
+    }
     busy.set(true);
     const ok = await host.action(() =>
       host.call("conversations", "setLeaderInstructions", { instructions }),
     );
-    if (ok && draft() === instructions) draft.set(undefined);
+    if (ok && draft() === instructions) {
+      draft.set(undefined);
+    }
     busy.set(false);
   }
 

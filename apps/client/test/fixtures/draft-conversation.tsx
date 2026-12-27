@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { createHost, Host } from "../../src/services/host";
@@ -38,7 +39,7 @@ function Fixture() {
   }));
   const sample = { ...draft };
   const scenario = UrlScheme.url();
-  if (scenario === "yuki://fixture/rich")
+  if (scenario === "yuki://fixture/rich") {
     sample.data = {
       title: "Exhibit labels",
       description:
@@ -56,18 +57,20 @@ function Fixture() {
         { taskId: "second", requireDone: false },
       ],
     };
+  }
   // A description as agents and the old plain box wrote it: `*` bullets, `1)`, a table,
   // snake_case, a hard tab.
-  if (scenario === "yuki://fixture/legacy")
+  if (scenario === "yuki://fixture/legacy") {
     sample.data = {
       title: "Login page",
       description:
         "Goal: the login page lays out right in Safari.\n\n### Steps\n* reproduce on Safari 18\n* fix `login_form` padding\n\n| browser | ok |\n| --- | --- |\n| Safari | no |\n\n1) keep snake_case names\n2) ship",
       workspace: "local",
     };
+  }
   // A draft that names another agent than the one proposing it, on a project of a machine of its
   // own: what the form's executor and workspace pickers are chosen from.
-  if (scenario === "yuki://fixture/pick")
+  if (scenario === "yuki://fixture/pick") {
     sample.data = {
       title: "Legacy title",
       description: "## Scope\n\nKeep the order.",
@@ -75,8 +78,9 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
+  }
   const inherited = scenario === "yuki://fixture/inherit-machine";
-  if (scenario === "yuki://fixture/cross-project" || inherited)
+  if (scenario === "yuki://fixture/cross-project" || inherited) {
     sample.data = {
       title: "Train model",
       branchSlug: "train-model",
@@ -86,8 +90,10 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "yuki://fixture/discarded")
+  }
+  if (scenario === "yuki://fixture/discarded") {
     sample.data = { ...sample.data, discarded: true };
+  }
   if (scenario === "yuki://fixture/empty") {
     sample.data = {};
     sample.agentId = null;
@@ -215,9 +221,12 @@ function Fixture() {
       ...log,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
-    if (action !== "confirmDraft") return undefined as T;
-    if (scenario === "yuki://fixture/refused")
+    if (action !== "confirmDraft") {
+      return undefined as T;
+    }
+    if (scenario === "yuki://fixture/refused") {
       throw new Error("no such task: base");
+    }
     const edits = (args as { edits: { title: string; status: string } }).edits;
     rows.set([
       { ...sample, kind: "task_card", data: { taskId: "task-7" }, revision: 2 },

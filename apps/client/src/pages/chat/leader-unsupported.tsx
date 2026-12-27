@@ -4,12 +4,11 @@
  * before the host said so, or by an older client. Nothing is switched for the person: the chat
  * that Leader would answer says what is wrong, with the way to choose another.
  */
+import { Label, space, weight } from "../../ui";
 import { RuntimeButton } from "../settings/agents/runtime";
 import type { AgentView, GlobalLeaderView } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { signal, View } from "nsh";
-import { Label } from "../../components";
-import { space, weight } from "../../components/tokens";
+import { type JSX, signal, View } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { unsupportedLeader } from "../../services/leader";
@@ -26,7 +25,7 @@ export function LeaderUnsupported(props: {
   testID: string;
   /** The control that chooses another Leader. */
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <Notice phone={props.phone} testID={props.testID}>
       <View
@@ -51,14 +50,16 @@ export function LeaderUnsupported(props: {
 }
 
 /** The home's Leader cannot be one: said above its chat, and changed from there. */
-export function HomeLeaderUnsupported(props: { phone: boolean }) {
+export function HomeLeaderUnsupported(props: { phone: boolean }): JSX.Element {
   const host = useHost();
-  const leader = () =>
+  const leader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const busy = signal(false);
-  async function change(agentId: string) {
+  async function change(agentId: string): Promise<void> {
     const current = leader();
-    if (busy() || current == null || agentId === current.agentId) return;
+    if (busy() || current == null || agentId === current.agentId) {
+      return;
+    }
     busy.set(true);
     await host.action(() =>
       host.call("conversations", "switchGlobalLeader", {

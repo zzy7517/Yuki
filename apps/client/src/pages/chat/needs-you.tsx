@@ -7,7 +7,18 @@ import {
   signal,
   View,
 } from "nsh";
+
+import { canHover } from "../../ui/pointer";
+
+import { showToast, undoMs } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import type { OpenArtifactInput } from "../../services/artifacts";
+import { follow, useHost } from "../../services/host";
+import { rowFocus } from "../../services/inbox-trail";
 import {
+  Disclosure,
+  Tooltip,
   Button,
   colors,
   Icon,
@@ -15,23 +26,14 @@ import {
   type Layout,
   row,
   Screen,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { showToast, undoMs } from "../../components/toast";
-import {
+  hoverFade,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import type { OpenArtifactInput } from "../../services/artifacts";
-import { follow, useHost } from "../../services/host";
-import { rowFocus } from "../../services/inbox-trail";
-import { Disclosure, Tooltip } from "../../ui";
+} from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { NeedsYouDrawer } from "./needs-you-drawer";
 import {
@@ -47,6 +49,7 @@ import {
   needKindIcon,
   needKindLabel,
   resolveNeedSelection,
+  type NeedPresentation,
 } from "./needs-you-preview";
 
 const tooltipMaxWidth = 320;
@@ -85,10 +88,14 @@ export function useNeedsYou(enabled: () => boolean): () => Needs {
       return;
     }
     const timer = setTimeout(
-      () => tick.update((n) => n + 1),
+      () => {
+        tick.update((n) => n + 1);
+      },
       Math.max(1, expiresAt - Date.now()),
     );
-    return (): void => clearTimeout(timer);
+    return (): void => {
+      clearTimeout(timer);
+    };
   });
   return entries;
 }
@@ -100,15 +107,19 @@ export function NeedsYou(props: Navigation): JSX.Element {
   const phone = (): boolean => (props.layout ?? screen()) === "phone";
 
   const now = signal(Date.now());
-  const clockTick = setInterval(() => now.set(Date.now()), 30_000);
-  cleanup(() => clearInterval(clockTick));
+  const clockTick = setInterval(() => {
+    now.set(Date.now());
+  }, 30_000);
+  cleanup(() => {
+    clearInterval(clockTick);
+  });
 
   const selectedActionId =
-    props.actionSelection ?? signal<string | undefined>(undefined);
+    props.actionSelection ?? signal<string | undefined>();
   const lastActionIndex = signal(0);
 
-  const drawerScope = signal<"actions" | "reports" | undefined>(undefined);
-  const drawerId = signal<string | undefined>(undefined);
+  const drawerScope = signal<"actions" | "reports" | undefined>();
+  const drawerId = signal<string | undefined>();
   const drawerFallbackIndex = signal(0);
 
   const feedbackById = signal<Record<string, string>>({});
@@ -118,12 +129,16 @@ export function NeedsYou(props: Navigation): JSX.Element {
 
   const heroCooling = signal(false);
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(cooldownTimer));
+  cleanup(() => {
+    clearTimeout(cooldownTimer);
+  });
 
   function clearHeroCooldown(): void {
     clearTimeout(cooldownTimer);
     cooldownTimer = undefined;
-    if (heroCooling()) heroCooling.set(false);
+    if (heroCooling()) {
+      heroCooling.set(false);
+    }
   }
 
   function triggerHeroCooldown(): void {
@@ -158,7 +173,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
     ),
   );
   const drawerItem = computed<Need | undefined>(() => {
-    if (!drawerScope()) return undefined;
+    if (!drawerScope()) {
+      return undefined;
+    }
     const idx = drawerSelection().index;
     return idx >= 0 ? drawerList()[idx] : undefined;
   });
@@ -166,9 +183,13 @@ export function NeedsYou(props: Navigation): JSX.Element {
   // Retain list slot index and keep explicit selection locked onto the clamped item across live updates.
   effect(() => {
     const current = activeAction();
-    if (current.index < 0 || !current.id) {
-      if (selectedActionId() !== undefined) selectedActionId.set(undefined);
-      if (lastActionIndex() !== 0) lastActionIndex.set(0);
+    if (current.index < 0 || current.id === undefined || current.id === "") {
+      if (selectedActionId() !== undefined) {
+        selectedActionId.set(undefined);
+      }
+      if (lastActionIndex() !== 0) {
+        lastActionIndex.set(0);
+      }
       return;
     }
     if (current.index !== lastActionIndex()) {
@@ -189,9 +210,11 @@ export function NeedsYou(props: Navigation): JSX.Element {
   // Keep drawer synced with live list updates; close automatically when the last item resolves.
   effect(() => {
     const scope = drawerScope();
-    if (!scope) return;
+    if (!scope) {
+      return;
+    }
     const current = drawerSelection();
-    if (current.index < 0 || !current.id) {
+    if (current.index < 0 || current.id === undefined || current.id === "") {
       drawerScope.set(undefined);
       drawerId.set(undefined);
       return;
@@ -209,11 +232,16 @@ export function NeedsYou(props: Navigation): JSX.Element {
   });
 
   function canOpenSource(item: Need): boolean {
-    if (item.kind === "permission") return Boolean(props.onChannels);
+    if (item.kind === "permission") {
+      return Boolean(props.onChannels);
+    }
     if (
-      item.conversationId &&
+      item.conversationId !== undefined &&
+      item.conversationId !== "" &&
       props.onConversation &&
-      (!item.taskId || item.kind === "report")
+      (item.taskId === undefined ||
+        item.taskId === "" ||
+        item.kind === "report")
     ) {
       return true;
     }
@@ -224,19 +252,27 @@ export function NeedsYou(props: Navigation): JSX.Element {
     if (item.kind === "permission") {
       return props.onChannels?.();
     }
-    if (item.conversationId && item.messageId) {
+    if (
+      item.conversationId !== undefined &&
+      item.conversationId !== "" &&
+      item.messageId !== undefined &&
+      item.messageId !== ""
+    ) {
       rowFocus.set({
         conversationId: item.conversationId,
         messageId: item.messageId,
       });
     }
     if (
-      item.conversationId &&
+      item.conversationId !== undefined &&
+      item.conversationId !== "" &&
       props.onConversation &&
-      (!item.taskId || item.kind === "report")
+      (item.taskId === undefined ||
+        item.taskId === "" ||
+        item.kind === "report")
     ) {
       props.onConversation(item.conversationId);
-    } else if (item.taskId) {
+    } else if (item.taskId !== undefined && item.taskId !== "") {
       props.onTask(item.taskId);
     }
   }
@@ -252,7 +288,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
       selectedActionId.set(item.id);
       lastActionIndex.set(index);
     }
-    if (options?.returning) {
+    if (options?.returning === true) {
       returningById.update((prev) => ({ ...prev, [item.id]: true }));
     }
     drawerScope.set(scope);
@@ -263,7 +299,12 @@ export function NeedsYou(props: Navigation): JSX.Element {
   function closeDrawer(): void {
     clearHeroCooldown();
     const id = drawerId();
-    if (id && returningById()[id] && !(feedbackById()[id] ?? "").trim()) {
+    if (
+      id !== undefined &&
+      id !== "" &&
+      returningById()[id] &&
+      !(feedbackById()[id] ?? "").trim()
+    ) {
       returningById.update((prev) => {
         const next = { ...prev };
         delete next[id];
@@ -278,7 +319,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
     const list = props.items.actions;
     const nextIdx = activeAction().index + delta;
     const next = list[nextIdx];
-    if (!next) return;
+    if (!next) {
+      return;
+    }
     clearHeroCooldown();
     selectedActionId.set(next.id);
     lastActionIndex.set(nextIdx);
@@ -288,7 +331,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
     const list = drawerList();
     const nextIdx = drawerSelection().index + delta;
     const next = list[nextIdx];
-    if (!next) return;
+    if (!next) {
+      return;
+    }
     drawerId.set(next.id);
     drawerFallbackIndex.set(nextIdx);
     if (drawerScope() === "actions") {
@@ -320,13 +365,17 @@ export function NeedsYou(props: Navigation): JSX.Element {
     meta?: NeedResolvedMeta,
   ): void {
     feedbackById.update((prev) => {
-      if (!(item.id in prev)) return prev;
+      if (!(item.id in prev)) {
+        return prev;
+      }
       const next = { ...prev };
       delete next[item.id];
       return next;
     });
     returningById.update((prev) => {
-      if (!(item.id in prev)) return prev;
+      if (!(item.id in prev)) {
+        return prev;
+      }
       const next = { ...prev };
       delete next[item.id];
       return next;
@@ -351,13 +400,17 @@ export function NeedsYou(props: Navigation): JSX.Element {
       return;
     }
     const ids = props.items.reports.map((entry) => entry.id);
-    if (ids.length === 0) return;
+    if (ids.length === 0) {
+      return;
+    }
     markingAllRead.set(true);
     try {
       const result = await host.action(() =>
         host.call("inbox", "markRead", { ids, unread: false }),
       );
-      if (result === undefined) return;
+      if (result === undefined) {
+        return;
+      }
       showNeedToast(uiText("needsToastAllRead", { count: ids.length }), () =>
         host.call("inbox", "markRead", { ids, unread: true }),
       );
@@ -391,16 +444,20 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   entry().kind === "review" &&
                     (feedbackById()[entry().id] ?? "").trim(),
                 )}
-                onPrev={() => stepAction(-1)}
-                onNext={() => stepAction(1)}
-                onOpenDrawer={() =>
-                  openDrawer("actions", entry(), activeAction().index)
-                }
-                onOpenFeedback={() =>
+                onPrev={() => {
+                  stepAction(-1);
+                }}
+                onNext={() => {
+                  stepAction(1);
+                }}
+                onOpenDrawer={() => {
+                  openDrawer("actions", entry(), activeAction().index);
+                }}
+                onOpenFeedback={() => {
                   openDrawer("actions", entry(), activeAction().index, {
                     returning: true,
-                  })
-                }
+                  });
+                }}
                 onResolved={handleResolved}
               />
             )}
@@ -441,13 +498,15 @@ export function NeedsYou(props: Navigation): JSX.Element {
           >
             <Each of={props.items.actions} key={(entry) => entry.id}>
               {(entry, index) => {
-                const isSelected = () => activeAction().id === entry().id;
-                const info = () => describeNeed(entry());
-                const title = () => queueTitleFor(entry());
-                const time = () => formatNeedTime(entry(), now());
-                const tooltipTitle = () =>
+                const isSelected = (): boolean =>
+                  activeAction().id === entry().id;
+                const info = (): NeedPresentation => describeNeed(entry());
+                const title = (): string => queueTitleFor(entry());
+                const time = (): { short: string; full: string } =>
+                  formatNeedTime(entry(), now());
+                const tooltipTitle = (): string =>
                   entry().kind === "permission" ? info().title : title();
-                const tooltipMeta = () =>
+                const tooltipMeta = (): string =>
                   [
                     uiText(needKindLabel[entry().kind]),
                     info().eyebrowOrigin,
@@ -455,7 +514,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   ]
                     .filter(Boolean)
                     .join(" · ");
-                const a11yLabel = () =>
+                const a11yLabel = (): string =>
                   [
                     uiText(needKindLabel[entry().kind]),
                     info().eyebrowOrigin,
@@ -627,9 +686,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
                       first={index() === 0}
                       now={now()}
                       phone={phone()}
-                      onOpenDrawer={() =>
-                        openDrawer("reports", entry(), index())
-                      }
+                      onOpenDrawer={() => {
+                        openDrawer("reports", entry(), index());
+                      }}
                       onResolved={handleResolved}
                     />
                   )}
@@ -652,14 +711,18 @@ export function NeedsYou(props: Navigation): JSX.Element {
             canOpenSource={canOpenSource}
             feedbackFor={(id) => feedbackById()[id] ?? ""}
             returningFor={(id) => Boolean(returningById()[id])}
-            onFeedbackChange={(id, value) =>
-              feedbackById.update((prev) => ({ ...prev, [id]: value }))
-            }
-            onReturningChange={(id, open) =>
-              returningById.update((prev) => ({ ...prev, [id]: open }))
-            }
-            onPrev={() => stepDrawer(-1)}
-            onNext={() => stepDrawer(1)}
+            onFeedbackChange={(id, value) => {
+              feedbackById.update((prev) => ({ ...prev, [id]: value }));
+            }}
+            onReturningChange={(id, open) => {
+              returningById.update((prev) => ({ ...prev, [id]: open }));
+            }}
+            onPrev={() => {
+              stepDrawer(-1);
+            }}
+            onNext={() => {
+              stepDrawer(1);
+            }}
             onOpenSource={openSource}
             onOpenArtifact={props.onOpenArtifact}
             onResolved={handleResolved}

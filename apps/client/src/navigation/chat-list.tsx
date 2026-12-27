@@ -4,13 +4,51 @@ import {
   type BoardTaskView,
   type ConversationSummary,
   type GlobalLeaderView,
+  type ProjectView,
 } from "@yuki/client-contracts";
-import type { JSX, Point, ScrollRef, ViewRef } from "nsh";
-import type { Layout } from "../components";
-import type { GroupSortMode } from "./group-sort";
-import type { GroupSectionName } from "./group-sections";
-import { computed, effect, keymap, signal, untracked, View } from "nsh";
 import {
+  type JSX,
+  type Point,
+  type ScrollRef,
+  type ViewRef,
+  computed,
+  effect,
+  keymap,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+
+import {
+  type GroupSortMode,
+  activityOf,
+  arrangeAfterDrop,
+  arrangeGroups,
+  groupSortModes,
+  moveGroupTo,
+} from "./group-sort";
+import {
+  type GroupSectionName,
+  groupAttention,
+  memberWorking,
+  openReplies,
+  sectionGroups,
+  shownWhenFolded,
+} from "./group-sections";
+
+import { EmptyState } from "../components/empty-state";
+import { MenuRule } from "../ui/menu-frame";
+import { canHover } from "../ui/pointer";
+
+import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
+import { uiText, useText } from "../i18n";
+import { follow, useHost } from "../services/host";
+import { useLoadState } from "../services/load-status";
+import {
+  Disclosure,
+  SearchField,
+  Segmented,
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -25,16 +63,11 @@ import {
   row,
   sizes,
   SmoothScroll,
-} from "../components";
-import { EmptyState } from "../components/empty-state";
-import { MenuRule } from "../ui/menu-frame";
-import { canHover } from "../ui/pointer";
-import { border, control, icon, space } from "../components/tokens";
-import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
-import { uiText, useText } from "../i18n";
-import { follow, useHost } from "../services/host";
-import { useLoadState } from "../services/load-status";
-import { Disclosure, SearchField, Segmented } from "../ui";
+  border,
+  control,
+  icon,
+  space,
+} from "../ui";
 import { shortcuts } from "../ui/behaviors";
 import { codexLeaderCaption } from "../components/runtime-mark";
 import { projectsOf } from "../services/bindings";
@@ -43,6 +76,7 @@ import {
   singleLeader,
   projectContacts,
   projectHistory,
+  type ProjectContact,
 } from "../services/project-chats";
 import { chatUnreadTotal } from "../services/unread";
 import {
@@ -71,13 +105,7 @@ import {
   restoreGroup,
 } from "./group-actions";
 import { sectionFolded, setSectionFolded } from "./group-fold";
-import {
-  activityOf,
-  arrangeAfterDrop,
-  arrangeGroups,
-  groupSortModes,
-  moveGroupTo,
-} from "./group-sort";
+
 import {
   expandedContacts,
   sidebarMode,
@@ -90,13 +118,7 @@ import {
   setGroupsOrder,
   setGroupsSortMode,
 } from "./group-sort-preference";
-import {
-  groupAttention,
-  memberWorking,
-  openReplies,
-  sectionGroups,
-  shownWhenFolded,
-} from "./group-sections";
+
 import { createWorkList } from "./work-list";
 import { RailButton } from "./rail-controls";
 
@@ -120,13 +142,15 @@ function SectionHeading(props: {
   section: GroupSectionName;
   count: number;
   layout: Layout;
-}) {
+}): JSX.Element {
   const c = colors();
   const label = uiText(sectionLabels[props.section]);
   return (
     <Disclosure.Root
       open={() => !sectionFolded(props.section)}
-      onOpenChange={(open) => setSectionFolded(props.section, !open)}
+      onOpenChange={(open) => {
+        setSectionFolded(props.section, !open);
+      }}
     >
       <Disclosure.Trigger
         label={`${label} ${props.count}`}
@@ -180,7 +204,7 @@ export function ChatList(
     onFold?: () => void;
     attachFold?: (node: ViewRef | null) => void;
   },
-) {
+): JSX.Element {
   const text = useText();
   const c = colors();
   const host = useHost();
@@ -188,27 +212,30 @@ export function ChatList(
   const query = signal("");
   const load = useLoadState({ targets: () => ["conversations"] });
   // The group whose menu is open, and where in its row; then the dialog it chose.
-  const menu = signal<{ id: string; at: Point } | undefined>(undefined);
+  const menu = signal<{ id: string; at: Point } | undefined>();
   const renaming = signal("");
   const archiving = signal("");
   const resetting = signal("");
-  const named = (id: string) =>
+  const named = (id: string): ConversationSummary | undefined =>
     host.conversations().find((group) => group.id === id);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
   );
   /** A host with project chats lists them under the project, by agent. */
-  const direct = () => hasProjectChats(host);
-  const historical = (chat: ConversationSummary) => projectHistory(host, chat);
-  const home = () => host.can("conversations.ensureGlobalLeader");
-  const leaderWidth = () =>
+  const direct = (): boolean => hasProjectChats(host);
+  const historical = (chat: ConversationSummary): boolean =>
+    projectHistory(host, chat);
+  const home = (): boolean => host.can("conversations.ensureGlobalLeader");
+  const leaderWidth = (): number | undefined =>
     props.layout === "desktop" ? (props.width ?? sizes.sidebar) : undefined;
-  const globalLeader = () =>
+  const globalLeader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const door = () => globalLeader()?.conversationId;
-  const pinned = (id: string) => home() && door() === id;
-  const leaderCaption = () => {
+  const door = (): string | undefined => globalLeader()?.conversationId;
+  const pinned = (id: string): boolean => home() && door() === id;
+  const leaderCaption = ():
+    | { mark: "codex" | undefined; text: string }
+    | undefined => {
     const one = host.agent(globalLeader()?.agentId);
     return one ? codexLeaderCaption(one) : undefined;
   };
@@ -223,29 +250,45 @@ export function ChatList(
       return;
     }
     const item = named(id);
-    if (item && (item.kind !== "group" || item.archived)) return;
-    if (!item) return;
-    if (direct() && !expandedContacts.loaded()) return;
-    if ((!phone() || direct()) && !foldedProjects.loaded()) return;
+    if (item && (item.kind !== "group" || item.archived)) {
+      return;
+    }
+    if (!item) {
+      return;
+    }
+    if (direct() && !expandedContacts.loaded()) {
+      return;
+    }
+    if ((!phone() || direct()) && !foldedProjects.loaded()) {
+      return;
+    }
     const folder = chatFolderId(item, projects());
-    if (folder === freeChats) return;
+    if (folder === freeChats) {
+      return;
+    }
     const mark = JSON.stringify([id, folder]);
-    if (mark === followed && lastJump === jump) return;
+    if (mark === followed && lastJump === jump) {
+      return;
+    }
     followed = mark;
     lastJump = jump;
     untracked(() => {
-      if (!phone() || direct()) foldProjects([folder ?? ""], false, direct());
+      if (!phone() || direct()) {
+        foldProjects([folder ?? ""], false, direct());
+      }
     });
   });
   /** New chat: a free chat with the default agent; a topic, where a project is named. */
-  const create = () => props.onCreate();
-  const createLabel = () =>
+  const create = (): void => {
+    props.onCreate();
+  };
+  const createLabel = (): string =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
   const deletedProjectIds = computed(
     () => new Set(host.deletedProjects().map((project) => project.id)),
   );
   /** The live groups (`kind` is `group`: Captain's own row is elsewhere). */
-  const live = () =>
+  const live = (): ConversationSummary[] =>
     host
       .conversations()
       .filter(
@@ -262,7 +305,7 @@ export function ChatList(
       host.list<CaptainOperationView>("captain", "operations"),
     ),
   );
-  const recentAt = (chat: ConversationSummary) => {
+  const recentAt = (chat: ConversationSummary): number => {
     const info = phone() ? undefined : attention().get(chat.id);
     return Math.max(
       activityOf(chat),
@@ -271,7 +314,7 @@ export function ChatList(
     );
   };
   /** What the search leaves of them: a few rows by name, not the list's places. */
-  const matches = () => {
+  const matches = (): ConversationSummary[] => {
     const wanted = query().trim().toLowerCase();
     return arrangeGroups(
       live().filter((group) => group.name.toLowerCase().includes(wanted)),
@@ -280,11 +323,11 @@ export function ChatList(
       recentAt,
     );
   };
-  const running = (chat: ConversationSummary) =>
+  const running = (chat: ConversationSummary): boolean =>
     chat.participants.some((p) => memberWorking(p.status)) ||
     !!attention().get(chat.id)?.runs;
   /** The projects with no chat yet: their row is a title with a “+”, which starts one. */
-  const quiet = () =>
+  const quiet = (): ProjectView[] =>
     hasProjectChats(host)
       ? host
           .projects()
@@ -307,11 +350,13 @@ export function ChatList(
         : undefined,
     );
   });
-  const folders = () => tree().projects;
-  const projectIds = () => folders().map((folder) => folder.id);
+  const folders = (): ChatFolder[] => tree().projects;
+  const projectIds = (): string[] => folders().map((folder) => folder.id);
   const projectDrag = groupRowsDrag(projectIds, (id, to) => {
     const listed = projectIds();
-    if (listed.indexOf(id) === to) return;
+    if (listed.indexOf(id) === to) {
+      return;
+    }
     // Start from the order on screen, leaving filtered-out projects in their saved slots.
     const moved = moveGroupTo(listed, id, to);
     const visible = new Set(listed);
@@ -324,27 +369,32 @@ export function ChatList(
   });
   const folded = computed(() => new Set(foldedProjects.get()));
   const expanded = computed(() => new Set(expandedContacts.get()));
-  const folderOpen = (id: string) =>
+  const folderOpen = (id: string): boolean =>
     direct() && id ? expanded().has(id) : !folded().has(id);
-  const contacts = (folder: ChatFolder) =>
+  const contacts = (folder: ChatFolder): ProjectContact[] =>
     folder.project ? projectContacts(host, folder.project, folder.chats) : [];
   const projectTasks = computed(() => {
     const result = new Map<string, BoardTaskView[]>();
     if (singleLeader(host) && props.taskLinks) {
       for (const task of host.tasks()) {
         if (
-          !task.projectId ||
+          task.projectId === undefined ||
+          task.projectId === null ||
+          task.projectId === "" ||
           task.archivedAt != null ||
           task.status === "done" ||
           task.status === "cancelled" ||
           task.status === "backlog"
-        )
+        ) {
           continue;
+        }
         const tasks = result.get(task.projectId) ?? [];
         tasks.push(task);
         result.set(task.projectId, tasks);
       }
-      for (const tasks of result.values()) tasks.sort(compareTaskPinned);
+      for (const tasks of result.values()) {
+        tasks.sort(compareTaskPinned);
+      }
     }
     return result;
   });
@@ -357,18 +407,21 @@ export function ChatList(
   );
   let scroll: ScrollRef | undefined;
   const offsets = { classic: 0, tasks: 0 };
-  function switchMode(mode: "classic" | "tasks") {
-    if (sidebarMode.get() === mode) return;
+  function switchMode(mode: "classic" | "tasks"): void {
+    if (sidebarMode.get() === mode) {
+      return;
+    }
     const y = offsets[mode];
     queueMicrotask(() => scroll?.scrollTo({ y, animated: false }));
     sidebarMode.set(mode);
   }
-  const showProjectWork = (folder: ChatFolder) =>
+  const showProjectWork = (folder: ChatFolder): boolean =>
     props.layout === "desktop" &&
     direct() &&
     singleLeader(host) &&
     !!folder.project;
-  const hasWork = (folder: ChatFolder) => projectTasks().has(folder.id);
+  const hasWork = (folder: ChatFolder): boolean =>
+    projectTasks().has(folder.id);
   const foldable = computed(() =>
     folders().filter(
       (folder) =>
@@ -377,15 +430,15 @@ export function ChatList(
         hasWork(folder),
     ),
   );
-  const canFold = () =>
+  const canFold = (): boolean =>
     work.byTask()
       ? work.canFold()
       : foldable().some((folder) => folderOpen(folder.id));
-  const foldLabel = () =>
+  const foldLabel = (): string =>
     work.byTask()
       ? uiText(canFold() ? "sidebarFoldTasks" : "sidebarExpandTasks")
       : uiText(canFold() ? "chatFoldProjects" : "chatExpandProjects");
-  const toggleFolders = () =>
+  const toggleFolders = (): void => {
     work.byTask()
       ? work.toggleAll()
       : foldProjects(
@@ -393,18 +446,19 @@ export function ChatList(
           canFold(),
           direct(),
         );
+  };
   /** The phone retains its working section. */
   const placed = computed(() =>
     sectionGroups(live(), groupsSortMode(), groupsOrder(), attention()),
   );
-  const working = () => placed().working;
+  const working = (): ConversationSummary[] => placed().working;
   const shownWorking = computed(() =>
     sectionFolded("working")
       ? working().filter((group) => shownWhenFolded(group, props.selected))
       : working(),
   );
   /** The live groups that are not at work, under no heading. */
-  const rest = () => placed().rest;
+  const rest = (): ConversationSummary[] => placed().rest;
   /** The archived groups, the foot of the list, in the order the live ones read. */
   const archived = computed(() =>
     arrangeGroups(
@@ -415,9 +469,11 @@ export function ChatList(
       groupsOrder(),
     ),
   );
-  const archivedCount = () => {
+  const archivedCount = (): number => {
     const counts = host.archiveCounts();
-    if (!counts) return archived().length;
+    if (!counts) {
+      return archived().length;
+    }
     return counts.chat + counts.group;
   };
   follow(() =>
@@ -425,24 +481,24 @@ export function ChatList(
     host.archiveCounts() &&
     archivedCount() &&
     !sectionFolded("archived") &&
-    !props.collapsed
+    props.collapsed !== true
       ? "archivedConversations"
       : undefined,
   );
-  const searchingNow = () => !!query().trim();
+  const searchingNow = (): boolean => !!query().trim();
   /** A project's chat on an older host works in folders of its own: they are changed from its row's menu. */
-  const hasFolders = (chat: ConversationSummary) =>
+  const hasFolders = (chat: ConversationSummary): boolean =>
     chat.type === "project" && !direct() && host.can("conversations.update");
   /** Chat drag stays inside its project and is available only in manual order. */
-  const draggable = () =>
+  const draggable = (): boolean =>
     groupsSortMode() === "manual" && canHover && !searchingNow();
-  const restIds = () => rest().map((group) => group.id);
-  const flatDrag = groupRowsDrag(restIds, (id, to) =>
-    setGroupsOrder(arrangeAfterDrop(groupsOrder(), restIds(), id, to)),
-  );
+  const restIds = (): string[] => rest().map((group) => group.id);
+  const flatDrag = groupRowsDrag(restIds, (id, to) => {
+    setGroupsOrder(arrangeAfterDrop(groupsOrder(), restIds(), id, to));
+  });
   /** Archives a group its menu named: at once unless a reply of a member stands open, which is
    * asked about first (`ArchiveGroup`), as stopping it cannot be taken back quietly. */
-  const archive = (group: ConversationSummary) => {
+  const archive = (group: ConversationSummary): void => {
     if (openReplies(group) > 0) {
       archiving.set(group.id);
       return;
@@ -456,9 +512,9 @@ export function ChatList(
     az: "groupsSortAz",
   };
   /** The sort control: a popup off phones, the titled sheet on one (see `ActionMenu`). */
-  const sortTitle = () =>
+  const sortTitle = (): string =>
     uiText(work.byTask() ? "sidebarTaskOptions" : "groupsSortMenu");
-  const sortMenu = () => (
+  const sortMenu = (): JSX.Element => (
     <ActionMenu
       label={sortTitle()}
       sheetTitle={sortTitle()}
@@ -479,7 +535,9 @@ export function ChatList(
               <ActionItem
                 label={uiText(sortLabels[mode()])}
                 checked={groupsSortMode() === mode()}
-                onSelect={() => setGroupsSortMode(mode())}
+                onSelect={() => {
+                  setGroupsSortMode(mode());
+                }}
               />
             )}
           </Each>
@@ -490,7 +548,9 @@ export function ChatList(
             <ActionItem
               label={uiText(sortLabels[mode()])}
               checked={taskSort.get() === mode()}
-              onSelect={() => taskSort.set(mode())}
+              onSelect={() => {
+                taskSort.set(mode());
+              }}
             />
           )}
         </Each>
@@ -498,12 +558,16 @@ export function ChatList(
         <ActionItem
           label={uiText("sidebarBacklog")}
           checked={work.backlog()}
-          onSelect={() => work.backlog.set(!work.backlog())}
+          onSelect={() => {
+            work.backlog.set(!work.backlog());
+          }}
         />
         <ActionItem
           label={uiText("sidebarHistory")}
           checked={work.history()}
-          onSelect={() => work.history.set(!work.history())}
+          onSelect={() => {
+            work.history.set(!work.history());
+          }}
         />
       </If>
     </ActionMenu>
@@ -529,17 +593,20 @@ export function ChatList(
     drag: ListDrag = flatDrag,
     /** A project's row in the rail (its main chat, under the project's name): the project's own choices stand first in the menu. */
     ofProject = false,
-  ) => {
+  ): JSX.Element => {
     const held = drag.gesture(group().id);
-    const enabled = () => draggable() && dragged;
-    const choose = (then: () => void) => () => {
+    const enabled = (): boolean => draggable() && dragged;
+    const choose = (then: () => void) => (): void => {
       menu.set(undefined);
       then();
     };
-    const projectId = () => chatFolderId(group(), projects());
-    const projectName = () => projects().get(projectId())?.name ?? group().name;
-    const context = () => {
-      if (!phone() || (direct() && !searchingNow())) return undefined;
+    const projectId = (): string => chatFolderId(group(), projects());
+    const projectName = (): string =>
+      projects().get(projectId())?.name ?? group().name;
+    const context = (): { folder: true } | undefined => {
+      if (!phone() || (direct() && !searchingNow())) {
+        return undefined;
+      }
       const project = projects().get(projectId());
       return project ? { folder: true as const } : undefined;
     };
@@ -577,12 +644,18 @@ export function ChatList(
             : undefined
         }
         selected={props.selected === group().id}
-        onPress={() => props.onConversation(group().id)}
-        onMenu={(at) => menu.set({ id: group().id, at })}
+        onPress={() => {
+          props.onConversation(group().id);
+        }}
+        onMenu={(at) => {
+          menu.set({ id: group().id, at });
+        }}
         drag={{
           active: () => drag.active() === group().id,
           enabled,
-          register: (view) => drag.register(group().id, view),
+          register: (view) => {
+            drag.register(group().id, view);
+          },
           gesture: held,
         }}
       >
@@ -593,10 +666,18 @@ export function ChatList(
               history={historical(group())}
               group={group()}
               at={open().at}
-              onClose={() => menu.set(undefined)}
-              onRename={choose(() => renaming.set(group().id))}
-              onArchive={choose(() => archive(group()))}
-              onResetContext={choose(() => resetting.set(group().id))}
+              onClose={() => {
+                menu.set(undefined);
+              }}
+              onRename={choose(() => {
+                renaming.set(group().id);
+              })}
+              onArchive={choose(() => {
+                archive(group());
+              })}
+              onResetContext={choose(() => {
+                resetting.set(group().id);
+              })}
               onDirectories={
                 hasFolders(group())
                   ? choose(() => props.onTopicDirectories?.(group().id))
@@ -608,7 +689,9 @@ export function ChatList(
                     <If when={!direct()}>
                       <ActionItem
                         label={uiText("newTopicIn", { project: projectName() })}
-                        onSelect={choose(() => props.onCreate(projectId()))}
+                        onSelect={choose(() => {
+                          props.onCreate(projectId());
+                        })}
                       />
                     </If>
                     <If when={props.onManageProject}>
@@ -634,7 +717,7 @@ export function ChatList(
   /** Contacts without a chat are just navigation. Only an explicit press asks
    * the host to open one. Old transcripts, and the historical main chat, sit directly under
    * the project. */
-  const projectRows = (folder: () => ChatFolder) => {
+  const projectRows = (folder: () => ChatFolder): JSX.Element => {
     const people = computed(() => contacts(folder()));
     const other = computed(() => {
       const shown = new Set(people().map((person) => person.chat?.id));
@@ -692,37 +775,43 @@ export function ChatList(
     );
   };
   /** Both layouts use the same rows and selection. Only classic sections own a folder. */
-  const workTree = () => (
+  const workTree = (): JSX.Element => (
     <Each of={work.sections()} key={(section) => section.key}>
       {(section) => {
-        const folder = () => section().folder;
-        const chats = () => folder()?.chats ?? [];
-        const open = () => {
+        const folder = (): ChatFolder | undefined => section().folder;
+        const chats = (): ConversationSummary[] => folder()?.chats ?? [];
+        const open = (): boolean => {
           const current = folder();
           return !current || folderOpen(current.id);
         };
-        const byAgent = () => !folder() || (direct() && !!folder()?.project);
-        const tasks = () => section().tasks;
-        const fullRows = () => {
+        const byAgent = (): boolean =>
+          !folder() || (direct() && !!folder()?.project);
+        const tasks = (): BoardTaskView[] => section().tasks;
+        const fullRows = (): boolean => {
           const current = folder();
           return !current || showProjectWork(current);
         };
-        const hasSelectedTask = () =>
-          !!props.selectedTask &&
+        const hasSelectedTask = (): boolean =>
+          props.selectedTask !== undefined &&
+          props.selectedTask !== "" &&
           tasks().some((task) => task.id === props.selectedTask);
-        const hasSelectedChat = () =>
-          (!props.selectedTask || !singleLeader(host)) &&
+        const hasSelectedChat = (): boolean =>
+          (props.selectedTask === undefined ||
+            props.selectedTask === "" ||
+            !singleLeader(host)) &&
           chats().some((chat) => chat.id === props.selected);
         // Only a folded project carries the selected highlight; expanded, the active child row does.
-        const headingSelected = () =>
+        const headingSelected = (): boolean =>
           !open() && (hasSelectedTask() || hasSelectedChat());
-        const ids = () => chats().map((chat) => chat.id);
-        const drag = groupRowsDrag(ids, (id, to) =>
-          setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
-        );
-        const taskChatList = () => {
+        const ids = (): string[] => chats().map((chat) => chat.id);
+        const drag = groupRowsDrag(ids, (id, to) => {
+          setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to));
+        });
+        const taskChatList = (): ConversationSummary[] => {
           const ids = new Set(tasks().map((task) => task.id));
-          if (!ids.size) return [];
+          if (!ids.size) {
+            return [];
+          }
           return live().filter(
             (chat) =>
               chat.workspaceTask !== undefined &&
@@ -730,8 +819,9 @@ export function ChatList(
           );
         };
         /** The row's pill: the folder's unread chats (including L2 task free chats), theirs to show once it is open. */
-        const unread = () => chatUnreadTotal([...chats(), ...taskChatList()]);
-        const working = () =>
+        const unread = (): number =>
+          chatUnreadTotal([...chats(), ...taskChatList()]);
+        const working = (): number =>
           [...chats(), ...taskChatList()].filter(running).length;
         return (
           <>
@@ -764,7 +854,9 @@ export function ChatList(
                   tasks={tasks()}
                   selectedTask={props.selectedTask}
                   taskLinks={props.taskLinks}
-                  onChatMenu={(chatId, at) => menu.set({ id: chatId, at })}
+                  onChatMenu={(chatId, at) => {
+                    menu.set({ id: chatId, at });
+                  }}
                 />
               </If>
               <If when={singleLeader(host) && !fullRows()}>
@@ -799,9 +891,9 @@ export function ChatList(
                         phone={phone()}
                         indent={space[32] + space[8]}
                         taskLinks={props.taskLinks}
-                        onChatMenu={(chatId, at) =>
-                          menu.set({ id: chatId, at })
-                        }
+                        onChatMenu={(chatId, at) => {
+                          menu.set({ id: chatId, at });
+                        }}
                       />
                     </>
                   )}
@@ -819,7 +911,7 @@ export function ChatList(
       }}
     </Each>
   );
-  const sectionsView = () => (
+  const sectionsView = (): JSX.Element => (
     <>
       <If when={phone() && !direct()} else={workTree()}>
         <If when={working().length}>
@@ -854,7 +946,9 @@ export function ChatList(
                 onPress={() => {}}
                 restore={{
                   label: uiText("restoreGroup"),
-                  onPress: () => restoreGroup(host, group()),
+                  onPress: () => {
+                    restoreGroup(host, group());
+                  },
                 }}
               />
             )}
@@ -903,7 +997,9 @@ export function ChatList(
                 size={control.touch}
                 iconSize={icon.md}
                 style={{ marginRight: -space[8] }}
-                onPress={() => searching.set(!searching())}
+                onPress={() => {
+                  searching.set(!searching());
+                }}
               />
               <View>{sortMenu()}</View>
               <If
@@ -968,10 +1064,12 @@ export function ChatList(
             ...(phone() ? { flexShrink: 0 } : listHeader),
             ...(!phone() ? { borderColor: c().border } : {}),
             // Match the inset rows: the capsule starts at 8px, its label at 16px.
-            ...(props.inSidebar && work.available() && !props.collapsed
+            ...(props.inSidebar === true &&
+            work.available() &&
+            props.collapsed !== true
               ? { paddingLeft: space[8] }
               : {}),
-            ...(props.collapsed
+            ...(props.collapsed === true
               ? { justifyContent: "center", paddingHorizontal: 0 }
               : {}),
           }}
@@ -981,7 +1079,11 @@ export function ChatList(
               when={props.collapsed}
               else={
                 <>
-                  <If when={props.layout === "desktop" && !props.inSidebar}>
+                  <If
+                    when={
+                      props.layout === "desktop" && props.inSidebar !== true
+                    }
+                  >
                     <FreeChatsControl
                       taskLinks={props.taskLinks}
                       layout="desktop"
@@ -1002,7 +1104,9 @@ export function ChatList(
                       subtle
                       labelVariant="caption"
                       paddingHorizontal={
-                        props.inSidebar ? space[8] - border.hair : space[8]
+                        props.inSidebar === true
+                          ? space[8] - border.hair
+                          : space[8]
                       }
                       value={sidebarMode.get()}
                       onChange={switchMode}
@@ -1040,7 +1144,9 @@ export function ChatList(
                       size={control.sm}
                       iconSize={icon.sm}
                       iconTestID="sidebar-palette-icon"
-                      onPress={() => props.onPalette()}
+                      onPress={() => {
+                        props.onPalette();
+                      }}
                       style={{ marginRight: toolbarButtonRightInset }}
                     />
                   </View>
@@ -1124,7 +1230,9 @@ export function ChatList(
                     actions: [
                       {
                         label: uiText("clearSearch"),
-                        onPress: () => query.set(""),
+                        onPress: () => {
+                          query.set("");
+                        },
                       },
                     ],
                   }}
@@ -1146,7 +1254,7 @@ export function ChatList(
                 onConversation={props.onConversation}
               />
             </If>
-            <If when={!searchingNow() && !props.collapsed}>
+            <If when={!searchingNow() && props.collapsed !== true}>
               {sectionsView()}
               <If when={work.byTask() && !work.sections()[0]?.tasks.length}>
                 <Label
@@ -1196,12 +1304,14 @@ export function ChatList(
             <RenameGroup
               group={group()}
               phone={phone()}
-              onClose={() => renaming.set("")}
+              onClose={() => {
+                renaming.set("");
+              }}
             />
           )}
         </If>
         <If
-          when={(() => {
+          when={((): { at: Point; group: ConversationSummary } | undefined => {
             const opened = menu();
             const group = opened ? named(opened.id) : undefined;
             return opened && group?.workspaceTask
@@ -1214,7 +1324,9 @@ export function ChatList(
               pinned={false}
               group={opened().group}
               at={opened().at}
-              onClose={() => menu.set(undefined)}
+              onClose={() => {
+                menu.set(undefined);
+              }}
               onRename={() => {
                 const id = opened().group.id;
                 menu.set(undefined);
@@ -1238,7 +1350,9 @@ export function ChatList(
             <ResetGroupContext
               group={group()}
               phone={phone()}
-              onClose={() => resetting.set("")}
+              onClose={() => {
+                resetting.set("");
+              }}
             />
           )}
         </If>
@@ -1247,7 +1361,9 @@ export function ChatList(
             <ArchiveGroup
               group={group()}
               phone={phone()}
-              onClose={() => archiving.set("")}
+              onClose={() => {
+                archiving.set("");
+              }}
               onArchived={props.onArchived}
             />
           )}

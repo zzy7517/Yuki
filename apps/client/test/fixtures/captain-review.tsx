@@ -9,7 +9,9 @@ function Fixture() {
       <View>
         <CaptainReview
           time="Today 07:46 PM"
-          onPending={() => pending.set(true)}
+          onPending={() => {
+            pending.set(true);
+          }}
           items={[
             {
               id: "settled",

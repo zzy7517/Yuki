@@ -1,8 +1,12 @@
-import type { AttachmentView, TaskDraftStatus } from "@yuki/client-contracts";
+import {
+  type AttachmentView,
+  type TaskDraftStatus,
+  ATTACH_CHUNK_BYTES,
+} from "@yuki/client-contracts";
 import type { UploadState } from "@yuki/client-contracts/composer-doc";
 import type { Uploads } from "../components/editor";
 import type { useHost } from "./host";
-import { ATTACH_CHUNK_BYTES } from "@yuki/client-contracts";
+
 import { signal } from "nsh";
 import { uiText } from "../i18n";
 import { hostIdentity } from "./host-storage-key";
@@ -79,7 +83,9 @@ async function sendFileInChunks(options: {
     onProgress?.(
       data.length > 0 ? Math.min(1, (offset + chunk.length) / data.length) : 1,
     );
-    if (result.attachment) attachment = result.attachment;
+    if (result.attachment) {
+      attachment = result.attachment;
+    }
   }
   return { data, attachment };
 }
@@ -106,8 +112,11 @@ export async function uploadTaskFiles(
         uploadId: id,
         file,
       });
-      if (attachment) uploaded.push(attachment);
-      else failed += 1;
+      if (attachment) {
+        uploaded.push(attachment);
+      } else {
+        failed += 1;
+      }
     } catch {
       failed += 1;
     }
@@ -173,34 +182,46 @@ export function createUploadQueue(
   const thumbnails = new Map<string, string>();
   let jobs = Promise.resolve();
   let count = 0;
-  function clearProgress(id: string) {
+  function clearProgress(id: string): void {
     progresses.update((all) => {
-      if (!(id in all)) return all;
+      if (!(id in all)) {
+        return all;
+      }
       const { [id]: _, ...rest } = all;
       return rest;
     });
   }
-  function setState(id: string, state: UploadState) {
+  function setState(id: string, state: UploadState): void {
     states.update((all) => ({ ...all, [id]: state }));
-    if (state.state !== "uploading") clearProgress(id);
-    if (state.state === "done") options.onDone?.(id, state.attachment);
+    if (state.state !== "uploading") {
+      clearProgress(id);
+    }
+    if (state.state === "done") {
+      options.onDone?.(id, state.attachment);
+    }
   }
   /** Uploads one file in chunks as the attachment `id`, after the uploads before it. */
-  function queue(id: string, file: File, host: Host, target: UploadTarget) {
+  function queue(
+    id: string,
+    file: File,
+    host: Host,
+    target: UploadTarget,
+  ): void {
     const origin = hostIdentity(host.address());
     count++;
     uploading.set(true);
     progresses.update((all) => ({ ...all, [id]: 0 }));
     setState(id, { state: "uploading" });
-    const job = async () => {
+    const job = async (): Promise<void> => {
       try {
         const { data, attachment } = await sendFileInChunks({
           target,
           uploadId: id,
           file,
           beforeChunk: () => {
-            if (hostIdentity(host.address()) !== origin)
+            if (hostIdentity(host.address()) !== origin) {
               throw new Error(uiText("connectionLostReconnecting"));
+            }
           },
           onProgress: (fraction) => {
             progresses.update((all) => ({ ...all, [id]: fraction }));
@@ -208,18 +229,20 @@ export function createUploadQueue(
         });
         if (attachment) {
           // The draft shows the picture from the bytes it sent, not the host's copy (#735).
-          if (origin)
+          if (origin !== undefined && origin !== "") {
             rememberPicture(
               origin,
               attachment.id,
               data,
               attachment.contentType,
             );
+          }
           setState(id, { state: "done", attachment });
         }
       } catch (error) {
-        if (hostIdentity(host.address()) === origin)
+        if (hostIdentity(host.address()) === origin) {
           await target.unattach(id).catch(() => {});
+        }
         setState(id, {
           state: "failed",
           error: problemText(error),
@@ -252,12 +275,12 @@ export function createUploadQueue(
           return thumbnails.get(id);
         },
         start(id, file, error) {
-          if (error) {
+          if (error !== undefined && error !== "") {
             setState(id, { state: "failed", error });
             return;
           }
           bytes.set(id, file);
-          if (file.type.startsWith("image/") && file.size <= 4 * 1024 * 1024)
+          if (file.type.startsWith("image/") && file.size <= 4 * 1024 * 1024) {
             void file.arrayBuffer().then((data) => {
               thumbnails.set(
                 id,
@@ -266,31 +289,37 @@ export function createUploadQueue(
               // The block reads its thumbnail with its state: tell it.
               states.update((all) => ({ ...all }));
             });
+          }
           queue(id, file, host, target);
         },
         retry(id) {
           const file = bytes.get(id);
-          if (!file) return false;
+          if (!file) {
+            return false;
+          }
           queue(id, file, host, target);
           return true;
         },
       };
     },
     /** Files uploaded already (a draft read back, a message brought back to edit). */
-    remember(attachments: readonly AttachmentView[]) {
-      for (const attachment of attachments)
+    remember(attachments: readonly AttachmentView[]): void {
+      for (const attachment of attachments) {
         setState(attachment.id, { state: "done", attachment });
+      }
     },
     /**
      * The draft went: the uploads it did not carry (`left`) are taken back from the host and
      * their pictures forgotten, and the queue starts empty.
      */
-    clear(host: Host, target: UploadTarget, left: readonly string[]) {
+    clear(host: Host, target: UploadTarget, left: readonly string[]): void {
       const origin = hostIdentity(host.address());
       for (const id of left) {
         void target.unattach(id).catch(() => {});
         // A picture taken out of the draft goes with it (#735).
-        if (origin) forgetPicture(origin, id);
+        if (origin !== undefined && origin !== "") {
+          forgetPicture(origin, id);
+        }
       }
       states.set({});
       progresses.set({});

@@ -1,7 +1,5 @@
-import type { MotionSpec } from "nsh";
-import type { IconName } from "./icons";
-import type { light } from "./theme";
 import {
+  type MotionSpec,
   cleanup,
   createMotion,
   Easing,
@@ -9,7 +7,11 @@ import {
   reduceMotion,
   untracked,
   View,
+  type JSX,
 } from "nsh";
+import type { IconName } from "./icons";
+import type { light } from "./theme";
+
 import { motion } from "./motion";
 import { Icon } from "./text";
 
@@ -64,7 +66,10 @@ const spinRampDown: MotionSpec = {
 };
 
 /** A spinner: turns for as long as it is drawn. Draw it through `shownWhile` (pending.ts). */
-export function Spinner(props: { size?: number; tone?: keyof typeof light }) {
+export function Spinner(props: {
+  size?: number;
+  tone?: keyof typeof light;
+}): JSX.Element {
   const spin = createMotion();
   // Asked for while it is drawn, too: it stops where it is and stands still.
   effect(() => {
@@ -75,7 +80,9 @@ export function Spinner(props: { size?: number; tone?: keyof typeof light }) {
     }
     void spin.play({ ...turn, iterations: "infinite" });
   });
-  cleanup(() => spin.stop());
+  cleanup(() => {
+    spin.stop();
+  });
   return (
     <View style={spin.style} accessibilityElementsHidden>
       <Icon name="spinner" size={props.size} tone={props.tone} />
@@ -95,26 +102,36 @@ export function SpinningIcon(props: {
   size?: number;
   tone?: keyof typeof light;
   testID?: string;
-}) {
+}): JSX.Element {
   const spin = createMotion();
   let turning = false;
   let gone = false;
 
-  async function runCycle() {
+  async function runCycle(): Promise<void> {
     turning = true;
     try {
       const up = await spin.play(spinRampUp);
-      if (!up.finished || gone || reduceMotion()) return;
+      if (!up.finished || gone || reduceMotion()) {
+        return;
+      }
       const first = await spin.play(spinSustainFirst);
-      if (!first.finished || gone || reduceMotion()) return;
+      if (!first.finished || gone || reduceMotion()) {
+        return;
+      }
 
       while (untracked(() => props.running) && !reduceMotion()) {
-        if (gone) return;
+        if (gone) {
+          return;
+        }
         const bridge = await spin.play(spinFinishLinear);
-        if (!bridge.finished || gone || reduceMotion()) return;
+        if (!bridge.finished || gone || reduceMotion()) {
+          return;
+        }
         spin.reset();
         const next = await spin.play(spinSustainNext);
-        if (!next.finished || gone || reduceMotion()) return;
+        if (!next.finished || gone || reduceMotion()) {
+          return;
+        }
       }
 
       await spin.play(spinRampDown);
@@ -128,7 +145,9 @@ export function SpinningIcon(props: {
   }
 
   effect(() => {
-    if (props.running && !turning && !reduceMotion()) untracked(runCycle);
+    if (props.running && !turning && !reduceMotion()) {
+      untracked(runCycle);
+    }
   });
   cleanup(() => {
     gone = true;

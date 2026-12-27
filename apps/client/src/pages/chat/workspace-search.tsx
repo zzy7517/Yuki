@@ -1,4 +1,14 @@
 import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  control,
+  space,
+} from "../../ui";
+import {
   validWorkspaceSearch,
   type WorkspaceMatch,
   type WorkspaceSearch,
@@ -14,8 +24,7 @@ import {
   type Signal,
   View,
 } from "nsh";
-import { Button, colors, focusRing, grow, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { bindListKeys, createRovingFocus } from "../../ui/behaviors";
 import { popupShowing } from "../../ui/behaviors/dismissable";

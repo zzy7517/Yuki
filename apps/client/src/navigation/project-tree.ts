@@ -20,7 +20,9 @@ export function chatFolderId(
   chat: ConversationSummary,
   projects: ReadonlyMap<string, ProjectView>,
 ): string {
-  if (chat.type === "free") return freeChats;
+  if (chat.type === "free") {
+    return freeChats;
+  }
   const id = projectsOf(chat)[0] ?? freeChats;
   return projects.get(id)?.kind === "agent_home" ? freeChats : id;
 }
@@ -60,7 +62,7 @@ export function chatFolders(
     }
     folder.chats.push(chat);
   }
-  for (const project of quiet)
+  for (const project of quiet) {
     if (!project.archived && !folders.has(project.id))
       folders.set(project.id, {
         id: project.id,
@@ -68,6 +70,7 @@ export function chatFolders(
         name: project.name,
         chats: [],
       });
+  }
   const result = [...folders.values()];
   if (mode !== "recent") {
     const rank = new Map(
@@ -85,13 +88,21 @@ export function chatFolders(
     // which conversation it came from. Metadata changes don't count as messages.
     const latest = new Map<string, number>();
     for (const { id, chats } of result) {
-      for (const chat of chats)
+      for (const chat of chats) {
         if (chat.lastMessageAt != null)
           latest.set(id, Math.max(latest.get(id) ?? 0, chat.lastMessageAt));
+      }
     }
     for (const task of tasks) {
       const id = task.projectId;
-      if (!id || task.archivedAt != null) continue;
+      if (
+        id === undefined ||
+        id === null ||
+        id === "" ||
+        task.archivedAt != null
+      ) {
+        continue;
+      }
       latest.set(
         id,
         Math.max(
@@ -109,13 +120,15 @@ export function chatFolders(
         a.id.localeCompare(b.id),
     );
   } else {
-    const touched = (folder: ChatFolder) =>
+    const touched = (folder: ChatFolder): number =>
       folder.project?.lastActivityAt ?? folder.project?.updatedAt ?? 0;
     // Stable for the folders with chats: they keep the order of their newest chat.
     result.sort((a, b) => {
       const aQuiet = a.chats.length === 0;
       const bQuiet = b.chats.length === 0;
-      if (aQuiet === bQuiet) return aQuiet ? touched(b) - touched(a) : 0;
+      if (aQuiet === bQuiet) {
+        return aQuiet ? touched(b) - touched(a) : 0;
+      }
       return aQuiet ? 1 : -1;
     });
   }

@@ -1,7 +1,19 @@
-import type { MachineView } from "@yuki/client-contracts";
-import type { Layout } from "../../../components";
-import { computed, signal, View } from "nsh";
+import type { MachineView, SshHostView } from "@yuki/client-contracts";
+
+import { computed, signal, View, type JSX } from "nsh";
+
+import { EmptyState } from "../../../components/empty-state";
+import { ListSkeleton } from "../../../components/loading-skeleton";
+
+import { uiText, useText } from "../../../i18n";
+import { useFeatures } from "../../../services/features";
+import { relativeTime } from "../../../services/host";
+import { useLoadState } from "../../../services/load-status";
+import { useSshHosts } from "../../../services/ssh-hosts";
 import {
+  SettingCell,
+  SettingGroup,
+  type Layout,
   ActionItem,
   colors,
   grow,
@@ -9,16 +21,9 @@ import {
   Icon,
   Label,
   SmoothScroll,
-} from "../../../components";
-import { EmptyState } from "../../../components/empty-state";
-import { ListSkeleton } from "../../../components/loading-skeleton";
-import { icon, space } from "../../../components/tokens";
-import { uiText, useText } from "../../../i18n";
-import { useFeatures } from "../../../services/features";
-import { relativeTime } from "../../../services/host";
-import { useLoadState } from "../../../services/load-status";
-import { useSshHosts } from "../../../services/ssh-hosts";
-import { SettingCell, SettingGroup } from "../../../ui";
+  icon,
+  space,
+} from "../../../ui";
 import { SettingsPageContainer, SettingsPageHeader } from "../layout";
 import { emptyStyle, EntityRow } from "../section";
 import { SshDetailsDialog } from "../ssh/ssh-details-dialog";
@@ -37,11 +42,11 @@ function MachineRow(props: {
   item: MachineView;
   phone: boolean;
   open: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const removing = signal(false);
-  const primary = () => props.item.kind === "primary";
-  const metadata = () =>
+  const primary = (): boolean => props.item.kind === "primary";
+  const metadata = (): string =>
     [
       primary() && uiText("machinePrimary"),
       props.item.status === "offline" &&
@@ -54,7 +59,7 @@ function MachineRow(props: {
     ]
       .filter(Boolean)
       .join(" · ");
-  const statusColor = () => {
+  const statusColor = (): string => {
     const tone = machineStatusTone(props.item);
     return tone === "muted"
       ? c().strong
@@ -99,7 +104,9 @@ function MachineRow(props: {
             primary() ? undefined : (
               <ActionItem
                 label={uiText("machineMenuRemove")}
-                onSelect={() => removing.set(true)}
+                onSelect={() => {
+                  removing.set(true);
+                }}
               />
             )
           }
@@ -110,7 +117,9 @@ function MachineRow(props: {
         <RemoveMachine
           item={props.item}
           phone={props.phone}
-          onClose={() => removing.set(false)}
+          onClose={() => {
+            removing.set(false);
+          }}
         />
       </If>
     </>
@@ -122,13 +131,13 @@ export function Machines(props: {
   layout: Layout;
   onTask: (id: string, returnToPage?: boolean) => void;
   onBack: () => void;
-}) {
+}): JSX.Element {
   const features = useFeatures();
   const sshHosts = useSshHosts();
   const text = useText();
   const machineId = signal("");
   const sshId = signal("");
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   // SSH machines have their own rows, keyed by the host that manages the connection.
   const visible = computed(() =>
     props.machines
@@ -137,10 +146,11 @@ export function Machines(props: {
         (a, b) => Number(b.kind === "primary") - Number(a.kind === "primary"),
       ),
   );
-  const total = () =>
+  const total = (): number =>
     visible().length + (features.sshHosts() ? sshHosts().length : 0);
-  const machine = () => visible().find((item) => item.id === machineId());
-  const sshHost = () =>
+  const machine = (): MachineView | undefined =>
+    visible().find((item) => item.id === machineId());
+  const sshHost = (): SshHostView | undefined =>
     features.sshHosts()
       ? sshHosts().find((item) => item.id === sshId())
       : undefined;
@@ -194,7 +204,9 @@ export function Machines(props: {
                   <MachineRow
                     item={item()}
                     phone={phone()}
-                    open={() => machineId.set(item().id)}
+                    open={() => {
+                      machineId.set(item().id);
+                    }}
                   />
                 )}
               </Each>
@@ -217,7 +229,9 @@ export function Machines(props: {
             item={item()}
             phone={phone()}
             onTask={props.onTask}
-            onClose={() => sshId.set("")}
+            onClose={() => {
+              sshId.set("");
+            }}
           />
         )}
       </If>
@@ -227,7 +241,9 @@ export function Machines(props: {
             item={item()}
             phone={phone()}
             onTask={props.onTask}
-            onClose={() => machineId.set("")}
+            onClose={() => {
+              machineId.set("");
+            }}
           />
         )}
       </If>

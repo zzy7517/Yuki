@@ -1,17 +1,18 @@
 import type { SshHostResults, SshHostView } from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { cleanup, computed, effect, signal, type Signal, View } from "nsh";
+
 import {
-  Button,
-  colors,
-  grow,
-  Header,
-  Label,
-  SmoothScroll,
-} from "../../components";
+  cleanup,
+  computed,
+  effect,
+  signal,
+  type Signal,
+  View,
+  type JSX,
+} from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
-import { control, icon, space } from "../../components/tokens";
+
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -21,7 +22,20 @@ import {
   useSshConnections,
   useSshHosts,
 } from "../../services/ssh-hosts";
-import { Callout, CodeBlock } from "../../ui";
+import {
+  Callout,
+  CodeBlock,
+  type Layout,
+  Button,
+  colors,
+  grow,
+  Header,
+  Label,
+  SmoothScroll,
+  control,
+  icon,
+  space,
+} from "../../ui";
 import { HostTabs } from "./host-picker";
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
@@ -49,22 +63,22 @@ export function LogsSettings(props: {
   hostId?: Signal<string | undefined>;
   onMachines: () => void;
   onBack: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
   const hosts = useSshHosts();
   const keeps = useSshConnections();
-  const phone = () => props.layout === "phone";
-  const tall = () => props.layout !== "desktop";
-  const supported = () => host.can("sshHosts.details");
+  const phone = (): boolean => props.layout === "phone";
+  const tall = (): boolean => props.layout !== "desktop";
+  const supported = (): boolean => host.can("sshHosts.details");
   const selectedId = props.hostId ?? signal<string>();
-  const state = signal<LogState | undefined>(undefined);
+  const state = signal<LogState | undefined>();
 
   const active = computed<SshHostView | undefined>(() => {
     const list = hosts();
     const picked = selectedId();
-    return picked
+    return picked !== undefined && picked !== ""
       ? list.find((one) => one.id === picked)
       : list.length === 1
         ? list[0]
@@ -73,7 +87,9 @@ export function LogsSettings(props: {
   const activeId = computed(() => active()?.id);
   // Keep the sole connection when another one is added later in the session.
   effect(() => {
-    if (!selectedId() && activeId()) selectedId.set(activeId());
+    if ((selectedId() ?? "") === "" && (activeId() ?? "") !== "") {
+      selectedId.set(activeId());
+    }
   });
 
   let seq = 0;
@@ -82,7 +98,7 @@ export function LogsSettings(props: {
     alive = false;
   });
 
-  async function load(hostId: string, manual: boolean) {
+  async function load(hostId: string, manual: boolean): Promise<void> {
     if (!host.can("sshHosts.details")) {
       state.set({
         hostId,
@@ -111,7 +127,9 @@ export function LogsSettings(props: {
         "details",
         { hostId },
       );
-      if (!alive || token !== seq || activeId() !== hostId) return;
+      if (!alive || token !== seq || activeId() !== hostId) {
+        return;
+      }
       state.set({
         hostId,
         log: result.log ?? "",
@@ -120,7 +138,9 @@ export function LogsSettings(props: {
         error: undefined,
       });
     } catch (problem) {
-      if (!alive || token !== seq || activeId() !== hostId) return;
+      if (!alive || token !== seq || activeId() !== hostId) {
+        return;
+      }
       state.update((prev) => ({
         hostId,
         log: prev?.hostId === hostId ? prev.log : undefined,
@@ -138,7 +158,7 @@ export function LogsSettings(props: {
       return;
     }
     const id = activeId();
-    if (!id) {
+    if (id === undefined || id === "") {
       seq += 1;
       state.set(undefined);
       return;
@@ -146,10 +166,17 @@ export function LogsSettings(props: {
     void load(id, false);
   });
 
-  function refresh() {
+  function refresh(): void {
     const id = activeId();
     const now = state();
-    if (!id || now?.loading || now?.refreshing) return;
+    if (
+      id === undefined ||
+      id === "" ||
+      now?.loading === true ||
+      now?.refreshing === true
+    ) {
+      return;
+    }
     void load(id, true);
   }
 
@@ -172,19 +199,19 @@ export function LogsSettings(props: {
   );
   const currentTab = () => tabs().find((tab) => tab.id === activeId());
 
-  const currentLog = () => {
+  const currentLog = (): LogState | undefined => {
     const now = state();
     return now && now.hostId === activeId() ? now : undefined;
   };
-  const hasLog = () => (currentLog()?.log ?? "").trim() !== "";
-  const refreshProblem = () => {
+  const hasLog = (): boolean => (currentLog()?.log ?? "").trim() !== "";
+  const refreshProblem = (): {} | null | undefined => {
     const now = currentLog();
     return now?.error !== undefined && now.log !== undefined
       ? now.error
       : undefined;
   };
-  const actionSize = () => (tall() ? control.md : undefined);
-  const actionStyle = () =>
+  const actionSize = (): 28 | undefined => (tall() ? control.md : undefined);
+  const actionStyle = (): { paddingHorizontal: 12; gap: 4 } | undefined =>
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
 
   return (
@@ -281,7 +308,9 @@ export function LogsSettings(props: {
                   <Label variant="small" tone="muted">
                     {currentTab()?.detail ??
                       uiText(
-                        selectedId() ? "settingsMissingHost" : "logsChooseHost",
+                        (selectedId() ?? "") !== ""
+                          ? "settingsMissingHost"
+                          : "logsChooseHost",
                       )}
                   </Label>
                 </View>
@@ -311,7 +340,7 @@ export function LogsSettings(props: {
                             width="narrow"
                             style={emptyStyle}
                             status={
-                              currentLog()?.loading
+                              currentLog()?.loading === true
                                 ? "loading"
                                 : currentLog()?.error !== undefined
                                   ? "error"

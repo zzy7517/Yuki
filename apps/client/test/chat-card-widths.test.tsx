@@ -1,6 +1,7 @@
+import { control, sizes } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { themeStorage } from "./theme-storage";
 import { expect, open, test } from "nsh/test";
-import { control, sizes } from "../src/components/tokens";
 
 const fixture = "./fixtures/chat-card-widths.tsx";
 const wordmark = "id:desktop-sidebar >> text:Yuki";
@@ -13,19 +14,20 @@ function assertAligned(
   cardSelector: string,
   expectedColumnWidth?: number,
 ) {
-  const column = app.layout("id:conversation-messages")!;
+  const column = expectPresent(app.layout("id:conversation-messages"));
   // A reply's own row, with its name and time: as wide as the reply's blocks.
-  const meta = app.layout("id:reply-meta >> nth=0")!;
-  const draftHead = app.layout("label:Task draft")!;
-  const cardHead = app.layout(cardSelector)!;
+  const meta = expectPresent(app.layout("id:reply-meta >> nth=0"));
+  const draftHead = expectPresent(app.layout("label:Task draft"));
+  const cardHead = expectPresent(app.layout(cardSelector));
 
   expect(column.width).toBeGreaterThan(0);
-  if (expectedColumnWidth !== undefined)
+  if (expectedColumnWidth !== undefined) {
     expect(column.width).toBe(expectedColumnWidth);
+  }
 
   // Both cards draw a 1px border around their head button; outer edges match
   // the reply column's blocks (a reply's own row / reply prose) to the pixel.
-  const answer = app.layout("id:reply-answer >> nth=0")!;
+  const answer = expectPresent(app.layout("id:reply-answer >> nth=0"));
   expect(answer.x).toBe(meta.x);
   expect(answer.width).toBe(meta.width);
   const draftLeft = draftHead.x - 1;
@@ -57,7 +59,7 @@ for (const [setting, expectedWidth] of [
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
     if (expectedWidth !== undefined) {
-      expect(app.layout("id:reply-meta >> nth=0")!.width).toBe(
+      expect(expectPresent(app.layout("id:reply-meta >> nth=0")).width).toBe(
         expectedWidth - 32,
       );
     }
@@ -69,9 +71,9 @@ for (const [setting, expectedWidth] of [
       ).toHaveLength(2);
     }
     if (setting === "wide") {
-      expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(
-        992,
-      );
+      expect(
+        expectPresent(app.layout("id:conversation-messages")).width,
+      ).toBeGreaterThan(992);
     }
     if (setting === "standard") {
       await app.press("label:Collapse sidebar");
@@ -122,9 +124,9 @@ test("comfortable adds equal margins in a three-pane window even below the cap",
     urlScheme: "yuki://fixture?width=comfortable&theme=dark",
   });
   await app.waitFor("label:Task draft");
-  const reply = () => app.layout("id:reply-meta >> nth=0")!;
-  const box = app.layout("id:conversation-messages")!;
-  const composer = app.layout("id:conversation-composer")!;
+  const reply = () => expectPresent(app.layout("id:reply-meta >> nth=0"));
+  const box = expectPresent(app.layout("id:conversation-messages"));
+  const composer = expectPresent(app.layout("id:conversation-composer"));
   // The middle pane is 792 wide. An extra 4% plus the normal gutter gives 48 per side.
   expect(Math.abs(box.width - 792 * 0.92)).toBeLessThanOrEqual(1);
   expect(Math.abs(reply().width - 696)).toBeLessThanOrEqual(1);
@@ -150,7 +152,7 @@ test("the status line hangs centered under the top bar, and its text is not cut"
   await app.waitFor("id:island-capsule");
   await app.waitFor("text:eta");
   expect(app.shows("id:window-caption")).toBe(false);
-  const status = app.layout("id:island-capsule")!;
+  const status = expectPresent(app.layout("id:island-capsule"));
   const mid = status.x + status.width / 2;
   const windowMid = 1920 / 2;
   // The whole window, not the chat column.
@@ -182,7 +184,7 @@ test("switching themes preserves settings navigation, the chat draft and card wi
   await app.hover(other);
   expect(app.accessibility(current)?.selected).toBe(true);
   expect(app.accessibility(other)?.selected).toBe(false);
-  expect(app.layout(current)!.clipped).toBe(false);
+  expect(expectPresent(app.layout(current)).clipped).toBe(false);
   await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
   assertAligned(app, taskCardLabel);
@@ -192,7 +194,7 @@ test("switching themes preserves settings navigation, the chat draft and card wi
   expect(app.storage()["yuki.panel.open"]).toBe("false");
   await app.press("label:Show panel");
   await app.waitFor("label:Hide panel");
-  const editor = app.layout("id:editor")!;
+  const editor = expectPresent(app.layout("id:editor"));
   await app.type("id:editor", "Keep this draft");
   expect(app.layout("id:editor")).toEqual(editor);
   await app.press("label:Settings");
@@ -229,8 +231,10 @@ test("macOS keeps system controls when switching to a local theme and back", asy
   await app.press("id:settings-page >> label:Back");
   await app.waitFor(wordmark);
   expect(app.count("id:window-caption")).toBe(0);
-  expect(app.layout(wordmark)!.clipped).toBe(false);
-  expect(app.layout(wordmark)!.y).toBeGreaterThanOrEqual(control.lg);
+  expect(expectPresent(app.layout(wordmark)).clipped).toBe(false);
+  expect(expectPresent(app.layout(wordmark)).y).toBeGreaterThanOrEqual(
+    control.lg,
+  );
   app.dispose();
 });
 
@@ -249,7 +253,7 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
     for (const action of ["minimize", "maximize", "close"]) {
       expect(app.count(`id:window-${action}`)).toBe(0);
     }
-    const name = app.layout(wordmark)!;
+    const name = expectPresent(app.layout(wordmark));
     if (mode === "fullScreen") {
       expect(app.shows("id:sidebar-traffic-lights")).toBe(false);
       expect(name.y).toBeLessThan(control.lg);
@@ -260,7 +264,7 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
       if (mode === "normal") {
         await app.press("label:Collapse sidebar");
         await app.waitFor("label:Expand sidebar");
-        const expand = app.layout("label:Expand sidebar")!;
+        const expand = expectPresent(app.layout("label:Expand sidebar"));
         expect(expand.y).toBeGreaterThanOrEqual(control.lg);
         expect(expand.clipped).toBe(false);
       }
@@ -298,8 +302,9 @@ for (const platform of ["macos", "linux", "windows"] as const) {
     await app.setViewport(1024, 668);
     expect(app.shows("id:desktop-sidebar")).toBe(false);
     await app.setViewport(600, 680);
-    if (platform !== "macos")
-      expect(app.layout("id:window-close")!.clipped).toBe(false);
+    if (platform !== "macos") {
+      expect(expectPresent(app.layout("id:window-close")).clipped).toBe(false);
+    }
     await app.setViewport(390, 844);
     expect(app.shows("id:window-caption")).toBe(false);
     expect(app.shows("id:desktop-sidebar")).toBe(false);
@@ -322,8 +327,8 @@ test("the caption does not repeat the sidebar's name", async () => {
     urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor(wordmark);
-  const bar = app.layout("id:window-caption")!;
-  const name = app.layout(wordmark)!;
+  const bar = expectPresent(app.layout("id:window-caption"));
+  const name = expectPresent(app.layout(wordmark));
   expect(app.shows("id:window-caption >> text:Yuki")).toBe(false);
   expect(app.shows("id:window-caption >> label:Search")).toBe(false);
   expect(app.shows("id:window-caption >> label:Appearance")).toBe(false);

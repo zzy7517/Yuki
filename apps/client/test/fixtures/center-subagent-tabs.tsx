@@ -4,6 +4,7 @@
  * close/unsubscribe, capability gating, Mistral Vibe summary-only notices, truncation banners,
  * and done/cancelled/archived read-only task layouts on desktop and phone.
  */
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   BoardTaskDetail,
   BoardTaskStatus,
@@ -12,13 +13,13 @@ import type {
   NativeChildStep,
   NativeChildView,
 } from "@yuki/client-contracts";
-import { initialWireState, type Wire } from "@yuki/client-contracts/wire";
+import { initialWireState, type Wire } from "@yuki/client-transport";
 import { colorScheme, mount, signal, Text, View, windowSize } from "nsh";
-import { palette, Palette, Screen, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { createFocusAreas, FocusAreas } from "../../src/app/focus-areas";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import { Button, Palette, Screen, type Layout } from "../../src/ui";
 
 const now = Date.UTC(2026, 11, 21, 10, 0);
 
@@ -436,7 +437,9 @@ function Fixture() {
     if (target === "sessions" && action === "nativeChildDetail") {
       const childKey = String(rec.childKey ?? "");
       const child = childrenByKey.get(childKey);
-      if (!child) throw new Error("Subagent not found");
+      if (!child) {
+        throw new Error("Subagent not found");
+      }
       const streamTarget = streamTargetOf(childKey);
       const steps = [...(stepsByKey.get(childKey) ?? [])];
       const seq = seqByKey.get(childKey) ?? 1;
@@ -494,7 +497,7 @@ function Fixture() {
     stepsByKey.set(key, nextSteps);
     const streamTarget = streamTargetOf(key);
     const updatedChild: NativeChildView = {
-      ...childrenByKey.get(key)!,
+      ...expectPresent(childrenByKey.get(key)),
       stepCount: nextSteps.length,
     };
     childrenByKey.set(key, updatedChild);
@@ -520,7 +523,9 @@ function Fixture() {
     const key = child1.id;
     const prev = stepsByKey.get(key) ?? [];
     const last = prev[prev.length - 1];
-    if (!last || last.kind !== "text") return;
+    if (!last || last.kind !== "text") {
+      return;
+    }
     const nextSeq = (seqByKey.get(key) ?? last.seq) + 1;
     seqByKey.set(key, nextSeq);
     const updatedLast: NativeChildStep = {
@@ -532,7 +537,7 @@ function Fixture() {
     stepsByKey.set(key, nextSteps);
     const streamTarget = streamTargetOf(key);
     const updatedChild: NativeChildView = {
-      ...childrenByKey.get(key)!,
+      ...expectPresent(childrenByKey.get(key)),
       stepCount: nextSteps.length,
     };
     childrenByKey.set(key, updatedChild);
@@ -638,27 +643,37 @@ function Fixture() {
                 <Button
                   label="Set done"
                   tone="ghost"
-                  onPress={() => setStatus("done", false)}
+                  onPress={() => {
+                    setStatus("done", false);
+                  }}
                 />
                 <Button
                   label="Set cancelled"
                   tone="ghost"
-                  onPress={() => setStatus("cancelled", false)}
+                  onPress={() => {
+                    setStatus("cancelled", false);
+                  }}
                 />
                 <Button
                   label="Set archived"
                   tone="ghost"
-                  onPress={() => setStatus("done", true)}
+                  onPress={() => {
+                    setStatus("done", true);
+                  }}
                 />
                 <Button
                   label="Set active"
                   tone="ghost"
-                  onPress={() => setStatus("in_progress", false)}
+                  onPress={() => {
+                    setStatus("in_progress", false);
+                  }}
                 />
                 <Button
                   label="Set in_review"
                   tone="ghost"
-                  onPress={() => setStatus("in_review", false)}
+                  onPress={() => {
+                    setStatus("in_review", false);
+                  }}
                 />
                 <Button label="Toggle cap" tone="ghost" onPress={toggleCap} />
                 <Button

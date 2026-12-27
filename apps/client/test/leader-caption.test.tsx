@@ -1,5 +1,4 @@
-import { expect, open, test } from "nsh/test";
-import type { App } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 
 const fixture = "./fixtures/leader-caption.tsx";
 const workspaceFixture = "./fixtures/leader-workspace.tsx";
@@ -123,7 +122,7 @@ test("a named Leader chat still shows the agent name in the composer", async () 
   expect(app.shows("id:composer-agent-name")).toBe(false);
   expect(app.shows("id:global-leader-row")).toBe(true);
   // No Leader caption under the project's name in the sidebar.
-  expect(app.shows(side + "label:site >> text:model")).toBe(false);
+  expect(app.shows(`${side}label:site >> text:model`)).toBe(false);
   expect(app.shows("id:project-leader-runtime-site")).toBe(false);
 });
 
@@ -158,7 +157,7 @@ test("switching a runtime Leader keeps the draft and updates the composer mark",
   expect(app.shows("id:runtime-picker-mark")).toBe(true);
   expect(app.shows("id:runtime-picker >> text:Codex")).toBe(false);
   expect(app.shows("id:project-leader-runtime-site")).toBe(false);
-  expect(app.shows(side + "label:site >> text:fast")).toBe(false);
+  expect(app.shows(`${side}label:site >> text:fast`)).toBe(false);
   expect(app.value(input)).toBe("Continue the review");
 });
 

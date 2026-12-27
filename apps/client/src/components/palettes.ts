@@ -1,5 +1,6 @@
+import type { light } from "../ui";
 import type { ThemeColors } from "@yuki/client-contracts/themes";
-import type { light } from "../ui/theme";
+
 import { mix, readingColors } from "../ui/colors";
 import { localTheme } from "./local-themes";
 
@@ -22,7 +23,7 @@ function colors(
   f: ThemeColors,
   extras: Pick<Colors, "scrim" | "sheetScrim" | "chrome">,
 ): Colors {
-  const fill = (color: string) => mix(color, f.base, 0.15);
+  const fill = (color: string): string => mix(color, f.base, 0.15);
   const selected = f.surface0;
   return {
     canvas: f.base,
@@ -73,7 +74,10 @@ function colors(
   };
 }
 
-function modeExtras(t: ThemeColors, mode: "light" | "dark") {
+function modeExtras(
+  t: ThemeColors,
+  mode: "light" | "dark",
+): { scrim: string; sheetScrim: string; chrome: string } {
   return mode === "light"
     ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: t.mantle }
     : {
@@ -91,13 +95,17 @@ export function ofSet(t: ThemeColors, mode: "light" | "dark"): Colors {
 type Mode = "light" | "dark";
 
 function singleMode(sets: ReturnType<typeof localTheme>): Mode | undefined {
-  if (sets?.light && !sets.dark) return "light";
-  if (sets?.dark && !sets.light) return "dark";
+  if (sets?.light && !sets.dark) {
+    return "light";
+  }
+  if (sets?.dark && !sets.light) {
+    return "dark";
+  }
   return undefined;
 }
 
 /** An absent or still-loading theme places no restriction on the user's preference. */
-export function onlyMode(id: PaletteId) {
+export function onlyMode(id: PaletteId): Mode | undefined {
   return singleMode(localTheme(id));
 }
 
@@ -106,6 +114,8 @@ export function setPalette(id: PaletteId, preferred: Mode): Colors | undefined {
   const sets = localTheme(id);
   const mode = singleMode(sets) ?? preferred;
   const set = sets?.[mode];
-  if (!set) return undefined;
+  if (!set) {
+    return undefined;
+  }
   return ofSet(set, mode);
 }

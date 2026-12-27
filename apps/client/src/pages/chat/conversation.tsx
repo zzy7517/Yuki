@@ -1,32 +1,6 @@
+import type { AddressableAgent } from "./composer-recipients";
 import {
-  coordinationMachines,
-  projectChatLocation,
-} from "../../services/project-chats";
-import { SessionMenu } from "./native-actions";
-import { retryAction, type ConversationAccess } from "./conversation-policy";
-import type {
-  BoardTaskDetail,
-  CaptainOperationView,
-  GlobalLeaderView,
-  InteractionView,
-  MessageView,
-  NativeChildView,
-  WorkspaceTarget,
-} from "@yuki/client-contracts";
-import type { JSX, ViewRef } from "nsh";
-import {
-  ConversationOutline,
-  createConversationOutline,
-} from "./conversation-outline";
-import { chatGutter, useChatColumn } from "../tasks/reading-column";
-import type { PendingTaskRun } from "../tasks/task-detail-state";
-import type { Layout } from "../../components";
-import type { PanelTab } from "./conversation-panel";
-import { computed, effect, signal, View, windowSize } from "nsh";
-import { useDesktopPanel } from "../../app/desktop-panel";
-import { bindZenRightPanel, useZenLayout } from "../../app/zen-layout";
-import { paneWidth } from "../../app/pane-width";
-import {
+  type Layout,
   Button,
   colors,
   dialogWidth,
@@ -36,17 +10,12 @@ import {
   Icon,
   Label,
   Modal,
-  PaneHandle,
   row,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { Banner } from "../../ui/banner";
-import { hint } from "../../ui/tooltip";
-import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import { dotSize, StatusDot } from "../../components/status-dot";
-import { showToast } from "../../components/toast";
-import {
+  Banner,
+  hint,
+  hoverFade,
+  dotSize,
+  StatusDot,
   avatar,
   control,
   icon,
@@ -56,7 +25,60 @@ import {
   shadow,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import {
+  coordinationMachines,
+  projectChatLocation,
+  hasProjectChats,
+} from "../../services/project-chats";
+import { SessionMenu } from "./native-actions";
+import { retryAction, type ConversationAccess } from "./conversation-policy";
+import {
+  type BoardTaskDetail,
+  type CaptainOperationView,
+  type GlobalLeaderView,
+  type InteractionView,
+  type MessageView,
+  type NativeChildView,
+  type WorkspaceTarget,
+  isActiveRunStatus,
+  type ProjectView,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
+import {
+  type JSX,
+  type ViewRef,
+  computed,
+  effect,
+  signal,
+  View,
+  windowSize,
+} from "nsh";
+import {
+  ConversationOutline,
+  createConversationOutline,
+} from "./conversation-outline";
+import { chatGutter, useChatColumn } from "../tasks/reading-column";
+import type { PendingTaskRun } from "../tasks/task-detail-state";
+import { PaneHandle } from "../../components";
+import {
+  type PanelTab,
+  ConversationPanel,
+  panelAttention,
+  panelWaitingCount,
+  waitingProposals,
+} from "./conversation-panel";
+
+import { useDesktopPanel } from "../../app/desktop-panel";
+import { bindZenRightPanel, useZenLayout } from "../../app/zen-layout";
+import { paneWidth } from "../../app/pane-width";
+
+import { AgentFace } from "../../components/agent-face";
+
+import { canHover } from "../../ui/pointer";
+
+import { showToast } from "../../components/toast";
+
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { Notice } from "./chat-notice";
@@ -84,28 +106,19 @@ import {
   type WorkspaceReviewDraft,
 } from "./workspace-review-draft";
 import { conversationProjects, projectsOf } from "../../services/bindings";
-import { hasProjectChats } from "../../services/project-chats";
+
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
-import { isActiveRunStatus } from "@yuki/client-contracts";
+
 import { flashQuestion, questionStripMaxHeight } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
-import {
-  Composer,
-  type ComposerBlock,
-  type AddressableAgent,
-} from "./composer";
+import { Composer, type ComposerBlock } from "./composer";
 import { ReadOnlySubagentsBar } from "./composer-session-details";
 import { PhoneConversationInfo, PhoneSession } from "./conversation-info";
-import {
-  ConversationPanel,
-  panelAttention,
-  panelWaitingCount,
-  waitingProposals,
-} from "./conversation-panel";
+
 import { ConversationTimeline } from "./conversation-timeline";
 import type { TaskRoleContext } from "./task-role";
 import type { SubtaskTarget } from "./quick-subtask";
@@ -136,7 +149,7 @@ import { leaderRefusal } from "../../services/leader-refusal";
 /** The toast that says a late insert went in, as wide as the app's toasts. */
 const lateInsertWidth = 356;
 
-function FollowTask(props: { id: string }) {
+function FollowTask(props: { id: string }): null {
   follow(() => `tasks.${props.id}`);
   return null;
 }
@@ -152,12 +165,12 @@ function LeaderSeat(props: {
   phone: boolean;
   id: string | null;
   onChange?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const hovered = signal(false);
-  const name = () =>
-    props.id
+  const name = (): string =>
+    props.id !== null && props.id !== ""
       ? (host.agentDisplay(props.id)?.name ?? uiText("taskDeletedAgent"))
       : uiText("projectAgent");
   return (
@@ -169,8 +182,12 @@ function LeaderSeat(props: {
         uiText(props.onChange ? "projectAgentInSettings" : "projectAgent"),
         c,
       )}
-      onMouseEnter={() => hovered.set(!!props.onChange && canHover)}
-      onMouseLeave={() => hovered.set(false)}
+      onMouseEnter={() => {
+        hovered.set(!!props.onChange && canHover);
+      }}
+      onMouseLeave={() => {
+        hovered.set(false);
+      }}
       hoverStyle={
         props.onChange && canHover
           ? { borderColor: c().border, backgroundColor: c().selectedSoft }
@@ -273,7 +290,7 @@ export function Conversation(props: {
   onCloseTask: () => void;
   /** Opens a project's settings: where its Leader and its folders are changed. */
   onManageProject?: ((projectId: string) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const features = useFeatures();
   const text = useText();
@@ -283,18 +300,24 @@ export function Conversation(props: {
   const panel = signal<PanelTab>("NeedsYou");
   const drawer = signal(false);
   const workspace = signal(false);
-  const canBrowse = () =>
-    !props.fileOpener && !props.captain && host.can("taskWorkspace.save");
-  const browsing = () =>
+  const canBrowse = (): boolean =>
+    !props.fileOpener &&
+    props.captain !== true &&
+    host.can("taskWorkspace.save");
+  const browsing = (): boolean =>
     !globalHome() && canBrowse() && workspace() && props.layout !== "desktop";
-  const chatFiles = () =>
+  const chatFiles = (): boolean =>
     !globalHome() && canBrowse() && props.layout === "desktop";
-  function showFiles() {
+  function showFiles(): void {
     if (props.layout === "desktop" || globalHome()) {
       panel.set("Files");
-      if (props.layout === "desktop")
-        zen.revealRightPanel((open) => desktopPanel.set(open));
-      else drawer.set(true);
+      if (props.layout === "desktop") {
+        zen.revealRightPanel((open) => {
+          desktopPanel.set(open);
+        });
+      } else {
+        drawer.set(true);
+      }
       return;
     }
     workspace.set(true);
@@ -308,17 +331,25 @@ export function Conversation(props: {
     (!props.access && !props.embedded
       ? createReviewDraft(host, () => {
           ownCenter.select(MAIN_TAB_ID);
-          if (props.layout !== "desktop") drawer.set(false);
+          if (props.layout !== "desktop") {
+            drawer.set(false);
+          }
         })
       : undefined);
-  const ownCenterEnabled = () =>
+  const ownCenterEnabled = (): boolean =>
     !props.center &&
     !props.embedded &&
     (canBrowse() || host.can("artifacts.list"));
-  const openSubagent = () => {
-    if (props.center) return props.center.openSubagent;
-    if (!ownCenterEnabled()) return undefined;
-    return (child: NativeChildView, sessionId: string) =>
+  const openSubagent = ():
+    | ((child: NativeChildView, sessionId: string) => void)
+    | undefined => {
+    if (props.center) {
+      return props.center.openSubagent;
+    }
+    if (!ownCenterEnabled()) {
+      return undefined;
+    }
+    return (child: NativeChildView, sessionId: string): string =>
       ownCenter.openSubagent({
         sessionId,
         childKey: child.id,
@@ -327,7 +358,9 @@ export function Conversation(props: {
       });
   };
   const openArtifact = (): ((input: OpenArtifactInput) => void) | undefined => {
-    if (props.onOpenArtifact) return props.onOpenArtifact;
+    if (props.onOpenArtifact) {
+      return props.onOpenArtifact;
+    }
     if (ownCenterEnabled() && host.can("artifacts.list")) {
       return (input) => {
         ownCenter.openArtifact(input);
@@ -340,15 +373,13 @@ export function Conversation(props: {
     return undefined;
   };
   const invite = signal(false);
-  const removing = signal<string | undefined>(undefined);
+  const removing = signal<string | undefined>();
   const member = signal<{ id: string; session: string }>();
   const memberSteps = signal("");
   const widgetDraft = signal<
     { conversationId: string; text: string } | undefined
-  >(undefined);
-  const quote = signal<{ conversationId: string; text: string } | undefined>(
-    undefined,
-  );
+  >();
+  const quote = signal<{ conversationId: string; text: string } | undefined>();
   const {
     target,
     info,
@@ -380,22 +411,22 @@ export function Conversation(props: {
   const clearingContext = signal(false);
   const model = signal("");
   /** This chat is the global Leader's door, as the host has it (this version's host). */
-  const door = () =>
+  const door = (): boolean =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader")
       ?.conversationId === props.id;
-  const globalHome = () =>
+  const globalHome = (): boolean =>
     door() && host.can("conversations.ensureGlobalLeader");
-  const directAgent = () =>
+  const directAgent = (): string | undefined =>
     props.access
       ? undefined
       : (info() ?? summary() ?? draftSummary())?.directAgentId;
-  const title = () =>
+  const title = (): string =>
     props.taskSession?.title() ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
     draftSummary()?.name ??
-    (props.captain ? "Captain" : "Chat");
+    (props.captain === true ? "Captain" : "Chat");
   function composerBlock(): ComposerBlock | undefined {
     if (archived()) {
       return {
@@ -427,8 +458,8 @@ export function Conversation(props: {
     }
     return undefined;
   }
-  const group = () => capabilities().group;
-  const project = () =>
+  const group = (): boolean => capabilities().group;
+  const project = (): ProjectView | undefined =>
     host
       .projects()
       .find(
@@ -454,25 +485,31 @@ export function Conversation(props: {
       return {
         kind: "temp",
         machineId:
-          props.access.machineId || project()?.machineId || host.primaryId(),
+          (props.access.machineId ?? "") ||
+          (project()?.machineId ?? "") ||
+          host.primaryId(),
         allowSwitch: capabilities().chooseAgent,
       };
     }
-    if (!capabilities().chooseAgent) return undefined;
-    if (directAgent())
+    if (!capabilities().chooseAgent) {
+      return undefined;
+    }
+    if ((directAgent() ?? "") !== "") {
       return host.can("conversations.switchProjectAgent")
         ? { kind: "project" }
         : undefined;
-    if (door())
+    }
+    if (door()) {
       return host.can("conversations.switchGlobalLeader")
         ? { kind: "leader" }
         : undefined;
+    }
     return hasProjectChats(host) || !messages().length
       ? { kind: "chat" }
       : undefined;
   });
   /** Every project the group works in, in its order: the one it says, or all of them. */
-  const projects = () =>
+  const projects = (): ProjectView[] =>
     conversationProjects(
       info() ??
         summary() ??
@@ -480,7 +517,7 @@ export function Conversation(props: {
       host.projects(),
     );
   /** A project's chat whose project lists no directory: nothing can be sent there yet. */
-  const noFolder = () => {
+  const noFolder = (): boolean => {
     const one = project();
     return (
       projectChat() &&
@@ -489,7 +526,7 @@ export function Conversation(props: {
       one.directories.length === 0
     );
   };
-  const projectChat = () =>
+  const projectChat = (): boolean =>
     !props.access &&
     isProjectChat(
       info() ?? summary() ?? draftSummary() ?? { projectId: "" },
@@ -499,7 +536,9 @@ export function Conversation(props: {
   // The picker and the header must agree even when the drawer is closed.
   const bindings = computed(() => {
     const bound: { target: WorkspaceTarget; path?: string | undefined }[] = [];
-    if (!ownCenterEnabled()) return bound;
+    if (!ownCenterEnabled()) {
+      return bound;
+    }
     if (globalHome()) {
       for (const [directoryId, entry] of choices()) {
         bound.push({
@@ -509,21 +548,25 @@ export function Conversation(props: {
       }
     } else {
       const chat = info() ?? summary();
-      if (!chat) return bound;
+      if (!chat) {
+        return bound;
+      }
       const projects = host.projects();
       if (chat.directoryIds) {
         const dirs = projects.flatMap((p) => p.directories ?? []);
-        for (const directoryId of chat.directoryIds)
+        for (const directoryId of chat.directoryIds) {
           bound.push({
             target: { conversationId: props.id, directoryId },
             path: dirs.find((dir) => dir.id === directoryId)?.path,
           });
+        }
       } else {
-        for (const projectId of projectsOf(chat))
+        for (const projectId of projectsOf(chat)) {
           bound.push({
             target: { conversationId: props.id, projectId },
             path: projects.find((p) => p.id === projectId)?.path,
           });
+        }
       }
     }
     const current =
@@ -535,12 +578,14 @@ export function Conversation(props: {
       ? [current, ...bound.filter((entry) => entry !== current)]
       : bound;
   });
-  const ownCenterTarget = () => bindings()[0]?.target;
-  const centerShowingOther = () =>
+  const ownCenterTarget = (): WorkspaceTarget => bindings()[0]?.target;
+  const centerShowingOther = (): boolean =>
     (props.center?.active() ?? false) ||
     (ownCenterEnabled() && ownCenter.activeId() !== MAIN_TAB_ID);
   const ownOpenFileInCenter = (): OpenReference | undefined => {
-    if (!ownCenterTarget() || !links.open()) return undefined;
+    if (!ownCenterTarget() || !links.open()) {
+      return undefined;
+    }
     return (file) => {
       const entries = bindings();
       const roots = entries.map(
@@ -582,9 +627,11 @@ export function Conversation(props: {
           },
         }
       : undefined;
-  const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
+  const isMain = (): boolean => (info()?.isMain ?? summary()?.isMain) === true;
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (!props.access || props.access.kind === "temp") return undefined;
+    if (!props.access || props.access.kind === "temp") {
+      return undefined;
+    }
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
       "globalLeader",
@@ -606,13 +653,14 @@ export function Conversation(props: {
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
     const one = project();
-    if (!one || !hasProjectChats(host) || !capabilities().group)
+    if (!one || !hasProjectChats(host) || !capabilities().group) {
       return undefined;
+    }
     return projectRecipients(host, one, props.id);
   });
   // The requests between agents a timeline row may be about, kept current while the chat is open.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
-  const approvals = () =>
+  const approvals = (): CaptainOperationView[] =>
     host
       .list<CaptainOperationView>("captain", "operations")
       .filter((op) => op.requiresApproval && op.status === "pending");
@@ -625,12 +673,12 @@ export function Conversation(props: {
       props.taskSession?.taskId(),
     ),
   );
-  const asking = () => questions().strip;
+  const asking = (): InteractionView[] => questions().strip;
   /** The question whose dialog is open, when the strip had nowhere else to go. */
   const questionId = signal("");
   /** The first question waiting; the first proposal waiting: a card of the first of them takes
    * the window's keys, one card at most. */
-  const firstAsk = () => questions().first;
+  const firstAsk = (): InteractionView | undefined => questions().first;
   const subtask = (): SubtaskTarget | undefined => {
     if (props.access?.kind !== "task" || !host.can("tasks.createSubtask")) {
       return undefined;
@@ -648,67 +696,77 @@ export function Conversation(props: {
       onOpen: openTask,
     };
   };
-  const firstProposal = () => waitingProposals(host, props.id)[0];
-  const hasArtifacts = () =>
-    !globalHome() && !props.captain && host.can("artifacts.list");
-  const panelWaiting = () =>
+  const firstProposal = (): CaptainOperationView =>
+    waitingProposals(host, props.id)[0];
+  const hasArtifacts = (): boolean =>
+    !globalHome() && props.captain !== true && host.can("artifacts.list");
+  const panelWaiting = (): number =>
     panelWaitingCount(host, props.id, {
       global: globalHome(),
       captain: props.captain,
       pendingEnabled: features.pending(),
     });
-  const hasPanel = () =>
+  const hasPanel = (): boolean =>
     capabilities().panel &&
     (props.layout === "phone"
-      ? !props.captain
+      ? props.captain !== true
       : globalHome() ||
         Boolean(props.captain) ||
         chatFiles() ||
         hasArtifacts() ||
         panelWaiting() > 0);
   /** A desktop's panel, which draws the waiting cards itself when open and active. */
-  const panelColumn = () =>
+  const panelColumn = (): boolean =>
     !browsing() && hasPanel() && props.layout === "desktop";
-  const panelOpen = () =>
+  const panelOpen = (): boolean =>
     panelColumn() && desktopPanel.open() && !zen.zenMode();
   if (!props.embedded && !props.taskSession) {
     bindZenRightPanel({
       available: () => panelColumn(),
       open: () => desktopPanel.open(),
-      reveal: () => desktopPanel.set(true),
+      reveal: () => {
+        desktopPanel.set(true);
+      },
     });
   }
   /** True only when the docked desktop panel actually renders `panel-waiting` for this chat. */
-  const panelHandlesWaiting = () =>
+  const panelHandlesWaiting = (): boolean =>
     panelOpen() && !(globalHome() && host.can("inbox.review"));
   const collapsedChatArtifactCount = computed(() =>
     hasArtifacts() && !panelOpen() && !drawer()
       ? countScopedArtifacts(host, { conversationId: props.id })
       : 0,
   );
-  const panelToggleLabel = () => {
-    if (panelOpen()) return uiText("hidePanel");
+  const panelToggleLabel = (): string => {
+    if (panelOpen()) {
+      return uiText("hidePanel");
+    }
     const count = collapsedChatArtifactCount();
-    if (count <= 0) return uiText("showPanel");
+    if (count <= 0) {
+      return uiText("showPanel");
+    }
     return uiText(
       count === 1 ? "showPanelWithArtifact" : "showPanelWithArtifacts",
       { count },
     );
   };
-  function togglePanel() {
-    zen.toggleRightPanel(desktopPanel.open(), (open) => desktopPanel.set(open));
+  function togglePanel(): void {
+    zen.toggleRightPanel(desktopPanel.open(), (open) => {
+      desktopPanel.set(open);
+    });
   }
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
-  const keysTaker = (card: CardRef) =>
+  const keysTaker = (card: CardRef): boolean =>
     !centerShowingOther() &&
     !panelHandlesWaiting() &&
     (card.kind === "question"
       ? card.id === firstAsk()?.id
       : !firstAsk() && card.id === firstProposal()?.id);
-  const question = () => asking().find((entry) => entry.id === questionId());
+  const question = (): InteractionView | undefined =>
+    asking().find((entry) => entry.id === questionId());
   // Only legacy questions need candidate subscriptions. ask_user may have ended its run.
-  const askingTasks = (item: InteractionView) =>
+  const askingTasks = (item: InteractionView): BoardTaskView[] =>
     (item.taskId ?? "") !== "" || item.sessionId === ""
       ? []
       : host
@@ -720,7 +778,11 @@ export function Conversation(props: {
                 : task.originConversationId) === item.conversationId &&
               (isActiveRunStatus(task.runStatus) || task.status === "blocked"),
           );
-  const questionSourceOf = (item: InteractionView) =>
+  const questionSourceOf = (
+    item: InteractionView,
+  ):
+    | ({ kind: "row"; index: number } | { kind: "task"; taskId: string })
+    | undefined =>
     questionSource(
       item,
       indexed().rows,
@@ -734,18 +796,21 @@ export function Conversation(props: {
     );
   // The rows on screen, once the transcript says; until then a loaded reply counts as on screen,
   // so the strip does not flash up while the transcript opens.
-  const visibleRows = signal<ReadonlySet<string> | undefined>(undefined);
-  const onScreen = (item: InteractionView) => {
-    if (item.replyId === null) return false;
+  const visibleRows = signal<ReadonlySet<string> | undefined>();
+  const onScreen = (item: InteractionView): boolean => {
+    if (item.replyId === null) {
+      return false;
+    }
     const seen = visibleRows();
     return seen
       ? seen.has(item.replyId)
       : questionRowIndex(indexed().rows, item.replyId) !== undefined;
   };
   // The strip shows one question: the oldest one waiting that is not on screen.
-  const offScreen = () => asking().find((item) => !onScreen(item));
+  const offScreen = (): InteractionView | undefined =>
+    asking().find((item) => !onScreen(item));
   // A question no loaded row carries may come from a task: its tasks are followed to find out.
-  const stripTasks = () => {
+  const stripTasks = (): BoardTaskView[] => {
     const item = offScreen();
     return item && questionRowIndex(indexed().rows, item.replyId) === undefined
       ? askingTasks(item)
@@ -753,18 +818,24 @@ export function Conversation(props: {
   };
   const inserting = signal<
     { message: MessageView; recipients: string[] } | undefined
-  >(undefined);
+  >();
   const lateInsert = signal(false);
   // The late-insert toast goes by itself, as a toast does.
   effect(() => {
-    if (!lateInsert()) return;
-    const timer = setTimeout(() => lateInsert.set(false), 6000);
-    return () => clearTimeout(timer);
+    if (!lateInsert()) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      lateInsert.set(false);
+    }, 6000);
+    return (): void => {
+      clearTimeout(timer);
+    };
   });
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const outline = createConversationOutline();
   const column = useChatColumn(() => props.layout, outline.visible);
-  const offline = () => phone() && host.disconnected();
+  const offline = (): boolean => phone() && host.disconnected();
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
   const sshHosts = useSshHosts();
@@ -775,8 +846,8 @@ export function Conversation(props: {
         ? (host.agent(project()?.leaderAgentId)?.machineId ?? undefined)
         : project()?.machineId,
     );
-  const noCachedMessages = () => offline() && !messages().length;
-  function openTask(id: string) {
+  const noCachedMessages = (): boolean => offline() && !messages().length;
+  function openTask(id: string): void {
     workspace.set(false);
     // The task list is where a task opens. The side panel does not keep a
     // second copy of it.
@@ -789,15 +860,26 @@ export function Conversation(props: {
       return;
     }
     props.onTask(id);
-    if (props.layout === "desktop")
-      zen.revealRightPanel((open) => desktopPanel.set(open));
-    else if (!phone()) drawer.set(true);
+    if (props.layout === "desktop") {
+      zen.revealRightPanel((open) => {
+        desktopPanel.set(open);
+      });
+    } else if (!phone()) {
+      drawer.set(true);
+    }
   }
   /** Jump straight to a question, even when the reply is many pages back. */
-  async function jumpTo(item: InteractionView) {
-    const loaded = () => questionRowIndex(indexed().rows, item.replyId);
-    if (item.replyId && loaded() === undefined && (hasOlder() || detached()))
+  async function jumpTo(item: InteractionView): Promise<void> {
+    const loaded = (): number | undefined =>
+      questionRowIndex(indexed().rows, item.replyId);
+    if (
+      item.replyId !== null &&
+      item.replyId !== "" &&
+      loaded() === undefined &&
+      (hasOlder() === true || detached())
+    ) {
       await history("around", item.replyId);
+    }
     if (loaded() !== undefined) {
       reveal?.(item.replyId);
       flashQuestion(item.id);
@@ -826,8 +908,9 @@ export function Conversation(props: {
       message.conversationId !== props.id ||
       message.author !== "user" ||
       message.kind !== "message"
-    )
+    ) {
       return false;
+    }
     const ok = await host.action(async () => {
       await host.call("conversations", "rewind", {
         conversationId: message.conversationId,
@@ -836,19 +919,26 @@ export function Conversation(props: {
       });
       return true;
     });
-    if (ok) forgetOlder();
+    if (ok === true) {
+      forgetOlder();
+    }
     return ok === true;
   }
   const visiblePendingRun = computed(() => {
     const run = props.taskSession?.pendingRun();
-    if (!run) return undefined;
-    if (messages().some((message) => message.data.taskRunId === run.runId))
+    if (!run) {
       return undefined;
+    }
+    if (messages().some((message) => message.data.taskRunId === run.runId)) {
+      return undefined;
+    }
     return run;
   });
   /** Retry the last failed turn in place. Editing and older hosts use rewind only in ordinary chats. */
   function retryFor(reply: MessageView) {
-    if (reply.status !== "failed") return;
+    if (reply.status !== "failed") {
+      return;
+    }
     const action = retryAction(reply, {
       conversationId: props.id,
       byId: indexed().byId,
@@ -856,8 +946,12 @@ export function Conversation(props: {
       running: runningReplies() || Boolean(visiblePendingRun()),
       capabilities: capabilities(),
     });
-    if (!action) return;
-    if (action.kind === "rewind") return () => void rewindFrom(action.source);
+    if (!action) {
+      return;
+    }
+    if (action.kind === "rewind") {
+      return () => void rewindFrom(action.source);
+    }
     return () =>
       void host.action(() =>
         host.call("conversations", "retry", {
@@ -866,37 +960,51 @@ export function Conversation(props: {
         }),
       );
   }
-  const canResetContext = () => capabilities().reset;
+  const canResetContext = (): boolean => capabilities().reset;
   /**
    * The topics a clearing would reach besides this one, when the host asks for that to be
    * agreed to first (`shared_context_confirm`): the dialog is open while this has them.
    */
-  const resetAsk = signal<string[] | undefined>(undefined);
+  const resetAsk = signal<string[] | undefined>();
   /** Why the host refused the clearing for the project: said in the dialog that asked. */
   const resetFailure = signal("");
   /** Every agent whose context a clearing reaches: those that took part here (the host clears each of theirs across the project). */
-  const resetAgents = () => {
+  const resetAgents = (): string[] => {
     const agent = directAgent();
-    if (agent) return [agent];
+    if (agent !== undefined && agent !== "") {
+      return [agent];
+    }
     const tookPart = members().map((member) => member.agentId);
-    return tookPart.length ? tookPart : leaderId() ? [leaderId()!] : [];
+    return tookPart.length
+      ? tookPart
+      : (leaderId() ?? "") !== ""
+        ? [leaderId()!]
+        : [];
   };
   /** The draft box holds just the `/clear` or `/new` that asked: it goes once the context is cleared. */
-  const slashToClear = () => {
+  const slashToClear = (): boolean => {
     const words: string[] = [];
-    const walk = (node: unknown) => {
-      if (!node || typeof node !== "object") return;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== "object") {
+        return;
+      }
       const one = node as { type?: string; text?: string; content?: unknown };
-      if (one.type === "text") words.push(one.text ?? "");
-      if (Array.isArray(one.content)) one.content.forEach(walk);
+      if (one.type === "text") {
+        words.push(one.text ?? "");
+      }
+      if (Array.isArray(one.content)) {
+        one.content.forEach(walk);
+      }
     };
     walk(outbox.doc());
-    return /^\/(clear|new)$/i.test(words.join("").trim());
+    return /^\/(clear|new)$/iu.test(words.join("").trim());
   };
   async function resetContextNow(
     scope: "project" | undefined = undefined,
   ): Promise<boolean> {
-    if (clearingContext() || archived()) return false;
+    if (clearingContext() || archived()) {
+      return false;
+    }
     if (runningReplies()) {
       showToast({
         title: uiText("resetContextBusyToast"),
@@ -912,7 +1020,9 @@ export function Conversation(props: {
       });
       showToast({ title: uiText("contextClearedToast") });
       // The box held just the `/clear` or `/new` that asked, and all of the project was agreed to: it goes.
-      if (scope === "project" && slashToClear()) outbox.clear();
+      if (scope === "project" && slashToClear()) {
+        outbox.clear();
+      }
       resetAsk.set(undefined);
       return true;
     } catch (problem) {
@@ -940,12 +1050,12 @@ export function Conversation(props: {
       clearingContext.set(false);
     }
   }
-  function closeDrawer() {
+  function closeDrawer(): void {
     drawer.set(false);
     member.set(undefined);
     props.onCloseTask();
   }
-  function Panel() {
+  function Panel(): JSX.Element {
     return (
       <ConversationPanel
         id={props.id}
@@ -1002,10 +1112,12 @@ export function Conversation(props: {
         isMain={isMain()}
         onManageProject={props.onManageProject}
         memberSteps={memberSteps()}
-        onToggleSteps={(session) =>
-          memberSteps.set(memberSteps() === session ? "" : session)
-        }
-        onInvite={() => invite.set(true)}
+        onToggleSteps={(session) => {
+          memberSteps.set(memberSteps() === session ? "" : session);
+        }}
+        onInvite={() => {
+          invite.set(true);
+        }}
         onRemove={removing.set}
         onTask={(id) => {
           drawer.set(false);
@@ -1021,7 +1133,7 @@ export function Conversation(props: {
         }}
         onOpenOverview={
           props.onOpenTasksOverview
-            ? () => {
+            ? (): void => {
                 drawer.set(false);
                 props.onOpenTasksOverview?.();
               }
@@ -1029,12 +1141,14 @@ export function Conversation(props: {
         }
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
-        onCloseDrawer={() => drawer.set(false)}
+        onCloseDrawer={() => {
+          drawer.set(false);
+        }}
         onOpenArtifact={openArtifact()}
       />
     );
   }
-  const tools = () => (
+  const tools = (): JSX.Element => (
     <>
       {/* Older hosts keep the steward in the header. */}
       <If when={!hasProjectChats(host) && group()}>
@@ -1059,7 +1173,7 @@ export function Conversation(props: {
           id={leaderId()}
           onChange={
             props.onManageProject && project()
-              ? () => props.onManageProject?.(project()!.id)
+              ? (): void => props.onManageProject?.(project()!.id)
               : undefined
           }
         />
@@ -1088,7 +1202,9 @@ export function Conversation(props: {
           labelTone="muted"
           size={phone() ? control.touch : control.md}
           iconSize={icon.md}
-          onPress={() => (browsing() ? workspace.set(false) : showFiles())}
+          onPress={() => {
+            browsing() ? workspace.set(false) : showFiles();
+          }}
         />
       </If>
       <If when={canResetContext()}>
@@ -1110,10 +1226,10 @@ export function Conversation(props: {
       <If
         when={
           group() &&
-          !props.captain &&
+          props.captain !== true &&
           !archived() &&
           host.can("sessions.exportVoyage") &&
-          members().some((m) => !!m.sessionId)
+          members().some((m) => m.sessionId !== null && m.sessionId !== "")
         }
       >
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
@@ -1152,7 +1268,9 @@ export function Conversation(props: {
                 iconSize={phone() ? icon.md : undefined}
                 labelVariant="caption"
                 style={{ gap: space[4] }}
-                onPress={() => drawer.set(true)}
+                onPress={() => {
+                  drawer.set(true);
+                }}
               />
             }
           >
@@ -1177,7 +1295,9 @@ export function Conversation(props: {
               labelVariant="caption"
               size={control.md}
               iconSize={icon.md}
-              onPress={() => togglePanel()}
+              onPress={() => {
+                togglePanel();
+              }}
             />
           </If>
           <If
@@ -1186,7 +1306,9 @@ export function Conversation(props: {
               panelAttention(
                 host,
                 props.id,
-                directAgent() && isMain() ? project()?.id : undefined,
+                (directAgent() ?? "") !== "" && isMain()
+                  ? project()?.id
+                  : undefined,
               )
             }
           >
@@ -1218,10 +1340,14 @@ export function Conversation(props: {
               layout={props.layout}
               onBack={props.onBack}
               inset={
-                phone() ? (props.captain ? space[16] : undefined) : space[12]
+                phone()
+                  ? props.captain === true
+                    ? space[16]
+                    : undefined
+                  : space[12]
               }
-              end={phone() && !props.captain ? space[4] : undefined}
-              compact={phone() && !props.captain}
+              end={phone() && props.captain !== true ? space[4] : undefined}
+              compact={phone() && props.captain !== true}
               leading={
                 props.onExpandList ? (
                   <RailButton
@@ -1280,7 +1406,9 @@ export function Conversation(props: {
                 lines={1}
                 style={{ flex: 1, minWidth: 0 }}
               >
-                {props.embedded?.directory || uiText("centerFreeChatHint")}
+                {(props.embedded?.directory !== undefined &&
+                  props.embedded?.directory !== "") ||
+                  uiText("centerFreeChatHint")}
               </Label>
             </View>
           </If>
@@ -1295,9 +1423,9 @@ export function Conversation(props: {
               phone={phone()}
             />
           </If>
-          {props.center?.tabBody((draftText) =>
-            widgetDraft.set({ conversationId: props.id, text: draftText }),
-          )}
+          {props.center?.tabBody((draftText) => {
+            widgetDraft.set({ conversationId: props.id, text: draftText });
+          })}
           <If when={ownCenterEnabled()}>
             <CenterTabBody
               controller={ownCenter}
@@ -1306,9 +1434,9 @@ export function Conversation(props: {
               conversationId={props.id}
               taskId={props.taskId}
               workspaceTarget={ownCenterTarget}
-              onArtifactDraftPrompt={(draftText) =>
-                widgetDraft.set({ conversationId: props.id, text: draftText })
-              }
+              onArtifactDraftPrompt={(draftText) => {
+                widgetDraft.set({ conversationId: props.id, text: draftText });
+              }}
             />
           </If>
           <View
@@ -1440,7 +1568,8 @@ export function Conversation(props: {
                     props.fileOpenerInCenter ?? ownOpenFileInCenter
                   )()}
                   directory={
-                    directAgent() && !coordinationMachines(host, project())
+                    (directAgent() ?? "") !== "" &&
+                    !coordinationMachines(host, project())
                       ? projectChatLocation(project())
                       : undefined
                   }
@@ -1472,11 +1601,12 @@ export function Conversation(props: {
                   members={members()}
                   onMember={(agentId) => {
                     const named = members().find((m) => m.agentId === agentId);
-                    if (named)
+                    if (named) {
                       member.set({
                         id: agentId,
                         session: named.sessionId ?? "",
                       });
+                    }
                   }}
                   target={target()}
                   loaded={Boolean(shownTimeline())}
@@ -1491,7 +1621,9 @@ export function Conversation(props: {
                       pageNewer: () => void history("after"),
                       locate: (id) => history("around", id),
                       restore,
-                      restored: () => restore.set(undefined),
+                      restored: () => {
+                        restore.set(undefined);
+                      },
                     },
                   }}
                   noCachedMessages={noCachedMessages()}
@@ -1509,7 +1641,9 @@ export function Conversation(props: {
                       });
                     },
                     messageId: inserting()?.message.id,
-                    close: () => inserting.set(undefined),
+                    close: () => {
+                      inserting.set(undefined);
+                    },
                     panel: () => (
                       <If when={inserting()}>
                         {(entry) => (
@@ -1520,21 +1654,25 @@ export function Conversation(props: {
                               indexed().recipients.get(entry().message.id) ?? []
                             }
                             phone={phone()}
-                            onLate={() => lateInsert.set(true)}
-                            onClose={() => inserting.set(undefined)}
+                            onLate={() => {
+                              lateInsert.set(true);
+                            }}
+                            onClose={() => {
+                              inserting.set(undefined);
+                            }}
                           />
                         )}
                       </If>
                     ),
                   }}
                   onTask={props.onTaskPage ?? openTask}
-                  onWidgetDraft={(conversationId, text) =>
-                    widgetDraft.set({ conversationId, text })
-                  }
+                  onWidgetDraft={(conversationId, text) => {
+                    widgetDraft.set({ conversationId, text });
+                  }}
                   onOpenArtifact={openArtifact()}
-                  onQuote={(conversationId, text) =>
-                    quote.set({ conversationId, text })
-                  }
+                  onQuote={(conversationId, text) => {
+                    quote.set({ conversationId, text });
+                  }}
                   retryFor={retryFor}
                   onEditMessage={
                     capabilities().edit && outbox.canRewind()
@@ -1543,7 +1681,7 @@ export function Conversation(props: {
                   }
                   searchActive={
                     !centerShowingOther() &&
-                    (!props.embedded || !!props.focusComposer)
+                    (!props.embedded || props.focusComposer === true)
                   }
                   answering={
                     // This host says who answers; an older host's chat of one is read by its member.
@@ -1559,7 +1697,9 @@ export function Conversation(props: {
                   <View
                     role="button"
                     accessibilityLabel={uiText("dismiss")}
-                    onPress={() => lateInsert.set(false)}
+                    onPress={() => {
+                      lateInsert.set(false);
+                    }}
                     style={{
                       ...row,
                       position: "absolute",
@@ -1623,10 +1763,11 @@ export function Conversation(props: {
                   focus={{
                     hasTaskTabs:
                       props.center?.hasTabs ??
-                      (() => ownCenterEnabled() && ownCenter.tabs().length > 0),
+                      ((): boolean =>
+                        ownCenterEnabled() && ownCenter.tabs().length > 0),
                     active:
                       !centerShowingOther() &&
-                      (!props.embedded || !!props.focusComposer),
+                      (!props.embedded || props.focusComposer === true),
                     autoFocus: props.focusComposer,
                     deferFocus: !!firstAsk() || !!firstProposal(),
                   }}
@@ -1662,7 +1803,7 @@ export function Conversation(props: {
                   kind={
                     info()?.kind ??
                     summary()?.kind ??
-                    (props.captain ? "captain" : "group")
+                    (props.captain === true ? "captain" : "group")
                   }
                   widgetDraft={widgetDraft()}
                   quote={quote()}
@@ -1705,7 +1846,9 @@ export function Conversation(props: {
                 info() ?? summary() ?? { projectId: "", projectIds: [] },
               )
             }
-            close={() => workspace.set(false)}
+            close={() => {
+              workspace.set(false);
+            }}
           />
         </If>
         <If when={panelOpen()}>
@@ -1750,7 +1893,7 @@ export function Conversation(props: {
                 onClose={closeDrawer}
                 onManageProject={
                   props.onManageProject && projectChat() && project()
-                    ? () => props.onManageProject?.(project()!.id)
+                    ? (): void => props.onManageProject?.(project()!.id)
                     : undefined
                 }
                 onInspect={member.set}
@@ -1772,10 +1915,12 @@ export function Conversation(props: {
               <QuestionDialog
                 item={item()}
                 phone={phone()}
-                onClose={() => questionId.set("")}
+                onClose={() => {
+                  questionId.set("");
+                }}
                 onSource={
                   questionSourceOf(item())
-                    ? () => {
+                    ? (): void => {
                         questionId.set("");
                         void jumpTo(item());
                       }
@@ -1788,7 +1933,7 @@ export function Conversation(props: {
         <If when={resetAsk() ? { topics: resetAsk()! } : undefined}>
           {(ask) => (
             <ResetProjectDialog
-              direct={!!directAgent()}
+              direct={(directAgent() ?? "") !== ""}
               agents={resetAgents()}
               topics={ask().topics}
               phone={phone()}
@@ -1802,14 +1947,16 @@ export function Conversation(props: {
             />
           )}
         </If>
-        <If when={removing() && info() ? removing() : undefined}>
+        <If when={(removing() ?? "") !== "" && info() ? removing() : undefined}>
           {(agentId) => (
             <RemoveMember
               info={info()!}
               members={members()}
               agentId={agentId()}
               phone={phone()}
-              onClose={() => removing.set(undefined)}
+              onClose={() => {
+                removing.set(undefined);
+              }}
             />
           )}
         </If>
@@ -1818,14 +1965,18 @@ export function Conversation(props: {
             conversationId={props.id}
             members={members()}
             layout={props.layout}
-            onClose={() => invite.set(false)}
+            onClose={() => {
+              invite.set(false);
+            }}
           />
         </If>
         <If when={member()}>
           <RunPanel
             title={uiText("inspectRun")}
             phone={phone()}
-            onClose={() => member.set(undefined)}
+            onClose={() => {
+              member.set(undefined);
+            }}
           >
             <MemberInspect
               session={member()!.session}
@@ -1837,7 +1988,9 @@ export function Conversation(props: {
                   message.author === "agent" &&
                   message.agentId === member()!.id,
               )}
-              onClose={() => member.set(undefined)}
+              onClose={() => {
+                member.set(undefined);
+              }}
             />
           </RunPanel>
         </If>

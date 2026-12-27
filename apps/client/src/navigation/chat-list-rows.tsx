@@ -1,13 +1,40 @@
-import type { ConversationSummary } from "@yuki/client-contracts";
-import type { JSX, PanEvent, Point, PressEvent, ViewRef } from "nsh";
-import type { Layout } from "../components";
-import { effect, View } from "nsh";
-import { Button, colors, focusRing, Icon, Label, row } from "../components";
+import type {
+  ConversationSummary,
+  MemberView,
+  MemberStatus,
+} from "@yuki/client-contracts";
+import {
+  type JSX,
+  type PanEvent,
+  type Point,
+  type PressEvent,
+  type ViewRef,
+  effect,
+  View,
+} from "nsh";
+
 import { AgentFace } from "../components/agent-face";
 import { touchScreen } from "../ui/pointer";
 import { RuntimeMark } from "../components/runtime-mark";
-import { hoverFade } from "../components/motion";
+
+import { uiText } from "../i18n";
+import { relativeTime } from "../services/host";
+import { formatUnread } from "../services/unread";
+import { GlobalLeaderRow } from "./global-leader-row";
+import { activityOf } from "./group-sort";
+import { RunningChats } from "./project-folder";
 import {
+  hint,
+  RowChevron,
+  UnreadPill,
+  type Layout,
+  Button,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  hoverFade,
   avatar,
   border,
   control,
@@ -16,14 +43,7 @@ import {
   radius,
   space,
   weight,
-} from "../components/tokens";
-import { uiText } from "../i18n";
-import { relativeTime } from "../services/host";
-import { formatUnread } from "../services/unread";
-import { GlobalLeaderRow } from "./global-leader-row";
-import { activityOf } from "./group-sort";
-import { RunningChats } from "./project-folder";
-import { hint, RowChevron, UnreadPill } from "../ui";
+} from "../ui";
 
 const groupRowHeight = { phone: 64, regular: space[32] } as const;
 /** A phone's group row: its members' faces, overlapped. */
@@ -80,12 +100,12 @@ export function GroupRow(props: {
   };
   /** Drawn over the row, such as its menu. */
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   // Reveal on navigation (including another notification for the same chat), never on a stream update.
   let node: ViewRef | null = null;
   let revealed = false;
   let lastJump: typeof props.locate;
-  function reveal() {
+  function reveal(): void {
     const jump = props.locate;
     if (!node || !props.selected || props.layout === "phone") {
       revealed = false;
@@ -94,8 +114,9 @@ export function GroupRow(props: {
     if (!revealed || (jump !== lastJump && jump?.id === props.group.id)) {
       const target = node;
       void target.measure().then((box) => {
-        if (box && node === target && props.selected)
+        if (box && node === target && props.selected) {
           target.reveal({ vertical: "nearest", animated: false });
+        }
       });
     }
     revealed = true;
@@ -106,28 +127,31 @@ export function GroupRow(props: {
     onContextMenu: (event: { position: Point }) =>
       props.onMenu?.(event.position),
     onLongPress: touchScreen
-      ? (event: { position: Point }) => props.onMenu?.(event.position)
+      ? (event: { position: Point }): void => props.onMenu?.(event.position)
       : undefined,
   };
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const preview = () =>
+  const phone = (): boolean => props.layout === "phone";
+  const preview = (): string =>
     [props.project?.topicOf, props.group.preview].filter(Boolean).join(" · ");
 
-  const current = () => props.selected && !archived();
-  const archived = () => !!props.restore;
-  const unread = () =>
+  const current = (): boolean => props.selected && !archived();
+  const archived = (): boolean => !!props.restore;
+  const unread = (): string | undefined =>
     archived() ? undefined : formatUnread(props.group.unread);
-  const titleWeight = () =>
-    unread()
+  const titleWeight = (): 500 | 400 | 600 =>
+    (unread() ?? "") !== ""
       ? weight.strong
       : current() || phone()
         ? weight.medium
         : weight.regular;
-  const people = () =>
-    props.history
+  const people = ():
+    | MemberView[]
+    | { agentId: string; status: MemberStatus }[] =>
+    props.history === true
       ? []
-      : props.group.directAgentId
+      : props.group.directAgentId !== undefined &&
+          props.group.directAgentId !== ""
         ? [
             {
               agentId: props.group.directAgentId,
@@ -138,10 +162,13 @@ export function GroupRow(props: {
             },
           ]
         : props.group.participants.slice(0, 3);
-  const showTime = () =>
-    !props.group.directAgentId || !!props.group.lastMessageAt;
-  const time = () => relativeTime(props.activityAt ?? activityOf(props.group));
-  const restore = () => (
+  const showTime = (): boolean =>
+    props.group.directAgentId === undefined ||
+    props.group.directAgentId === "" ||
+    (props.group.lastMessageAt !== null && Boolean(props.group.lastMessageAt));
+  const time = (): string =>
+    relativeTime(props.activityAt ?? activityOf(props.group));
+  const restore = (): JSX.Element => (
     <Button
       label={props.restore!.label}
       tone="ghost"
@@ -151,19 +178,23 @@ export function GroupRow(props: {
       onPress={props.restore!.onPress}
     />
   );
-  const detailed = () => (
+  const detailed = (): JSX.Element => (
     <View
       testID={props.testID}
       role={archived() ? undefined : "button"}
       accessibilityLabel={
         archived()
           ? undefined
-          : props.leaderMark && props.note
+          : props.leaderMark !== undefined &&
+              props.leaderMark !== "" &&
+              props.note !== undefined &&
+              props.note !== ""
             ? `${props.group.name} · ${props.note}`
             : props.group.name
       }
       accessibilityHint={
-        archived() || props.leaderMark
+        archived() ||
+        (props.leaderMark !== undefined && props.leaderMark !== "")
           ? undefined
           : props.subtitle
             ? [props.subtitle.text, props.subtitle.badge]
@@ -172,12 +203,22 @@ export function GroupRow(props: {
             : props.note
       }
       accessibilityState={archived() ? undefined : { selected: props.selected }}
-      onPress={archived() ? undefined : () => props.onPress()}
+      onPress={
+        archived()
+          ? undefined
+          : (): void => {
+              props.onPress();
+            }
+      }
       onPressDown={props.drag?.gesture.onPressDown}
       onPanStart={
-        props.drag?.enabled() ? props.drag.gesture.onPanStart : undefined
+        props.drag?.enabled() === true
+          ? props.drag.gesture.onPanStart
+          : undefined
       }
-      onPanEnd={props.drag?.enabled() ? props.drag.gesture.onPanEnd : undefined}
+      onPanEnd={
+        props.drag?.enabled() === true ? props.drag.gesture.onPanEnd : undefined
+      }
       {...menu}
       hoverStyle={
         archived()
@@ -192,10 +233,10 @@ export function GroupRow(props: {
         flexShrink: 0,
         cursor: archived()
           ? "default"
-          : props.drag?.enabled()
+          : props.drag?.enabled() === true
             ? "grab"
             : "pointer",
-        opacity: props.drag?.active() ? opacity.muted : undefined,
+        opacity: props.drag?.active() === true ? opacity.muted : undefined,
         ...hoverFade(),
         minHeight: phone() ? groupRowHeight.phone : groupRowHeight.regular,
         justifyContent: phone() ? undefined : "center",
@@ -215,7 +256,8 @@ export function GroupRow(props: {
               marginVertical: space[1],
               borderRadius: radius.md,
               paddingRight: space[8],
-              paddingLeft: props.branch ? space[24] + space[4] : space[8],
+              paddingLeft:
+                props.branch === true ? space[24] + space[4] : space[8],
             }),
       }}
     >
@@ -297,9 +339,17 @@ export function GroupRow(props: {
                   />
                 )}
               </If>
-              <If when={props.leaderMark ? props.leaderText : props.note}>
+              <If
+                when={
+                  props.leaderMark !== undefined && props.leaderMark !== ""
+                    ? props.leaderText
+                    : props.note
+                }
+              >
                 <Label variant="caption" tone="muted" lines={1}>
-                  {props.leaderMark ? props.leaderText : props.note}
+                  {props.leaderMark !== undefined && props.leaderMark !== ""
+                    ? props.leaderText
+                    : props.note}
                 </Label>
               </If>
             </View>
@@ -352,7 +402,11 @@ export function GroupRow(props: {
             lines={1}
             weight={titleWeight()}
             tone={
-              archived() ? "muted" : current() || unread() ? "ink" : "mutedInk"
+              archived()
+                ? "muted"
+                : current() || (unread() ?? "") !== ""
+                  ? "ink"
+                  : "mutedInk"
             }
             style={{ flex: 1, minWidth: 0 }}
           >
@@ -367,9 +421,17 @@ export function GroupRow(props: {
               />
             )}
           </If>
-          <If when={props.leaderMark ? props.leaderText : props.note}>
+          <If
+            when={
+              props.leaderMark !== undefined && props.leaderMark !== ""
+                ? props.leaderText
+                : props.note
+            }
+          >
             <Label variant="caption" tone="muted" lines={1}>
-              {props.leaderMark ? props.leaderText : props.note}
+              {props.leaderMark !== undefined && props.leaderMark !== ""
+                ? props.leaderText
+                : props.note}
             </Label>
           </If>
           <If when={props.linkedProjects}>
@@ -474,7 +536,7 @@ export function GroupRow(props: {
           />
         )}
       </If>
-      <If when={props.branch && !phone() && !props.collapsed}>
+      <If when={props.branch && !phone() && props.collapsed !== true}>
         <View
           accessibilityElementsHidden
           style={{

@@ -1,6 +1,7 @@
+import { avatar, icon, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
-import { avatar, icon, space } from "../src/components/tokens";
 
 const fixture = "./fixtures/project-task-streaming.tsx";
 const side = "id:desktop-sidebar >> ";
@@ -81,11 +82,11 @@ test("stays smoothly active across long quiet phases, pauses on explicit idle or
   // mounted with zero extra text layout work and never falsely time out.
   const beforeChunks = app.workCounts();
   for (let step = 0; step < 5; step++) {
-    await app.clock!.runFor(1_500);
+    await expectPresent(app.clock).runFor(1500);
     await app.press("label:219 active r1");
     expect(app.shows(streaming("t219"))).toBe(true);
   }
-  await app.clock!.runFor(30_000);
+  await expectPresent(app.clock).runFor(30_000);
   expect(app.shows(streaming("t219"))).toBe(true);
   const afterChunks = app.workCounts();
   expect(afterChunks.textMeasures - beforeChunks.textMeasures).toBe(0);
@@ -182,10 +183,10 @@ for (const scheme of ["light", "dark"] as const) {
       const logo = "id:task-runtime-t219-codex";
       const title = `${side}label:#219 Streaming task >> text:Streaming task`;
 
-      const activeRow = app.layout(row)!;
-      const activeMark = app.layout(streaming("t219"))!;
-      const activeLogo = app.layout(logo)!;
-      const activeTitle = app.layout(title)!;
+      const activeRow = expectPresent(app.layout(row));
+      const activeMark = expectPresent(app.layout(streaming("t219")));
+      const activeLogo = expectPresent(app.layout(logo));
+      const activeTitle = expectPresent(app.layout(title));
 
       expect(activeRow.height).toBe(space[32]);
       expect(activeMark.width).toBe(icon.sm);
@@ -193,12 +194,12 @@ for (const scheme of ["light", "dark"] as const) {
       expect(activeLogo.width).toBe(avatar.sm);
 
       await app.press("label:219 idle r1");
-      await app.clock!.runFor(300);
+      await expectPresent(app.clock).runFor(300);
 
-      const pausedRow = app.layout(row)!;
-      const pausedMark = app.layout(dot("t219"))!;
-      const pausedLogo = app.layout(logo)!;
-      const pausedTitle = app.layout(title)!;
+      const pausedRow = expectPresent(app.layout(row));
+      const pausedMark = expectPresent(app.layout(dot("t219")));
+      const pausedLogo = expectPresent(app.layout(logo));
+      const pausedTitle = expectPresent(app.layout(title));
 
       expect(pausedRow.width).toBe(activeRow.width);
       expect(pausedRow.height).toBe(activeRow.height);
@@ -210,11 +211,11 @@ for (const scheme of ["light", "dark"] as const) {
       expect(pausedTitle.x).toBe(activeTitle.x);
 
       await app.press("label:219 complete run");
-      const stoppedMark = app.layout(glyph("t219"))!;
+      const stoppedMark = expectPresent(app.layout(glyph("t219")));
       expect(stoppedMark.width).toBe(icon.sm);
       expect(stoppedMark.height).toBe(icon.sm);
-      expect(app.layout(logo)!.x).toBe(activeLogo.x);
-      expect(app.layout(title)!.x).toBe(activeTitle.x);
+      expect(expectPresent(app.layout(logo)).x).toBe(activeLogo.x);
+      expect(expectPresent(app.layout(title)).x).toBe(activeTitle.x);
     });
   }
 }

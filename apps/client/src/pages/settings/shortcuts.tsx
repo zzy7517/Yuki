@@ -1,16 +1,23 @@
 import { type JSX, keymap, signal, View } from "nsh";
 import { ShortcutInput } from "nsh/base";
+
+import { uiText } from "../../i18n";
 import {
+  Callout,
+  settingFieldStyle,
+  SettingGroup,
+  SettingRow,
   Button,
   colors,
   grow,
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { border, control, radius, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { Callout, settingFieldStyle, SettingGroup, SettingRow } from "../../ui";
+  border,
+  control,
+  radius,
+  space,
+} from "../../ui";
 import {
   actionName,
   canResetShortcuts,

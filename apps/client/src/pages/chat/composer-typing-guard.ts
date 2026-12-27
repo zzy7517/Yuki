@@ -13,8 +13,12 @@ const activeComposing = new Set<symbol>();
 
 /** Whether any composer currently has an active IME composition or recent keystroke (< 800ms). */
 export function isComposerTypingActive(now: number = Date.now()): boolean {
-  if (activeComposing.size > 0) return true;
-  if (lastKeystrokeAt <= 0) return false;
+  if (activeComposing.size > 0) {
+    return true;
+  }
+  if (lastKeystrokeAt <= 0) {
+    return false;
+  }
   const elapsed = now - lastKeystrokeAt;
   return elapsed >= 0 && elapsed < TYPING_GUARD_WINDOW_MS;
 }
@@ -72,29 +76,44 @@ export function createComposerTypingGuard(options?: {
   let lastDeferFocus = Boolean(options?.initialDeferFocus);
   let disposed = false;
 
-  const isTyping = () => {
-    if (composing()) return true;
-    if (localLastKeystrokeAt <= 0) return false;
+  const isTyping = (): boolean => {
+    if (composing()) {
+      return true;
+    }
+    if (localLastKeystrokeAt <= 0) {
+      return false;
+    }
     const elapsed = now() - localLastKeystrokeAt;
     return elapsed >= 0 && elapsed < TYPING_GUARD_WINDOW_MS;
   };
 
-  function noteKeystroke() {
-    if (disposed) return;
+  function noteKeystroke(): void {
+    if (disposed) {
+      return;
+    }
     const ts = now();
     localLastKeystrokeAt = ts;
-    if (ts > lastKeystrokeAt) lastKeystrokeAt = ts;
+    if (ts > lastKeystrokeAt) {
+      lastKeystrokeAt = ts;
+    }
   }
 
-  function setComposing(value: boolean) {
-    if (disposed) return;
+  function setComposing(value: boolean): void {
+    if (disposed) {
+      return;
+    }
     composing.set(value);
-    if (value) activeComposing.add(token);
-    else activeComposing.delete(token);
+    if (value) {
+      activeComposing.add(token);
+    } else {
+      activeComposing.delete(token);
+    }
   }
 
-  function setFocused(value: boolean) {
-    if (disposed) return;
+  function setFocused(value: boolean): void {
+    if (disposed) {
+      return;
+    }
     focused.set(value);
   }
 
@@ -102,27 +121,37 @@ export function createComposerTypingGuard(options?: {
     nextDeferFocus: boolean,
     restoreFocus: () => void,
     isEditorFocused: () => boolean,
-  ) {
+  ): void {
     const arrived = !lastDeferFocus && nextDeferFocus;
     lastDeferFocus = nextDeferFocus;
     if (!nextDeferFocus) {
       dockedNotice.set(false);
       return;
     }
-    if (!arrived) return;
+    if (!arrived) {
+      return;
+    }
     const active = composing() || isTyping() || focused();
-    if (!active) return;
+    if (!active) {
+      return;
+    }
     dockedNotice.set(true);
     // Preserve focus if mounting the docked card above caused a transient blur,
     // without touching an active IME composition or an explicitly opened overlay.
     queueMicrotask(() => {
-      if (disposed || overlayShowing()) return;
-      if (!isEditorFocused()) restoreFocus();
+      if (disposed || overlayShowing()) {
+        return;
+      }
+      if (!isEditorFocused()) {
+        restoreFocus();
+      }
     });
   }
 
-  function dispose() {
-    if (disposed) return;
+  function dispose(): void {
+    if (disposed) {
+      return;
+    }
     disposed = true;
     activeComposing.delete(token);
     composing.set(false);
@@ -149,6 +178,8 @@ export function useComposerTypingGuard(options?: {
   initialDeferFocus?: boolean;
 }): ComposerTypingGuard {
   const guard = createComposerTypingGuard(options);
-  cleanup(() => guard.dispose());
+  cleanup(() => {
+    guard.dispose();
+  });
   return guard;
 }

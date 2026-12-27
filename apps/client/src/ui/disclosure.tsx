@@ -1,5 +1,5 @@
-import type { JSX, ViewRef, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
+
 import { row } from "./theme";
 import { icon, space } from "./tokens";
 import {
@@ -9,7 +9,7 @@ import {
 } from "./behaviors";
 import { Icon, Label } from "./text";
 
-export function DisclosureMark(props: { open: boolean }) {
+export function DisclosureMark(props: { open: boolean }): JSX.Element {
   return (
     <Icon
       name={props.open ? "down" : "right"}

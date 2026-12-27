@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
 
@@ -42,10 +43,10 @@ for (const [surface, width] of surfaces) {
   test(`${surface} at ${width}px: a choice is sent, the trigger waits for the host, then shows it`, async () => {
     const app = await openOn(surface, width);
     expect(app.texts()).toContain("In progress");
-    const before = app.layout(trigger)!;
+    const before = expectPresent(app.layout(trigger));
     expect(before).not.toBeNull();
     const checkStable = () => {
-      const current = app.layout(trigger)!;
+      const current = expectPresent(app.layout(trigger));
       expect(current.y).toBe(before.y);
       expect(current.height).toBe(before.height);
       expect(app.shows("id:optimistic-status")).toBe(false);
@@ -69,7 +70,7 @@ for (const [surface, width] of surfaces) {
     expect(app.enabled(trigger)).toBe(false);
     expect(app.texts()).toContain("In review");
     checkStable();
-    await app.clock!.runFor(350);
+    await expectPresent(app.clock).runFor(350);
     checkStable();
 
     await app.press("text:Answer");
@@ -114,7 +115,9 @@ for (const [surface, width] of surfaces) {
     const app = await openOn(surface, width);
     await app.press(trigger);
     // Down focuses Backlog, then To do, In progress, In review; Return chooses it.
-    for (let step = 0; step < 4; step++) await app.keyboard.press("down");
+    for (let step = 0; step < 4; step++) {
+      await app.keyboard.press("down");
+    }
     await app.keyboard.press("enter");
     expect(app.texts()).toContain("Sent: tasks.update in_review");
     await app.press("text:Answer");
@@ -132,8 +135,8 @@ for (const [surface, width] of surfaces) {
 test("panel at 390px: the status opens the phone's sheet, the same seven, and a choice is sent", async () => {
   const app = await openOn("panel", 390);
   const actionsSelector = "id:task-chat-context";
-  const before = app.layout(trigger)!;
-  const beforeActions = app.layout(actionsSelector)!;
+  const before = expectPresent(app.layout(trigger));
+  const beforeActions = expectPresent(app.layout(actionsSelector));
   expect(before).not.toBeNull();
   expect(beforeActions).not.toBeNull();
   const beforeOffset = before.y - beforeActions.y;
@@ -157,8 +160,8 @@ test("panel at 390px: the status opens the phone's sheet, the same seven, and a 
   expect(app.texts()).toContain("In progress");
 
   const checkPhoneStable = () => {
-    const current = app.layout(trigger)!;
-    const currentActions = app.layout(actionsSelector)!;
+    const current = expectPresent(app.layout(trigger));
+    const currentActions = expectPresent(app.layout(actionsSelector));
     // Measure offset within the chat header because the fixture's "Sent:" line wraps at 390px.
     expect(current.y - currentActions.y).toBe(beforeOffset);
     expect(current.height).toBe(before.height);
@@ -172,7 +175,7 @@ test("panel at 390px: the status opens the phone's sheet, the same seven, and a 
   expect(app.enabled(trigger)).toBe(false);
   expect(app.texts()).toContain("In review");
   checkPhoneStable();
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   checkPhoneStable();
   await app.press("text:Answer");
   await app.waitUntil(() => app.enabled(trigger));
@@ -181,25 +184,22 @@ test("panel at 390px: the status opens the phone's sheet, the same seven, and a 
 });
 
 for (const width of [1440, 390]) {
-  test(
-    "cancel confirms only unfinished explicit descendants at " + width + "px",
-    async () => {
-      const app = await openOn("parent", width);
-      await app.press(trigger);
-      await app.press("label:Cancelled");
-      await app.waitFor("label:Cancel tasks");
-      expect(app.texts().join(" ")).toContain("1 unfinished subtask");
-      expect(app.texts().join(" ")).toContain("Setsuna");
-      expect(app.texts().join(" ")).not.toContain("tasks.update");
-      await app.press("label:Keep it");
-      await app.press(trigger);
-      await app.press("label:Cancelled");
-      await app.press("label:Cancel tasks");
-      await app.waitFor('text:Sent: ["t5"], tasks.update cancelled');
-      await app.press("text:Answer");
-      app.dispose();
-    },
-  );
+  test(`cancel confirms only unfinished explicit descendants at ${width}px`, async () => {
+    const app = await openOn("parent", width);
+    await app.press(trigger);
+    await app.press("label:Cancelled");
+    await app.waitFor("label:Cancel tasks");
+    expect(app.texts().join(" ")).toContain("1 unfinished subtask");
+    expect(app.texts().join(" ")).toContain("Setsuna");
+    expect(app.texts().join(" ")).not.toContain("tasks.update");
+    await app.press("label:Keep it");
+    await app.press(trigger);
+    await app.press("label:Cancelled");
+    await app.press("label:Cancel tasks");
+    await app.waitFor('text:Sent: ["t5"], tasks.update cancelled');
+    await app.press("text:Answer");
+    app.dispose();
+  });
 }
 
 test("cancelling a leaf does not require confirmation and guards against a new child", async () => {

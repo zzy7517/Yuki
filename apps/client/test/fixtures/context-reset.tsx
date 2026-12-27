@@ -1,11 +1,12 @@
+import { type Layout, Button, Screen } from "../../src/ui";
 import type {
   ConversationSummary,
   MemberView,
   MessageView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -45,7 +46,7 @@ function Fixture() {
   const host = createHost();
   const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "idle";
   const initialMessages = (): MessageView[] => {
-    if (scenario === "running")
+    if (scenario === "running") {
       return [
         row(1, "user", "First prompt"),
         row(2, "agent", "", {
@@ -54,6 +55,7 @@ function Fixture() {
           rootMessageId: "m1",
         }),
       ];
+    }
     return [row(1, "user", "First prompt"), row(2, "agent", "First reply.")];
   };
   const messages = signal<MessageView[]>(initialMessages());
@@ -134,7 +136,7 @@ function Fixture() {
       ...list,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
-    if (action === "commands")
+    if (action === "commands") {
       return {
         commands: Array.from({ length: 7 }, (_, i) => ({
           name: "ship" + i,
@@ -142,6 +144,7 @@ function Fixture() {
         })),
         status: "partial",
       } as T;
+    }
     if (target === "conversations" && action === "resetContext") {
       messages.update((list) => [
         ...list,
@@ -159,15 +162,19 @@ function Fixture() {
         keepMessage?: boolean;
       };
       const found = messages().find((entry) => entry.id === messageId);
-      if (!found) return { retracted: false } as T;
+      if (!found) {
+        return { retracted: false } as T;
+      }
       messages.update((list) =>
         list.filter((entry) =>
-          keepMessage ? entry.seq <= found.seq : entry.seq < found.seq,
+          keepMessage === true ? entry.seq <= found.seq : entry.seq < found.seq,
         ),
       );
       publish();
       return (
-        keepMessage ? { retracted: true } : { retracted: true, message: found }
+        keepMessage === true
+          ? { retracted: true }
+          : { retracted: true, message: found }
       ) as T;
     }
     if (target === "conversations" && action === "send") {
@@ -204,11 +211,15 @@ function Fixture() {
           <View style={{ flexDirection: "row", gap: 8 }}>
             <Button
               label="Finish stop empty"
-              onPress={() => settleStopped("")}
+              onPress={() => {
+                settleStopped("");
+              }}
             />
             <Button
               label="Finish stop partial"
-              onPress={() => settleStopped("Some partial words")}
+              onPress={() => {
+                settleStopped("Some partial words");
+              }}
             />
           </View>
           <Conversation

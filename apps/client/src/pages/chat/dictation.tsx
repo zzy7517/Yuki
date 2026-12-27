@@ -1,10 +1,10 @@
+import { Button, Label, row, control, space } from "../../ui";
 import {
   MAX_DICTATION_BYTES,
   type DictationReply,
 } from "@yuki/client-contracts";
-import { Picker, signal, View, effect } from "nsh";
-import { Button, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
+import { Picker, signal, View, effect, type JSX } from "nsh";
+
 import { localizedText as t } from "../../i18n";
 import { useHost } from "../../services/host";
 
@@ -13,9 +13,9 @@ export function Dictation(props: {
   agentId: string;
   conversationId: string;
   insert: (text: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const catalog = signal<Catalog | undefined>(undefined);
+  const catalog = signal<Catalog | undefined>();
   const busy = signal(false);
   const note = signal("");
   let generation = 0;
@@ -25,12 +25,16 @@ export function Dictation(props: {
     catalog.set(undefined);
     busy.set(false);
     note.set("");
-    return () => {
-      if (key) generation++;
+    return (): void => {
+      if (key) {
+        generation++;
+      }
     };
   });
-  async function run(source?: Catalog["sources"][number]) {
-    if (busy()) return;
+  async function run(source?: Catalog["sources"][number]): Promise<void> {
+    if (busy()) {
+      return;
+    }
     const token = generation;
     const target = {
       conversationId: props.conversationId,
@@ -45,7 +49,9 @@ export function Dictation(props: {
           filters: [{ name: "WAV", extensions: ["wav"] }],
         });
         const file = chosen[0]?.file;
-        if (!file || token !== generation) return;
+        if (!file || token !== generation) {
+          return;
+        }
         if (
           file.size > Math.min(catalog()!.maxAudioBytes, MAX_DICTATION_BYTES)
         ) {
@@ -56,7 +62,9 @@ export function Dictation(props: {
           "base64",
         );
       }
-      if (token !== generation) return;
+      if (token !== generation) {
+        return;
+      }
       const result = await host.call<DictationReply>(
         "conversations",
         "dictation",
@@ -64,27 +72,34 @@ export function Dictation(props: {
           ...target,
           ...(source ? { id: source.id, location: source.location, data } : {}),
         },
-        { timeoutMs: 95000 },
+        { timeoutMs: 95_000 },
       );
-      if (token !== generation) return;
-      if (result.kind === "unsupported") note.set(result.reason);
-      else if (result.kind === "unavailable")
+      if (token !== generation) {
+        return;
+      }
+      if (result.kind === "unsupported") {
+        note.set(result.reason);
+      } else if (result.kind === "unavailable") {
         note.set(t("Cannot transcribe", "转写失败") + " · " + result.code);
-      else if ("text" in result) {
+      } else if ("text" in result) {
         props.insert(result.text);
         catalog.set(undefined);
       } else {
         catalog.set(result);
-        if (!result.sources.length)
+        if (!result.sources.length) {
           note.set(t("No recognizer available", "没有可用识别器"));
+        }
       }
     } catch {
-      if (token === generation)
+      if (token === generation) {
         note.set(
           t("Could not read recording or recognizer", "无法读取录音或识别器"),
         );
+      }
     } finally {
-      if (token === generation) busy.set(false);
+      if (token === generation) {
+        busy.set(false);
+      }
     }
   }
   return (
@@ -105,7 +120,9 @@ export function Dictation(props: {
             if (catalog()) {
               catalog.set(undefined);
               note.set("");
-            } else void run();
+            } else {
+              void run();
+            }
           }}
         />
         <Label variant="caption" tone="muted" style={{ flex: 1 }}>
@@ -116,20 +133,17 @@ export function Dictation(props: {
         {(options) => (
           <View style={{ gap: space[4] }}>
             <Label variant="caption" tone="muted">
-              {t(
+              {`${t(
                 "Choose a recognizer, then a mono 16 kHz PCM16 WAV. Audio goes to the agent’s machine. Cloud or unknown sources may upload it and incur charges.",
                 "选择识别器和 16 kHz 单声道 PCM16 WAV。音频会发往智能体所在机器，云端或未知来源可能上传音频并产生费用。",
-              ) +
-                " ≤ " +
-                Math.min(
-                  options().maxDurationSeconds,
-                  Math.floor(
-                    (Math.min(MAX_DICTATION_BYTES, options().maxAudioBytes) -
-                      44) /
-                      32000,
-                  ),
-                ) +
-                " s"}
+              )} ≤ ${Math.min(
+                options().maxDurationSeconds,
+                Math.floor(
+                  (Math.min(MAX_DICTATION_BYTES, options().maxAudioBytes) -
+                    44) /
+                    32000,
+                ),
+              )} s`}
             </Label>
             <Each of={options().sources}>
               {(source) => (

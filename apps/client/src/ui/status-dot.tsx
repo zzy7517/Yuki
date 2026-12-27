@@ -1,4 +1,4 @@
-import { Image, View } from "nsh";
+import { Image, View, type JSX } from "nsh";
 import { radius, space } from "./tokens";
 
 export const dotSize = space[8];
@@ -8,9 +8,11 @@ export function dotFace(state: {
   failed?: boolean;
   running?: boolean;
   size: number;
-}) {
-  if (state.failed) return state.size >= dotSize ? "cross" : "disc";
-  return state.running ? "ring" : "disc";
+}): "ring" | "cross" | "disc" {
+  if (state.failed === true) {
+    return state.size >= dotSize ? "cross" : "disc";
+  }
+  return state.running === true ? "ring" : "disc";
 }
 
 /**
@@ -40,11 +42,11 @@ export function StatusDot(props: {
   running?: boolean;
   /** The state failed or is blocked: a 1.5px linear cross-circle, not colour alone. */
   failed?: boolean;
-}) {
-  const size = () => props.size ?? dotSize;
-  const face = () =>
+}): JSX.Element {
+  const size = (): number => props.size ?? dotSize;
+  const face = (): "ring" | "cross" | "disc" =>
     dotFace({ failed: props.failed, running: props.running, size: size() });
-  const tiny = () => size() < dotSize;
+  const tiny = (): boolean => size() < dotSize;
   return (
     <View
       testID={props.testID}

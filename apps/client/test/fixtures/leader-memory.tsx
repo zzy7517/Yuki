@@ -1,3 +1,4 @@
+import { Button } from "../../src/ui";
 import type {
   AgentView,
   MachineView,
@@ -5,7 +6,7 @@ import type {
   MemoryChange,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { MemoryPage } from "../../src/pages/settings/memory";
 import { createHost, Host } from "../../src/services/host";
 
@@ -90,13 +91,14 @@ function Fixture() {
       ...prev,
       `${action} ${JSON.stringify(args ?? {})}`,
     ]);
-    if (action === "readMemory")
+    if (action === "readMemory") {
       return {
         enabled: false,
         provider: "mastra",
         text: "Saved observation",
         hasMore: false,
       } as T;
+    }
     if (action === "testMemory") {
       return { ok: true } as T;
     }

@@ -56,7 +56,9 @@ function withBoundedEntry<T>(
 ): Record<string, T> {
   const entries = Object.entries(prev).filter(([k]) => k !== key);
   entries.push([key, value]);
-  while (entries.length > MAX_CACHED_REPORTS) entries.shift();
+  while (entries.length > MAX_CACHED_REPORTS) {
+    entries.shift();
+  }
   return Object.fromEntries(entries);
 }
 
@@ -67,13 +69,17 @@ export function cachedReviewReport(
 ): CodeReviewReport | undefined {
   const map = reviewReports();
   const exact = map[scopeKey(host, taskId, directoryId)];
-  if (exact) return exact;
-  if (directoryId) {
+  if (exact) {
+    return exact;
+  }
+  if (directoryId !== undefined && directoryId !== "") {
     return map[scopeKey(host, taskId, "")];
   }
   const prefix = `${hostKey(host)}\0${taskId}\0`;
   for (const [k, value] of Object.entries(map)) {
-    if (k.startsWith(prefix)) return value;
+    if (k.startsWith(prefix)) {
+      return value;
+    }
   }
   return undefined;
 }
@@ -88,7 +94,9 @@ export function rememberReviewReport(
 
 /** Return all active plugin actions from the host when it supports `plugins.invokeAction`. */
 export function pluginActionsOf(host: ClientHost): PluginActionView[] {
-  if (!host.can("plugins.invokeAction")) return [];
+  if (!host.can("plugins.invokeAction")) {
+    return [];
+  }
   return host
     .list<PluginActionView>("plugins", "actions")
     .filter((action) => !RETIRED_PLUGIN_IDS.has(action.pluginId));
@@ -104,7 +112,9 @@ export function isPluginActionActive(
 /** Whether a plugin action is scoped exclusively to task/workspace/diff contexts. */
 export function isTaskOnlyPluginAction(action: PluginActionView): boolean {
   const scopes = action.scopes;
-  if (!scopes || scopes.length === 0) return false;
+  if (!scopes || scopes.length === 0) {
+    return false;
+  }
   return !scopes.includes("inbox") && !scopes.includes("tasks");
 }
 
@@ -118,18 +128,26 @@ export function matchPluginSlash(
   text: string,
   options: { isTaskChat?: boolean } = {},
 ): { action: PluginActionView; command: string } | undefined {
-  if (!host.can("plugins.runSlash")) return undefined;
+  if (!host.can("plugins.runSlash")) {
+    return undefined;
+  }
   const trimmed = text.trim();
-  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return undefined;
+  if (!trimmed.startsWith("/") || trimmed.includes("\n")) {
+    return undefined;
+  }
   const match = /^\/([A-Za-z0-9_.:-]+)(?:\s+[\s\S]*)?$/u.exec(trimmed);
-  if (!match) return undefined;
+  if (!match) {
+    return undefined;
+  }
   const name = match[1]!.toLowerCase();
   const action = pluginActionsOf(host).find(
     (item) =>
       item.slash?.toLowerCase() === name &&
       (options.isTaskChat === true || !isTaskOnlyPluginAction(item)),
   );
-  if (!action) return undefined;
+  if (!action) {
+    return undefined;
+  }
   return { action, command: trimmed };
 }
 
@@ -137,7 +155,9 @@ function cacheResultPayload(
   host: ClientHost,
   result: PluginActionResult,
 ): void {
-  if (!result.data || typeof result.data !== "object") return;
+  if (!result.data || typeof result.data !== "object") {
+    return;
+  }
   if (result.kind === "diff_annotations") {
     const report = result.data as CodeReviewReport;
     if (typeof report.taskId === "string" && Array.isArray(report.findings)) {
@@ -162,14 +182,16 @@ export async function invokePluginAction(
   context: PluginActionContext = {},
   options: { openReport?: boolean } = {},
 ): Promise<PluginActionResult | undefined> {
-  if (!host.can("plugins.invokeAction")) return undefined;
+  if (!host.can("plugins.invokeAction")) {
+    return undefined;
+  }
   try {
     const result = await host.call("plugins", "invokeAction", {
       actionId,
       context,
     });
     cacheResultPayload(host, result);
-    if (options.openReport) {
+    if (options.openReport === true) {
       activePluginReport.set({
         title: result.title ?? uiText("pluginReportTitle"),
         ...(result.summary === undefined ? {} : { summary: result.summary }),
@@ -193,7 +215,9 @@ export async function invokePluginSlash(
   command: string,
   context: PluginActionContext = {},
 ): Promise<PluginActionResult | undefined> {
-  if (!host.can("plugins.runSlash")) return undefined;
+  if (!host.can("plugins.runSlash")) {
+    return undefined;
+  }
   try {
     const result = await host.call("plugins", "runSlash", {
       command,

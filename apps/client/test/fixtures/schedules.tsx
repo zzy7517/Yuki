@@ -1,3 +1,5 @@
+import { type Layout, Fonts, Palette, SafeArea } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   ConversationSummary,
@@ -8,7 +10,7 @@ import type {
   ScheduleRunView,
   ScheduleView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import {
   colorScheme,
   mount,
@@ -19,7 +21,7 @@ import {
   windowSize,
 } from "nsh";
 import { Workspace } from "../../src/app/workspace";
-import { Fonts, Palette, SafeArea, palette } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
@@ -218,7 +220,7 @@ const secondSchedule: ScheduleView = {
 
 const fastRuns: ScheduleRunView[] = [
   {
-    ...initialRuns[0]!,
+    ...expectPresent(initialRuns[0]),
     id: "run-fast-2",
     scheduleId: "sched-2",
     output: "Fast schedule output",
@@ -227,7 +229,7 @@ const fastRuns: ScheduleRunView[] = [
 
 const staleSlowRuns: ScheduleRunView[] = [
   {
-    ...initialRuns[0]!,
+    ...expectPresent(initialRuns[0]),
     id: "run-slow-1",
     scheduleId: "sched-1",
     output: "Stale slow output",
@@ -239,11 +241,12 @@ function Fixture() {
   const legacy = variant.includes("legacy");
   const runsRace = variant.includes("runs-race");
   const calls = signal<string[]>([]);
-  const record = (name: string, payload: unknown) =>
+  const record = (name: string, payload: unknown) => {
     calls.update((list) => [
       ...list,
       `${name} ${JSON.stringify(payload ?? {})}`,
     ]);
+  };
 
   const host = createHost();
   const list = signal<ScheduleView[]>(
@@ -346,10 +349,12 @@ function Fixture() {
       if (action === "runs") {
         if (runsRace) {
           if (payload.id === "sched-1") {
-            return await new Promise<T>((resolve) => {
+            return new Promise<T>((resolve) => {
               releaseSlowRuns = () => {
                 resolve({ runs: staleSlowRuns } as T);
-                setTimeout(() => record("runs.slow_resolved", {}), 20);
+                setTimeout(() => {
+                  record("runs.slow_resolved", {});
+                }, 20);
               };
             });
           }

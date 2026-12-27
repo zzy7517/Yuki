@@ -1,5 +1,21 @@
-import { cleanup, computed, type Signal, View } from "nsh";
 import {
+  cleanup,
+  computed,
+  type Signal,
+  View,
+  type JSX,
+  type Accessor,
+} from "nsh";
+import { PaneHandle } from "../../components";
+import { canHover } from "../../ui/pointer";
+
+import { paneWidth } from "../../app/pane-width";
+import { agentAllowedOnMachine } from "../../services/agent-machine";
+import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
+import { uiText } from "../../i18n";
+import {
+  LayoutSelect,
   colors,
   Compact,
   dialogWidth,
@@ -7,17 +23,13 @@ import {
   Label,
   type Layout,
   Modal,
-  PaneHandle,
   row,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { control, icon, radius, space, weight } from "../../components/tokens";
-import { paneWidth } from "../../app/pane-width";
-import { agentAllowedOnMachine } from "../../services/agent-machine";
-import { useHost } from "../../services/host";
-import { hostIdentity } from "../../services/host-storage-key";
-import { uiText } from "../../i18n";
-import { LayoutSelect } from "../../ui";
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
 import {
   chromeBackdrop,
   chromeSurface,
@@ -33,13 +45,15 @@ import { baseName } from "./workspace-tree";
 /** Turn an absolute filesystem path into a concise repository basename while keeping human titles intact. */
 function shortRepoName(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return "";
+  if (!trimmed) {
+    return "";
+  }
   if (
     trimmed.startsWith("/") ||
     trimmed.startsWith("~/") ||
-    /^[A-Za-z]:[/\\]/.test(trimmed)
+    /^[A-Za-z]:[/\\]/u.test(trimmed)
   ) {
-    const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+    const normalized = trimmed.replaceAll("\\", "/").replace(/\/+$/u, "");
     return baseName(normalized) || trimmed;
   }
   return trimmed;
@@ -66,8 +80,10 @@ export function ChatFiles(props: {
   layout: Layout;
   pending: Signal<FileReference | undefined>;
   center?: CenterOpenActions | undefined;
-}) {
-  cleanup(() => props.pending.set(undefined));
+}): JSX.Element {
+  cleanup(() => {
+    props.pending.set(undefined);
+  });
   return (
     <Compact>
       <Projects
@@ -85,11 +101,13 @@ export function ChatFiles(props: {
 }
 
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
-export function WorkspaceDock(props: DockProps) {
-  cleanup(() => props.pending.set(undefined));
+export function WorkspaceDock(props: DockProps): JSX.Element {
+  cleanup(() => {
+    props.pending.set(undefined);
+  });
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const content = () => (
+  const phone = (): boolean => props.layout === "phone";
+  const content = (): JSX.Element => (
     <Compact>
       <Projects
         chosen={props.chosen}
@@ -140,41 +158,50 @@ export function WorkspaceDock(props: DockProps) {
   );
 }
 
-function Projects(props: DockProps) {
+function Projects(props: DockProps): JSX.Element {
   const host = useHost();
   const chosen = props.chosen;
-  const id = () => (props.ids.includes(chosen()) ? chosen() : props.ids[0]);
-  const name = (key: string) => {
-    if (props.byDirectory) {
+  const id = (): string =>
+    props.ids.includes(chosen()) ? chosen() : props.ids[0];
+  const name = (key: string): string => {
+    if (props.byDirectory === true) {
       const owner = host
         .projects()
         .find((p) => p.directories?.some((d) => d.id === key));
-      if (owner?.kind === "agent_home") return uiText("workspaceHome");
+      if (owner?.kind === "agent_home") {
+        return uiText("workspaceHome");
+      }
       const directory = owner?.directories?.find((d) => d.id === key);
       if (
         directory &&
         props.ids.some((otherId) => {
-          if (otherId === key) return false;
+          if (otherId === key) {
+            return false;
+          }
           const other = host
             .projects()
             .flatMap((p) => p.directories ?? [])
             .find((d) => d.id === otherId);
           return other?.display === directory.display;
         })
-      )
+      ) {
         return directory.path || key;
+      }
       return directory?.display ?? key;
     }
     const project = host.projects().find((p) => p.id === key);
-    if (!project) return key;
+    if (!project) {
+      return key;
+    }
     if (
       props.ids.some(
         (id) =>
           id !== key &&
           host.projects().find((p) => p.id === id)?.name === project.name,
       )
-    )
+    ) {
       return project.path;
+    }
     return project.kind === "agent_home"
       ? uiText("workspaceHome")
       : project.name || project.path;
@@ -183,7 +210,7 @@ function Projects(props: DockProps) {
     <>
       <If when={!id()}>
         <If
-          when={host.can("artifacts.list") && !props.hideArtifacts}
+          when={host.can("artifacts.list") && props.hideArtifacts !== true}
           else={
             <Label style={{ padding: space[12] }}>
               {uiText("workspaceBind")}
@@ -206,7 +233,7 @@ function Projects(props: DockProps) {
           of={[
             {
               ...props.owner,
-              ...(props.byDirectory
+              ...(props.byDirectory === true
                 ? { directoryId: id()! }
                 : { projectId: id()! }),
             },
@@ -243,7 +270,7 @@ function Projects(props: DockProps) {
                 label: shortRepoName(name(key)),
                 target: {
                   ...props.owner,
-                  ...(props.byDirectory
+                  ...(props.byDirectory === true
                     ? { directoryId: key }
                     : { projectId: key }),
                 },
@@ -262,9 +289,9 @@ function WorkspacePicker(props: {
   name: (key: string) => string;
   byDirectory?: boolean;
   onSelect: (key: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const label = () => (
+  const label = (): JSX.Element => (
     <View
       hoverStyle={canHover ? { backgroundColor: c().selectedSoft } : undefined}
       style={{
@@ -293,25 +320,34 @@ function WorkspacePicker(props: {
   return (
     <LayoutSelect
       accessibilityLabel={uiText(
-        props.byDirectory ? "workingDirectories" : "workspaceProject",
+        props.byDirectory === true ? "workingDirectories" : "workspaceProject",
       )}
       items={props.ids.map((key) => ({ value: key, title: props.name(key) }))}
       value={props.id}
       trigger={label()}
-      onChange={({ value }) => props.onSelect(value ?? "")}
+      onChange={({ value }) => {
+        props.onSelect(value ?? "");
+      }}
     />
   );
 }
 
 /** Use only existing chat bindings. A project row by itself grants no file access. */
-export function leaderDirectories(id: string, enabled: () => boolean) {
+export function leaderDirectories(
+  id: string,
+  enabled: () => boolean,
+): Accessor<
+  Map<string, { conversationId: string; path: string; label: string }>
+> {
   const host = useHost();
   return computed(() => {
     const options = new Map<
       string,
       { conversationId: string; path: string; label: string }
     >();
-    if (!enabled()) return options;
+    if (!enabled()) {
+      return options;
+    }
     const projects = new Map(host.projects().map((p) => [p.id, p]));
     const chats = host
       .conversations()
@@ -322,7 +358,8 @@ export function leaderDirectories(id: string, enabled: () => boolean) {
     // Keep a directory attached to the same draft owner across unread and activity updates.
     chats.sort(
       (a, b) =>
-        Number(!!b.isMain) - Number(!!a.isMain) || a.id.localeCompare(b.id),
+        Number(b.isMain === true) - Number(a.isMain === true) ||
+        a.id.localeCompare(b.id),
     );
     const agents = new Map(host.agents().map((a) => [a.id, a]));
     const primary = host.primaryId();
@@ -332,16 +369,18 @@ export function leaderDirectories(id: string, enabled: () => boolean) {
         !project ||
         project.archived ||
         (project.kind === "agent_home" && chat.id !== id)
-      )
+      ) {
         continue;
+      }
       const dirs = project.directories ?? [];
       for (const dir of dirs) {
         if (
           !dir.path ||
-          !chat.directoryIds?.includes(dir.id) ||
+          chat.directoryIds?.includes(dir.id) !== true ||
           options.has(dir.id)
-        )
+        ) {
           continue;
+        }
         if (
           chat.participants.some((member) => {
             const agent = agents.get(member.agentId);
@@ -349,8 +388,9 @@ export function leaderDirectories(id: string, enabled: () => boolean) {
               !agent || !agentAllowedOnMachine(agent, dir.machineId, primary)
             );
           })
-        )
+        ) {
           continue;
+        }
         const label =
           project.kind === "agent_home"
             ? uiText("workspaceHome")
@@ -358,7 +398,7 @@ export function leaderDirectories(id: string, enabled: () => boolean) {
         options.set(dir.id, {
           conversationId: chat.id,
           path: dir.path,
-          label: label + " · " + dir.display,
+          label: `${label} · ${dir.display}`,
         });
       }
     }
@@ -373,30 +413,36 @@ export function LeaderFiles(props: {
   chosen: Signal<string>;
   available: boolean;
   center?: CenterOpenActions | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  cleanup(() => props.pending.set(undefined));
+  cleanup(() => {
+    props.pending.set(undefined);
+  });
   const choices = props.choices;
-  const ids = () => [...choices().keys()];
-  const current = () => {
+  const ids = (): string[] => [...choices().keys()];
+  const current = (): string => {
     const selected = props.chosen();
     const keys = ids();
     const file = props.pending();
-    if (file && /^(?:\/|[a-z]:\/)/i.test(file.path)) {
+    if (file && /^(?:\/|[a-z]:\/)/iu.test(file.path)) {
       // For equal roots on different machines, prefer the user's selection.
-      if (keys.includes(selected)) keys.unshift(selected);
+      if (keys.includes(selected)) {
+        keys.unshift(selected);
+      }
       const match = inWorkspace(
         file,
         keys.map((key) => choices().get(key)?.path),
       );
-      if (match) return keys[match.index];
+      if (match) {
+        return keys[match.index];
+      }
     }
     return keys.includes(selected)
       ? selected
       : (keys.find((key) => choices().get(key)?.conversationId === props.id) ??
           keys[0]);
   };
-  const target = () => {
+  const target = (): { conversationId: string; directoryId: string }[] => {
     const directoryId = current();
     const entry = directoryId && choices().get(directoryId);
     return entry ? [{ conversationId: entry.conversationId, directoryId }] : [];

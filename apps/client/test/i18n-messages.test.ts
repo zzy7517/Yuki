@@ -17,11 +17,12 @@ test("a key two message objects define is an error, not the last one winning", (
 test("every key of the client's words has one definition", () => {
   const keys = new Set<string>();
   const twice: string[] = [];
-  for (const group of messageGroups)
+  for (const group of messageGroups) {
     for (const key of Object.keys(group)) {
       if (keys.has(key)) twice.push(key);
       keys.add(key);
     }
+  }
   expect(twice).toEqual([]);
   // The table `uiText` reads is exactly those keys: nothing dropped on the way in.
   expect(Object.keys(clientMessages).sort()).toEqual([...keys].sort());
@@ -29,7 +30,7 @@ test("every key of the client's words has one definition", () => {
 
 test("each message has two non-empty translations with the same placeholders", () => {
   const placeholders = (text: string) =>
-    [...new Set(text.match(/\{\{\w+\}\}/g))].sort().join(",");
+    [...new Set(text.match(/\{\{\w+\}\}/gu))].sort().join(",");
   const mismatches: string[] = [];
   for (const [key, pair] of Object.entries(clientMessages)) {
     const [en, zh] = pair;

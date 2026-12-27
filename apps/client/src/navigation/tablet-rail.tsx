@@ -1,16 +1,16 @@
+import { colors, sizes, space } from "../ui";
 import type { InboxItemView } from "@yuki/client-contracts";
-import type { Point } from "nsh";
-import type { Navigation } from "./routes";
-import { signal, View } from "nsh";
-import { colors, sizes } from "../components";
+import { type Point, signal, View, type JSX } from "nsh";
+import { type Navigation, sectionsOf } from "./routes";
+
 import { showToast, undoMs } from "../components/toast";
-import { space } from "../components/tokens";
+
 import { uiText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal } from "../services/unread";
-import { sectionsOf } from "./routes";
+
 import { InboxReadMenu, NavItem } from "./sidebar";
 import {
   chromeBackdrop,
@@ -18,17 +18,17 @@ import {
   WindowChrome,
 } from "../ui/desktop-frame";
 
-export function TabletRail(props: Navigation) {
+export function TabletRail(props: Navigation): JSX.Element {
   const c = colors();
   const host = useHost();
   const features = useFeatures();
   const chrome = WindowChrome();
-  const check = () =>
+  const check = (): number =>
     host.tasks().filter((task) => task.status === "in_review").length;
-  const chats = () => chatUnreadTotal(host.conversations());
-  const inbox = () =>
+  const chats = (): number => chatUnreadTotal(host.conversations());
+  const inbox = (): number =>
     inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
-  const inboxMenu = signal<Point | undefined>(undefined);
+  const inboxMenu = signal<Point | undefined>();
   return (
     <View
       web={{ element: "nav" }}
@@ -66,10 +66,14 @@ export function TabletRail(props: Navigation) {
                     ? inbox()
                     : 0
             }
-            onPress={() => props.onNavigate(item()[0])}
+            onPress={() => {
+              props.onNavigate(item()[0]);
+            }}
             onContextMenu={
               item()[0] === "pending"
-                ? (event) => inboxMenu.set(event.position)
+                ? (event): void => {
+                    inboxMenu.set(event.position);
+                  }
                 : undefined
             }
           />
@@ -79,7 +83,9 @@ export function TabletRail(props: Navigation) {
         {(at) => (
           <InboxReadMenu
             at={at()}
-            onClose={() => inboxMenu.set(undefined)}
+            onClose={() => {
+              inboxMenu.set(undefined);
+            }}
             onRead={() => {
               void host
                 .action(() =>
@@ -87,7 +93,9 @@ export function TabletRail(props: Navigation) {
                 )
                 .then((result) => {
                   const ids = result?.ids ?? [];
-                  if (ids.length === 0) return;
+                  if (ids.length === 0) {
+                    return;
+                  }
                   showToast({
                     title: uiText("inboxReadToast"),
                     duration: undoMs,

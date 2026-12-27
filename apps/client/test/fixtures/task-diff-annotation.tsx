@@ -1,10 +1,11 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   BoardTaskDetail,
   MessageView,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import {
   colorScheme,
   mount,
@@ -15,10 +16,10 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { type Layout, palette, Palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import { Button, type Layout, Palette, Screen } from "../../src/ui";
 
 const createdAt = Date.UTC(2026, 11, 19, 10, 0);
 
@@ -137,27 +138,28 @@ function makeTask(input: {
     artifacts: [],
     projectId: "p1",
     workspace: place,
-    workspaces: input.multiRepo
-      ? [
-          {
-            projectId: "p1",
-            directoryId: "web",
-            mode: "worktree",
-            base: "main",
-            path: `/w/${input.id}-web`,
-            branch: `yuki/${input.id}`,
-          },
-          {
-            projectId: "p1",
-            directoryId: "api",
-            mode: "worktree",
-            base: "main",
-            path: `/w/${input.id}-api`,
-            branch: `yuki/${input.id}`,
-          },
-        ]
-      : [{ projectId: "p1", ...place }],
-    ...(input.multiRepo ? { directoryIds: ["web", "api"] } : {}),
+    workspaces:
+      input.multiRepo === true
+        ? [
+            {
+              projectId: "p1",
+              directoryId: "web",
+              mode: "worktree",
+              base: "main",
+              path: `/w/${input.id}-web`,
+              branch: `yuki/${input.id}`,
+            },
+            {
+              projectId: "p1",
+              directoryId: "api",
+              mode: "worktree",
+              base: "main",
+              path: `/w/${input.id}-api`,
+              branch: `yuki/${input.id}`,
+            },
+          ]
+        : [{ projectId: "p1", ...place }],
+    ...(input.multiRepo === true ? { directoryIds: ["web", "api"] } : {}),
     originConversationId: null,
     runs: [],
   };
@@ -306,15 +308,25 @@ function Fixture(props: { scenario: string }) {
         targets: {
           ...state.targets,
           tasks: {
-            version: state.targets.tasks!.version + 1,
+            version: expectPresent(state.targets.tasks).version + 1,
             revisions: {},
             sections: {
-              list: updated.archivedAt ? [t2] : [updated, t2],
-              archived: updated.archivedAt ? [updated] : [],
+              list:
+                updated.archivedAt !== undefined &&
+                updated.archivedAt !== null &&
+                Boolean(updated.archivedAt)
+                  ? [t2]
+                  : [updated, t2],
+              archived:
+                updated.archivedAt !== undefined &&
+                updated.archivedAt !== null &&
+                Boolean(updated.archivedAt)
+                  ? [updated]
+                  : [],
             },
           },
           "tasks.t1": {
-            version: state.targets["tasks.t1"]!.version + 1,
+            version: expectPresent(state.targets["tasks.t1"]).version + 1,
             revisions: {},
             sections: { task: updated, activity: [] },
           },
@@ -330,10 +342,11 @@ function Fixture(props: { scenario: string }) {
       targets: {
         ...state.targets,
         "conversations.exec-1": {
-          version: state.targets["conversations.exec-1"]!.version + 1,
+          version:
+            expectPresent(state.targets["conversations.exec-1"]).version + 1,
           revisions: {},
           sections: {
-            ...state.targets["conversations.exec-1"]!.sections,
+            ...expectPresent(state.targets["conversations.exec-1"]).sections,
             members: [],
           },
         },
@@ -377,7 +390,7 @@ function Fixture(props: { scenario: string }) {
         updatedAt: createdAt,
       };
       host.state.update((state) => {
-        const existing = state.targets[convKey]!;
+        const existing = expectPresent(state.targets[convKey]);
         const prevTimeline = existing.sections.timeline as {
           messages: MessageView[];
           hasMore: boolean;
@@ -427,7 +440,9 @@ function Fixture(props: { scenario: string }) {
         };
       }
       if (action === "diff") {
-        if (archiveDuringDiff) mutateTask1({ archivedAt: createdAt + 1 });
+        if (archiveDuringDiff) {
+          mutateTask1({ archivedAt: createdAt + 1 });
+        }
         if (diffGone()) {
           throw new WireError("server", "no_such_change", {
             code: "no_such_change",
@@ -478,13 +493,15 @@ function Fixture(props: { scenario: string }) {
             >
               <Button
                 label="Switch task"
-                onPress={() =>
-                  activeTaskId.set(activeTaskId() === "t1" ? "t2" : "t1")
-                }
+                onPress={() => {
+                  activeTaskId.set(activeTaskId() === "t1" ? "t2" : "t1");
+                }}
               />
               <Button
                 label="Mutate diff"
-                onPress={() => diffVersion.update((v) => v + 1)}
+                onPress={() => {
+                  diffVersion.update((v) => v + 1);
+                }}
               />
               <Button
                 label="Finish step"
@@ -555,12 +572,24 @@ function Fixture(props: { scenario: string }) {
                   archiveDuringDiff = true;
                 }}
               />
-              <Button label="Drop diff" onPress={() => diffGone.set(true)} />
+              <Button
+                label="Drop diff"
+                onPress={() => {
+                  diffGone.set(true);
+                }}
+              />
               <Button
                 label="Archive now"
-                onPress={() => mutateTask1({ archivedAt: createdAt + 1 })}
+                onPress={() => {
+                  mutateTask1({ archivedAt: createdAt + 1 });
+                }}
               />
-              <Button label="Drop worker" onPress={() => removeWorker()} />
+              <Button
+                label="Drop worker"
+                onPress={() => {
+                  removeWorker();
+                }}
+              />
               <Text>{`Deliveries:${sentCalls().length}:${summaryLine()}`}</Text>
               <Text>{`LastBody:${sentCalls().at(-1)?.text ?? ""}`}</Text>
             </View>
@@ -568,7 +597,9 @@ function Fixture(props: { scenario: string }) {
               id={activeTaskId()}
               layout={layout()}
               onClose={noop}
-              onTask={(id) => activeTaskId.set(id)}
+              onTask={(id) => {
+                activeTaskId.set(id);
+              }}
             />
           </View>
         </Palette.Provider>

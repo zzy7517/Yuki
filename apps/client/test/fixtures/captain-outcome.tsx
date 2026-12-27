@@ -1,6 +1,7 @@
+import { Button } from "../../src/ui";
 import type { CaptainOperationView, MessageView } from "@yuki/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { createHost, Host } from "../../src/services/host";
 
@@ -186,7 +187,12 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <Button label="Only outcome" onPress={() => onlyOutcome.set(true)} />
+        <Button
+          label="Only outcome"
+          onPress={() => {
+            onlyOutcome.set(true);
+          }}
+        />
         <ConversationTimeline
           title="Captain"
           accessible

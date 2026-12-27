@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/add-project.tsx";
@@ -179,7 +180,7 @@ test("Clone repository is closed from the press, while the machine is asked whet
   await app.press(button);
   await app.waitUntil(() => count(app, "places.resolve") === 1);
   // While the machine is asked: nothing to press, and nothing said.
-  await app.clock!.runFor(20);
+  await expectPresent(app.clock).runFor(20);
   expect(app.enabled(button)).toBe(false);
   expect(app.shows("label:Cloning…")).toBe(false);
   await expect(app.press(button)).rejects.toMatchObject({
@@ -192,7 +193,7 @@ test("Clone repository is closed from the press, while the machine is asked whet
   expect(app.shows("label:Cloning…")).toBe(false);
   await app.press(button);
   expect(count(app, "places.clone")).toBe(1);
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   expect(app.shows("label:Cloning…")).toBe(true);
 });
 

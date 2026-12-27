@@ -1,13 +1,5 @@
-import type {
-  CloneView,
-  PlaceRef,
-  PlacesResults,
-  RecentPlace,
-} from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { Layout } from "../../../components";
-import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import {
+  type Layout,
   Button,
   colors,
   Field,
@@ -18,29 +10,50 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../../components";
-import { createFieldValidation, FormField } from "../../../ui/input";
-import { DownloadProgressBar } from "../../../ui/progress";
+  createFieldValidation,
+  FormField,
+  DownloadProgressBar,
+  control,
+  opacity,
+  space,
+} from "../../../ui";
+import type {
+  CloneView,
+  PlaceRef,
+  PlacesResults,
+  RecentPlace,
+  CloneProgress,
+} from "@yuki/client-contracts";
+import {
+  type JSX,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+
 import { shownWhile } from "../../../ui/pending";
-import { control, opacity, space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
 import { cloneFailureText, placeFailure } from "../place-errors";
 import { FolderBrowser, FolderIconButton } from "./folder-browser";
 
 /** The repository's own name in a URL: the last of the path, without `.git`. */
-const nameOfUrl = (url: string) =>
+const nameOfUrl = (url: string): string =>
   url
     .trim()
-    .replace(/[?#].*$/, "")
-    .replace(/\/+$/, "")
-    .replace(/\.git$/i, "")
+    .replace(/[?#].*$/u, "")
+    .replace(/\/+$/u, "")
+    .replace(/\.git$/iu, "")
     .split("/")
     .at(-1) ?? "";
 
 /** Two paths joined as one, for the machine to normalize. */
-const joined = (parent: string, name: string) =>
-  `${parent.trim().replace(/\/+$/, "")}/${name.trim().replace(/^\/+/, "")}`;
+const joined = (parent: string, name: string): string =>
+  `${parent.trim().replace(/\/+$/u, "")}/${name.trim().replace(/^\/+/u, "")}`;
 
 /**
  * Clone from a URL (after orca's `AddRepoCloneStep`): the Git URL, the folder it goes into
@@ -61,11 +74,11 @@ export function CloneStep(props: {
   /** Hears whether the folder browser stands in for the form, which is taller. */
   onPicking?: (picking: boolean) => void;
   onCloned: (folder: PlaceRef) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   follow(() => "places");
   const url = signal("");
   const urlField = createFieldValidation(() =>
@@ -75,7 +88,7 @@ export function CloneStep(props: {
   /** Shown once the name the repository would have is taken in the folder. */
   const name = signal("");
   const nameNeeded = signal(false);
-  const nameWhy = signal<string | undefined>(undefined);
+  const nameWhy = signal<string | undefined>();
   const busy = signal(false);
   /** The machine is asked whether the folder is taken, before anything is cloned: from the press, the button is not to be pressed again (DESIGN §12), and nothing dims but it. */
   const asking = signal(false);
@@ -84,15 +97,17 @@ export function CloneStep(props: {
   cleanup(() => {
     gone = true;
   });
-  const clone = signal<CloneView | undefined>(undefined);
-  const failure = signal<string | undefined>(undefined);
+  const clone = signal<CloneView | undefined>();
+  const failure = signal<string | undefined>();
   /** The folder browser stands in for the form while a parent is chosen. */
   const picking = signal(false);
 
   // The clone is followed in the host's list of clones; it ends in a folder to add, or in a failure.
   const current = computed<CloneView | undefined>(() => {
     const mine = clone();
-    if (!mine) return undefined;
+    if (!mine) {
+      return undefined;
+    }
     return (
       host
         .list<CloneView>("places", "clones")
@@ -101,7 +116,9 @@ export function CloneStep(props: {
   });
   effect(() => {
     const now = current();
-    if (!now || now.status === "running") return;
+    if (!now || now.status === "running") {
+      return;
+    }
     clone.set(undefined);
     busy.set(false);
     if (now.status === "done") {
@@ -115,9 +132,11 @@ export function CloneStep(props: {
     failure.set(cloneFailureText(now.failure ?? { code: "other" }));
   });
   /** Stops the clone running, if one is. */
-  async function stop() {
+  async function stop(): Promise<void> {
     const mine = untracked(clone);
-    if (!mine || !host.can("places.cancelClone")) return;
+    if (!mine || !host.can("places.cancelClone")) {
+      return;
+    }
     clone.set(undefined);
     busy.set(false);
     await host
@@ -126,7 +145,9 @@ export function CloneStep(props: {
   }
   effect(() => {
     props.registerLeave(() => void stop());
-    cleanup(() => props.registerLeave(() => {}));
+    cleanup(() => {
+      props.registerLeave(() => {});
+    });
   });
 
   // Where a clone goes by default: where the machine keeps them; a host that does not say,
@@ -137,8 +158,9 @@ export function CloneStep(props: {
       const recent = host
         .list<RecentPlace>("places", "recent")
         .find((one) => one.machineId === machineId || machineId === undefined);
-      if (recent?.parent && untracked(parent) === "")
+      if (recent?.parent && untracked(parent) === "") {
         parent.set(recent.parent.path);
+      }
       return;
     }
     let current = true;
@@ -151,20 +173,21 @@ export function CloneStep(props: {
       })
       .then(
         (value) => {
-          if (current && untracked(parent) === "")
+          if (current && untracked(parent) === "") {
             parent.set(value.cloneParent.path);
+          }
         },
         () => {},
       );
   });
 
-  const valid = () =>
+  const valid = (): boolean =>
     urlField.valid() &&
     parent().trim() !== "" &&
     (!nameNeeded() || name().trim() !== "");
 
   /** A name not taken in the folder, after the repository's own (which is): `name-2`, `name-3`… */
-  async function freeName(base: string) {
+  async function freeName(base: string): Promise<string> {
     for (let at = 2; at < 50; at += 1) {
       const candidate = `${base}-${at}`;
       const resolved = await host
@@ -173,14 +196,20 @@ export function CloneStep(props: {
           path: joined(parent(), candidate),
         })
         .catch(() => undefined);
-      if (resolved && !resolved.exists) return candidate;
+      if (resolved && !resolved.exists) {
+        return candidate;
+      }
     }
     return `${base}-new`;
   }
-  async function start() {
-    if (busy() || asking()) return;
+  async function start(): Promise<void> {
+    if (busy() || asking()) {
+      return;
+    }
     urlField.reveal();
-    if (!valid()) return;
+    if (!valid()) {
+      return;
+    }
     failure.set(undefined);
     const own = nameOfUrl(url());
     const folder = nameNeeded() ? name().trim() : own;
@@ -197,7 +226,9 @@ export function CloneStep(props: {
             (value) => value.exists,
             () => false,
           );
-        if (gone) return;
+        if (gone) {
+          return;
+        }
         if (taken) {
           nameNeeded.set(true);
           nameWhy.set(uiText("apFolderNameTaken", { name: own }));
@@ -208,7 +239,9 @@ export function CloneStep(props: {
         asking.set(false);
       }
     }
-    if (gone) return;
+    if (gone) {
+      return;
+    }
     busy.set(true);
     try {
       const result = await host.call<PlacesResults["clone"]>(
@@ -234,8 +267,10 @@ export function CloneStep(props: {
     }
   }
   /** Back: a running clone is stopped first, then the way back is taken. */
-  async function back() {
-    if (untracked(busy)) await stop();
+  async function back(): Promise<void> {
+    if (untracked(busy)) {
+      await stop();
+    }
     props.onBack();
   }
 
@@ -245,7 +280,11 @@ export function CloneStep(props: {
     ...textStyle(type("small")),
     borderColor: c().strong,
   };
-  const box = (label: string, control: JSX.Element, hint?: string) => (
+  const box = (
+    label: string,
+    control: JSX.Element,
+    hint?: string,
+  ): JSX.Element => (
     <FormField label={label} hint={hint}>
       {control}
     </FormField>
@@ -256,11 +295,11 @@ export function CloneStep(props: {
   effect(() => {
     props.onPicking?.(picking());
   });
-  const progress = () => current()?.progress;
+  const progress = (): CloneProgress | null | undefined => current()?.progress;
   // Said to be cloning only once it has lasted a moment (DESIGN §12): the button is disabled
   // from the press, and a clone that is done at once never says "Cloning…".
   const shown = shownWhile(() => busy());
-  const browser = () => (
+  const browser = (): JSX.Element => (
     <FolderBrowser
       machineId={props.machineId}
       phone={phone()}
@@ -270,10 +309,12 @@ export function CloneStep(props: {
         parent.set(folder.path);
         picking.set(false);
       }}
-      onCancel={() => picking.set(false)}
+      onCancel={() => {
+        picking.set(false);
+      }}
     />
   );
-  const form = () => (
+  const form = (): JSX.Element => (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
         <View
@@ -285,7 +326,7 @@ export function CloneStep(props: {
           }}
         >
           <Label variant="small" tone="muted">
-            {props.hostName
+            {props.hostName !== undefined && props.hostName !== ""
               ? uiText("apCloneHintHost", { name: props.hostName })
               : uiText("apCloneHint")}
           </Label>
@@ -295,11 +336,13 @@ export function CloneStep(props: {
               placeholder="https://github.com/user/repo.git"
               value={url()}
               autoFocus
-              invalid={!!urlField.error()}
+              invalid={(urlField.error() ?? "") !== ""}
               onBlur={urlField.reveal}
               onChange={(text) => {
                 url.set(text);
-                if (!nameNeeded()) failure.set(undefined);
+                if (!nameNeeded()) {
+                  failure.set(undefined);
+                }
               }}
               onSubmit={() => void start()}
               style={field}
@@ -311,7 +354,7 @@ export function CloneStep(props: {
               <Field
                 label={uiText("apParentFolder")}
                 placeholder={
-                  props.hostName
+                  props.hostName !== undefined && props.hostName !== ""
                     ? uiText("apParentPlaceholderHost")
                     : uiText("apParentPlaceholder")
                 }
@@ -331,7 +374,9 @@ export function CloneStep(props: {
                 <FolderIconButton
                   icon="folder"
                   label={uiText("apChooseFolder")}
-                  onPress={() => picking.set(true)}
+                  onPress={() => {
+                    picking.set(true);
+                  }}
                 />
               </View>
             </View>,

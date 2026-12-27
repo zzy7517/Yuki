@@ -1,5 +1,5 @@
-import type { Platform } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { expectPresent } from "../../../test/expect-present";
+import { type Platform, expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/ui-select.tsx";
 const platforms: Platform[] = ["ios", "android", "web", "linux"];
@@ -42,8 +42,10 @@ for (const platform of platforms) {
 
     const gamma = app.layout("label:Gamma");
     expect(gamma).not.toBeNull();
-    expect(gamma!.height).toBeGreaterThanOrEqual(52);
-    expect(gamma!.y + gamma!.height).toBe(852 - 34 - 8);
+    expect(expectPresent(gamma).height).toBeGreaterThanOrEqual(52);
+    expect(expectPresent(gamma).y + expectPresent(gamma).height).toBe(
+      852 - 34 - 8,
+    );
 
     await app.press("id:select-sheet-header >> label:Close");
     await app.waitUntil(() => !app.shows("id:menu-grabber"));
@@ -70,7 +72,7 @@ test("phone sheet does not double-pad when safeArea.bottom is 0", async () => {
   await app.waitFor("label:Gamma");
   const gamma = app.layout("label:Gamma");
   expect(gamma).not.toBeNull();
-  expect(gamma!.y + gamma!.height).toBe(852 - 8);
+  expect(expectPresent(gamma).y + expectPresent(gamma).height).toBe(852 - 8);
 });
 
 for (const platform of ["ios", "android"] as const) {
@@ -89,9 +91,11 @@ for (const platform of ["ios", "android"] as const) {
 
     const option = app.layout("label:GPT-5");
     expect(option).not.toBeNull();
-    expect(option!.width).toBe(393);
-    expect(option!.height).toBeGreaterThanOrEqual(52);
-    expect(option!.y + option!.height).toBeLessThanOrEqual(852 - 34);
+    expect(expectPresent(option).width).toBe(393);
+    expect(expectPresent(option).height).toBeGreaterThanOrEqual(52);
+    expect(
+      expectPresent(option).y + expectPresent(option).height,
+    ).toBeLessThanOrEqual(852 - 34);
 
     await app.type("label:Search models", "GPT");
     await app.waitUntil(() => !app.shows("label:Claude Sonnet"));
@@ -114,8 +118,8 @@ test("ModelSelect keeps desktop popup behavior on linux", async () => {
   await app.waitFor("label:GPT-5");
   const option = app.layout("label:GPT-5");
   expect(option).not.toBeNull();
-  expect(option!.width).toBeGreaterThanOrEqual(336);
-  expect(option!.height).toBe(28);
+  expect(expectPresent(option).width).toBeGreaterThanOrEqual(336);
+  expect(expectPresent(option).height).toBe(28);
 
   await app.press("label:GPT-5");
   await app.waitFor("text:desktop-model:llm:gpt-5");
@@ -142,7 +146,7 @@ test("searchable LayoutSelect uses Tone UI SearchField + MenuRow with single-lin
     "role:menuitemradio[origin/feature/very-long-branch-name-that-must-truncate-on-one-line]",
   );
   expect(longRow).not.toBeNull();
-  expect(longRow!.height).toBe(32);
+  expect(expectPresent(longRow).height).toBe(32);
 
   // Search filtering narrows rows and shows empty state when nothing matches.
   await app.type("label:Search branches", "nope-missing");

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type { ProjectView, RustHostStatusView } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { RustAccelerationPanel } from "../../src/pages/settings/rust-acceleration-panel";
@@ -55,7 +56,7 @@ const localInstalledShadowed: RustHostStatusView = {
   enabled: true,
   effectiveStatus: "active",
   probe: {
-    ...localNotInstalled.probe!,
+    ...expectPresent(localNotInstalled.probe),
     installed: true,
     activeVersion: "0.103.0-3",
     activeBinaryPath: "/home/u/.yuki/tools/cargo-fork/versions/0.103.0-3/cargo",
@@ -163,7 +164,7 @@ function Fixture() {
         const rolled: RustHostStatusView = {
           ...localInstalledShadowed,
           probe: {
-            ...localInstalledShadowed.probe!,
+            ...expectPresent(localInstalledShadowed.probe),
             activeVersion: "0.103.0-2",
             previousVersion: "0.103.0-3",
           },

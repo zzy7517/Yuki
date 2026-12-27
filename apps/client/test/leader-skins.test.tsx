@@ -27,10 +27,11 @@ const openOn = (
   });
 /** Fails naming the skin and the row, where a row is missing (or still listed). */
 function row(app: Opened, selector: string, skin: string, there: boolean) {
-  if (app.shows(selector) !== there)
+  if (app.shows(selector) !== there) {
     throw new Error(
       `${skin}: ${selector} is ${there ? "missing" : "still listed"}`,
     );
+  }
 }
 
 /** The tree's rows on the new version's host, wherever the layout and the skin draw them. */
@@ -55,8 +56,9 @@ async function assertTree(
     "legacy",
     "loose",
     "gone",
-  ])
+  ]) {
     row(app, at(`label:${name}`), skin, true);
+  }
   row(app, at("label:site main"), skin, false);
   // The open topic's own row is selected; the folder's heading is a title, no chat of its own.
   expect(app.accessibility(at("label:Pricing page"))?.selected).toBe(true);
@@ -84,7 +86,7 @@ async function assertTree(
 for (const [layout, width] of [
   ["desktop", 1440],
   ["tablet", 1024],
-] as const)
+] as const) {
   for (const skin of testThemes) {
     const inSidebar = layout === "desktop";
     test(`${skin}: the project tree and the chat page read the same (${layout} ${width}px)`, async () => {
@@ -98,6 +100,7 @@ for (const [layout, width] of [
       app.dispose();
     });
   }
+}
 
 test("on a phone every skin's list is folders with their chats under them, and the chat page is a chat's", async () => {
   for (const skin of testThemes) {
@@ -120,13 +123,15 @@ test("on a phone every skin's list is folders with their chats under them, and t
       "bare",
       "gone",
       "Expand site",
-    ])
+    ]) {
       row(app, `label:${name}`, skin, true);
+    }
     row(app, "label:site main", skin, false);
     await app.press("label:Expand site");
     // The historical main chat is a row like any other, titled by who answered it.
-    for (const name of ["Ada", "Pricing page", "New topic in site"])
+    for (const name of ["Ada", "Pricing page", "New topic in site"]) {
       row(app, `label:${name}`, skin, true);
+    }
     await app.press("label:Ada");
     await app.waitFor("text:Looking at it now.");
     // The chat's page is a chat's page: it says who answers, and nobody is seated above it.
@@ -141,8 +146,8 @@ test("every skin's rail shows only the working member, without project or chat t
     await app.waitFor("text:Looking at it now.");
     await app.press("label:Collapse sidebar");
     await app.waitFor("label:Expand sidebar");
-    row(app, side + "label:Free chats", skin, true);
-    row(app, side + "id:rail-runtime-ben-codex", skin, true);
+    row(app, `${side}label:Free chats`, skin, true);
+    row(app, `${side}id:rail-runtime-ben-codex`, skin, true);
     for (const name of [
       "site main",
       "Pricing page",
@@ -153,8 +158,8 @@ test("every skin's rail shows only the working member, without project or chat t
       "Ada free",
       "Ada",
     ]) {
-      row(app, side + "label:" + name, skin, false);
-      row(app, side + "text:" + name, skin, false);
+      row(app, `${side}label:${name}`, skin, false);
+      row(app, `${side}text:${name}`, skin, false);
     }
     app.dispose();
   }

@@ -1,3 +1,4 @@
+import { Button, Label } from "../../src/ui";
 import type {
   AgentMessage,
   AgentView,
@@ -10,7 +11,7 @@ import type {
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View, windowSize } from "nsh";
-import { Button, Label } from "../../src/components";
+
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { indexInserts } from "../../src/pages/chat/insert-message";
 import type { TaskRoleContext } from "../../src/pages/chat/task-role";
@@ -67,7 +68,9 @@ const toolRows = (
       content: [{ type: "toolCall", id, name, arguments: input }],
     } as unknown as AgentMessage,
   };
-  if (status === "running") return [start];
+  if (status === "running") {
+    return [start];
+  }
   return [
     start,
     {
@@ -111,7 +114,10 @@ const USER_RUN_2 = "顺便补一条监控告警阈值建议。";
 const RUN_2_PROGRESS = "第二轮进度：正在核对告警规则配置。";
 
 function scenarioOf(): string {
-  return UrlScheme.url()?.replace(/^yuki:\/\/fixture\//, "") || "same-id-live";
+  return (
+    (UrlScheme.url()?.replace(/^yuki:\/\/fixture\//u, "") ?? "") ||
+    "same-id-live"
+  );
 }
 
 function buildScenario(scenario: string) {

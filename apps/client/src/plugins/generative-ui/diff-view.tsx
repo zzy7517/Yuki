@@ -1,3 +1,18 @@
+import {
+  Button,
+  Icon,
+  Label,
+  Selectable,
+  colors,
+  row,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+  Badge,
+} from "../../ui";
 import type {
   GenerativeUiDiffRefResult,
   WorkspaceDiffHunk,
@@ -11,30 +26,16 @@ import {
   effect,
   signal,
   untracked,
+  type JSX,
 } from "nsh";
-import {
-  Button,
-  Icon,
-  Label,
-  Selectable,
-  SkeletonBar,
-  colors,
-  row,
-} from "../../components";
+import { SkeletonBar } from "../../components";
 import { mix } from "../../ui/colors";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  space,
-  weight,
-} from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import type { OpenReference } from "../../pages/chat/workspace-links";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { Badge } from "../../ui/badge";
+
 import {
   diffInlineTokens,
   diffRowsOfHunk,
@@ -80,7 +81,9 @@ function readCachedDiffRef(
   key: string,
 ): CachedDiffRefEntry | undefined {
   const entry = cache.entries.get(key);
-  if (!entry) return undefined;
+  if (!entry) {
+    return undefined;
+  }
   cache.entries.delete(key);
   cache.entries.set(key, entry);
   return entry;
@@ -95,7 +98,9 @@ function writeCachedDiffRef(
   cache.entries.set(key, { result, cachedAt: Date.now() });
   while (cache.entries.size > DIFF_REF_CACHE_MAX) {
     const oldest = cache.entries.keys().next().value;
-    if (oldest === undefined) break;
+    if (oldest === undefined) {
+      break;
+    }
     cache.entries.delete(oldest);
   }
 }
@@ -153,7 +158,9 @@ export function toneBorderColor(
   }
 }
 
-export function AnnotationCard(props: { annotation: OpenUiDiffAnnotation }) {
+export function AnnotationCard(props: {
+  annotation: OpenUiDiffAnnotation;
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -202,11 +209,11 @@ export function AnnotationCard(props: { annotation: OpenUiDiffAnnotation }) {
   );
 }
 
-function InlineDiffRow(props: { line: OpenUiDiffRow }) {
+function InlineDiffRow(props: { line: OpenUiDiffRow }): JSX.Element {
   const c = colors();
   const tokens = computed(() => diffInlineTokens(props.line));
-  const added = () => props.line.sign === "+";
-  const removed = () => props.line.sign === "-";
+  const added = (): boolean => props.line.sign === "+";
+  const removed = (): boolean => props.line.sign === "-";
   return (
     <View
       style={{
@@ -302,7 +309,7 @@ export function InlineDiffBlock(props: {
   truncated?: boolean;
   annotations: readonly OpenUiDiffAnnotation[];
   onOpenFile?: OpenReference;
-}) {
+}): JSX.Element {
   const c = colors();
   const anchored = computed(() => {
     const byLine = new Map<number, OpenUiDiffAnnotation[]>();
@@ -341,7 +348,7 @@ export function InlineDiffBlock(props: {
     const unanchored: OpenUiDiffAnnotation[] = [];
     for (const [line, list] of anchored().byLine) {
       const owner = newLineOwners.get(line) ?? oldLineOwners.get(line);
-      if (owner) {
+      if (owner !== undefined && owner !== "") {
         const existing = rowAnnotations.get(owner) ?? [];
         existing.push(...list);
         rowAnnotations.set(owner, existing);
@@ -352,7 +359,7 @@ export function InlineDiffBlock(props: {
     return { entries, rowAnnotations, unanchored };
   });
 
-  const firstLine = () => props.hunks[0]?.newStart ?? 1;
+  const firstLine = (): number => props.hunks[0]?.newStart ?? 1;
 
   return (
     <View
@@ -461,7 +468,7 @@ export function InlineDiffBlock(props: {
                 </If>
                 <Each of={entry().rows} key="index">
                   {(lineRow, rIdx) => {
-                    const matched = () =>
+                    const matched = (): OpenUiDiffAnnotation[] =>
                       renderedLines().rowAnnotations.get(
                         `${String(hIdx())}:${String(rIdx())}`,
                       ) ?? [];
@@ -523,11 +530,11 @@ export function LiveDiffRefBlock(props: {
   nearViewport?: () => boolean;
   cache?: Map<string, GenerativeUiDiffRefResult>;
   onOpenFile?: OpenReference;
-}) {
+}): JSX.Element {
   const host = useHost();
   const shared = hostDiffRefCache(host);
   const c = colors();
-  const cacheKey = () =>
+  const cacheKey = (): string =>
     [
       props.conversationId ?? "",
       props.file,
@@ -536,16 +543,16 @@ export function LiveDiffRefBlock(props: {
       String(props.toLine ?? ""),
     ].join("\0");
 
-  const readInitial = () => {
+  const readInitial = (): GenerativeUiDiffRefResult | undefined => {
     const key = cacheKey();
     return props.cache?.get(key) ?? readCachedDiffRef(shared, key)?.result;
   };
   const loading = signal(false);
-  const error = signal<string | undefined>(undefined);
+  const error = signal<string | undefined>();
   const resolved = signal<GenerativeUiDiffRefResult | undefined>(
     untracked(readInitial),
   );
-  const nearViewport = () => props.nearViewport?.() ?? true;
+  const nearViewport = (): boolean => props.nearViewport?.() ?? true;
 
   let activeReq = 0;
   let disposed = false;
@@ -600,7 +607,9 @@ export function LiveDiffRefBlock(props: {
             ) => Promise<GenerativeUiDiffRefResult>
           )("generativeUi", "resolveDiff", {
             file,
-            ...(convId ? { conversationId: convId } : {}),
+            ...(convId !== undefined && convId !== ""
+              ? { conversationId: convId }
+              : {}),
             ...(hunkIndex !== undefined ? { hunkIndex } : {}),
             ...(fromLine !== undefined ? { fromLine } : {}),
             ...(toLine !== undefined ? { toLine } : {}),
@@ -647,7 +656,9 @@ export function LiveDiffRefBlock(props: {
           ) => Promise<GenerativeUiDiffRefResult>
         )("generativeUi", "resolveDiff", {
           file,
-          ...(convId ? { conversationId: convId } : {}),
+          ...(convId !== undefined && convId !== ""
+            ? { conversationId: convId }
+            : {}),
           ...(hunkIndex !== undefined ? { hunkIndex } : {}),
           ...(fromLine !== undefined ? { fromLine } : {}),
           ...(toLine !== undefined ? { toLine } : {}),
@@ -679,8 +690,11 @@ export function LiveDiffRefBlock(props: {
     });
   });
 
-  const deferred = () =>
-    !resolved() && !props.streaming && !nearViewport() && !error();
+  const deferred = (): boolean =>
+    !resolved() &&
+    !props.streaming &&
+    !nearViewport() &&
+    (error() ?? "") === "";
 
   return (
     <View>
