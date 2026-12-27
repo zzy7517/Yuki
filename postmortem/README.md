@@ -51,64 +51,65 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 
 ## 索引
 
-| 编号 | 日期       | 标题                                                                                                                  | 相关提交 / PR    |
-| ---- | ---------- | --------------------------------------------------------------------------------------------------------------------- | ---------------- |
-| 001  | 2026-12-26 | [聊天页发送消息后不自动下滑、反而弹出「回到最新」按钮](001-chat-send-scroll-follow-regression.md)                     | #433             |
-| 002  | 2026-12-26 | [改名/迁移仓库的右侧工作区边栏不再显示 PR 状态标识](002-renamed-repo-pr-badge-dropped.md)                             | #444             |
-| 003  | 2026-12-26 | [打包版 Yuki.app 内置主机缺少远端产物导致所有 SSH 连接部署失败](003-packaged-mac-host-missing-remote-dist.md)         | #451             |
-| 004  | 2026-12-26 | [Antigravity 恢复会话后无法派单](004-leader-mcp-preload-lost.md)                                                      | #450             |
-| 005  | 2026-12-26 | [更换产物模板时重新启用了已撤销的文档库权限](005-artifact-template-restored-grants.md)                                | #383             |
-| 006  | 2026-12-26 | [修改产物存储后，预览仍可把旧内容写回](006-artifact-viewer-stale-data.md)                                             | #383             |
-| 007  | 2026-12-26 | [完整 Chrome 无法读取沙盒子进程的验收结果](007-artifact-preview-frame-process.md)                                     | #383             |
-| 008  | 2026-12-26 | [历史页面仍可改写新版产物的键值数据](008-artifact-stale-page-kv.md)                                                   | #383             |
-| 009  | 2026-12-26 | [运行过早期产物版本的主机升级时重复添加数据库列](009-artifact-preview-migration-repeated.md)                          | #383             |
-| 010  | 2026-12-26 | [上游取消后，下游丢掉已收的指令或跳过依赖开工](010-cancelled-dependency-lost-input.md)                                | #384             |
-| 011  | 2026-12-26 | [停止后旧插话再开一轮，启动期间选的「晚点再看」被覆盖](011-late-task-callbacks.md)                                    | #384             |
-| 012  | 2026-12-26 | [编辑历史消息会清掉未发送的草稿和附件](012-history-edit-lost-draft.md)                                                | #384             |
-| 013  | 2026-12-26 | [草稿读取或迁移失败时会丢失草稿和待发消息](013-draft-storage-read-failure.md)                                         | #384             |
-| 014  | 2026-12-26 | [工作区切换分支后仍显示上一分支的 PR 链接](014-stale-branch-pr-badge.md)                                              | #384             |
-| 015  | 2026-12-26 | [编辑重跑后历史日志漏掉新问答](015-memory-rewind-missed-revisions.md)                                                 | #384             |
-| 016  | 2026-12-26 | [发布新版本时已确认的产物改名被撤销](016-artifact-rename-lost-on-publish.md)                                          | #384             |
-| 017  | 2026-12-26 | [定时任务暂停后仍向执行者发送提示词](017-paused-schedule-still-started.md)                                            | #384             |
-| 018  | 2026-12-26 | [旧回执关闭了已经修改的计划，并把新提示词写入旧会话](018-stale-schedule-overwrote-edits.md)                           | #384             |
-| 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                            | #384             |
-| 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                               | #386             |
-| 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                                | #386             |
-| 022  | 2026-12-26 | [删除依赖后 LayerFS 工作区无法保存，重开又撞上同名挂载](022-layerfs-retained-mount.md)                                | #455             |
-| 023  | 2026-12-26 | [Worker 收到成功回执，重启后 Leader 没收到请示和汇报](023-leader-outbox-restart.md)                                   | `8e7a8b0e`       |
-| 024  | 2026-12-26 | [同一 SSH 账号下空库主机清空另一台主机的定时计划](024-ssh-schedule-ownership.md)                                      | `8e7a8b0e`       |
-| 025  | 2026-12-26 | [删除任务后，历史索引漏掉其他任务的工具输出和失败记录](025-reused-log-tail.md)                                        | `8e7a8b0e`       |
-| 026  | 2026-12-26 | [主机重启后，尚未发出的插话显示已加入](026-steer-delivery-restart.md)                                                 | `8e7a8b0e`       |
-| 027  | 2026-12-26 | [切换插件后，当前连接的差异卡片仍沿用旧能力](027-plugin-capabilities-stale.md)                                        | `8e7a8b0e`       |
-| 028  | 2026-12-26 | [主机启动中断后，已启动的服务没有全部退出](028-partial-host-startup.md)                                               | `8e7a8b0e`       |
-| 029  | 2026-12-26 | [关闭会话后，尚在启动的进程仍能回到会话列表](029-session-open-outlived-close.md)                                      | `8e7a8b0e`       |
-| 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                                | `8e7a8b0e`       |
-| 031  | 2026-12-26 | [手动模拟的 MCP 连接被测试进程抢占](031-duplicate-test-mcp-shim.md)                                                   | #393             |
-| 032  | 2026-12-26 | [MCP 桥接测试清理目录时模拟 CLI 仍在退出](032-mcp-fixture-teardown.md)                                                | #393             |
-| 033  | 2026-12-26 | [远端错误缺少字段时，主机仍按会话丢失处理](033-malformed-runtime-errors.md)                                           | `e66f0444`       |
-| 034  | 2026-12-26 | [迟到的推送让 Leader 右栏重新显示过期报价](034-delayed-market-tick.md)                                                | #395             |
-| 035  | 2026-12-26 | [任务中断测试在运行时收到任务说明前就检查输入次数](035-task-brief-test-race.md)                                       | #397             |
-| 036  | 2026-12-26 | [手机重连时，旧连接的关闭通知可能清掉待确认凭据](036-stale-relay-credential.md)                                       | #397             |
-| 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                           | #457             |
-| 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                                    | `c3622aa8`       |
-| 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                        | 本地排查         |
-| 040  | 2026-12-26 | [定时任务创建工作树失败时会删除同名目录中的文件](040-schedule-worktree-collision.md)                                  | `a79114fa`       |
-| 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                            | `a79114fa`       |
-| 042  | 2026-12-26 | [定时任务停止后，SSH 连接变化会重新挂上监听](042-schedule-watch-after-stop.md)                                        | `a79114fa`       |
-| 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                           | `a79114fa`       |
-| 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                                  | `a79114fa`       |
-| 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                                    | #409             |
-| 046  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](046-parked-question-skip-stalled.md)                                               | 本地排查         |
-| 047  | 2026-12-26 | [旧消息误消了刚发出的追问](047-previous-message-canceled-question.md)                                                 | 本地排查         |
-| 048  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](048-native-question-flattened-in-panel.md)                                         | 本地排查         |
-| 049  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](049-stale-question-acknowledgement.md)                                             | 本地排查         |
-| 050  | 2026-12-27 | [部分原生题号导致界面空白或漏答](050-literal-question-ids.md)                                                         | 本地排查         |
-| 051  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](051-shared-worktree-task-number.md)                                          | #408             |
-| 052  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](052-deleted-task-branch-reused.md)                                             | #408             |
-| 053  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](053-shared-layer-workspace-collision.md)                                    | #408             |
-| 054  | 2026-12-27 | [同名标签让清理误判任务分支已合入](054-tag-shadowed-task-branch.md)                                                   | #408             |
-| 055  | 2026-12-27 | [推送时回到原值，窗口仍停在中间状态](055-reentrant-state-delivery.md)                                                 | `d7101b53`       |
-| 056  | 2026-12-27 | [回复启动失败后会话仍显示忙碌](056-reply-start-retained-lane.md)                                                      | `d7101b53`       |
-| 057  | 2026-12-27 | [任务里新建自由聊天后，草稿立即被丢弃](057-task-chat-draft-discarded.md)                                              | `cc3f45bd`       |
-| 058  | 2026-12-27 | [非字符串订阅过滤器导致同目标其他客户端漏收事件](058-non-string-subscribe-filter-broke-events.md)                     | PR #410 (V1)     |
-| 059  | 2026-12-27 | [首次滚动前内容增高误脱离贴底，以及视口扩大后上滑无法脱离贴底](059-stick-to-bottom-pre-scroll-and-viewport-expand.md) | PR #410 (V3/V20) |
+| 编号 | 日期       | 标题                                                                                                                  | 相关提交 / PR     |
+| ---- | ---------- | --------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| 001  | 2026-12-26 | [聊天页发送消息后不自动下滑、反而弹出「回到最新」按钮](001-chat-send-scroll-follow-regression.md)                     | #433              |
+| 002  | 2026-12-26 | [改名/迁移仓库的右侧工作区边栏不再显示 PR 状态标识](002-renamed-repo-pr-badge-dropped.md)                             | #444              |
+| 003  | 2026-12-26 | [打包版 Yuki.app 内置主机缺少远端产物导致所有 SSH 连接部署失败](003-packaged-mac-host-missing-remote-dist.md)         | #451              |
+| 004  | 2026-12-26 | [Antigravity 恢复会话后无法派单](004-leader-mcp-preload-lost.md)                                                      | #450              |
+| 005  | 2026-12-26 | [更换产物模板时重新启用了已撤销的文档库权限](005-artifact-template-restored-grants.md)                                | #383              |
+| 006  | 2026-12-26 | [修改产物存储后，预览仍可把旧内容写回](006-artifact-viewer-stale-data.md)                                             | #383              |
+| 007  | 2026-12-26 | [完整 Chrome 无法读取沙盒子进程的验收结果](007-artifact-preview-frame-process.md)                                     | #383              |
+| 008  | 2026-12-26 | [历史页面仍可改写新版产物的键值数据](008-artifact-stale-page-kv.md)                                                   | #383              |
+| 009  | 2026-12-26 | [运行过早期产物版本的主机升级时重复添加数据库列](009-artifact-preview-migration-repeated.md)                          | #383              |
+| 010  | 2026-12-26 | [上游取消后，下游丢掉已收的指令或跳过依赖开工](010-cancelled-dependency-lost-input.md)                                | #384              |
+| 011  | 2026-12-26 | [停止后旧插话再开一轮，启动期间选的「晚点再看」被覆盖](011-late-task-callbacks.md)                                    | #384              |
+| 012  | 2026-12-26 | [编辑历史消息会清掉未发送的草稿和附件](012-history-edit-lost-draft.md)                                                | #384              |
+| 013  | 2026-12-26 | [草稿读取或迁移失败时会丢失草稿和待发消息](013-draft-storage-read-failure.md)                                         | #384              |
+| 014  | 2026-12-26 | [工作区切换分支后仍显示上一分支的 PR 链接](014-stale-branch-pr-badge.md)                                              | #384              |
+| 015  | 2026-12-26 | [编辑重跑后历史日志漏掉新问答](015-memory-rewind-missed-revisions.md)                                                 | #384              |
+| 016  | 2026-12-26 | [发布新版本时已确认的产物改名被撤销](016-artifact-rename-lost-on-publish.md)                                          | #384              |
+| 017  | 2026-12-26 | [定时任务暂停后仍向执行者发送提示词](017-paused-schedule-still-started.md)                                            | #384              |
+| 018  | 2026-12-26 | [旧回执关闭了已经修改的计划，并把新提示词写入旧会话](018-stale-schedule-overwrote-edits.md)                           | #384              |
+| 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                            | #384              |
+| 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                               | #386              |
+| 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                                | #386              |
+| 022  | 2026-12-26 | [删除依赖后 LayerFS 工作区无法保存，重开又撞上同名挂载](022-layerfs-retained-mount.md)                                | #455              |
+| 023  | 2026-12-26 | [Worker 收到成功回执，重启后 Leader 没收到请示和汇报](023-leader-outbox-restart.md)                                   | `8e7a8b0e`        |
+| 024  | 2026-12-26 | [同一 SSH 账号下空库主机清空另一台主机的定时计划](024-ssh-schedule-ownership.md)                                      | `8e7a8b0e`        |
+| 025  | 2026-12-26 | [删除任务后，历史索引漏掉其他任务的工具输出和失败记录](025-reused-log-tail.md)                                        | `8e7a8b0e`        |
+| 026  | 2026-12-26 | [主机重启后，尚未发出的插话显示已加入](026-steer-delivery-restart.md)                                                 | `8e7a8b0e`        |
+| 027  | 2026-12-26 | [切换插件后，当前连接的差异卡片仍沿用旧能力](027-plugin-capabilities-stale.md)                                        | `8e7a8b0e`        |
+| 028  | 2026-12-26 | [主机启动中断后，已启动的服务没有全部退出](028-partial-host-startup.md)                                               | `8e7a8b0e`        |
+| 029  | 2026-12-26 | [关闭会话后，尚在启动的进程仍能回到会话列表](029-session-open-outlived-close.md)                                      | `8e7a8b0e`        |
+| 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                                | `8e7a8b0e`        |
+| 031  | 2026-12-26 | [手动模拟的 MCP 连接被测试进程抢占](031-duplicate-test-mcp-shim.md)                                                   | #393              |
+| 032  | 2026-12-26 | [MCP 桥接测试清理目录时模拟 CLI 仍在退出](032-mcp-fixture-teardown.md)                                                | #393              |
+| 033  | 2026-12-26 | [远端错误缺少字段时，主机仍按会话丢失处理](033-malformed-runtime-errors.md)                                           | `e66f0444`        |
+| 034  | 2026-12-26 | [迟到的推送让 Leader 右栏重新显示过期报价](034-delayed-market-tick.md)                                                | #395              |
+| 035  | 2026-12-26 | [任务中断测试在运行时收到任务说明前就检查输入次数](035-task-brief-test-race.md)                                       | #397              |
+| 036  | 2026-12-26 | [手机重连时，旧连接的关闭通知可能清掉待确认凭据](036-stale-relay-credential.md)                                       | #397              |
+| 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                           | #457              |
+| 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                                    | `c3622aa8`        |
+| 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                        | 本地排查          |
+| 040  | 2026-12-26 | [定时任务创建工作树失败时会删除同名目录中的文件](040-schedule-worktree-collision.md)                                  | `a79114fa`        |
+| 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                            | `a79114fa`        |
+| 042  | 2026-12-26 | [定时任务停止后，SSH 连接变化会重新挂上监听](042-schedule-watch-after-stop.md)                                        | `a79114fa`        |
+| 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                           | `a79114fa`        |
+| 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                                  | `a79114fa`        |
+| 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                                    | #409              |
+| 046  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](046-parked-question-skip-stalled.md)                                               | 本地排查          |
+| 047  | 2026-12-26 | [旧消息误消了刚发出的追问](047-previous-message-canceled-question.md)                                                 | 本地排查          |
+| 048  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](048-native-question-flattened-in-panel.md)                                         | 本地排查          |
+| 049  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](049-stale-question-acknowledgement.md)                                             | 本地排查          |
+| 050  | 2026-12-27 | [部分原生题号导致界面空白或漏答](050-literal-question-ids.md)                                                         | 本地排查          |
+| 051  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](051-shared-worktree-task-number.md)                                          | #408              |
+| 052  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](052-deleted-task-branch-reused.md)                                             | #408              |
+| 053  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](053-shared-layer-workspace-collision.md)                                    | #408              |
+| 054  | 2026-12-27 | [同名标签让清理误判任务分支已合入](054-tag-shadowed-task-branch.md)                                                   | #408              |
+| 055  | 2026-12-27 | [推送时回到原值，窗口仍停在中间状态](055-reentrant-state-delivery.md)                                                 | `d7101b53`        |
+| 056  | 2026-12-27 | [回复启动失败后会话仍显示忙碌](056-reply-start-retained-lane.md)                                                      | `d7101b53`        |
+| 057  | 2026-12-27 | [任务里新建自由聊天后，草稿立即被丢弃](057-task-chat-draft-discarded.md)                                              | `cc3f45bd`        |
+| 058  | 2026-12-27 | [非字符串订阅过滤器导致同目标其他客户端漏收事件](058-non-string-subscribe-filter-broke-events.md)                     | PR #410 (V1)      |
+| 059  | 2026-12-27 | [首次滚动前内容增高误脱离贴底，以及视口扩大后上滑无法脱离贴底](059-stick-to-bottom-pre-scroll-and-viewport-expand.md) | PR #410 (V3/V20)  |
+| 060  | 2026-12-27 | [卡片折叠偏好与浏览器配置名在首次读取完成前写入覆盖旧记录](060-preferences-hydration-write-race.md)                   | PR #410 (V18/V19) |

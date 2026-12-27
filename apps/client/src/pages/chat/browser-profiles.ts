@@ -15,72 +15,165 @@ import { readStored } from "../../services/stored";
 const PROFILES_STORAGE_KEY = "yuki.browserProfiles";
 const MAX_SAVED_PROFILES = 24;
 
-const savedProfiles = signal<readonly string[]>([]);
-let hydrated = false;
+type HydrationState = "idle" | "loading" | "ready" | "failed";
+
+function parseBrowserProfileList(items: readonly unknown[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (
+      typeof item === "string" &&
+      item !== BROWSER_DEFAULT_PROFILE &&
+      isValidBrowserProfileName(item) &&
+      !seen.has(item)
+    ) {
+      seen.add(item);
+      out.push(item);
+      if (out.length >= MAX_SAVED_PROFILES) {
+        break;
+      }
+    }
+  }
+  return out;
+}
 
 export function parseSavedBrowserProfiles(
   raw: string | null | undefined,
 ): readonly string[] {
-  if (!raw) return [];
+  if (raw === null || raw === undefined || raw === "") {
+    return [];
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of parsed) {
-      if (
-        typeof item === "string" &&
-        item !== BROWSER_DEFAULT_PROFILE &&
-        isValidBrowserProfileName(item) &&
-        !seen.has(item)
-      ) {
-        seen.add(item);
-        out.push(item);
-        if (out.length >= MAX_SAVED_PROFILES) break;
-      }
+    if (!Array.isArray(parsed)) {
+      return [];
     }
-    return out;
+    return parseBrowserProfileList(parsed);
   } catch {
     return [];
   }
 }
 
-export function hydrateBrowserProfiles(): void {
-  if (hydrated) return;
-  hydrated = true;
-  void readStored(PROFILES_STORAGE_KEY)
-    .then((raw) => {
-      const loaded = parseSavedBrowserProfiles(raw);
-      if (loaded.length === 0) return;
-      const merged = [...untracked(savedProfiles)];
-      for (const name of loaded) {
-        if (!merged.includes(name) && merged.length < MAX_SAVED_PROFILES) {
-          merged.push(name);
+export interface BrowserProfilesStore {
+  hydrateBrowserProfiles: () => void;
+  browserSavedProfiles: () => readonly string[];
+  rememberBrowserProfile: (name: string) => boolean;
+}
+
+export function createBrowserProfiles(
+  storageKey = PROFILES_STORAGE_KEY,
+): BrowserProfilesStore {
+  const savedProfiles = signal<readonly string[]>([]);
+  let hydrationState: HydrationState = "idle";
+  let dirty = false;
+  let writeTail: Promise<void> = Promise.resolve();
+
+  async function persistAfter(previous: Promise<void>): Promise<void> {
+    await previous;
+    if (hydrationState !== "ready" || !dirty) {
+      return;
+    }
+    dirty = false;
+    const serialized = JSON.stringify(untracked(savedProfiles));
+    try {
+      await Storage.setItem(storageKey, serialized);
+    } catch {
+      // Ignore storage write failure; in-memory catalog remains intact.
+    }
+  }
+
+  function flush(): void {
+    if (hydrationState !== "ready" || !dirty) {
+      return;
+    }
+    writeTail = persistAfter(writeTail);
+  }
+
+  async function hydrateFromStorage(): Promise<void> {
+    try {
+      const raw = await readStored(storageKey);
+      if (raw === null || raw === "") {
+        hydrationState = "ready";
+        if (dirty) {
+          flush();
         }
+        return;
       }
-      savedProfiles.set(merged);
-    })
-    .catch(() => {});
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        hydrationState = "failed";
+        return;
+      }
+      const loaded = parseBrowserProfileList(parsed);
+      if (loaded.length > 0) {
+        const merged = [...untracked(savedProfiles)];
+        for (const name of loaded) {
+          if (!merged.includes(name) && merged.length < MAX_SAVED_PROFILES) {
+            merged.push(name);
+          }
+        }
+        savedProfiles.set(merged);
+      }
+      hydrationState = "ready";
+      if (dirty) {
+        flush();
+      }
+    } catch {
+      hydrationState = "failed";
+    }
+  }
+
+  function hydrate(): void {
+    if (hydrationState !== "idle") {
+      return;
+    }
+    hydrationState = "loading";
+    void hydrateFromStorage();
+  }
+
+  function saved(): readonly string[] {
+    hydrate();
+    return savedProfiles();
+  }
+
+  function remember(name: string): boolean {
+    const trimmed = name.trim();
+    if (trimmed === BROWSER_DEFAULT_PROFILE) {
+      return true;
+    }
+    if (!isValidBrowserProfileName(trimmed)) {
+      return false;
+    }
+    hydrate();
+    const current = untracked(savedProfiles);
+    if (!current.includes(trimmed)) {
+      const next = [trimmed, ...current].slice(0, MAX_SAVED_PROFILES);
+      savedProfiles.set(next);
+      dirty = true;
+      flush();
+    }
+    return true;
+  }
+
+  return {
+    hydrateBrowserProfiles: hydrate,
+    browserSavedProfiles: saved,
+    rememberBrowserProfile: remember,
+  };
+}
+
+const defaultStore = createBrowserProfiles();
+
+export function hydrateBrowserProfiles(): void {
+  defaultStore.hydrateBrowserProfiles();
 }
 
 export function browserSavedProfiles(): readonly string[] {
-  hydrateBrowserProfiles();
-  return savedProfiles();
+  return defaultStore.browserSavedProfiles();
 }
 
 export function rememberBrowserProfile(name: string): boolean {
-  const trimmed = name.trim();
-  if (trimmed === BROWSER_DEFAULT_PROFILE) return true;
-  if (!isValidBrowserProfileName(trimmed)) return false;
-  const current = untracked(savedProfiles);
-  if (!current.includes(trimmed)) {
-    const next = [trimmed, ...current].slice(0, MAX_SAVED_PROFILES);
-    savedProfiles.set(next);
-    void Storage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(next)).catch(
-      () => {},
-    );
-  }
-  return true;
+  return defaultStore.rememberBrowserProfile(name);
 }
 
 export function browserProfileLabel(profile: BrowserProfileView): string {
